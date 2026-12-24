@@ -17,11 +17,11 @@ make test-blocking-io
 
 ## Sessions and cache
 
-- **A stdio session belongs to one event loop and one ownership domain.** The pool
-  key contains the server, the scope, the owning loop and the domain
-  (`deployment` or `personal`). A session is never shared across loops, and two
-  servers with the same name in different domains never share one. Sync wrappers
-  use a fresh loop per call, so parallel sync calls have separate subprocesses.
+- **Opt-in HTTP sessions are run-local.** Key by discovery binding and effective
+  headers. Drain owners at run exit. Never replay a disconnected call.
+- **Stdio pools key by server, scope, loop and domain** (`deployment` or
+  `personal`). Sync wrappers use a fresh loop per call, so parallel sync calls
+  have separate subprocesses.
 - **Drain before `loop.close()`.** A loop that closes while a session owner is
   pending never runs the teardown. `asyncio.run()` drains for you; a manual loop
   owner has to.

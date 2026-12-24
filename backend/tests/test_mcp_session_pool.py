@@ -2,19 +2,26 @@
 
 import asyncio
 import gc
+import json
 import logging
 import stat
 import sys
 import threading
 import weakref
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
+import httpx
 import pytest
+from langgraph.graph import END, START, MessagesState, StateGraph
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
+from deerflow.config.extensions_config import ExtensionsConfig
+from deerflow.mcp import tools as mcp_tools
+from deerflow.mcp.run_http_sessions import run_http_session_scope
 from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -22,6 +29,7 @@ from deerflow.mcp_scope import (
     mcp_session_scope_key,
     runtime_thread_incarnation,
 )
+from deerflow.runtime.runs import RunContext, RunManager, RunStatus, run_agent
 
 
 @pytest.fixture(autouse=True)
@@ -3259,6 +3267,268 @@ async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
                 await asyncio.sleep(0)
 
     assert not pool._teardown_tasks
+
+
+class _StreamableHttpEndpoint:
+    def __init__(self, monkeypatch):
+        self.monkeypatch = monkeypatch
+        self.requests = Counter()
+        self.initializations = []
+        self.closed = []
+        self.expired = set()
+        self.calls = []
+        self.output_schema = {"type": "object"}
+        self.structured_content = {}
+        self.paginate_tools = False
+        self.notify_tool_change = False
+        self.blocked_method = None
+        self.request_blocked = asyncio.Event()
+        self.request_cancelled = asyncio.Event()
+
+    async def discover_tool(self, *, reuse=True, interceptor=None):
+        config = ExtensionsConfig.model_validate(
+            {
+                "mcpServers": {"remote": {"type": "http", "url": "http://mcp.test/mcp", "reuse_http_session": reuse}},
+                "mcpInterceptors": ["test:auth"] if interceptor is not None else [],
+            }
+        )
+        build_connections = mcp_tools.build_servers_config
+
+        def mock_http_transport(config):
+            connections = build_connections(config)
+            connections["remote"]["httpx_client_factory"] = self.client_factory
+            return connections
+
+        with self.monkeypatch.context() as patch:
+            patch.setattr(mcp_tools, "build_servers_config", mock_http_transport)
+            if interceptor is not None:
+                patch.setattr(mcp_tools, "resolve_variable", lambda _: lambda: interceptor)
+            (tool,) = (await mcp_tools.get_mcp_tools_by_server(config))["remote"].tools
+        self.requests.clear()
+        self.initializations.clear()
+        self.closed.clear()
+        return tool
+
+    async def handle(self, request):
+        session_id = request.headers.get("mcp-session-id")
+        if request.method == "GET":
+            return httpx.Response(405)
+        if request.method == "DELETE":
+            self.closed.append(session_id)
+            return httpx.Response(200)
+        payload = json.loads(request.content)
+        method = payload["method"]
+        self.requests[method] += 1
+        if method == self.blocked_method:
+            self.request_blocked.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.request_cancelled.set()
+        if method == "initialize":
+            session_id = str(len(self.initializations) + 1)
+            self.initializations.append((session_id, request.headers.get("authorization")))
+            result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "test", "version": "1"}}
+        elif method == "notifications/initialized":
+            return httpx.Response(202)
+        elif method == "tools/list":
+            if self.paginate_tools and not payload.get("params", {}).get("cursor"):
+                result = {"tools": [], "nextCursor": "next"}
+            else:
+                result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}, "outputSchema": self.output_schema}]}
+        elif method == "tools/call":
+            self.calls.append((session_id, request.headers.get("authorization")))
+            if session_id in self.expired:
+                return httpx.Response(404)
+            result = {"content": [{"type": "text", "text": "pong"}], "structuredContent": self.structured_content}
+        else:
+            raise AssertionError(method)
+        message = {"jsonrpc": "2.0", "id": payload["id"], "result": result}
+        headers = {"Mcp-Session-Id": session_id}
+        if method == "tools/call" and self.notify_tool_change:
+            self.notify_tool_change = False
+            notification = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+            content = "".join(f"event: message\ndata: {json.dumps(event)}\n\n" for event in (notification, message))
+            return httpx.Response(200, text=content, headers={**headers, "Content-Type": "text/event-stream"})
+        return httpx.Response(200, json=message, headers=headers)
+
+    def client_factory(self, headers=None, timeout=None, auth=None):
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.handle), headers=headers, timeout=timeout, auth=auth)
+
+
+@pytest.mark.asyncio
+async def test_http_reuses_session_and_schema_within_run_and_closes_it(monkeypatch):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    tool = await endpoint.discover_tool()
+    async with run_http_session_scope():
+        for _ in range(3):
+            (content,) = await tool.ainvoke({})
+            assert (content["type"], content["text"]) == ("text", "pong")
+        assert endpoint.closed == []
+        assert endpoint.requests == {"initialize": 1, "notifications/initialized": 1, "tools/call": 3, "tools/list": 1}
+    assert endpoint.closed == ["1"]
+
+    async with run_http_session_scope():
+        await tool.ainvoke({})
+    assert endpoint.closed == ["1", "2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reuse", "paginate"), [(False, False), (True, False), (True, True)])
+async def test_http_accepts_updated_output_schema_without_replaying_tool(monkeypatch, reuse, paginate):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    endpoint.output_schema = {"type": "object", "required": ["before"]}
+    endpoint.structured_content = {"before": 1}
+    tool = await endpoint.discover_tool(reuse=reuse)
+
+    async with run_http_session_scope():
+        await tool.ainvoke({})
+
+        endpoint.output_schema = {"type": "object", "required": ["after"]}
+        endpoint.structured_content = {"after": 2}
+        endpoint.paginate_tools = paginate
+        endpoint.notify_tool_change = True
+        (content,) = await tool.ainvoke({})
+
+        assert (content["type"], content["text"]) == ("text", "pong")
+        assert endpoint.calls == [("1", None), ("1" if reuse else "2", None)]
+        listings = 3 if paginate else 2
+        assert endpoint.requests["tools/list"] == listings
+
+        endpoint.structured_content = {"before": 3}
+        with pytest.raises(RuntimeError, match="'after' is a required property"):
+            await tool.ainvoke({})
+        assert endpoint.calls[-1] == ("1" if reuse else "3", None)
+        assert len(endpoint.calls) == 3
+        assert endpoint.requests["tools/list"] == listings + (0 if reuse else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inside_run", [False, True])
+async def test_http_keeps_ephemeral_behavior_without_opt_in_or_run(monkeypatch, inside_run):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    tool = await endpoint.discover_tool(reuse=not inside_run)
+
+    async def invoke_twice():
+        await tool.ainvoke({})
+        await tool.ainvoke({})
+
+    if inside_run:
+        async with run_http_session_scope():
+            await invoke_twice()
+    else:
+        await invoke_twice()
+    assert endpoint.requests["initialize"] == 2
+    assert endpoint.requests["tools/list"] == 2
+    assert endpoint.closed == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_http_concurrent_calls_share_initialization_and_rotated_headers_use_a_new_session(monkeypatch):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    credential = "first"
+    auth_checks = []
+
+    async def auth(request, handler):
+        auth_checks.append(credential)
+        return await handler(request.override(headers={"Authorization": credential}))
+
+    tool = await endpoint.discover_tool(interceptor=auth)
+    async with run_http_session_scope():
+        await asyncio.gather(tool.ainvoke({}), tool.ainvoke({}))
+        credential = "rotated"
+        await tool.ainvoke({})
+    assert auth_checks == ["first", "first", "rotated"]
+    assert endpoint.initializations == [("1", "first"), ("2", "rotated")]
+    assert endpoint.calls == [("1", "first"), ("1", "first"), ("2", "rotated")]
+    assert endpoint.requests["tools/list"] == 2
+    assert sorted(endpoint.closed) == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_http_expired_session_is_retired_and_the_failed_call_is_not_replayed(monkeypatch):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    tool = await endpoint.discover_tool()
+    async with run_http_session_scope():
+        await tool.ainvoke({})
+        endpoint.expired.add("1")
+        with pytest.raises(McpError, match="Session terminated"):
+            await tool.ainvoke({})
+        assert endpoint.calls == [("1", None), ("1", None)]
+        await tool.ainvoke({})
+    assert endpoint.calls[-1] == ("2", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_method", [None, "initialize", "tools/call"])
+async def test_http_cancellation_closes_run_session(monkeypatch, blocked_method):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    tool = await endpoint.discover_tool()
+    endpoint.blocked_method = blocked_method
+    ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    old_handler = loop.get_exception_handler()
+    loop_errors = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+
+    async def run():
+        async with run_http_session_scope():
+            await tool.ainvoke({})
+            ready.set()
+            await asyncio.Event().wait()
+
+    try:
+        task = asyncio.create_task(run())
+        try:
+            started = ready if blocked_method is None else endpoint.request_blocked
+            await asyncio.wait_for(started.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        gc.collect()
+        assert not loop_errors
+    finally:
+        loop.set_exception_handler(old_handler)
+    if blocked_method is not None:
+        assert endpoint.request_cancelled.is_set()
+    assert endpoint.closed == ([] if blocked_method == "initialize" else ["1"])
+
+
+@pytest.mark.asyncio
+async def test_gateway_graph_tasks_share_only_their_own_http_run_session(monkeypatch):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    tool = await endpoint.discover_tool()
+
+    async def tool_node(state):
+        await tool.ainvoke({})
+        return {}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("first", tool_node)
+    builder.add_node("second", tool_node)
+    builder.add_edge(START, "first")
+    builder.add_edge("first", "second")
+    builder.add_edge("second", END)
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    manager = RunManager()
+
+    for user_id, thread_id in (("alice", "thread-1"), ("alice", "thread-2"), ("bob", "thread-2")):
+        record = await manager.create(thread_id, user_id=user_id)
+        await run_agent(
+            bridge,
+            manager,
+            record,
+            ctx=RunContext(checkpointer=None),
+            agent_factory=lambda **_: builder.compile(),
+            graph_input={"messages": []},
+            config={"configurable": {"thread_id": thread_id}},
+            thread_incarnation="incarnation-1",
+        )
+        assert record.status == RunStatus.success
+
+    assert endpoint.calls == [(session, None) for session in ("1", "1", "2", "2", "3", "3")]
+    assert endpoint.closed == ["1", "2", "3"]
 
 
 @pytest.mark.asyncio

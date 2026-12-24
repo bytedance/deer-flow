@@ -364,6 +364,18 @@ def test_personal_stdio_user_auth_is_rejected_for_administrators(personal_client
     assert read_user_mcp_config("alice")["mcpServers"] == {}
 
 
+def test_personal_http_session_reuse_is_rejected(personal_client):
+    response = personal_client.post(
+        "/api/mcp/personal/config/servers",
+        headers={"test-user": "alice", "test-role": "admin"},
+        json={"mcp_servers": {"private-tool": {"type": "http", "url": "https://tools.example/mcp", "reuse_http_session": True}}},
+    )
+
+    assert response.status_code == 422
+    assert "deployment MCP servers" in response.json()["detail"]
+    assert read_user_mcp_config("alice")["mcpServers"] == {}
+
+
 @pytest.mark.asyncio
 async def test_personal_network_rechecks_destination_before_each_request(monkeypatch):
     from deerflow.mcp import personal_network
