@@ -1571,7 +1571,7 @@ def _when(body):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("edit", ["clock", "zone"])
+@pytest.mark.parametrize("edit", ["unchanged", "clock", "zone"])
 async def test_cron_patch_before_due_poll(http, edit):
     due = datetime.now(UTC).replace(second=0, microsecond=0)
     cron = f"{due.minute} {due.hour} * * *"
@@ -1581,8 +1581,13 @@ async def test_cron_patch_before_due_poll(http, edit):
 
     saved = await http.client.patch("/api/scheduled-tasks/task-l", json=body)
     assert saved.status_code == 200, saved.text
-    assert _when(saved.json()) > due
-    assert await http.repo.claim_due_tasks(now=due, lease_owner="worker", lease_seconds=60, limit=1) == []
+    claimed = await http.repo.claim_due_tasks(now=due, lease_owner="worker", lease_seconds=60, limit=1)
+    if edit == "unchanged":
+        assert _when(saved.json()) == due
+        assert [row["id"] for row in claimed] == ["task-l"]
+    else:
+        assert _when(saved.json()) > due
+        assert claimed == []
 
 
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}
