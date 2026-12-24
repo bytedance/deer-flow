@@ -352,7 +352,9 @@ ExtensionInstall = Callable[[ExtensionRegistry, Mapping[str, Any]], None]
 
 
 def extension(*, api: str, name: str | None = None) -> Callable[[F], F]:
-    """Stamp an install function with the API version it was written against.
+    """Stamp an install function with the minimum API version it supports.
+
+    A guarded optional capability must not increase this minimum version.
 
     Optional. pip's dependency resolution is the primary compatibility
     mechanism; this covers `--no-deps` installs and editable monorepo checkouts
