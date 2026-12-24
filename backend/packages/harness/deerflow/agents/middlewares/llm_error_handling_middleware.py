@@ -24,7 +24,13 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import (
+    CONTEXT_TRIM_POLICY,
+    overflow_target_with_mode,
+    replace_request_messages,
+    trim_messages_to_budget,
+    undroppable_message_tokens,
+)
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
@@ -69,7 +75,8 @@ class _ModelFallbackState:
 
     active: Any | None = None
     tried: set[str] = field(default_factory=set)
-    inner_context_budget_seen: bool = False
+    inner_budget_observed: bool = False
+    inner_budget_known_models: tuple[Any, ...] = ()
 
 
 def _raise_for_empty_response(response: ModelCallResult) -> None:
@@ -1033,8 +1040,23 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             context[_FALLBACK_STATE_CONTEXT_KEY] = state
         return state
 
-    def _defers_fallback_budget(self, state: _ModelFallbackState) -> bool:
-        return self._inner_context_budget or state.inner_context_budget_seen
+    def enable_inner_context_budget(self) -> None:
+        """Mark that the enclosing stack mounted a fallback-aware inner ContextBudgetMiddleware."""
+        self._inner_context_budget = True
+
+    @staticmethod
+    def _record_inner_budget_probe(state: _ModelFallbackState, probe: Any) -> None:
+        if probe is not None and probe.seen:
+            state.inner_budget_observed = True
+            state.inner_budget_known_models = tuple(getattr(probe, "known_fallback_models", ()))
+
+    def _defers_fallback_budget(self, state: _ModelFallbackState, fallback: Any) -> bool:
+        if state.inner_budget_observed:
+            model = getattr(fallback, "model", None)
+            if model is None:
+                return False
+            return any(known is model for known in state.inner_budget_known_models)
+        return self._inner_context_budget
 
     def _bind_active_fallback(self, request: ModelRequest, state: _ModelFallbackState) -> ModelRequest:
         """Rebind the request to the run's active fallback, when it has one."""
@@ -1043,7 +1065,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         return self._prepare_fallback_request(
             request,
             state.active,
-            apply_budget=not self._defers_fallback_budget(state),
+            apply_budget=not self._defers_fallback_budget(state, state.active),
         )
 
     def _prepare_fallback_request(self, request: ModelRequest, fallback: Any, *, apply_budget: bool = True) -> ModelRequest:
@@ -1067,11 +1089,11 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
     def _activate_next_fallback(self, request: ModelRequest, state: _ModelFallbackState, *, reason: str) -> tuple[ModelRequest, str] | None:
         """Move the request to the next untried fallback model, or return None."""
-        apply_budget = not self._defers_fallback_budget(state)
         for fallback in self.fallback_models:
             name = getattr(fallback, "name", None)
             if not isinstance(name, str) or name in state.tried:
                 continue
+            apply_budget = not self._defers_fallback_budget(state, fallback)
             try:
                 rebound = self._prepare_fallback_request(request, fallback, apply_budget=apply_budget)
             except Exception:
@@ -1160,20 +1182,24 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # retry over the same limit it was supposed to clear.
         system_message = getattr(request, "system_message", None)
         system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
-        current = count_tokens_approximately(list(messages)) + system_tokens
-        target = (
-            overflow_target_tokens(
-                exc,
-                _extract_error_detail(exc),
-                current,
-                output_reserve_tokens=self._declared_output_cap(request, active_fallback=active_fallback),
-            )
-            - system_tokens
+        current_messages = count_tokens_approximately(list(messages))
+        current = current_messages + system_tokens
+        target_total, used_heuristic = overflow_target_with_mode(
+            exc,
+            _extract_error_detail(exc),
+            current,
+            output_reserve_tokens=self._declared_output_cap(request, active_fallback=active_fallback),
+            fixed_overhead_tokens=system_tokens,
         )
-        if target <= 0:
-            return None
-        trimmed = trim_messages_to_budget(messages, target_tokens=target)
+        target = target_total - system_tokens
+        trimmed = trim_messages_to_budget(messages, target_tokens=target) if target > 0 else None
+        if trimmed is None and used_heuristic:
+            min_messages = undroppable_message_tokens(messages)
+            if min_messages is not None and min_messages < current_messages:
+                trimmed = trim_messages_to_budget(messages, target_tokens=min_messages)
         if trimmed is None:
+            return None
+        if count_tokens_approximately(trimmed) >= current_messages:
             return None
         return replace_request_messages(request, trimmed)
 
@@ -1193,18 +1219,29 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return None
         token_counter = getattr(probe, "token_counter", None) or count_tokens_approximately
         overhead = int(getattr(probe, "system_tokens", 0)) + int(getattr(probe, "tool_tokens", 0))
-        target_total = overflow_target_tokens(
+        delivered_message_tokens = delivered_tokens - overhead
+        if delivered_message_tokens <= 0:
+            return None
+        target_total, used_heuristic = overflow_target_with_mode(
             exc,
             _extract_error_detail(exc),
             delivered_tokens,
             output_reserve_tokens=self._declared_output_cap(delivered, active_fallback=active_fallback),
+            fixed_overhead_tokens=overhead,
         )
         if target_total >= delivered_tokens:
             target_total = delivered_tokens - 1
         target_messages = target_total - overhead
-        if target_messages <= 0:
+        trimmed = trim_messages_to_budget(messages, target_tokens=target_messages, token_counter=token_counter) if target_messages > 0 else None
+        if trimmed is None and used_heuristic:
+            min_messages = undroppable_message_tokens(messages, token_counter=token_counter)
+            if min_messages is not None and min_messages < delivered_message_tokens:
+                trimmed = trim_messages_to_budget(messages, target_tokens=min_messages, token_counter=token_counter)
+                if trimmed is not None:
+                    target_total = overhead + min_messages
+        if trimmed is None:
             return None
-        if trim_messages_to_budget(messages, target_tokens=target_messages, token_counter=token_counter) is None:
+        if token_counter(trimmed) + overhead >= delivered_tokens:
             return None
         return target_total
 
@@ -1256,8 +1293,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             try:
                 with track_inner_budget_probe(override_budget=overflow_budget_override) as budget_probe:
                     response = self._bounded_model_call_sync(request, handler)
-                if budget_probe.seen:
-                    state.inner_context_budget_seen = True
+                self._record_inner_budget_probe(state, budget_probe)
                 _raise_for_empty_response(response)
                 self._record_success(circuit_key, admission=admission)
                 return response
@@ -1266,8 +1302,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 self._release_half_open_probe(circuit_key, admission=admission)
                 raise
             except Exception as exc:
-                if budget_probe is not None and budget_probe.seen:
-                    state.inner_context_budget_seen = True
+                self._record_inner_budget_probe(state, budget_probe)
                 _share_rate_limit_cooldown(request, exc)
                 retriable, reason = self._classify_error(exc)
                 max_attempts = self._max_attempts_for(exc, reason)
@@ -1407,8 +1442,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 try:
                     with track_inner_budget_probe(override_budget=overflow_budget_override) as budget_probe:
                         response = await self._bounded_model_call(request, handler)
-                    if budget_probe.seen:
-                        state.inner_context_budget_seen = True
+                    self._record_inner_budget_probe(state, budget_probe)
                     _raise_for_empty_response(response)
                     self._record_success(circuit_key, admission=admission)
                     return response
@@ -1417,8 +1451,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     self._release_half_open_probe(circuit_key, admission=admission)
                     raise
                 except Exception as exc:
-                    if budget_probe is not None and budget_probe.seen:
-                        state.inner_context_budget_seen = True
+                    self._record_inner_budget_probe(state, budget_probe)
                     _share_rate_limit_cooldown(request, exc)
                     retriable, reason = self._classify_error(exc)
                     max_attempts = self._max_attempts_for(exc, reason)

@@ -64,6 +64,7 @@ class InnerBudgetProbe:
     system_tokens: int = 0
     tool_tokens: int = 0
     token_counter: Callable[..., int] | None = None
+    known_fallback_models: tuple[Any, ...] = ()
 
 
 _ACTIVE_BUDGET_PROBE: ContextVar[InnerBudgetProbe | None] = ContextVar(
@@ -121,6 +122,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             )
             for fallback in self._fallback_models
         )
+        self._known_fallback_models = tuple(fallback_model for fallback_model, _, _ in self._fallback_budgets if fallback_model is not None)
 
         if token_counter is count_tokens_approximately:
             self._token_counter = partial(token_counter, use_usage_metadata_scaling=True)
@@ -198,14 +200,12 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 probe.seen = True
                 probe.delivered_request = request
                 probe.token_counter = self._token_counter
+                probe.known_fallback_models = self._known_fallback_models
             return request
 
         normal_budget = self._budget_for(request)
         override_budget = _positive_int(probe.override_budget) if probe is not None else None
-        if override_budget is not None:
-            budget: int | None = min(normal_budget, override_budget) if normal_budget is not None else override_budget
-        else:
-            budget = normal_budget
+        budget = override_budget if override_budget is not None else normal_budget
 
         if budget is None and probe is None:
             return request
@@ -225,6 +225,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 probe.system_tokens = system_tokens
                 probe.tool_tokens = tool_tokens
                 probe.token_counter = self._token_counter
+                probe.known_fallback_models = self._known_fallback_models
             return delivered
 
         if budget is None or total <= budget:

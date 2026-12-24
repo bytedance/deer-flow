@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
-from deerflow_extension_api import read_provenance
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
@@ -38,6 +38,7 @@ _REQUESTED_SPLIT_RE = re.compile(r"\((\d+) in the messages, (\d+) in the complet
 _REQUESTED_OUTPUT_RE = re.compile(r"requested (\d+) output tokens and your prompt contains at least (\d+) input tokens", re.IGNORECASE)
 _MESSAGES_RESULTED_RE = re.compile(r"your messages resulted in (\d+) tokens", re.IGNORECASE)
 _OVERFLOW_KEEP_RATIO = 0.6
+_TOOL_RESULT_IMAGES_ID_PREFIX = "tool-result-images:"
 
 
 def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
@@ -72,7 +73,59 @@ def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, i
     return None, None
 
 
-def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int, *, output_reserve_tokens: int | None = None) -> int:
+def _heuristic_overflow_target(current_tokens: int, fixed_overhead_tokens: int) -> int:
+    """Reduce the variable portion of a rejected request while keeping fixed overhead."""
+    fixed = max(0, fixed_overhead_tokens)
+    variable = current_tokens - fixed
+    if variable > 0:
+        reduced = max(1, int(variable * _OVERFLOW_KEEP_RATIO))
+        if reduced >= variable:
+            reduced = variable - 1
+        if reduced > 0:
+            return fixed + reduced
+    return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
+
+
+def overflow_target_with_mode(
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    *,
+    output_reserve_tokens: int | None = None,
+    fixed_overhead_tokens: int = 0,
+) -> tuple[int, bool]:
+    """Return ``(target_tokens, used_heuristic)`` for an overflow retry.
+
+    When the provider states a concrete limit that is below ``current_tokens``,
+    ``used_heuristic`` is ``False`` and the target tracks that limit. When the
+    limit is absent or does not tighten below ``current_tokens``, the heuristic
+    shrinks only the reducible portion above ``fixed_overhead_tokens`` and
+    marks ``used_heuristic`` as ``True``.
+    """
+    limit = parse_provider_limit(exc, detail)
+    if limit is None:
+        return _heuristic_overflow_target(current_tokens, fixed_overhead_tokens), True
+    reported_prompt, reported_completion = parse_provider_usage(exc, detail)
+    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and value > 0]
+    allowed = int(limit * 0.9)
+    if reserves:
+        allowed = min(allowed, limit - max(reserves))
+    if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
+        allowed = current_tokens * allowed // reported_prompt
+    # A provider may report only a lower bound on the prompt size.
+    if allowed >= current_tokens:
+        return _heuristic_overflow_target(current_tokens, fixed_overhead_tokens), True
+    return max(1, allowed), False
+
+
+def overflow_target_tokens(
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    *,
+    output_reserve_tokens: int | None = None,
+    fixed_overhead_tokens: int = 0,
+) -> int:
     """Estimate the input budget to trim toward after a provider overflow.
 
     The result is in the units of ``current_tokens`` (the approximate count of
@@ -86,22 +139,17 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     the estimator's: Chinese text is about one provider token per character but
     four characters per estimated token. Scale the budget by the reported
     prompt count when available. If the resulting budget would still fit the
-    rejected request, use the same 60% target as for an unknown limit.
+    rejected request, use the same 60% target as for an unknown limit, applied
+    to the reducible portion above ``fixed_overhead_tokens``.
     """
-    limit = parse_provider_limit(exc, detail)
-    if limit is None:
-        return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
-    reported_prompt, reported_completion = parse_provider_usage(exc, detail)
-    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and value > 0]
-    allowed = int(limit * 0.9)
-    if reserves:
-        allowed = min(allowed, limit - max(reserves))
-    if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
-        allowed = current_tokens * allowed // reported_prompt
-    # A provider may report only a lower bound on the prompt size.
-    if allowed >= current_tokens:
-        return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
-    return max(1, allowed)
+    target, _ = overflow_target_with_mode(
+        exc,
+        detail,
+        current_tokens,
+        output_reserve_tokens=output_reserve_tokens,
+        fixed_overhead_tokens=fixed_overhead_tokens,
+    )
+    return target
 
 
 def _has_dict_entries(value: Any) -> bool:
@@ -123,11 +171,25 @@ def _has_tool_calls(message: Any) -> bool:
     return isinstance(additional_kwargs, Mapping) and _has_dict_entries(additional_kwargs.get("tool_calls"))
 
 
+def _is_tool_result_images_message(message: object) -> bool:
+    """Return True for a hidden user message carrying relocated tool screenshots."""
+    if not isinstance(message, HumanMessage) or _is_caller_input(message):
+        return False
+    provenance = read_provenance(message)
+    if provenance is not None:
+        return provenance.content_kind == ContentKind.IMAGE_PAYLOAD and provenance.producer_kind == "tool_result"
+    message_id = getattr(message, "id", None)
+    return isinstance(message_id, str) and message_id.startswith(_TOOL_RESULT_IMAGES_ID_PREFIX) and bool(message.additional_kwargs.get("hide_from_ui"))
+
+
 def message_units(messages: list[Any]) -> list[list[Any]]:
     """Group an assistant tool-call message with the tool results answering it.
 
     Dropping one half of the pair leaves a request the provider (or the model
-    adapter) rejects on malformed history, so the pair moves as one unit.
+    adapter) rejects on malformed history, so the pair moves as one unit. Any
+    relocated ``tool-result-images:`` user message emitted right after a run of
+    tool results stays in the same unit so dropping an old exchange removes its
+    images too.
     """
     units: list[list[Any]] = []
     index = 0
@@ -136,9 +198,17 @@ def message_units(messages: list[Any]) -> list[list[Any]]:
         unit = [message]
         index += 1
         if _has_tool_calls(message):
+            saw_tool_result = False
             while index < len(messages) and isinstance(messages[index], ToolMessage):
                 unit.append(messages[index])
+                saw_tool_result = True
                 index += 1
+            if saw_tool_result and index < len(messages) and _is_tool_result_images_message(messages[index]):
+                unit.append(messages[index])
+                index += 1
+        elif isinstance(message, ToolMessage) and index < len(messages) and _is_tool_result_images_message(messages[index]):
+            unit.append(messages[index])
+            index += 1
         units.append(unit)
     return units
 
@@ -202,7 +272,7 @@ def _active_turn_start(messages: list[Any]) -> int:
     start = next((i for i in reversed(range(len(messages))) if _is_caller_input(messages[i])), None)
     if start is None:
         start = next(
-            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage) and messages[i].name not in _SYNTHETIC_HINT_MESSAGE_NAMES),
+            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage) and messages[i].name not in _SYNTHETIC_HINT_MESSAGE_NAMES and not _is_tool_result_images_message(messages[i])),
             None,
         )
     if start is None:
@@ -228,11 +298,41 @@ def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
     """Keep injected context and the same reconstructable durable tail as compaction."""
     pinned = {id(message) for message in durable_context_messages_to_rescue(history, later=protected)}
     for message in history:
-        if not isinstance(message, HumanMessage) or _is_caller_input(message) or is_durable_context_data(message):
+        if not isinstance(message, HumanMessage) or _is_caller_input(message) or is_durable_context_data(message) or _is_tool_result_images_message(message):
             continue
         if read_provenance(message) is not None or is_dynamic_context_reminder(message) or message.name == "summary" or message.additional_kwargs.get("deerflow_tool_receipt_context") is True:
             pinned.add(id(message))
     return pinned
+
+
+def _partition_messages(messages: list[Any]) -> tuple[list[Any], list[Any], list[Any], set[int]] | None:
+    if not isinstance(messages, list) or len(messages) < 2:
+        return None
+    head_end = 0
+    while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
+        head_end += 1
+    tail_start = _active_turn_start(messages)
+    if tail_start <= head_end:
+        return None
+    head = list(messages[:head_end])
+    protected = list(messages[tail_start:])
+    history = list(messages[head_end:tail_start])
+    pinned = _pinned_context_ids(history, protected)
+    return head, history, protected, pinned
+
+
+def undroppable_message_tokens(
+    messages: list[Any],
+    *,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> int | None:
+    """Return the token count of the undroppable messages, or None when nothing is droppable."""
+    partition = _partition_messages(messages)
+    if partition is None:
+        return None
+    head, history, protected, pinned = partition
+    undroppable = head + [message for message in history if id(message) in pinned] + protected
+    return token_counter(undroppable)
 
 
 def _is_builtin_scaled_counter(counter: Callable[..., int]) -> bool:
@@ -257,18 +357,10 @@ def trim_messages_to_budget(
     droppable), so callers surface or retry instead of sending a request they
     know will fail.
     """
-    if not isinstance(messages, list) or len(messages) < 2:
+    partition = _partition_messages(messages)
+    if partition is None:
         return None
-    head_end = 0
-    while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
-        head_end += 1
-    tail_start = _active_turn_start(messages)
-    if tail_start <= head_end:
-        return None
-    head = list(messages[:head_end])
-    protected = list(messages[tail_start:])
-    history = list(messages[head_end:tail_start])
-    pinned = _pinned_context_ids(history, protected)
+    head, history, protected, pinned = partition
     # Count the whole undroppable sequence as one list so a usage_metadata-scaled
     # counter applies the same factor here as in the guard's whole-list check.
     undroppable = head + [message for message in history if id(message) in pinned] + protected

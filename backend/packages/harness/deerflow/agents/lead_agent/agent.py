@@ -823,6 +823,11 @@ def build_middlewares(
             fallback_models=model_fallbacks,
         )
     )
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+
+    for middleware in middlewares:
+        if isinstance(middleware, LLMErrorHandlingMiddleware):
+            middleware.enable_inner_context_budget()
 
     # Inject custom middlewares before ClarificationMiddleware
     if custom_middlewares:

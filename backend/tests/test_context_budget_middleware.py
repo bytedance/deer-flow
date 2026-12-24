@@ -774,3 +774,52 @@ def test_subagent_and_lead_stacks_mount_fallback_aware_context_budget_inner_of_f
         assert llm_idx < filter_idx < coalesce_idx < budget_idx
         assert stack[llm_idx]._inner_context_budget is True
         assert stack[budget_idx]._fallback_models == (fallback,)
+
+
+def test_trim_drops_relocated_tool_result_images_with_their_source_calls() -> None:
+    from deerflow_extension_api import ContentKind, provenance_kwargs
+
+    from deerflow.agents.middlewares.context_window import message_units, trim_messages_to_budget
+
+    def _screenshot_exchange(idx: int) -> list:
+        call_id = f"call-{idx}"
+        ai = AIMessage(content="", tool_calls=[{"id": call_id, "name": "screenshot", "args": {}}])
+        tool_msg = ToolMessage(
+            content=[{"type": "text", "text": "[Image 1: attached in the next user message]"}],
+            tool_call_id=call_id,
+            name="screenshot",
+        )
+        relocated = HumanMessage(
+            id=f"tool-result-images:{call_id}",
+            content=[
+                {"type": "text", "text": "Images returned by the tool calls above. " + "x" * 1_200},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{'A' * 1_200}"}},
+            ],
+            additional_kwargs={"hide_from_ui": True, **provenance_kwargs(ContentKind.IMAGE_PAYLOAD, "tool_result")},
+        )
+        return [ai, tool_msg, relocated]
+
+    exchange_1 = _screenshot_exchange(1)
+    exchange_2 = _screenshot_exchange(2)
+    latest_q = HumanMessage(content="current question")
+
+    # Relocated tool-result-images stay grouped with their source AI+Tool unit.
+    assert message_units([*exchange_1, *exchange_2]) == [exchange_1, exchange_2]
+
+    # Dropping old exchanges removes their relocated images too (no orphan image message).
+    trimmed = trim_messages_to_budget([*exchange_1, *exchange_2, latest_q], target_tokens=count_tokens_approximately([latest_q]) + 10)
+    assert trimmed == [latest_q]
+
+    # Partial trim drops the oldest exchange (call + result + image) while keeping the newer one intact.
+    mid_budget = count_tokens_approximately([*exchange_2, latest_q]) + 10
+    assert count_tokens_approximately([*exchange_1, *exchange_2, latest_q]) > mid_budget
+    trimmed_mid = trim_messages_to_budget([*exchange_1, *exchange_2, latest_q], target_tokens=mid_budget)
+    assert trimmed_mid == [*exchange_2, latest_q]
+
+    # Active-turn relocated images remain protected while older ones are dropped.
+    active_exchange = _screenshot_exchange(3)
+    trimmed_active = trim_messages_to_budget(
+        [*exchange_1, *exchange_2, latest_q, *active_exchange],
+        target_tokens=count_tokens_approximately([latest_q, *active_exchange]) + 10,
+    )
+    assert trimmed_active == [latest_q, *active_exchange]
