@@ -279,8 +279,11 @@ RunEventStoreFactory = Callable[[Any], Any]
 class ExtensionRegistry(Protocol):
     """The write-only registration surface handed to ``install()``.
 
-    Structural and minimal on purpose. Every method has a default so additive
-    contract releases remain compatible with older registry implementations.
+    Structural and minimal on purpose. Defaults on existing methods preserve
+    compatibility for subclasses, not for independent structural registries.
+    Keep the existing methods stable during the current compatibility window.
+    Prefer a separate opt-in capability protocol and typed lookup for new
+    contributions; adding a baseline method requires a host-wide justification.
     The host's concrete registry additionally carries host-only machinery
     (attribution, positional rollback, build) that is deliberately absent here.
     """
