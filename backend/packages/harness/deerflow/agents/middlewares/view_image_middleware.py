@@ -472,12 +472,32 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         if not self._all_tools_completed(messages, last_assistant_msg):
             return False
 
+        assistant_idx = messages.index(last_assistant_msg)
+
+        # A batch in which every view_image call failed (e.g. all files
+        # missing) must not reattach images from earlier turns: the tool
+        # errors already carry the failure to the model, and re-injecting
+        # stale images would make the model answer about unrelated content
+        # (see #9756). When at least one call in the batch succeeded, keep
+        # the existing multi-image behavior and budget.
+        view_image_call_ids = {
+            tool_call.get("id")
+            for tool_call in last_assistant_msg.tool_calls
+            if tool_call.get("name") == "view_image" and tool_call.get("id")
+        }
+        view_image_results = [
+            msg
+            for msg in messages[assistant_idx + 1 :]
+            if isinstance(msg, ToolMessage) and msg.tool_call_id in view_image_call_ids
+        ]
+        if view_image_results and all(msg.status == "error" for msg in view_image_results):
+            return False
+
         # Skip when image details are already present. ``_inject`` has stripped
         # this middleware's own messages by now, so what remains are unmarked
         # ones from checkpoints written before the marker existed -- those cannot
         # be told apart from user-authored text with certainty, so they are left
         # in place and simply not duplicated.
-        assistant_idx = messages.index(last_assistant_msg)
         for msg in messages[assistant_idx + 1 :]:
             if isinstance(msg, HumanMessage):
                 content_str = str(msg.content)

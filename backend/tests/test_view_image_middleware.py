@@ -149,6 +149,60 @@ async def test_revisited_image_returns_to_model_context(budget_image_runtime, us
     assert list(saved) == paths
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_failed_view_image_batch_skips_earlier_images(budget_image_runtime, use_async):
+    """A batch in which every view_image call failed must not reattach images
+    from earlier turns; the tool errors already carry the failure (#9756)."""
+    runtime, payloads = budget_image_runtime
+    first = _view_budget_image(runtime, next(iter(payloads)), "a")
+    assert await _capture_budget_request(first, use_async)
+
+    path = "/mnt/user-data/outputs/B.png"
+    result = view_image_tool.func(runtime=runtime, image_path=path, tool_call_id="b")
+    error = result.update["messages"][0]
+    assert error.status == "error"
+    messages = [
+        *first.messages,
+        AIMessage(content="Done"),
+        HumanMessage(content="View B.png"),
+        AIMessage(content="", tool_calls=[_view_image_call("b", path)]),
+        error,
+    ]
+    request = first.override(messages=messages, state={**runtime.state, "messages": messages})
+    assert await _capture_budget_request(request, use_async) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_mixed_view_image_batch_keeps_image_context(budget_image_runtime, use_async):
+    """A batch with at least one successful read keeps the existing
+    multi-image behavior, including images from earlier turns (#9756)."""
+    runtime, payloads = budget_image_runtime
+    paths = list(payloads)
+    first = _view_budget_image(runtime, paths[0], "a")
+    assert await _capture_budget_request(first, use_async)
+
+    missing = "/mnt/user-data/outputs/B-missing.png"
+    ok_result = view_image_tool.func(runtime=runtime, image_path=paths[1], tool_call_id="b")
+    assert ok_result.update["messages"][0].content == "Successfully read image"
+    runtime.state["viewed_images"] = merge_viewed_images(runtime.state.get("viewed_images"), ok_result.update["viewed_images"])
+    error_result = view_image_tool.func(runtime=runtime, image_path=missing, tool_call_id="c")
+    error = error_result.update["messages"][0]
+    assert error.status == "error"
+    messages = [
+        *first.messages,
+        AIMessage(content="Done"),
+        HumanMessage(content="View both"),
+        AIMessage(content="", tool_calls=[_view_image_call("b", paths[1]), _view_image_call("c", missing)]),
+        ok_result.update["messages"][0],
+        error,
+    ]
+    request = first.override(messages=messages, state={**runtime.state, "messages": messages})
+    urls = await _capture_budget_request(request, use_async)
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in urls] == [payloads[paths[0]], payloads[paths[1]]]
+
+
 def _view_image_call(call_id: str = "call_1", path: str = "/mnt/user-data/uploads/img.png") -> dict:
     return {"name": "view_image", "id": call_id, "args": {"image_path": path}}
 
