@@ -27,6 +27,12 @@ _DIR_FD_SUPPORTED = os.name == "posix" and {os.open, os.mkdir} <= os.supports_di
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# O_PATH (Linux) and O_SEARCH (macOS) open a directory for lookups only, so
+# search permission suffices for intermediate levels, as for path traversal;
+# O_RDONLY would also require read (list) permission on e.g. a 0300 ``.mcp``.
+_LOOKUP_DIR_FLAGS = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY) | _O_DIRECTORY | _O_CLOEXEC
+# The final level is chmodded through its descriptor, which O_PATH cannot do.
+_FINAL_DIR_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC
 
 
 def _refuse_link(path: Path) -> None:
@@ -57,16 +63,17 @@ def _ensure_no_follow_by_path(work_dir: Path) -> Path:
 
 def _ensure_no_follow_by_fd(work_dir: Path) -> Path:
     """Create ``work_dir/.mcp/tmp`` relative to held directory descriptors."""
-    flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC
-    parent_fd = os.open(work_dir, flags)
+    parent_fd = os.open(work_dir, _LOOKUP_DIR_FLAGS)
     try:
         fd = parent_fd
         owned = False
-        for part in _STDIO_TMP_PARTS:
+        last_index = len(_STDIO_TMP_PARTS) - 1
+        for index, part in enumerate(_STDIO_TMP_PARTS):
             try:
                 os.mkdir(part, 0o700, dir_fd=fd)
             except FileExistsError:
                 pass
+            flags = _FINAL_DIR_FLAGS if index == last_index else _LOOKUP_DIR_FLAGS
             child_fd = os.open(part, flags | _O_NOFOLLOW, dir_fd=fd)
             if owned:
                 os.close(fd)

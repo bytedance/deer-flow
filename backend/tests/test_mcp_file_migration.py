@@ -1037,6 +1037,28 @@ class TestPrepareStdioWorkspace:
         with pytest.raises(OSError):
             mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
 
+    @pytest.mark.parametrize("tmp_exists", [False, True], ids=["creates-tmp", "existing-tmp"])
+    @pytest.mark.skipif(
+        os.name != "posix" or os.geteuid() == 0,
+        reason="search-without-read permissions need POSIX and a non-root euid",
+    )
+    def test_accepts_unreadable_mcp_dir_with_search_permission(self, paths: Paths, tmp_exists: bool):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        mcp_dir = workspace / ".mcp"
+        mcp_dir.mkdir(mode=0o700)
+        if tmp_exists:
+            (mcp_dir / "tmp").mkdir(mode=0o700)
+        mcp_dir.chmod(0o300)
+        try:
+            _, tmp_dir, _ = mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+            assert tmp_dir == workspace / MCP_TMP_SUBDIR
+            assert tmp_dir.is_dir()
+            assert stat.S_IMODE(tmp_dir.stat().st_mode) == 0o700
+        finally:
+            mcp_dir.chmod(0o700)
+
     @pytest.mark.skipif(os.name != "nt", reason="requires a real NTFS junction")
     def test_refuses_junction_at_tmp_dir(self, paths: Paths, tmp_path: Path):
         workspace = paths.sandbox_work_dir("t1", user_id="u1")
