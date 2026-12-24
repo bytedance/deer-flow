@@ -288,6 +288,17 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             if not isinstance(raw_cron, str):
                 raise scheduler_error(422, "invalid_schedule", "cron schedule requires schedule_spec.cron")
             schedule_spec["cron"] = normalize_cron_expression(raw_cron)
+            # Older stored rows may not have gone through the current API.
+            # Normalize a copy for comparison; a valid edit must still be
+            # able to replace a malformed historical definition.
+            if existing["schedule_type"] == "cron" and isinstance(previous_spec, dict):
+                previous_spec = dict(previous_spec)
+                previous_cron = previous_spec.get("cron")
+                if isinstance(previous_cron, str):
+                    try:
+                        previous_spec["cron"] = normalize_cron_expression(previous_cron)
+                    except ValueError:
+                        pass
         if schedule_type == "interval":
             every_seconds = validate_interval_seconds(schedule_spec, scheduler_config.min_once_delay_seconds)
             previous_seconds = None
