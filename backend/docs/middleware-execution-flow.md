@@ -18,7 +18,7 @@
 | 9 | MemoryMiddleware | | | | ✓ | | | ✓ | ✗ | `memory` |
 | 10 | ViewImageMiddleware | | | | | ✓ | | ✓ | ✗ | `vision` |
 | 11 | LoopDetectionMiddleware | ✓ | | ✓ | ✓ | ✓ | | ✓ | ✗ | 始终开启 |
-| 12 | SubagentLimitMiddleware | | | ✓ | | ✓ | | ✓ | ✗ | `subagent` |
+| 12 | SubagentLimitMiddleware | ✓ | | ✓ | | ✓ | | ✓ | ✗ | `subagent` |
 | 12a | SubagentLimitWrapUpMiddleware | | | | ✓ | | | ✓ | ✗ | `subagent` |
 | 13 | ClarificationMiddleware | | | | | | ✓ | ✓ | ✗ | 始终最后 |
 

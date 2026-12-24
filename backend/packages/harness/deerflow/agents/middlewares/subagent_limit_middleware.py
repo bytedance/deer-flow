@@ -39,9 +39,10 @@ _TOTAL_LIMIT_STOP_MSG = (
 )
 
 
-# ``runtime.context`` key holding the state of the run's one wrap-up call. It is
-# kept out of the history, where compaction could remove it, and does not refer
-# to message ids, which a provider can reuse for the wrap-up reply.
+# ``runtime.context`` key holding ``(run_id, state)`` for the run's one wrap-up
+# call. It is kept out of the history, where compaction could remove it, and does
+# not refer to message ids, which a provider can reuse for the wrap-up reply. The
+# run id is there because callers can reuse a context dict for their next run.
 _WRAP_UP_CONTEXT_KEY = "subagent_limit_wrap_up"
 _WRAP_UP_PENDING = "pending"  # a response lost all its calls
 _WRAP_UP_GRANTED = "granted"  # the jump back to the model was used
@@ -121,7 +122,14 @@ def _count_prior_delegations(delegations: object, *, run_id: str | None) -> int:
 
 def _wrap_up_state(runtime: Runtime | None) -> str | None:
     context = getattr(runtime, "context", None)
-    return context.get(_WRAP_UP_CONTEXT_KEY) if isinstance(context, dict) else None
+    if not isinstance(context, dict) or _WRAP_UP_CONTEXT_KEY not in context:
+        return None
+    run_id, state = context[_WRAP_UP_CONTEXT_KEY]
+    return state if run_id == _runtime_run_id(runtime) else None
+
+
+def _set_wrap_up_state(runtime: Runtime, state: str) -> None:
+    runtime.context[_WRAP_UP_CONTEXT_KEY] = (_runtime_run_id(runtime), state)
 
 
 class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
@@ -207,8 +215,8 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
         # Replace the AIMessage with truncated tool_calls (same id triggers replacement)
         content = _append_text(last_msg.content, _TOTAL_LIMIT_STOP_MSG) if remaining_total == 0 else None
         updated_msg = clone_ai_message_with_tool_calls(last_msg, truncated_tool_calls, content=content)
-        if not truncated_tool_calls and isinstance(getattr(runtime, "context", None), dict):
-            runtime.context.setdefault(_WRAP_UP_CONTEXT_KEY, _WRAP_UP_PENDING)
+        if not truncated_tool_calls and isinstance(getattr(runtime, "context", None), dict) and _wrap_up_state(runtime) is None:
+            _set_wrap_up_state(runtime, _WRAP_UP_PENDING)
         return {"messages": [updated_msg]}
 
     def _prepare_wrap_up(self, request: ModelRequest) -> ModelRequest:
@@ -229,8 +237,19 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
 
     def _handle_response(self, state: AgentState, runtime: Runtime) -> dict | None:
         if _wrap_up_state(runtime) is not None:
-            runtime.context[_WRAP_UP_CONTEXT_KEY] = _WRAP_UP_ANSWERED
+            _set_wrap_up_state(runtime, _WRAP_UP_ANSWERED)
         return self._truncate_task_calls(state, runtime)
+
+    @override
+    def before_agent(self, state: AgentState, runtime: Runtime) -> None:
+        # Without a run id, each invocation is its own run. With one, a Goal
+        # continuation is a new invocation of the same run and keeps the state.
+        if _runtime_run_id(runtime) is None and isinstance(getattr(runtime, "context", None), dict):
+            runtime.context.pop(_WRAP_UP_CONTEXT_KEY, None)
+
+    @override
+    async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
+        self.before_agent(state, runtime)
 
     @override
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
@@ -263,7 +282,7 @@ class SubagentLimitWrapUpMiddleware(AgentMiddleware[AgentState]):
     def after_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
         if _wrap_up_state(runtime) != _WRAP_UP_PENDING:
             return None
-        runtime.context[_WRAP_UP_CONTEXT_KEY] = _WRAP_UP_GRANTED
+        _set_wrap_up_state(runtime, _WRAP_UP_GRANTED)
         return {"jump_to": "model"}
 
     @hook_config(can_jump_to=["model"])

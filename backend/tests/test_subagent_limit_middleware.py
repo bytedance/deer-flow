@@ -5,12 +5,15 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelRetryMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelRetryMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_openai import ChatOpenAI
 
+from deerflow.agents.factory import create_deerflow_agent
+from deerflow.agents.features import Next, RuntimeFeatures
+from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import (
     DEFAULT_MAX_TOTAL_SUBAGENTS,
     MAX_CONCURRENT_SUBAGENTS,
@@ -23,6 +26,31 @@ from deerflow.agents.middlewares.subagent_limit_middleware import (
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
 from deerflow.agents.thread_state import DelegationEntry, ThreadState
 from deerflow.config.token_budget_config import TokenBudgetConfig
+
+
+class _WrapUpModel(BaseChatModel):
+    """Delegates until it is told that the limit is reached, then answers."""
+
+    calls: int = 0
+
+    @property
+    def _llm_type(self):
+        return "wrap-up"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if messages[-1].name == "subagent_limit_notice":
+            message = AIMessage(content="final report")
+        else:
+            message = AIMessage(content="", tool_calls=[_task_call(f"t{self.calls}")])
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def _used_up(run_id: str) -> list[DelegationEntry]:
+    return [_delegation(f"done-{index}", run_id=run_id) for index in range(DEFAULT_MAX_TOTAL_SUBAGENTS)]
 
 
 def _make_runtime(run_id: str = "run-1"):
@@ -403,6 +431,46 @@ class TestTruncateTaskCalls:
             jumps.append(wrap_up.after_agent(update, runtime))
 
         assert jumps == [{"jump_to": "model"}, None]
+
+    @pytest.mark.parametrize("subagent", [True, SubagentLimitMiddleware(max_total=6)], ids=["built-in", "custom-limits"])
+    @pytest.mark.parametrize("anchored", [False, True], ids=["plain", "next-to-clarification"])
+    def test_wrap_up_runs_before_extra_middleware_cleans_up(self, subagent, anchored):
+        finals = []
+
+        class Audit(AgentMiddleware):
+            def wrap_model_call(self, request, handler):
+                assert not finals, "model called after cleanup"
+                return handler(request)
+
+            def after_agent(self, state, runtime):
+                finals.append(state["messages"][-1].content)
+
+        audit = Next(ClarificationMiddleware)(Audit) if anchored else Audit
+        model = _WrapUpModel()
+        agent = create_deerflow_agent(model, features=RuntimeFeatures(sandbox=False, subagent=subagent), extra_middleware=[audit()])
+
+        agent.invoke({"messages": [HumanMessage("go")], "delegations": _used_up("run-1")}, context={"run_id": "run-1"})
+
+        assert model.calls == 2
+        assert finals == ["final report"]
+
+    @pytest.mark.parametrize(
+        ("run_ids", "calls"),
+        [(("run-1", "run-2"), [2, 2]), ((None, None), [2, 2]), (("run-1", "run-1"), [2, 1])],
+        ids=["next-run", "no-run-id", "same-run-continues"],
+    )
+    def test_wrap_up_call_is_granted_once_per_run_when_the_context_is_reused(self, run_ids, calls):
+        context = {"user_id": "user"}
+        actual = []
+        for run_id in run_ids:
+            if run_id is not None:
+                context["run_id"] = run_id
+            model = _WrapUpModel()
+            agent = create_deerflow_agent(model, features=RuntimeFeatures(sandbox=False, subagent=True))
+            agent.invoke({"messages": [HumanMessage("go")], "delegations": _used_up(run_id or "earlier")}, context=context)
+            actual.append(model.calls)
+
+        assert actual == calls
 
     def test_total_limit_ignores_previous_thread_delegations_for_new_run(self):
         mw = SubagentLimitMiddleware(max_concurrent=3, max_total=3)

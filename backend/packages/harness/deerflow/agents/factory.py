@@ -241,7 +241,7 @@ def _assemble_from_features(
 
     Two-phase ordering:
       1. Built-in chain — fixed sequential append.
-      2. Extra middleware — inserted via @Next/@Prev.
+      2. Extra middleware — inserted via @Next/@Prev, always before 13b and 14.
 
     Each feature value is handled as:
       - ``False``: skip
@@ -460,13 +460,6 @@ def _assemble_from_features(
     # accepts them; without it the capability is unknown.
     chain.append(ModelContentCompatibilityMiddleware(supports_vision=True if feat.vision is not False else None))
 
-    # --- [13b] SubagentLimitWrapUp ---
-    # after_agent runs in reverse order: continue before cleanup hooks execute.
-    if feat.subagent is not False and not isinstance(feat.subagent, AgentMiddleware):
-        from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitWrapUpMiddleware
-
-        chain.append(SubagentLimitWrapUpMiddleware())
-
     # --- [14] Clarification (always last among built-ins) ---
     chain.append(ClarificationMiddleware())
     extra_tools.append(ask_clarification_tool)
@@ -479,6 +472,15 @@ def _assemble_from_features(
         clar_idx = next(i for i, m in enumerate(chain) if isinstance(m, ClarificationMiddleware))
         if clar_idx != len(chain) - 1:
             chain.append(chain.pop(clar_idx))
+
+    # --- [13b] SubagentLimitWrapUp ---
+    # after_agent runs in reverse order: continue before any cleanup hook
+    # executes, including those of extra_middleware. Hence inserted after them.
+    if feat.subagent is not False:
+        from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware, SubagentLimitWrapUpMiddleware
+
+        if any(isinstance(m, SubagentLimitMiddleware) for m in chain):
+            chain.insert(len(chain) - 1, SubagentLimitWrapUpMiddleware())
 
     return chain, extra_tools
 
