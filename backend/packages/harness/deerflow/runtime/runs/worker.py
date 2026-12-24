@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage, convert_to_messages
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command, Overwrite, StateSnapshot
@@ -1738,8 +1738,8 @@ async def run_agent(
                 if rollback_point is not None and not _is_edit_replay_run(record) and not target.get("checkpoint_id") and not target.get("checkpoint_ns"):
                     incoming = _graph_input_messages(graph_input)
                     if isinstance(graph_input, dict) and incoming and all(isinstance(message, HumanMessage) for message in incoming):
-                        if results := _pending_tool_results(rollback_point):
-                            graph_input = {**graph_input, "messages": [*results, *incoming]}
+                        if updates := _pending_tool_updates(rollback_point, agent):
+                            graph_input = {**updates, **graph_input, "messages": [*updates["messages"], *incoming]}
 
                 # Resuming from an older checkpoint is a fork, and a delta fork
                 # materializes the abandoned sibling's writes back into state
@@ -3643,7 +3643,7 @@ class RollbackPoint:
     pending_writes: tuple[tuple[str, str, Any], ...]
 
 
-def _pending_tool_results(point: RollbackPoint) -> list[ToolMessage]:
+def _pending_tool_updates(point: RollbackPoint, graph: Any) -> dict[str, Any]:
     """Carry only outputs of the trailing tool batch, in materialized graph order.
 
     A fresh input discards the previous step's pending writes. Replaying the
@@ -3651,29 +3651,50 @@ def _pending_tool_results(point: RollbackPoint) -> list[ToolMessage]:
     so older turns (including reused call IDs) and unrelated writes stay out.
     """
     if not point.pending_writes or not point.messages or not isinstance(point.messages[-1], ToolMessage):
-        return []
+        return {}
 
     start = len(point.messages)
     while start and isinstance(point.messages[start - 1], ToolMessage):
         start -= 1
     if not start or not isinstance(batch := point.messages[start - 1], AIMessage):
-        return []
+        return {}
 
-    pending = set()
-    for _, channel, value in point.pending_writes:
-        if channel == "messages":
-            for message in value if isinstance(value, (list, tuple)) else [value]:
-                if isinstance(message, ToolMessage):
-                    pending.add(message.tool_call_id)
+    pending: dict[str, str] = {}
+    for task_id, channel, value in point.pending_writes:
+        if channel != "messages":
+            continue
+        # Full checkpoints can retain raw Command dictionaries even though
+        # the thread view already contains ToolMessages. Coerce independently
+        # so a malformed entry cannot hide another result in the same write.
+        for raw in value if isinstance(value, (list, tuple)) else [value]:
+            try:
+                (message,) = convert_to_messages([raw])
+            except (KeyError, TypeError, ValueError, NotImplementedError):
+                continue
+            if isinstance(message, ToolMessage) and message.tool_call_id:
+                if message.tool_call_id in pending:
+                    return {}
+                pending[message.tool_call_id] = task_id
 
     calls = {call["id"] for call in batch.tool_calls if call.get("id")}
     if len(calls) != len(batch.tool_calls):
-        return []
-    eligible = calls & pending
+        return {}
+    eligible = calls & pending.keys()
     results = [message for message in point.messages[start:] if isinstance(message, ToolMessage) and message.tool_call_id in eligible]
-    if len({message.tool_call_id for message in results}) != len(results):
-        return []
-    return results
+    if not results or len({message.tool_call_id for message in results}) != len(results):
+        return {}
+    # A tool can update state alongside its receipt (e.g. view_image).
+    # Use the already reduced values, never re-apply the entire history
+    # through an additive reducer. Leave scheduling and resume writes alone.
+    completed = {pending[message.tool_call_id] for message in results}
+    fields = {key for task, key, _ in point.pending_writes if task in completed and key != "messages"}
+    writable = graph_writable_channels(graph) or frozenset()
+    reducers = graph_reducer_channels(graph) or frozenset()
+    updates: dict[str, Any] = {"messages": results}
+    for key in fields & writable & point.state_values.keys():
+        value = copy.deepcopy(point.state_values[key])
+        updates[key] = Overwrite(value) if key in reducers else value
+    return updates
 
 
 async def _capture_rollback_point(
@@ -3694,7 +3715,15 @@ async def _capture_rollback_point(
     checkpoint_tuple = await _call_checkpointer_method(checkpointer, "aget_tuple", "get_tuple", snapshot_config)
     raw_values = getattr(snapshot, "values", None) or {}
     messages = raw_values.get("messages") if isinstance(raw_values, dict) else None
-    state_values = copy.deepcopy({key: value for key, value in raw_values.items() if key != "messages"}) if accessor.mode == "delta" and isinstance(raw_values, dict) else {}
+    pending_writes = tuple(getattr(checkpoint_tuple, "pending_writes", ()) or ())
+    # Delta rollback needs the entire view. Full mode only needs companion
+    # fields of pending tool writes, not a copy of every channel on each run.
+    state_values = {}
+    if isinstance(raw_values, dict):
+        if accessor.mode == "delta":
+            state_values = copy.deepcopy({key: value for key, value in raw_values.items() if key != "messages"})
+        elif pending_writes and messages and isinstance(messages[-1], ToolMessage):
+            state_values = {key: raw_values[key] for _, key, _ in pending_writes if key != "messages" and key in raw_values}
     return RollbackPoint(
         config={
             "configurable": {
@@ -3706,7 +3735,7 @@ async def _capture_rollback_point(
         state_values=state_values,
         messages=tuple(messages or ()),
         metadata=dict(getattr(snapshot, "metadata", None) or {}),
-        pending_writes=tuple(getattr(checkpoint_tuple, "pending_writes", ()) or ()),
+        pending_writes=pending_writes,
     )
 
 

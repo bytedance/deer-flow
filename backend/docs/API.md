@@ -347,8 +347,10 @@ attachments and reconcile partial transfers.
 Execute the agent with input.
 
 On a normal follow-up at the current thread head, the worker preserves completed
-tool results from the last batch that are visible in thread state even if the
-next checkpoint was never saved. Sending a message does not resume unfinished
+tool results visible in thread state from the last batch, along with state
+updates from those tasks (such as viewed image metadata), even if the next
+checkpoint was never saved. Explicit input fields take precedence over recovered
+fields other than messages. Sending a message does not resume unfinished
 tools. Explicit checkpoint replay and approval resumes follow separate paths.
 
 ```http
