@@ -26,15 +26,15 @@ make test-blocking-io
 - Subscribers and caches own copies; one consumer must not mutate another's data.
 - Keep registry locks short; heartbeats share them.
 - Preserve subgraph namespaces; root-only SDK consumers ignore namespaced frames.
-- **Memory close is a generation fence.** Reject writes at entry and under the
-  Condition. Check retired/ended before allocating IDs or appending; rejected
-  writes consume no sequence. END is idempotent. Retired readers retain their
-  gap while later runs drain. Overlapping closes keep the fence until all
-  drains exit, including cancellation; a new generation starts after close
-  returns. Redis fences publish/end and checks subscribe around cursor lookup.
+- Memory close is a generation fence. See runtime details for drain rules.
 
 ## Checkpoints
 
+- Persist the run's Skill and MCP selection as scalar `deerflow_run_capability_scope`
+  metadata and preserve it during checkpoint rewrites. Resume uses the paused
+  selection with current authorization. An absent snapshot uses current thread
+  settings. An unreadable snapshot disables both categories. Agent assembly only
+  narrows the enabled, authorized catalog.
 - The channel mode stays fixed for the life of the process. A `full` reader rejects a `delta` checkpoint.
 - Use `CheckpointStateAccessor` with the thread's effective schema. Preserve mode, parentage and pending writes.
 - If snapshot capture fails, use the first values frame as the replay baseline.

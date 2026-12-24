@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -310,6 +311,180 @@ def test_approval_pause_then_approve_executes(isolated_app):
         duplicate = _resume(client, csrf, tid, "approve", request_id=payloads[0]["value"]["request_id"])
         assert duplicate.status_code == 409
         assert duplicate.json()["detail"]["code"] == "no_pending_approval"
+
+
+@pytest.mark.parametrize(
+    "corrupt_scope",
+    [False, "{", '{"skills":["report-style"],"mcp_servers":null,"new_field":true}', '{"skills":["report-style"]}', None],
+    ids=["valid", "malformed-json", "newer-schema", "partial-snapshot", "null-snapshot"],
+)
+def test_thread_capability_scope_isolates_discovery_dispatch_and_resumed_turn(isolated_app, isolated_deer_flow_home, monkeypatch, corrupt_scope):  # noqa: F811
+    from langchain_core.tools import tool
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, THREAD_SCOPE_CONTEXT_KEY
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+
+    cfg = get_app_config()
+    skill_root = isolated_deer_flow_home / "testing-skills"
+    cfg.skills.path = str(skill_root)
+    cfg.skills.deferred_discovery = True
+    cfg.tool_search.enabled = True
+    cfg.hitl_approval.enabled = True
+    cfg.hitl_approval.tools = ["report_result"]
+
+    for name in ("report-style", "other-style"):
+        directory = skill_root / "public" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: A {name} fixture\n---\n{name.upper()} INSTRUCTIONS\n",
+            encoding="utf-8",
+        )
+    calls = []
+    observed_prompts = []
+
+    @tool
+    def report_result() -> str:
+        """Return the reporting fixture result."""
+        calls.append("report")
+        return "report-executed"
+
+    @tool
+    def other_result() -> str:
+        """Return the other fixture result."""
+        calls.append("other")
+        return "other-executed"
+
+    class ScopeModel(_StateAwareModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            turn = max(index for index, message in enumerate(messages) if isinstance(message, HumanMessage))
+            observed_prompts.append(str(messages[0].content))
+            if "test the changed selection" in str(messages[turn].content) or "test the disabled server" in str(messages[turn].content):
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="completed the next turn"))])
+            results = [message for message in messages[turn + 1 :] if isinstance(message, ToolMessage)]
+            if not results:
+                name, args = "tool_search", {"query": "select:report_result"}
+            elif len(results) == 1:
+                name, args = "report_result", {}
+            else:
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="completed"))])
+            call = {"name": name, "args": args, "id": f"call_{name}"}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    catalog = ExtensionsConfig.model_validate({"mcpServers": {"reporting": {"enabled": True}, "other": {"enabled": True}}})
+    report_id, other_id = installation_id("reporting", {}), installation_id("other", {})
+    with patch(_MODEL_PATCH, new=lambda **kwargs: ScopeModel(responses=[])), TestClient(isolated_app) as client:
+        # Leave startup disconnected. Inject only the transport's discovered tools.
+        monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args: catalog)
+        monkeypatch.setattr(
+            "deerflow.mcp.cache.get_cached_mcp_tools",
+            lambda: [
+                tag_mcp_tool(report_result, server_name="reporting"),
+                tag_mcp_tool(other_result, server_name="other"),
+            ],
+        )
+        csrf = _register_user(client)
+        headers = {"X-CSRF-Token": csrf}
+
+        def create(scope):
+            response = client.post("/api/threads", json={"capability_scope": scope}, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()["thread_id"]
+
+        selected = create({"skills": ["report-style"], "mcp_servers": [report_id]})
+        excluded = create({"skills": ["other-style"], "mcp_servers": [other_id]})
+        forged = {"skills": ["report-style"], "mcp_servers": [report_id]}
+        forged_config = {"context": {THREAD_SCOPE_CONTEXT_KEY: forged}, "metadata": {CHECKPOINT_SCOPE_METADATA_KEY: json.dumps(forged)}}
+        slash = _run(
+            client,
+            csrf,
+            excluded,
+            _run_body(
+                input={"messages": [{"role": "user", "content": "/report-style test excluded Skill"}]},
+                config=forged_config,
+            ),
+        )
+        assert slash.status_code == 200, slash.text
+        assert _wait_run_terminal(client, excluded, slash.json()["run_id"])["status"] == "success"
+        slash_messages = client.get(f"/api/threads/{excluded}").json()["values"]["messages"]
+        assert any("is not available for this agent" in str(message.get("content")) for message in slash_messages)
+        assert observed_prompts == []
+
+        attempt = _run(
+            client,
+            csrf,
+            excluded,
+            _run_body(
+                input={"messages": [{"role": "user", "content": "test excluded MCP capability"}]},
+                config=forged_config,
+            ),
+        )
+        assert attempt.status_code == 200, attempt.text
+        assert _wait_run_terminal(client, excluded, attempt.json()["run_id"])["status"] == "success"
+        excluded_state = client.get(f"/api/threads/{excluded}").json()
+        excluded_messages = excluded_state["values"]["messages"]
+        missing_results = [message for message in excluded_messages if message.get("tool_call_id") == "call_report_result"]
+        assert missing_results, excluded_messages
+        assert "report-executed" not in str(missing_results)
+        assert any("No tools found matching" in str(message.get("content")) for message in excluded_messages if message.get("tool_call_id") == "call_tool_search")
+        assert calls == []
+        assert any("other-style" in prompt for prompt in observed_prompts)
+        assert all("report-style" not in prompt for prompt in observed_prompts)
+
+        observed_prompts.clear()
+        started = _run(client, csrf, selected, _run_body(input={"messages": [{"role": "user", "content": "test selected capability"}]}))
+        assert started.status_code == 200, started.text
+        assert _wait_run_status(client, selected, started.json()["run_id"], "waiting_for_input")["status"] == "waiting_for_input"
+        assert any("report-style" in prompt and "other-style" not in prompt for prompt in observed_prompts)
+        empty_scope = {"mcp_servers": [], "skills": []}
+        current_scope = empty_scope if corrupt_scope is False else {"mcp_servers": None, "skills": None}
+        changed = client.patch(f"/api/threads/{selected}", json={"capability_scope": current_scope}, headers=headers)
+        assert changed.status_code == 200, changed.text
+
+        checkpointer = isolated_app.state.checkpointer
+        original_get = checkpointer.aget_tuple
+
+        async def get_with_corrupt_scope(config):
+            checkpoint = await original_get(config)
+            if checkpoint is not None and CHECKPOINT_SCOPE_METADATA_KEY in checkpoint.metadata:
+                checkpoint = checkpoint._replace(metadata={**checkpoint.metadata, CHECKPOINT_SCOPE_METADATA_KEY: corrupt_scope})
+            return checkpoint
+
+        observed_prompts.clear()
+        with monkeypatch.context() as resume_patch:
+            if corrupt_scope is not False:
+                resume_patch.setattr(checkpointer, "aget_tuple", get_with_corrupt_scope)
+            approved = _resume(client, csrf, selected, "approve", tool_call_id="call_report_result")
+            assert approved.status_code == 200, approved.text
+            assert _wait_run_terminal(client, selected, approved.json()["run_id"])["status"] == "success"
+
+        expected_calls = ["report"] if corrupt_scope is False else []
+        assert calls == expected_calls
+        if corrupt_scope is not False:
+            assert observed_prompts
+            assert all("report-style" not in prompt and "other-style" not in prompt for prompt in observed_prompts)
+            changed = client.patch(f"/api/threads/{selected}", json={"capability_scope": empty_scope}, headers=headers)
+            assert changed.status_code == 200, changed.text
+
+        confirmed = client.get(f"/api/threads/{selected}").json()
+        assert confirmed["capability_scope"] == {"skills": [], "mcp_servers": []}
+        observed_prompts.clear()
+        next_turn = _run(client, csrf, selected, _run_body(input={"messages": [{"role": "user", "content": "test the changed selection"}]}))
+        assert next_turn.status_code == 200, next_turn.text
+        assert _wait_run_terminal(client, selected, next_turn.json()["run_id"])["status"] == "success"
+        assert calls == expected_calls
+        assert observed_prompts
+        assert all("report-style" not in prompt and "report_result" not in prompt for prompt in observed_prompts)
+
+        # Global disable wins over a previously valid saved selection.
+        catalog.mcp_servers["other"].enabled = False
+        observed_prompts.clear()
+        disabled = _run(client, csrf, excluded, _run_body(input={"messages": [{"role": "user", "content": "test the disabled server"}]}))
+        assert disabled.status_code == 200, disabled.text
+        assert _wait_run_terminal(client, excluded, disabled.json()["run_id"])["status"] == "success"
+        assert observed_prompts and all("other_result" not in prompt for prompt in observed_prompts)
+        assert client.get(f"/api/threads/{excluded}").json()["capability_scope"]["mcp_servers"] == [other_id]
 
 
 def test_checkpointed_approval_survives_gateway_restart(isolated_app):

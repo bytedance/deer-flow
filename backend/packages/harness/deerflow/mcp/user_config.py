@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from deerflow.capabilities.runtime import installation_id
 from deerflow.config.extensions_config import ExtensionsConfig, read_raw_extensions_config
 from deerflow.config.paths import get_paths
 
@@ -59,7 +60,12 @@ def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     servers = {}
     for name, definition in raw.get("mcpServers", {}).items():
         runtime_name = personal_server_name(user_id, name, definition)
-        servers[runtime_name] = {**definition, "tool_name_prefix": True}
+        # Catalog references use the saved name. Runtime names incorporate the
+        # credentials revision and therefore cannot serve as installation IDs.
+        metadata = definition.get("capability")
+        capability = dict(metadata) if isinstance(metadata, dict) else {}
+        capability["id"] = installation_id(name, definition, personal_owner_id=user_id)
+        servers[runtime_name] = {**definition, "capability": capability, "tool_name_prefix": True}
     config = ExtensionsConfig.model_validate({"mcpServers": servers})
     if any(server.agent_auth or server.uses_browser_oauth for server in config.mcp_servers.values()):
         raise ValueError("agent_auth and user_oauth are available only for deployment MCP servers")

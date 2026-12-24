@@ -26,6 +26,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Overwrite
 
 from deerflow.agents.thread_state import merge_message_writes
+from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, ThreadCapabilityScope
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
 from deerflow.runtime.runs.manager import RunManager
@@ -119,12 +120,15 @@ async def test_linearizes_a_delta_resume_onto_the_head():
     assert new_head.config["configurable"]["checkpoint_id"] != head.config["configurable"]["checkpoint_id"]
 
 
-async def test_linearized_resume_preserves_selected_checkpoint_agent_binding():
+async def test_linearized_resume_preserves_selected_checkpoint_execution_metadata():
     checkpointer = InMemorySaver()
     thread_config = _run_config("thread-binding")
     seeded_config = {
         **thread_config,
-        "metadata": {CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker"},
+        "metadata": {
+            CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker",
+            CHECKPOINT_SCOPE_METADATA_KEY: ThreadCapabilityScope(skills=["fixture"], mcp_servers=[]).model_dump_json(),
+        },
     }
     graph = _build_answer_graph(_DeltaChannelState, checkpointer, "a1")
     await graph.ainvoke(
@@ -153,6 +157,7 @@ async def test_linearized_resume_preserves_selected_checkpoint_agent_binding():
 
     rewritten = await accessor.aget(thread_config)
     assert rewritten.metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] == "stateless-worker"
+    assert rewritten.metadata[CHECKPOINT_SCOPE_METADATA_KEY] == seeded_config["metadata"][CHECKPOINT_SCOPE_METADATA_KEY]
 
 
 async def test_linearization_restores_all_selected_state_and_clears_newer_channels():

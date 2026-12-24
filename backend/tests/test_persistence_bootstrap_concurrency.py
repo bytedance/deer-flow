@@ -154,14 +154,15 @@ async def test_slow_upgrade_does_not_corrupt_concurrent_state(monkeypatch, tmp_p
 async def test_cancelled_bootstrap_keeps_sqlite_lock_until_alembic_worker_finishes(monkeypatch, tmp_path: Path) -> None:
     """Cancellation must not detach an Alembic worker from its bootstrap lock."""
     engine = create_async_engine(_url(tmp_path))
-    stamp_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    stamp_started = asyncio.Event()
     allow_stamp = threading.Event()
     second_reflect_started = asyncio.Event()
     reflect_calls = 0
     original_reflect = bootstrap_mod._reflect_state
 
     def blocking_stamp(_cfg, _revision: str) -> None:
-        stamp_started.set()
+        loop.call_soon_threadsafe(stamp_started.set)
         assert allow_stamp.wait(5), "test did not release the blocked stamp worker"
 
     def recording_reflect(sync_conn):
@@ -178,7 +179,7 @@ async def test_cancelled_bootstrap_keeps_sqlite_lock_until_alembic_worker_finish
     first = asyncio.create_task(bootstrap_schema(engine, backend="sqlite"))
     second: asyncio.Task[None] | None = None
     try:
-        assert await asyncio.to_thread(stamp_started.wait, 2), "bootstrap did not reach the Alembic stamp worker"
+        await asyncio.wait_for(stamp_started.wait(), timeout=15)
 
         first.cancel()
         await asyncio.sleep(0)

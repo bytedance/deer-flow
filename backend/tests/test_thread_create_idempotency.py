@@ -338,18 +338,15 @@ async def test_create_losing_lease_preserves_peer_checkpoint(thread_store, pause
 
             monkeypatch.setattr(saver, "aget_tuple", pause_reserved_read)
         else:
-            drain = threads.await_drained
+            write_checkpoint = threads.write_initial_thread_checkpoint
 
-            async def defer_seed(seed):
-                async def queued_seed():
-                    # Let the peer take over after admission but before the seed coroutine runs.
-                    paused.set()
-                    await resume.wait()
-                    await seed
+            async def defer_seed(*args, **kwargs):
+                # Let the peer take over after admission but before the checkpoint write.
+                paused.set()
+                await resume.wait()
+                await write_checkpoint(*args, **kwargs)
 
-                await drain(queued_seed())
-
-            monkeypatch.setattr(threads, "await_drained", defer_seed)
+            monkeypatch.setattr(threads, "write_initial_thread_checkpoint", defer_seed)
         app = app_for(thread_store, saver)
         app.state.run_manager = owner
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

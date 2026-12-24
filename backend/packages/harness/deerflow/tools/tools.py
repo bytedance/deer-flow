@@ -177,6 +177,7 @@ def get_available_tools(
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None = None,
     mcp_discovery_status: dict[str, bool] | None = None,
+    mcp_installations: dict[str, str] | None = None,
     include_computer_tools: bool = False,
 ) -> list[BaseTool]:
     """Get all available tools from config.
@@ -293,8 +294,11 @@ def get_available_tools(
     # made through the Gateway API (which runs in a separate process) are immediately
     # reflected when loading MCP tools.
     mcp_tools = []
-    if include_mcp:
+    if mcp_discovery_status is not None and mcp_plugins == []:
+        mcp_discovery_status["complete"] = True
+    if include_mcp and mcp_plugins != []:
         try:
+            from deerflow.capabilities.runtime import combined_mcp_config, filter_mcp_plugins, installation_id, selected_mcp_server_names
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
 
@@ -308,12 +312,20 @@ def get_available_tools(
                     mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
+                from deerflow.mcp.user_tools import get_user_mcp_tools
+
+                try:
+                    personal_tools, personal_config = get_user_mcp_tools() if mcp_plugins is None else get_user_mcp_tools(mcp_plugins=mcp_plugins, deployment=extensions_config)
+                except Exception as exc:
+                    # Invalid personal credentials must not be logged.
+                    logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
+                    personal_tools, personal_config = [], ExtensionsConfig()
+                combined_config = combined_mcp_config(extensions_config, personal_config)
+                selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, combined_config)
                 if extensions_config.get_discoverable_mcp_servers():
                     if mcp_discovery_status is not None:
-                        from deerflow.capabilities.runtime import selected_mcp_server_names
                         from deerflow.runtime.user_context import resolve_runtime_user_id
 
-                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                         discovery_user_id = mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None)
                         expected_user_servers = [
                             name
@@ -340,21 +352,10 @@ def get_available_tools(
                     # MCP pays no config-hashing or discovery cost, while one that
                     # did still checks the existing cache for staleness.
                     refresh_mcp_cache_if_active()
-                from deerflow.mcp.user_tools import get_user_mcp_tools
-
-                try:
-                    personal_tools, personal_config = get_user_mcp_tools()
-                except Exception as exc:
-                    # Invalid personal credentials must neither be logged nor
-                    # bypass explicit selection of the platform tools.
-                    logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
-                    personal_tools, personal_config = [], ExtensionsConfig()
                 if any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
-                    from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
                     from deerflow.runtime.user_context import resolve_runtime_user_id
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     if mcp_discovery_status is not None:
                         mcp_discovery_status["complete"] = False
                     try:
@@ -377,26 +378,25 @@ def get_available_tools(
                     # name. Keep only the deployment tool and its routing metadata.
                     logger.warning("Skipping personal MCP tools with deployment name collisions: %s", sorted(colliding_names))
                     personal_tools = [tool for tool in personal_tools if (source := get_mcp_source(tool)) and source["server_name"] not in colliding_names]
-                    available_servers = {name: server for name, server in personal_config.mcp_servers.items() if name not in colliding_names}
-                    personal_config = personal_config.model_copy(update={"mcp_servers": available_servers})
                 mcp_tools = [*mcp_tools, *personal_tools]
                 if mcp_browser_user and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
-                    from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_browser_mcp_tools
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
-                extensions_config = extensions_config.model_copy(update={"mcp_servers": {**extensions_config.mcp_servers, **personal_config.mcp_servers}})
                 if mcp_plugins is not None:
-                    from deerflow.capabilities.runtime import filter_mcp_plugins
-
-                    mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config)
+                    mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, combined_config)
+                    if mcp_installations is not None:
+                        mcp_installations.update({name: installation_id(name, combined_config.mcp_servers[name].model_dump()) for name in selected})
         except ImportError:
             logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
+            if mcp_plugins is not None:
+                mcp_tools = []
         except Exception:
             # Tool caching, pool cleanup and plugin filtering raise ordinary
             # exceptions whose messages are safe and needed for debugging.
             logger.exception("Failed to get cached MCP tools")
+            if mcp_plugins is not None:
+                mcp_tools = []
 
     # Add invoke_acp_agent tool if any ACP agents are configured
     acp_tools: list[BaseTool] = []

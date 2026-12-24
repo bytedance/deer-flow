@@ -1323,6 +1323,9 @@ async def test_startup_sweep_removes_published_queue_stage_after_delete_failure(
     assert len(failed_deletions) == 1
     (receipt,) = (await client.get(f"/api/threads/{thread}/inputs")).raise_for_status().json()["items"]
     assert receipt["status"] == "applied"
+    # The startup sweep intentionally preserves stages while a run is active.
+    followup = await state.run_manager.get(receipt["run_id"], user_id=owner)
+    await asyncio.wait_for(asyncio.shield(followup.task), 15)
     assert receipt["files"] == [{"filename": "screenshot.png", "size": len(screenshot)}]
     upload = paths.sandbox_uploads_dir(thread, user_id=owner) / "screenshot.png"
     assert upload.read_bytes() == screenshot

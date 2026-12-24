@@ -645,6 +645,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         pii_redaction_config: PiiRedactionConfig | None = None,
         skill_authorization=None,
         entry_decisions_owner_token: str | None = None,
+        allowed_skill_paths: frozenset[str] | None = None,
     ) -> None:
         super().__init__()
         self._task_continuity_enabled = task_continuity_enabled
@@ -654,6 +655,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         self._inject_tool_artifacts = inject_tool_artifacts
         self._skill_authorization = skill_authorization
         self._entry_decisions_owner_token = entry_decisions_owner_token
+        self._allowed_skill_paths = allowed_skill_paths
 
     def release_policy_parameters(self) -> dict[str, object]:
         """Describe the normalized inputs that govern capture and injection."""
@@ -663,7 +665,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             "task_continuity_enabled": self._task_continuity_enabled,
             "inject_tool_artifacts": self._inject_tool_artifacts,
             "pii_redaction_enabled": bool(self._pii_redaction_config and self._pii_redaction_config.enabled),
-            "skill_entry_render_filter": bool(self._skill_authorization),
+            "skill_entry_render_filter": bool(self._skill_authorization or self._allowed_skill_paths is not None),
         }
 
     def _skill_entry_decisions(self, runtime: Runtime | None) -> dict[str, bool] | None:
@@ -675,7 +677,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         return read_skill_entry_decisions(context, owner_token=self._entry_decisions_owner_token)
 
     def _renderable_skills(self, runtime: Runtime | None, entries: list) -> list:
-        """Filter persisted ``skill_context`` entries the provider now denies.
+        """Filter persisted ``skill_context`` entries by the current run policy.
 
         The rendered "Active skills" reminder must not advertise a skill whose
         ``skill:activate`` decision is denied — the same denial
@@ -687,6 +689,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         permissive, matching the other run-context carriers. A published
         ``False`` hides the entry from the reminder only; state is untouched.
         """
+        if self._allowed_skill_paths is not None:
+            entries = [entry for entry in entries if isinstance(entry, dict) and isinstance(path := entry.get("path"), str) and posixpath.normpath(path) in self._allowed_skill_paths]
         if not entries:
             return entries
         decisions = self._skill_entry_decisions(runtime)
@@ -873,7 +877,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         # model-facing copies change; the persisted snapshot and updates remain raw.
         hidden_sections = frozenset(name for name, enabled in (("artifacts", self._inject_tool_artifacts), ("task_notes", self._task_continuity_enabled)) if not enabled)
         visible_skill_entries = None
-        if self._skill_entry_decisions(request.runtime) is not None:
+        if self._allowed_skill_paths is not None or self._skill_entry_decisions(request.runtime) is not None:
             visible_skill_entries = {posixpath.normpath(entry["path"]): render_skill_context_entry(entry, single_line=False) for entry in self._renderable_skills(request.runtime, state.get("skill_context") or [])}
 
         def project(message: HumanMessage) -> HumanMessage:

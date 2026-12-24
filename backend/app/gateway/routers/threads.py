@@ -69,6 +69,7 @@ from app.gateway.share_fork import SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTO
 from app.gateway.utils import sanitize_log_param
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.agents.thread_state import THREAD_STATE_REDUCER_FIELDS
+from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, THREAD_SCOPE_METADATA_KEYS, ThreadCapabilityScope
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
@@ -142,7 +143,9 @@ def _optional_run_event_store(request: Request) -> Any:
 # ``deerflow_origin`` marks a thread the server created for a schedule or an
 # extension; only the server sets it (``create_thread`` below, run admission).
 # The share-import keys decide whether run admission rewrites a copy's history.
-_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id", THREAD_PROJECT_METADATA_KEY, DEERFLOW_ORIGIN_KEY, SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTORY_MARKED_KEY})
+_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = (
+    frozenset({"owner_id", "user_id", THREAD_PROJECT_METADATA_KEY, DEERFLOW_ORIGIN_KEY, SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTORY_MARKED_KEY, CHECKPOINT_SCOPE_METADATA_KEY}) | THREAD_SCOPE_METADATA_KEYS
+)
 # Checkpoint metadata the server writes and later reads back as trusted:
 # LangGraph's lineage keys and delta counters (``step`` drives the next turn,
 # ``parents`` the history walk, and ``counters_since_delta_snapshot`` is read
@@ -494,12 +497,20 @@ class ThreadResponse(_MetadataRedactingResponse):
     created_at: str = Field(default="", description="ISO timestamp")
     updated_at: str = Field(default="", description="ISO timestamp")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Thread metadata")
+    capability_scope: ThreadCapabilityScope = Field(default_factory=ThreadCapabilityScope)
     values: dict[str, Any] = Field(default_factory=dict, description="Current state channel values")
     interrupts: dict[str, Any] = Field(default_factory=dict, description="Pending interrupts")
     execution_status: ThreadExecutionStatus | None = Field(default=None, description="Latest owned agent run; null when unknown or never run")
     execution_created_at: str | None = Field(default=None, description="UTC admission time of the same run as execution_status")
     execution_run_id: str | None = Field(default=None, description="Thread detail only: owned run whose result may be acknowledged")
     unread: bool | None = Field(default=None, description="Thread search only: a server-originated run of the caller changed since the caller last opened the thread; null when unknown")
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _hide_scope_storage(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return {key: val for key, val in value.items() if key not in THREAD_SCOPE_METADATA_KEYS and key != CHECKPOINT_SCOPE_METADATA_KEY}
 
 
 class ThreadReadResponse(BaseModel):
@@ -516,6 +527,7 @@ class ThreadCreateRequest(BaseModel):
     assistant_id: str | None = Field(default=None, description="Associate thread with an assistant")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Initial metadata")
     project_id: str | None = Field(default=None, description="Assign the new thread to this project (validated server-side)")
+    capability_scope: ThreadCapabilityScope = Field(default_factory=ThreadCapabilityScope)
 
     _strip_reserved = field_validator("metadata")(classmethod(lambda cls, v: _strip_reserved_metadata(v)))
 
@@ -580,6 +592,7 @@ class ThreadPatchRequest(BaseModel):
     """Request body for patching thread metadata."""
 
     metadata: dict[str, Any] = Field(default_factory=dict, description="Metadata to merge")
+    capability_scope: ThreadCapabilityScope = Field(default_factory=ThreadCapabilityScope)
 
     _strip_reserved = field_validator("metadata")(classmethod(lambda cls, v: _strip_reserved_metadata(v)))
 
@@ -1102,6 +1115,37 @@ async def _resolve_existing_thread(
     return existing_record
 
 
+async def _validate_capability_scope(scope: ThreadCapabilityScope, request: Request) -> None:
+    if not scope.skills and not scope.mcp_servers:
+        return
+
+    try:
+        if scope.skills:
+            from app.gateway.routers.skills import list_skills
+
+            catalog = await list_skills(request, await asyncio.to_thread(get_config))
+            if not set(scope.skills) <= {skill.name for skill in catalog.skills if skill.enabled}:
+                raise HTTPException(422, "One or more selected Skills are unavailable")
+        if scope.mcp_servers:
+            from deerflow.capabilities.runtime import combined_mcp_config, selected_mcp_server_names
+            from deerflow.config.extensions_config import ExtensionsConfig
+            from deerflow.mcp.user_config import load_user_mcp_config
+
+            def available_servers(owner_id: str) -> set[str]:
+                config = combined_mcp_config(ExtensionsConfig.from_file(), load_user_mcp_config(owner_id))
+                return selected_mcp_server_names(scope.mcp_servers, config)
+
+            owner_id = get_trusted_internal_owner_user_id(request) or get_effective_user_id()
+            if len(await asyncio.to_thread(available_servers, owner_id)) != len(scope.mcp_servers):
+                raise HTTPException(422, "One or more selected MCP servers are unavailable")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Parsed MCP configuration can contain resolved credentials in its errors.
+        logger.error("Failed to validate thread capability scope (%s)", type(exc).__name__)
+        raise HTTPException(500, "Failed to validate thread capability scope") from None
+
+
 def _existing_thread_response(thread_id: str, record: dict) -> ThreadResponse:
     return ThreadResponse(
         thread_id=thread_id,
@@ -1109,6 +1153,7 @@ def _existing_thread_response(thread_id: str, record: dict) -> ThreadResponse:
         created_at=coerce_iso(record.get("created_at", "")),
         updated_at=coerce_iso(record.get("updated_at", "")),
         metadata=record.get("metadata", {}),
+        capability_scope=ThreadCapabilityScope.from_thread_metadata(record.get("metadata") or {}),
     )
 
 
@@ -1199,16 +1244,20 @@ async def _get_or_create_thread_record(
     if existing_record is not None:
         return existing_record
 
+    await _validate_capability_scope(body.capability_scope, request)
+    metadata.update(body.capability_scope.metadata_patch())
     # Write thread_meta so the thread appears in /threads/search immediately
     from deerflow.persistence.projects import ProjectNotAssignableError
 
     try:
-        return await thread_store.create(
-            thread_id,
-            assistant_id=getattr(body, "assistant_id", None),
-            **thread_owner_kwargs,
-            metadata=metadata,
-            project_id=body.project_id,
+        return await await_drained(
+            thread_store.create(
+                thread_id,
+                assistant_id=getattr(body, "assistant_id", None),
+                **thread_owner_kwargs,
+                metadata=metadata,
+                project_id=body.project_id,
+            )
         )
     except ProjectNotAssignableError:
         # Fail closed: missing, foreign, or archived projects are
@@ -1406,6 +1455,7 @@ async def _branch_thread_with_reservation(
         # into a new thread. Preserve every valid spelling as create does.
         branch_assistant_id = None
 
+    branch_row_metadata = {**branch_metadata, **ThreadCapabilityScope.from_thread_metadata(source_metadata).metadata_patch()}
     branch_record = None
 
     async def _write_branch_row(project_id: str | None) -> None:
@@ -1417,7 +1467,7 @@ async def _branch_thread_with_reservation(
                 new_thread_id,
                 assistant_id=branch_assistant_id,
                 display_name=display_name,
-                metadata=branch_metadata,
+                metadata=branch_row_metadata,
                 project_id=project_id,
                 **thread_owner_kwargs,
             )
@@ -1427,7 +1477,7 @@ async def _branch_thread_with_reservation(
             # An insert can commit before the caller receives its acknowledgement.
             # Only resume if this owner's row describes this exact branch attempt.
             record = await thread_store.get(new_thread_id, **thread_owner_kwargs)
-            if record is None or not all((record.get("metadata") or {}).get(key) == value for key, value in branch_metadata.items()):
+            if record is None or not all((record.get("metadata") or {}).get(key) == value for key, value in branch_row_metadata.items()):
                 raise
             branch_record = record
 
@@ -1576,6 +1626,7 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             created_at=coerce_iso(r.get("created_at", "")),
             updated_at=coerce_iso(r.get("updated_at", "")),
             metadata=r.get("metadata", {}),
+            capability_scope=ThreadCapabilityScope.from_thread_metadata(r.get("metadata") or {}),
             values={"title": r["display_name"]} if r.get("display_name") else {},
             interrupts={},
             execution_status=run.execution_status() if (run := latest.get(r["thread_id"])) else None,
@@ -1649,22 +1700,20 @@ async def patch_thread(thread_id: ThreadId, body: ThreadPatchRequest, request: R
     # Pin/unpin and archive/restore are not conversation activity, so it must not bump ``updated_at``.
     # Other metadata PATCH callers keep the public endpoint's existing recency
     # contract unless they get their own explicit no-touch API surface.
-    touch = not _is_organization_metadata_patch(body.metadata)
+    await _validate_capability_scope(body.capability_scope, request)
+    scope_patch = body.capability_scope.metadata_patch()
+    touch = not _is_organization_metadata_patch(body.metadata) and (bool(body.metadata) or not scope_patch)
     try:
-        await thread_store.update_metadata(thread_id, body.metadata, touch=touch)
+        await await_drained(thread_store.update_metadata(thread_id, {**body.metadata, **scope_patch}, touch=touch))
     except Exception:
         logger.exception("Failed to patch thread %s", sanitize_log_param(thread_id))
         raise HTTPException(status_code=500, detail="Failed to update thread")
 
     # Re-read to get the merged metadata and the store's timestamp decision.
-    record = await thread_store.get(thread_id) or record
-    return ThreadResponse(
-        thread_id=thread_id,
-        status=record.get("status", "idle"),
-        created_at=coerce_iso(record.get("created_at", "")),
-        updated_at=coerce_iso(record.get("updated_at", "")),
-        metadata=record.get("metadata", {}),
-    )
+    record = await thread_store.get(thread_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    return _existing_thread_response(thread_id, record)
 
 
 class ThreadMoveRequest(BaseModel):
@@ -1692,13 +1741,7 @@ async def move_thread(thread_id: ThreadId, body: ThreadMoveRequest, request: Req
         # The move takes no thread lock, so a DELETE can remove the row
         # between ``set_project`` and this read. The thread is gone either way.
         raise HTTPException(status_code=404, detail="Thread or project not found")
-    return ThreadResponse(
-        thread_id=thread_id,
-        status=record.get("status", "idle"),
-        created_at=coerce_iso(record.get("created_at", "")),
-        updated_at=coerce_iso(record.get("updated_at", "")),
-        metadata=record.get("metadata", {}),
-    )
+    return _existing_thread_response(thread_id, record)
 
 
 @router.get("/{thread_id}", response_model=ThreadResponse)
@@ -1735,6 +1778,7 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     metadata = (snapshot.metadata or {}) if snapshot is not None else {}
+    capability_scope = ThreadCapabilityScope.from_thread_metadata((record or {}).get("metadata") or {})
     if record is None:
         record = {
             "thread_id": thread_id,
@@ -1752,6 +1796,7 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         created_at=coerce_iso(record.get("created_at", "")),
         updated_at=coerce_iso(record.get("updated_at", "")),
         metadata=record.get("metadata", {}),
+        capability_scope=capability_scope,
         values=serialize_channel_values_for_api(snapshot.values if snapshot is not None else {}),
         interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, state_read=state_read)).items()},
         execution_status=run.execution_status() if run else None,

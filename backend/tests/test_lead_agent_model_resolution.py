@@ -298,6 +298,45 @@ def test_make_lead_agent_scopes_bootstrap_middlewares_to_custom_agent(monkeypatc
     assert len(prompt_calls) == 1
 
 
+@pytest.mark.parametrize("selection", [None, [], ["primary"]], ids=["inherit", "empty", "subset"])
+def test_bootstrap_applies_thread_mcp_scope(monkeypatch, model_control_assembly, selection):
+    from langchain_core.tools import StructuredTool
+
+    import deerflow.tools as tools_module
+    from deerflow.capabilities.thread_scope import THREAD_SCOPE_CONTEXT_KEY, ThreadCapabilityScope
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+    from deerflow.tools.tools import get_available_tools
+
+    app_config, _strict, _fallback, _model_factory = model_control_assembly
+    app_config.tool_search.enabled = False
+
+    def noop() -> str:
+        return "fixture"
+
+    catalog = ExtensionsConfig.model_validate(
+        {
+            "mcpServers": {
+                "primary": {"enabled": True, "capability": {"id": "primary"}},
+                "other": {"enabled": True, "capability": {"id": "other"}},
+            }
+        }
+    )
+    discovered = [tag_mcp_tool(StructuredTool.from_function(noop, name=f"{name}_fixture", description="Fixture tool"), server_name=name) for name in catalog.mcp_servers]
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: catalog)
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: discovered)
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda **_kwargs: ([], ExtensionsConfig()))
+    monkeypatch.setattr(tools_module, "get_available_tools", get_available_tools)
+
+    config = {"context": {"is_bootstrap": True, THREAD_SCOPE_CONTEXT_KEY: ThreadCapabilityScope(mcp_servers=selection)}}
+    assembly = lead_agent_module._make_lead_agent(config, app_config=app_config)
+
+    tools = {tool.name for tool in assembly["tools"]}
+    expected = set(catalog.mcp_servers if selection is None else selection)
+    assert {name for name in catalog.mcp_servers if f"{name}_fixture" in tools} == expected
+    assert "setup_agent" in tools
+    assert config["metadata"]["mcp_plugins"] == selection
+
+
 def test_bootstrap_hitl_tools_fail_closed_without_resume_support(model_control_assembly):
     from deerflow.approvals.middleware import ToolApprovalMiddleware
 
