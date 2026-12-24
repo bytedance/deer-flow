@@ -109,6 +109,7 @@ def test_priority_is_independent_of_routing(scorer, transport, issue, facts, rou
     assert result["scoring"]["route"] == route
     assert not result["scoring"]["needs_review"]
     assert "total_score" not in result["scoring"]
+    assert "extension:provision-approved" not in result["scoring"]["suggested_labels"]
 
 
 @pytest.mark.parametrize(
