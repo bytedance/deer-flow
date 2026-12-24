@@ -1,4 +1,4 @@
-"""Regression tests for docker sandbox mode detection logic."""
+"""Regression tests for docker.sh sandbox mode detection and image selection."""
 
 from __future__ import annotations
 
@@ -129,8 +129,9 @@ def test_provisioner_detection_local_fallback(script_name, config, tmp_path):
         "other:\n  provisioner_url: http://ignored:8002\n" + _sandbox_config("null"),
         _sandbox_config("'' # empty\t").replace("\n", "\r\n"),
         "--- # document start\n  sandbox: # sandbox config\n    use: deerflow.community.aio_sandbox:AioSandboxProvider\n",
+        "\ufeff" + _sandbox_config(None).replace("\n", "\r\n"),
     ],
-    ids=["commented-key", "following-section", "preceding-section", "crlf", "indented-commented-heading"],
+    ids=["commented-key", "following-section", "preceding-section", "crlf", "indented-commented-heading", "bom-crlf"],
 )
 def test_provisioner_detection_preserves_section_boundaries(script_name, config, tmp_path):
     assert _run_detector(script_name, tmp_path, config) == "aio"
@@ -1196,6 +1197,205 @@ def test_aio_deploy_socket_preserves_unset_default_on_windows(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert capture_socket_env.read_text(encoding="utf-8") == ""
+
+
+DEFAULT_SANDBOX_IMAGE = "enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest"
+AIO_PROVIDER = "deerflow.community.aio_sandbox:AioSandboxProvider"
+LOCAL_PROVIDER = "deerflow.sandbox.local:LocalSandboxProvider"
+
+
+def _run_docker_init(
+    tmp_path: Path,
+    config: bytes,
+    *,
+    cached: bool = False,
+    pull_ok: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    """Run `docker.sh init` in a synthetic checkout with Docker stubbed."""
+    (tmp_path / "config.yaml").write_bytes(config)
+    capture = tmp_path / "pulled-images.txt"
+    inspected = tmp_path / "inspected-images.txt"
+    present = tmp_path / "image-present"
+    if cached:
+        present.write_text("cached\n", encoding="utf-8")
+    pull_status = 0 if pull_ok else 1
+    command = f"""
+source '{SCRIPT_PATH}'
+PROJECT_ROOT='{tmp_path}'
+DOCKER_DIR='{tmp_path}'
+docker() {{
+    if [ "$1" = image ] && [ "$2" = inspect ]; then
+        printf '%s\\n' "$3" >> '{inspected}'
+        [ -e '{present}' ] && return 0
+        return 1
+    fi
+    if [ "$1" = pull ]; then
+        printf '%s\\n' "$2" >> '{capture}'
+        if [ {pull_status} -eq 0 ]; then : > '{present}'; fi
+        return {pull_status}
+    fi
+    echo "Unexpected Docker call: $*" >&2; return 97
+}}
+init
+"""
+    result = subprocess.run(
+        [BASH_EXECUTABLE, "-lc", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    return result, capture, inspected
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_image"),
+    [
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  image: example.invalid/custom-sandbox:review\n", "example.invalid/custom-sandbox:review", id="configured"),
+        pytest.param(f'sandbox:\n  use: {AIO_PROVIDER}\n  image: "example.invalid/quoted:1" # pinned\n', "example.invalid/quoted:1", id="quoted-comment"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  options:\n    image: example.invalid/nested-decoy:1\n  image: 'example.invalid/real:2'\n", "example.invalid/real:2", id="nested-image-ignored"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  # image: example.invalid/commented:1\n", DEFAULT_SANDBOX_IMAGE, id="commented-image-falls-back"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  image: # default\n", DEFAULT_SANDBOX_IMAGE, id="comment-only-image-falls-back"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n", DEFAULT_SANDBOX_IMAGE, id="unconfigured-falls-back"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  provisioner_url: http://provisioner:8002\n  image: example.invalid/foo:2\n", DEFAULT_SANDBOX_IMAGE, id="provisioner-ignores-sandbox-image"),
+    ],
+)
+def test_docker_init_pulls_the_image_the_sandbox_will_run(tmp_path, config, expected_image):
+    """docker-init must pre-pull the image that sandbox.image configures."""
+    result, capture, inspected = _run_docker_init(tmp_path, config.encode("utf-8"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    # Inspected once to check the cache and again to confirm the pull landed.
+    assert inspected.read_text(encoding="utf-8").splitlines() == [expected_image, expected_image]
+    assert capture.read_text(encoding="utf-8").splitlines() == [expected_image]
+    assert f"Pulling sandbox image: {expected_image}" in result.stdout
+    assert "Sandbox image is ready" in result.stdout
+    assert ("provisioner Pods use the provisioner's SANDBOX_IMAGE" in result.stdout) is (expected_image == DEFAULT_SANDBOX_IMAGE and "provisioner_url" in config)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_error"),
+    [
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  image: $SANDBOX_IMAGE_REF\n", "references an environment variable", id="env-reference"),
+        pytest.param(f'sandbox:\n  use: {AIO_PROVIDER}\n  image: "${{SANDBOX_IMAGE_REF}}"\n', "references an environment variable", id="quoted-env-reference"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  image: *sandbox_image\n", "YAML anchor or alias", id="alias"),
+        pytest.param(f"sandbox:\n  use: {AIO_PROVIDER}\n  image: |\n    example.invalid/block:1\n", "block scalar", id="block-scalar"),
+        pytest.param(f'sandbox:\n  use: {AIO_PROVIDER}\n  image: "example.invalid/unterminated\n', "unterminated quote", id="unterminated-quote"),
+    ],
+)
+def test_docker_init_rejects_unresolvable_sandbox_image(tmp_path, config, expected_error):
+    """A configured image the lookup cannot resolve must not fall back to the public default."""
+    result, capture, inspected = _run_docker_init(tmp_path, config.encode("utf-8"))
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert expected_error in result.stderr
+    assert "refusing to fall back to the default public image" in result.stderr
+    assert "Pulling sandbox image:" not in result.stdout
+    assert not capture.exists()
+    assert not inspected.exists()
+
+
+def test_docker_init_pull_failure_is_a_nonzero_failure_signal(tmp_path):
+    """Automation must see a failed pull as a failure, never as a ready image."""
+    config = f"sandbox:\n  use: {AIO_PROVIDER}\n  image: example.invalid/private:2\n"
+    result, capture, inspected = _run_docker_init(tmp_path, config.encode("utf-8"), pull_ok=False)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert capture.read_text(encoding="utf-8").splitlines() == ["example.invalid/private:2"]
+    assert inspected.read_text(encoding="utf-8").splitlines() == ["example.invalid/private:2"]
+    assert "Failed to pull the required sandbox image: example.invalid/private:2" in result.stdout
+    assert "Sandbox image is ready" not in result.stdout
+    assert "Sandbox image already exists locally" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        pytest.param("example.invalid/repo", id="implicit-latest"),
+        pytest.param("example.invalid/repo@sha256:" + "a" * 64, id="digest-pinned"),
+    ],
+)
+def test_docker_init_reuses_cached_image_reference_without_pulling(tmp_path, image):
+    """Cached digest-pinned and implicit-:latest references skip the registry."""
+    config = f"sandbox:\n  use: {AIO_PROVIDER}\n  image: {image}\n"
+    result, capture, inspected = _run_docker_init(tmp_path, config.encode("utf-8"), cached=True)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert inspected.read_text(encoding="utf-8").splitlines() == [image]
+    assert not capture.exists()
+    assert f"Sandbox image already exists locally: {image}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        pytest.param(b'\xef\xbb\xbfsandbox:\r\n  image: "example.invalid/quoted:1" # pinned\r\n', "example.invalid/quoted:1", id="bom-crlf-quoted-comment"),
+        pytest.param(b"sandbox:\n  image: 'example.invalid/single:2'\n", "example.invalid/single:2", id="single-quoted"),
+        pytest.param(b"sandbox:\n  image: null\n", "", id="null"),
+        pytest.param(b"sandbox:\n  image: # default\n", "", id="comment-only"),
+        pytest.param(b"other:\n  image: example.invalid/decoy:1\n", "", id="different-section"),
+    ],
+)
+def test_sandbox_image_helper_reads_configured_image(tmp_path, config, expected):
+    """The shared lookup handles BOM/CRLF, quotes, comments and section boundaries."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_bytes(config)
+    result = subprocess.run(
+        [BASH_EXECUTABLE, str(REPO_ROOT / "scripts" / "sandbox-image.sh"), str(config_path)],
+        cwd=tmp_path,
+        env=_isolated_shell_env(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_error"),
+    [
+        pytest.param(b"sandbox:\n  image: $SANDBOX_IMAGE_REF\n", "references an environment variable", id="env-reference"),
+        pytest.param(b"sandbox:\n  image: &anchor example.invalid/foo:1\n", "YAML anchor or alias", id="anchor"),
+        pytest.param(b"sandbox: {image: example.invalid/flow:1}\n", "flow-style sandbox mapping", id="flow-mapping"),
+        pytest.param(b"sandbox:\n  image: example.invalid/foo:1 # ok\n", None, id="inline-comment-still-ok"),
+    ],
+)
+def test_sandbox_image_helper_distinguishes_unresolved_values(tmp_path, config, expected_error):
+    """Unresolved config values exit 2 instead of looking like an unset image."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_bytes(config)
+    result = subprocess.run(
+        [BASH_EXECUTABLE, str(REPO_ROOT / "scripts" / "sandbox-image.sh"), str(config_path)],
+        cwd=tmp_path,
+        env=_isolated_shell_env(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+
+    if expected_error is None:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "example.invalid/foo:1"
+    else:
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert expected_error in result.stderr
+        assert result.stdout.strip() == ""
+
+
+def test_docker_init_skips_configured_image_in_local_sandbox_mode(tmp_path):
+    """Local sandbox mode needs no image, even when sandbox.image is configured."""
+    config = f"sandbox:\n  use: {LOCAL_PROVIDER}\n  image: example.invalid/custom-sandbox:review\n"
+    result, capture, inspected = _run_docker_init(tmp_path, config.encode("utf-8"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Detected local sandbox mode" in result.stdout
+    assert "Pulling sandbox image:" not in result.stdout
+    assert not capture.exists()
+    assert not inspected.exists()
 
 
 def test_aio_deploy_socket_preserves_custom_socket_on_windows(tmp_path):

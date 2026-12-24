@@ -3,18 +3,22 @@
 
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 echo "=========================================="
 echo "  Pre-pulling Sandbox Container Image"
 echo "=========================================="
 echo ""
 
-# Try to extract image from config.yaml (handles both commented and uncommented sandbox sections)
+# Read sandbox.image from config.yaml (handles BOM, CRLF, quotes and nested
+# keys the same way docker.sh init does).
 IMAGE=""
 CONFIGURED=1
 if [ -f "config.yaml" ]; then
-    # Strip a leading UTF-8 BOM and CRLF line endings before matching.
-    # Bash expands the bytes so this works with both GNU and BSD sed.
-    IMAGE=$(sed $'1s/^\xef\xbb\xbf//;s/\r$//' config.yaml 2>/dev/null | grep -A 20 "^sandbox:" | grep "^  image:" | awk '{print $2}' | head -1 || true)
+    if ! IMAGE="$(bash "$SCRIPT_DIR/sandbox-image.sh" config.yaml)"; then
+        echo "✗ Could not resolve sandbox.image from config.yaml; refusing to fall back to the default image." >&2
+        exit 1
+    fi
 fi
 
 if [ -z "$IMAGE" ]; then

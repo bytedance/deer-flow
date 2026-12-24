@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared, read-only mode detection for the Docker dev and production launchers.
-# Callers own config-path resolution. Use only Bash/awk: Docker-only hosts do
-# not need Python or backend dependencies installed.
+# Callers own config-path resolution. Use only Bash, sed and awk: Docker-only
+# hosts do not need Python or backend dependencies installed.
 set -e
 
 config_file="$1"
@@ -14,7 +14,9 @@ fi
 # empty single-line scalars before discarding quote information: quoted "null"
 # and "~" are nonempty strings. URL validation, aliases, multiline scalars and
 # environment-variable expansion remain outside this lightweight detector.
-awk '
+# Strip a leading UTF-8 BOM and CRLF line endings before matching. Bash expands
+# the bytes so this works with both GNU and BSD sed.
+sed $'1s/^\xef\xbb\xbf//;s/\r$//' "$config_file" 2>/dev/null | awk '
     function empty_scalar(value) {
         sub(/[[:space:]]+$/, "", value)
         return value == "" || value ~ /^#/ || value ~ /^(null|Null|NULL|~|""|\047\047)([[:space:]]+#.*)?$/
@@ -51,4 +53,5 @@ awk '
             print "local"
         }
     }
-' "$config_file"
+'
+

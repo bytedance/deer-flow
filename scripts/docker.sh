@@ -315,8 +315,6 @@ init() {
     echo "=========================================="
     echo ""
 
-    SANDBOX_IMAGE="enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest"
-
     # Detect sandbox mode from config.yaml
     local sandbox_mode
     sandbox_mode="$(detect_sandbox_mode)"
@@ -340,26 +338,51 @@ init() {
         return 0
     fi
 
-    if ! docker images --format '{{.Repository}}:{{.Tag}}' | grep -q "^${SANDBOX_IMAGE}$"; then
+    # Pull the image the sandbox will actually start. Only direct AIO mode
+    # reads sandbox.image; provisioner-created Pods use the provisioner's own
+    # SANDBOX_IMAGE (docker/docker-compose-dev.yaml), not config.yaml. The
+    # fallback matches AioSandboxProvider.DEFAULT_IMAGE, which is still :latest
+    # (frozen on an old pre-1.9.3 digest — see #3921/#3983).
+    SANDBOX_IMAGE=""
+    if [ "$sandbox_mode" = "aio" ]; then
+        # A configured image this lookup cannot resolve must fail before we
+        # contact the default public registry, not silently fall back to it.
+        if ! SANDBOX_IMAGE="$(bash "$SCRIPT_DIR/sandbox-image.sh" "$PROJECT_ROOT/config.yaml")"; then
+            echo -e "${YELLOW}✗ Could not resolve sandbox.image from $PROJECT_ROOT/config.yaml; refusing to fall back to the default public image.${NC}" >&2
+            return 1
+        fi
+    fi
+    if [ -z "$SANDBOX_IMAGE" ]; then
+        SANDBOX_IMAGE="enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest"
+    fi
+
+    # Ask Docker whether this exact reference is cached: a Repository:Tag
+    # listing cannot match digest-pinned or untagged (implicit :latest) refs.
+    if ! docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then
         echo -e "${BLUE}Pulling sandbox image: $SANDBOX_IMAGE ...${NC}"
         echo ""
 
         if ! docker pull "$SANDBOX_IMAGE" 2>&1; then
             echo ""
-            echo -e "${YELLOW}⚠ Failed to pull sandbox image.${NC}"
+            echo -e "${YELLOW}⚠ Failed to pull the required sandbox image: $SANDBOX_IMAGE${NC}"
             echo ""
             echo "This is expected if:"
-            echo "  1. You are using local sandbox mode (default — no image needed)"
-            echo "  2. You are behind a corporate proxy or firewall"
-            echo "  3. The registry requires authentication"
+            echo "  1. You are behind a corporate proxy or firewall"
+            echo "  2. The registry requires authentication"
             echo ""
-            echo -e "${GREEN}The Docker development environment can still be started.${NC}"
-            echo "If you need AIO sandbox (container-based execution):"
+            echo "The Docker development environment can still be started with 'make docker-start',"
+            echo "but sandbox runs that need this image will fail until it can be pulled."
+            echo "If you need this sandbox mode:"
             echo "  - Ensure you have network access to the registry"
-            echo "  - Or configure a custom sandbox image in config.yaml"
+            echo "  - Or configure a reachable sandbox image in config.yaml"
             echo ""
-            echo -e "${YELLOW}Next step: make docker-start${NC}"
-            return 0
+            # Fail the command so automation does not mistake this for a ready image.
+            return 1
+        fi
+
+        if ! docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then
+            echo -e "${YELLOW}⚠ Docker reported a successful pull, but $SANDBOX_IMAGE is still not present locally.${NC}" >&2
+            return 1
         fi
     else
         echo -e "${GREEN}Sandbox image already exists locally: $SANDBOX_IMAGE${NC}"
@@ -367,6 +390,9 @@ init() {
 
     echo ""
     echo -e "${GREEN}✓ Sandbox image is ready.${NC}"
+    if [ "$sandbox_mode" = "provisioner" ]; then
+        echo -e "${YELLOW}Note: provisioner Pods use the provisioner's SANDBOX_IMAGE; this local Docker cache check does not guarantee Pod readiness.${NC}"
+    fi
     echo ""
     echo -e "${YELLOW}Next step: make docker-start${NC}"
 }
