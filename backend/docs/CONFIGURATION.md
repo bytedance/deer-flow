@@ -933,9 +933,13 @@ cases because a restart discards the events.
 
 If your existing configuration uses memory, export the chats you want to
 keep **before restarting**. Set `run_events.backend: db` with
-`database.backend: sqlite` or `postgres`, then restart the Gateway. The new
-store receives future events. Switching stores does not copy old events or
-recreate them from checkpoints.
+`database.backend: sqlite` or `postgres`, then restart the Gateway.
+
+The Gateway writes new events to the selected store without migrating old
+events. If a thread has no messages in the new store, starting a run or
+searching the workspace can copy messages from the thread's latest
+checkpoint. This cannot recover messages removed by compaction or past
+execution traces.
 
 ### Run event timestamps
 
