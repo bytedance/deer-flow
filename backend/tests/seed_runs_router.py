@@ -1,8 +1,8 @@
-"""Test-only run/message seeder for the multi-run render-order e2e (issue #3352).
+"""Test-only run/message seeder for history replay (#3352, #9530).
 
 Mounted **only** by ``scripts/run_replay_gateway.py`` (the replay e2e gateway)
 and never by the production app, so it cannot ship. It lets a Playwright spec
-stand up a thread with >=2 runs whose per-run messages exercise the frontend's
+stand up a thread whose per-run messages and subtask steps exercise the frontend's
 reload / history-rebuild ordering path — with no real model, no recording, and
 no API key.
 
@@ -32,9 +32,7 @@ from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/test-only", tags=["test-only"])
 
-# Mirror runtime/journal.py: human prompts are recorded as ``llm.human.input``
-# and assistant turns as ``llm.ai.response``; both land in ``category="message"``.
-_EVENT_TYPE = {"human": "llm.human.input", "ai": "llm.ai.response"}
+_EVENT_TYPE = {"human": "llm.human.input", "ai": "llm.ai.response", "tool": "llm.tool.result"}
 
 
 class SeedMessage(BaseModel):
@@ -43,12 +41,20 @@ class SeedMessage(BaseModel):
     id: str
 
 
+class SeedTask(BaseModel):
+    role: Literal["task"]
+    id: str
+    task_id: str
+    description: str
+    steps: list[str]
+
+
 class SeedRun(BaseModel):
     run_id: str
     # ISO timestamp; RunManager.list_by_thread sorts newest-first by created_at,
     # so a later created_at must mean a later run for the ordering to be faithful.
     created_at: str
-    messages: list[SeedMessage]
+    messages: list[SeedMessage | SeedTask]
 
 
 class SeedRunsBody(BaseModel):
@@ -64,10 +70,15 @@ async def seed_runs(body: SeedRunsBody, request: Request) -> dict:
     reload path to rebuild history from the per-run endpoints (the #3352 bug
     site) instead of the (correctly ordered) checkpoint snapshot.
     """
-    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+
+    from deerflow.subagents.step_events import subagent_run_event
 
     run_store = request.app.state.run_store
     event_store = request.app.state.run_event_store
+
+    def message_event(msg: BaseMessage) -> dict:
+        return {"event_type": _EVENT_TYPE[msg.type], "category": "message", "content": msg.model_dump(), "metadata": {"caller": "lead_agent"}}
 
     for run in body.runs:
         # user_id defaults (AUTO) to the request's auth context, matching the
@@ -81,20 +92,30 @@ async def seed_runs(body: SeedRunsBody, request: Request) -> dict:
         )
         events = []
         for m in run.messages:
-            msg = (HumanMessage if m.role == "human" else AIMessage)(content=m.content, id=m.id)
-            events.append(
-                {
-                    "thread_id": body.thread_id,
-                    "run_id": run.run_id,
-                    "event_type": _EVENT_TYPE[m.role],
-                    "category": "message",
-                    "content": msg.model_dump(),
-                    "metadata": {"caller": "lead_agent"},
-                    "created_at": run.created_at,
-                }
-            )
+            if isinstance(m, SeedMessage):
+                msg = (HumanMessage if m.role == "human" else AIMessage)(content=m.content, id=m.id)
+                events.append(message_event(msg))
+                continue
+
+            call = {"name": "task", "id": m.task_id, "args": {"description": m.description}}
+            events.append(message_event(AIMessage(id=m.id, content="", tool_calls=[call])))
+            for index, name in enumerate(m.steps, 1):
+                # Use the worker's event conversion so a lost dispatch ID breaks replay.
+                step = subagent_run_event(
+                    {
+                        "type": "task_running",
+                        "dispatch_message_id": m.id,
+                        "task_id": m.task_id,
+                        "message_index": index,
+                        "message": {"type": "tool", "name": name, "content": "ok"},
+                    }
+                )
+                assert step is not None
+                events.append(step)
+            result = ToolMessage(id=f"{m.id}-result", name="task", tool_call_id=m.task_id, content="Done", additional_kwargs={"subagent_status": "completed"})
+            events.append(message_event(result))
         # One batch per run so seq is monotonic and run1's messages precede
         # run2's; the gateway reads them back per-run anyway.
-        await event_store.put_batch(events)
+        await event_store.put_batch([dict(event, thread_id=body.thread_id, run_id=run.run_id, created_at=run.created_at) for event in events])
 
     return {"ok": True, "thread_id": body.thread_id, "runs": len(body.runs)}

@@ -583,3 +583,105 @@ def test_plain_callable_counter_does_not_crash_when_request_carries_tools() -> N
     tool_tokens = count_tokens_approximately([], tools=[read_file])
     over_budget = asyncio.run(deliver(ContextBudgetMiddleware(tool_tokens + 6, output_reserve_tokens=1, token_counter=len), _history(turns=4)))
     assert len(over_budget) < len(_history(turns=4))
+
+
+def test_message_units_groups_invalid_and_raw_tool_calls_with_tool_results() -> None:
+    from deerflow.agents.middlewares.context_window import message_units
+
+    invalid_ai = AIMessage(
+        content="",
+        tool_calls=[],
+        invalid_tool_calls=[{"id": "call_bad", "name": "write_file", "args": "{bad", "error": "invalid json"}],
+    )
+    invalid_result = ToolMessage(content="error", tool_call_id="call_bad", name="write_file")
+    next_user = HumanMessage(content="next")
+    assert message_units([invalid_ai, invalid_result, next_user]) == [[invalid_ai, invalid_result], [next_user]]
+
+    raw_ai = AIMessage.model_construct(
+        content="",
+        type="ai",
+        tool_calls=[],
+        invalid_tool_calls=[],
+        additional_kwargs={"tool_calls": [{"id": "call_raw", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        response_metadata={},
+    )
+    raw_result = ToolMessage(content="ok", tool_call_id="call_raw", name="bash")
+    assert message_units([raw_ai, raw_result, next_user]) == [[raw_ai, raw_result], [next_user]]
+
+    empty_raw_ai = AIMessage(content="plain", tool_calls=[], additional_kwargs={"tool_calls": []})
+    non_list_raw_ai = AIMessage(content="plain", tool_calls=[], additional_kwargs={"tool_calls": "none"})
+    stray_result = ToolMessage(content="stray", tool_call_id="call_stray", name="bash")
+    assert message_units([empty_raw_ai, stray_result]) == [[empty_raw_ai], [stray_result]]
+    assert message_units([non_list_raw_ai, stray_result]) == [[non_list_raw_ai], [stray_result]]
+
+
+def test_dangling_repair_and_context_budget_do_not_leave_orphan_tool_message_for_invalid_tool_calls() -> None:
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    class _Request:
+        def __init__(self, messages: list) -> None:
+            self.messages = messages
+            self.system_message = None
+            self.model = None
+            self.tools = []
+
+        def override(self, **kwargs):
+            updated = _Request(kwargs.get("messages", self.messages))
+            updated.system_message = kwargs.get("system_message", self.system_message)
+            updated.model = kwargs.get("model", self.model)
+            updated.tools = kwargs.get("tools", self.tools)
+            return updated
+
+    dangling = DanglingToolCallMiddleware()
+    budget = ContextBudgetMiddleware(5, output_reserve_tokens=1, token_counter=len)
+    messages = [
+        SystemMessage(content="sys"),
+        AIMessage(
+            content="bad call",
+            tool_calls=[],
+            invalid_tool_calls=[{"id": "call_bad", "name": "write_file", "args": "{bad", "error": "invalid json"}],
+        ),
+        HumanMessage(content="older"),
+        HumanMessage(content="latest"),
+    ]
+
+    sync_seen: list[list] = []
+
+    def sync_leaf(req):
+        sync_seen.append(list(req.messages))
+        return AIMessage(content="ok")
+
+    dangling.wrap_model_call(_Request(messages), lambda req: budget.wrap_model_call(req, sync_leaf))
+
+    async_seen: list[list] = []
+
+    async def async_leaf(req):
+        async_seen.append(list(req.messages))
+        return AIMessage(content="ok")
+
+    asyncio.run(dangling.awrap_model_call(_Request(messages), lambda req: budget.awrap_model_call(req, async_leaf)))
+
+    for delivered in (sync_seen[0], async_seen[0]):
+        assert not [message for message in delivered if isinstance(message, ToolMessage)]
+        assert isinstance(delivered[0], SystemMessage)
+        assert delivered[-1].content == "latest"
+
+
+def test_overflow_trim_drops_raw_tool_call_and_tool_result_together() -> None:
+    from deerflow.agents.middlewares.context_window import trim_messages_to_budget
+
+    sys_msg = SystemMessage(content="sys")
+    raw_ai = AIMessage.model_construct(
+        content="",
+        type="ai",
+        tool_calls=[],
+        invalid_tool_calls=[],
+        additional_kwargs={"tool_calls": [{"id": "call_raw", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        response_metadata={},
+    )
+    raw_result = ToolMessage(content="out", tool_call_id="call_raw", name="bash")
+    latest = HumanMessage(content="latest")
+
+    trimmed = trim_messages_to_budget([sys_msg, raw_ai, raw_result, latest], target_tokens=3, token_counter=len)
+
+    assert trimmed == [sys_msg, latest]

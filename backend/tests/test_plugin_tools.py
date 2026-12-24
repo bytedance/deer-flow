@@ -7,12 +7,34 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from deerflow_extension_api.plugins import ModelTool, PluginContribution
-from langchain_core.messages import AIMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    ToolMessage,
+    convert_to_messages,
+    convert_to_openai_messages,
+)
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
+from deerflow.agents.middlewares.tool_output_budget_middleware import (
+    ToolOutputBudgetMiddleware,
+)
+from deerflow.agents.thread_state import get_thread_state_schema
+from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.extensions.plugin_tools import build_plugin_tools
 from deerflow.extensions.registry import ExtensionRegistry
+from deerflow.knowledge import (
+    KnowledgeSource,
+    RetrievalHit,
+    RetrievalResult,
+    format_result,
+    sources_from_messages,
+)
+from deerflow.runtime.checkpoint_mode import inject_checkpoint_mode
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime.serialization import serialize_channel_values_for_api
 
 
 @pytest.fixture
@@ -390,3 +412,132 @@ def test_invalid_response_format_rejects_whole_plugin_before_registration(instal
         with pytest.raises(ValueError, match="response format"):
             registry.plugin(replace(plugin, tools=(*plugin.tools, declaration)))
     assert not registry.build().plugins
+
+
+# A typed plugin result through the real budget/checkpoint path: the artifact
+# must survive budget truncation, a fresh SQLite saver, API serialization and a
+# later turn on the same thread, in both checkpoint modes and both budgets.
+_GUIDE_EXCERPT = "Synthetic retrieved evidence from the provider."
+
+
+def _budgeted_tool_graph(plugin, declaration, saver, *, mode, limit):
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        registry.plugin(replace(plugin, tools=(declaration,)))
+    (tool,) = build_plugin_tools(registry.build())
+    budget = ToolOutputBudgetMiddleware(ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit))
+    graph = StateGraph(get_thread_state_schema(mode))
+    graph.add_node("tools", ToolNode([tool], awrap_tool_call=budget.awrap_tool_call))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    return graph.compile(checkpointer=saver), tool
+
+
+def _artifact_request(tool, query, *, call_id):
+    return AIMessage(content="", id=f"request-{call_id}", tool_calls=[{"id": call_id, "name": tool.name, "args": {"query": query}, "type": "tool_call"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize("limit", [120, 10000])
+async def test_plugin_artifact_survives_budget_sqlite_reopen_and_later_turn(tmp_path, installed, mode, limit):
+    from deerflow_extension_api import PluginToolResult
+
+    _, plugin, _ = installed
+    source = KnowledgeSource(provider="plugin-test", title="Synthetic captured guide", excerpt=_GUIDE_EXCERPT)
+    full_content, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=source.excerpt, source=source)]))
+
+    async def handler(payload, context):
+        return PluginToolResult(full_content, artifact)
+
+    declaration = replace(plugin.tools[0], handler=handler, response_format="content_and_artifact")
+    config = {"configurable": {"thread_id": "plugin-artifact-replay"}}
+    inject_checkpoint_mode(config, mode)
+    context = {"user_id": "alice", "thread_id": "plugin-artifact-replay"}
+    database = str(tmp_path / "checkpoints.db")
+    async with AsyncSqliteSaver.from_conn_string(database) as saver:
+        graph, tool = _budgeted_tool_graph(plugin, declaration, saver, mode=mode, limit=limit)
+        result = await graph.ainvoke(
+            {"messages": [HumanMessage(content="Find the captured guide.", id="human-1"), _artifact_request(tool, "release", call_id="call-plugin-1")]},
+            config,
+            context=context,
+        )
+        message = result["messages"][-1]
+        assert isinstance(message, ToolMessage)
+        assert (message.name, message.tool_call_id, message.status) == (tool.name, "call-plugin-1", "success")
+        assert message.id
+        assert isinstance(message.content, str) and len(message.content) <= limit
+        if limit == 120:
+            assert len(message.content) < len(full_content)
+            assert message.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "truncated"
+            # Truncation must not leave a dangling citation in the artifact.
+            assert message.artifact["knowledge_sources"] == []
+        else:
+            assert message.content == full_content
+            assert message.artifact == artifact
+        saved_message = message.model_dump()
+
+    # A new saver and graph prove durable storage, not a live object or cache.
+    async with AsyncSqliteSaver.from_conn_string(database) as reopened:
+        graph, tool = _budgeted_tool_graph(plugin, declaration, reopened, mode=mode, limit=limit)
+        snapshot = await CheckpointStateAccessor.bind(graph, reopened, mode=mode).aget(config)
+        restored = snapshot.values["messages"][-1]
+        assert restored.model_dump() == saved_message
+        api_state = json.loads(json.dumps(serialize_channel_values_for_api(snapshot.values)))
+        assert api_state["messages"][-1]["artifact"] == saved_message["artifact"]
+        assert api_state["messages"][-1]["content"] == saved_message["content"]
+        assert api_state["messages"][-1]["name"] == tool.name
+        assert api_state["messages"][-1]["id"] == saved_message["id"]
+        assert api_state["messages"][-1]["tool_call_id"] == "call-plugin-1"
+        assert convert_to_messages(api_state["messages"])[-1].model_dump() == saved_message
+
+        continued = await graph.ainvoke(
+            {"messages": [HumanMessage(content="Now find the support guide.", id="human-2"), _artifact_request(tool, "support", call_id="call-plugin-2")]},
+            config,
+            context=context,
+        )
+        old = next(msg for msg in continued["messages"] if isinstance(msg, ToolMessage) and msg.tool_call_id == "call-plugin-1")
+        assert old.model_dump() == saved_message
+        newest = continued["messages"][-1]
+        assert (newest.tool_call_id, newest.status) == ("call-plugin-2", "success")
+        model_messages = convert_to_openai_messages(continued["messages"])
+        model_tools = [msg for msg in model_messages if msg["role"] == "tool"]
+        assert [msg["tool_call_id"] for msg in model_tools] == ["call-plugin-1", "call-plugin-2"]
+        assert model_tools[0]["content"] == saved_message["content"]
+        assert model_tools[-1]["content"] == newest.content
+        assert all("artifact" not in msg for msg in model_tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize("limit", [120, 10000])
+async def test_shared_knowledge_sources_from_plugin_survive_budget_and_replay(tmp_path, installed, mode, limit):
+    """Budget truncation must not fabricate or lose plugin citations across checkpoint replay."""
+    from deerflow_extension_api import PluginToolResult
+
+    _, plugin, _ = installed
+    source = KnowledgeSource(provider="plugin-test", title="Synthetic captured guide", excerpt=_GUIDE_EXCERPT)
+    full_content, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=source.excerpt, source=source)]))
+
+    async def handler(payload, context):
+        return PluginToolResult(full_content, artifact)
+
+    declaration = replace(plugin.tools[0], handler=handler, response_format="content_and_artifact")
+    config = {"configurable": {"thread_id": "plugin-knowledge-replay"}}
+    inject_checkpoint_mode(config, mode)
+    context = {"user_id": "alice", "thread_id": "plugin-knowledge-replay"}
+    database = str(tmp_path / "knowledge.db")
+    async with AsyncSqliteSaver.from_conn_string(database) as saver:
+        graph, tool = _budgeted_tool_graph(plugin, declaration, saver, mode=mode, limit=limit)
+        result = await graph.ainvoke({"messages": [_artifact_request(tool, "guide", call_id="call-plugin-1")]}, config, context=context)
+        message = result["messages"][-1]
+        assert message.status == "success"
+        expected = [source] if limit == 10000 else []
+        assert sources_from_messages([message.model_dump()]) == expected
+
+    async with AsyncSqliteSaver.from_conn_string(database) as saver:
+        graph, tool = _budgeted_tool_graph(plugin, declaration, saver, mode=mode, limit=limit)
+        snapshot = await CheckpointStateAccessor.bind(graph, saver, mode=mode).aget(config)
+        restored = json.loads(json.dumps(serialize_channel_values_for_api(snapshot.values)))
+        assert sources_from_messages(restored["messages"]) == expected
+        assert restored["messages"][-1]["artifact"] == message.artifact

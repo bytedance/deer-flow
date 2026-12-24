@@ -11,10 +11,9 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
-from app.gateway.conversation_reader import read_visible_message_page
+from app.gateway.conversation_reader import project_visible_event_message, read_visible_message_page
 from app.gateway.csrf_middleware import _normalize_origin, _request_origin
 from deerflow.constants import CONVERSATION_TOOL_NAME, CONVERSATION_TOOL_USE
-from deerflow.utils.llm_text import strip_think_blocks
 from deerflow.utils.thread_id import validate_thread_id
 
 if TYPE_CHECKING:
@@ -69,10 +68,6 @@ def _visible_text(row: dict, *, thread_id: str | None = None) -> tuple[str, str]
     message = row.get("content")
     if not isinstance(message, Mapping):
         return None
-    role = message.get("type") or message.get("role")
-    if not isinstance(role, str):
-        return None
-    role = {"human": "user", "ai": "assistant"}.get(role, role)
     extra = message.get("additional_kwargs")
     if extra is None:
         extra = {}
@@ -84,8 +79,6 @@ def _visible_text(row: dict, *, thread_id: str | None = None) -> tuple[str, str]
             type(extra).__name__,
         )
         extra = {}
-    if role not in {"user", "assistant"} or extra.get("hide_from_ui") or message.get("name") == "summary":
-        return None
     metadata = row.get("metadata")
     if metadata is None:
         metadata = {}
@@ -99,20 +92,10 @@ def _visible_text(row: dict, *, thread_id: str | None = None) -> tuple[str, str]
         metadata = {}
     if str(metadata.get("caller", "")).startswith(("middleware:", "subagent:")):
         return None
-    content = message.get("content")
-    if role == "user" and isinstance(extra.get("original_user_content"), str):
-        content = extra["original_user_content"]
-    if isinstance(content, str):
-        text = content
-    elif isinstance(content, list):
-        # Never concatenate reasoning/image/tool blocks just because they also
-        # have a `text` member. Only user-visible text blocks cross this port.
-        text = "\n".join(block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
-    else:
-        return None
-    if role == "assistant":
-        text = strip_think_blocks(text)
-    return (role, text) if text else None
+    normalized = dict(message)
+    normalized["additional_kwargs"] = extra
+    visible = project_visible_event_message({**row, "content": normalized})
+    return (visible.role, visible.text) if visible is not None else None
 
 
 def _json(value: dict) -> str:

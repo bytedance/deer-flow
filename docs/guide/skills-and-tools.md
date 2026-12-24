@@ -88,6 +88,13 @@ and `\n` in table and column names, sample rows (`inspect`), query results
 (`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
 
+When stdout uses a limited encoding, such as a Windows code page in a pipe,
+the CLI escapes only characters it cannot print (for example, `茶` as `\u8336`).
+Exported files keep the original Unicode text.
+
+If a SQL query fails, the CLI reports the error on stderr and exits with
+status 1. Any existing file at `--output-file` keeps its previous contents.
+
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
 package-relative file and, when available, its line and column, with a quoting
@@ -274,6 +281,9 @@ The bundled chart-visualization command does the same for an unknown chart tool,
 a spec missing `tool`, or a chart-service HTTP failure. Successful chart URLs,
 including spreadsheets (`generate_spreadsheet`), stay on stdout. A mixed batch
 still prints URLs for the charts that succeeded, then exits with status 1.
+The `tool` field must be a string naming a registered chart tool. The CLI rejects
+inherited names like `constructor` and arrays like `["generate_spreadsheet"]`
+before making a request.
 
 When deferred skill discovery is enabled, `describe_skill` ranks installed skills by bounded, Unicode-normalized intent-term coverage across names and descriptions. Natural multi-term requests can therefore find a relevant skill without requiring one exact phrase, while exact `select:` and required-name `+prefix` lookups remain available. Ranked searches use up to 256 characters and return up to five results; exact `select:` lists are not truncated and return all requested catalog matches.
 
@@ -311,6 +321,8 @@ File reads accept raw repository-relative paths and preserve spaces, Unicode,
 Directory listings ask for the repository's own default branch, so a repository that
 uses neither `main` nor `master` reports its current tree instead of a stale branch.
 They indicate when GitHub or the local output limit truncates the listing.
+The tree view quotes names containing nonprintable characters or backslashes
+and escapes them so each entry stays on one line. Use the original path for file reads.
 The `issues` command excludes pull requests and follows additional pages to fill
 its requested issue limit; the `prs` command remains available for pull requests.
 
@@ -340,10 +352,10 @@ every digit as text.
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. A MAP key that is a
 date, timestamp, decimal, or blob is written as its text form, because JSON
-object keys are text. A result column whose MAP keys have a UNION or TIMESTAMP_NS
-type, at any depth, stops the export before the output file is opened, because the
-DuckDB Python client can merge keys that DuckDB keeps apart, such as a DECIMAL key
-`1.50` and a DOUBLE key `1.5`, and the merged entry would be lost without an error.
+object keys are text. JSON export stops before opening the output file if a MAP
+at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
+The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
+`1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
 Use `map_entries(<column>)` to export the key-value pairs as a list, or CAST the
 keys to one plain type, such as `VARCHAR`. Two keys that would be written as the
 same JSON text also stop the export.

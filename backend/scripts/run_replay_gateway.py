@@ -29,7 +29,6 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8011)
     parser.add_argument("--fixture", default=str(_BACKEND / "tests" / "fixtures" / "replay" / "write_read_file.ultra.json"))
     parser.add_argument("--cors", default="http://localhost:3000")
-    parser.add_argument("--workspace-search", action="store_true", help="Enable the packaged workspace search provider for full-stack search tests")
     parser.add_argument("--channel-catalog", action="store_true", help="Register the test-only text channel for the authenticated Settings E2E")
     args = parser.parse_args()
 
@@ -41,11 +40,6 @@ def main() -> int:
     if args.channel_catalog:
         with cfg.open("a", encoding="utf-8") as stream:
             stream.write("\nchannel_connections:\n  enabled: true\n  catalog-text:\n    enabled: true\n")
-    if args.workspace_search:
-        sys.path.insert(0, str(_BACKEND.parent / "examples/deerflow-extension-workspace-search"))
-        with cfg.open("a", encoding="utf-8") as stream:
-            stream.write("\nplugins:\n  - name: workspace-search\n    use: deerflow_workspace_search:install\n    table_prefix: extension_workspace_search_\n    required: true\n")
-
     # Override (not setdefault): the replay gateway must be hermetic, so an outer
     # DEER_FLOW_HOME can't leak in and shift prompt-affecting paths/skills.
     os.environ["DEER_FLOW_HOME"] = str(home)

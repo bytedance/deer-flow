@@ -20,6 +20,8 @@ make test-blocking-io
 - A replay gap is not run completion: report the gap and reload state.
 - Treat reconnect cursors as untrusted input; reject malformed values.
 - Redis END is one Lua transaction: validate producer token, detect END, append.
+  Seal retained streams before deleting expired tracking so every reader can
+  finish. An untracked producer may still be writing.
   Restart all Gateways together when stream mode changes.
 - Subscribers and caches own copies; one consumer must not mutate another's data.
 - Keep registry locks short; heartbeats share them.
@@ -33,26 +35,21 @@ make test-blocking-io
 
 ## Checkpoints
 
-- Channel mode is fixed for process lifetime; full readers reject delta state.
-- Use `CheckpointStateAccessor` with the effective thread schema; preserve mode,
-  parentage and pending writes.
-- Only top-level Gateway `task` writers in the same SQLite file as the app
-  can close. Register before first write. After uninterrupted stream cleanup,
-  seal and drain while registered. Use the acknowledged item count, never
-  row counts or task status. Preserve the four [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
-  and the inventory's versioned digest across restarts.
-- Reject a second address and duplicate identity keys. Order synchronous
-  dispatch with sealing and drain queued calls before stopping the loop.
-  Block peer reads and writes through rollback. Fence the connection on
-  rollback failure. Require complete UTF-8 JSON metadata for closure and
-  inventory. Clones share the writer. Scope delta keys by allowlist, even
-  for permissive readers. Keep the thread prefix across upgrades.
-- If pre-run snapshot capture fails, the first values frame sets replay baseline;
-  only later message IDs determine LLM-error fallback.
-- Delta resume/rollback rewrites the current head, not a fork. Reject missing
-  tuples or pending sends before writing.
-- Redis history purge includes the previous default namespace during v1→v2
-  upgrade for the same DB identity; custom namespaces need operator migration.
+- Freeze channel mode per process. Full readers reject delta state.
+- Use `CheckpointStateAccessor` with the effective thread schema. Preserve mode, parentage and pending writes.
+- If snapshots fail, the first values frame sets the replay baseline. Only later message IDs guide LLM error fallback.
+- Delta resume and rollback rewrite the head. Reject missing tuples or pending sends first.
+- Redis history purges cover v1 and v2 defaults. Operators migrate custom namespaces.
+- `RunOwnedSaver` checks each write. Use one PostgreSQL URL and schema.
+  Lock the run row in the checkpoint transaction before checking lease expiry
+  via `clock_timestamp()`. Hold the source saver lock on single connections.
+- Keep runs active through duration writes. Rollback after `interrupted` needs a matching request and live lease.
+  Fence post-commit goal cleanup and interrupted titles by the new `checkpoint_write` reservation's run identity.
+- Only top-level Gateway `task` writers sharing the app's SQLite file can close.
+  Register before writing. After clean stream exit, seal and drain calls and commits while registered.
+  Check acknowledged counts. Keep [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
+  and inventory digest. Block peers until rollback succeeds.
+  Clones share a writer. Scope delta keys by allowlist and keep the thread prefix.
 
 ## Admission and terminal commit
 

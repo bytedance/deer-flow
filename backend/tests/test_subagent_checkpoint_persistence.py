@@ -673,6 +673,8 @@ async def test_gateway_runtime_installs_and_closes_peer(native_executor, tmp_pat
     from deerflow.subagents.checkpoints import _runtimes
 
     config = _config(tmp_path)
+    # Child checkpoints must persist even when the operator opts out of event persistence.
+    config.run_events.backend = "memory"
     app = FastAPI()
     async with langgraph_runtime(app, config):
         saver = app.state.checkpointer
