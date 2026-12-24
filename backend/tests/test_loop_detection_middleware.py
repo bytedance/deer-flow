@@ -2336,6 +2336,37 @@ class TestStagnationCycleAndJitterDetection:
         assert len(warnings) == 1
         assert "Unconverged error churn" in str(warnings[0])
 
+    @pytest.mark.parametrize(("diff_changes", "stop_reason"), [(False, "loop_capped"), (True, None)], ids=["same-diff", "new-diff"])
+    def test_parallel_success_resets_cross_edit_churn_only_while_it_is_new(self, diff_changes, stop_reason):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        errors = ["TypeError", "KeyError", "ValueError", "NameError", "IndexError", "ZeroDivisionError", "AttributeError", "OSError"]
+        edits = []
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            edits.append(new_str)
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            if command == "git diff":
+                return f"+{edits[-1]}" if diff_changes else "+same line"
+            return f"Error: {errors[len(edits) - 1]}: failure"
+
+        responses = []
+        for i in range(len(errors)):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"pe{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"a{i}", "new_str": f"b{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"pt{i}", "name": "bash", "args": {"command": "pytest"}}, {"id": f"pd{i}", "name": "bash", "args": {"command": "git diff"}}]))
+        responses.append(AIMessage(content="Done."))
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "pchurn-t", "run_id": "pchurn-r"})
+
+        assert mw.consume_stop_reason("pchurn-r") == stop_reason
+
     def test_extract_error_signature_ignores_trailing_warning_noise(self):
         content = "\n".join(
             [
