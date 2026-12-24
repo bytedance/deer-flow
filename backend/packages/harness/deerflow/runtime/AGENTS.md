@@ -55,8 +55,8 @@ make test-blocking-io
 
 ## Admission and terminal commit
 
-- Only the run-owning worker commits terminal state. Lost/expired leases fence
-  later writes so recovery cannot be overwritten.
+- Fence terminal writes by owner and lease. Commit approval metadata with
+  the pause so immediate resumes can match the request ID.
 - Register completion before cleanup awaits; cancellation then remains safe and
   idempotent requests replay the stored result.
 - Always finish terminal cleanup of streams, journals and graph references.
