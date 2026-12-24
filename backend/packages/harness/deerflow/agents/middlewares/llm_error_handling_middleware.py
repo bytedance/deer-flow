@@ -26,6 +26,8 @@ from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.context_window import (
     CONTEXT_TRIM_POLICY,
+    count_tool_tokens,
+    overflow_token_counter,
     replace_request_messages,
     trim_messages_for_overflow,
 )
@@ -1201,19 +1203,25 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         (for example, when only the protected active turn remains), preventing
         a duplicate failing retry.
         """
-        from langchain_core.messages.utils import count_tokens_approximately
-
         delivered = getattr(probe, "delivered_request", None)
         messages = getattr(delivered, "messages", None)
-        delivered_tokens = getattr(probe, "delivered_tokens", None)
-        if not isinstance(messages, list) or not isinstance(delivered_tokens, int) or delivered_tokens <= 0:
+        if not isinstance(messages, list) or not messages:
             return None
-        token_counter = getattr(probe, "token_counter", None) or count_tokens_approximately
-        overhead = int(getattr(probe, "system_tokens", 0)) + int(getattr(probe, "tool_tokens", 0))
+        token_counter = overflow_token_counter(getattr(probe, "token_counter", None))
+        system_message = getattr(delivered, "system_message", None)
+        system_tokens = token_counter([system_message]) if isinstance(system_message, SystemMessage) else 0
+        tool_tokens = count_tool_tokens(list(getattr(delivered, "tools", None) or []))
+        overhead = system_tokens + tool_tokens
+        delivered_tokens = token_counter(messages) + overhead
+        if delivered_tokens <= 0:
+            return None
         output_reserve = self._declared_output_cap(delivered, active_fallback=active_fallback)
         if output_reserve is None:
-            probe_reserve = getattr(probe, "output_reserve_tokens", None)
-            output_reserve = probe_reserve if _is_output_cap(probe_reserve) else None
+            active_model = getattr(active_fallback, "model", None) if active_fallback is not None else None
+            known_models = getattr(probe, "known_fallback_models", ())
+            if active_model is None or any(known is active_model for known in known_models):
+                probe_reserve = getattr(probe, "output_reserve_tokens", None)
+                output_reserve = probe_reserve if _is_output_cap(probe_reserve) else None
         result = trim_messages_for_overflow(
             messages,
             exc=exc,

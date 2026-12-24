@@ -867,17 +867,32 @@ def test_trim_messages_for_overflow_numeric_and_heuristic_boundaries() -> None:
         )
         is None
     )
+    # Zero remaining input capacity (output_reserve >= limit) never retries even with unit counters.
+    assert (
+        trim_messages_for_overflow(
+            messages,
+            exc=exc_too_tight,
+            detail=str(exc_too_tight),
+            current_tokens=len(messages),
+            output_reserve_tokens=8_192,
+            token_counter=len,
+        )
+        is None
+    )
 
-    # 3. vLLM lower-bound prompt report ("at least P input tokens") never scales hard_input_limit UP,
-    #    and scales it DOWN when P > current_tokens.
+    # 3. vLLM lower-bound prompt report ("at least P input tokens") never scales
+    #    primary_target or hard_input_limit UP, and scales both DOWN when P > current_tokens.
     lb_smaller = ValueError("This model's maximum context length is 8192 tokens. However, you requested 256 output tokens and your prompt contains at least 9000 input tokens.")
     plan_lb_smaller = plan_overflow_target(lb_smaller, str(lb_smaller), 10_000, output_reserve_tokens=256)
     assert plan_lb_smaller.used_heuristic is False
+    assert plan_lb_smaller.primary_target == int(8_192 * 0.9)
     assert plan_lb_smaller.hard_input_limit == 8_192 - 256
+    assert plan_lb_smaller.primary_target <= plan_lb_smaller.hard_input_limit
 
     lb_larger = ValueError("This model's maximum context length is 8192 tokens. However, you requested 256 output tokens and your prompt contains at least 15000 input tokens.")
     plan_lb_larger = plan_overflow_target(lb_larger, str(lb_larger), 10_000, output_reserve_tokens=256)
     assert plan_lb_larger.used_heuristic is False
+    assert plan_lb_larger.primary_target == 10_000 * int(8_192 * 0.9) // 15_000
     assert plan_lb_larger.hard_input_limit == 10_000 * (8_192 - 256) // 15_000
 
     # 4. Unknown limit tries 60% of total first when attainable, and falls back to

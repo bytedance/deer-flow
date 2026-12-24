@@ -4831,11 +4831,14 @@ def test_fallback_budget_defers_only_to_fallback_aware_inner_guard(mode: str) ->
     small_fb = ModelFallback("small-backup", small_model, context_window=1_200, output_cap=200)
 
     # Case 1: primary-only ContextBudgetMiddleware(200_000) does NOT know small_fb,
-    # so LLMErrorHandlingMiddleware must retain outer fallback budgeting on Call 1 and Call 2+.
+    # so even with inner_context_budget enabled LLMErrorHandlingMiddleware must
+    # retain outer fallback budgeting on Call 1 and Call 2+ and must not leak
+    # primary's output_reserve_tokens into small_fb's overflow recovery.
     llm_mw = _build_middleware(retry_max_attempts=1)
     llm_mw.primary_model_name = "primary"
     llm_mw.fallback_models = (small_fb,)
-    primary_only_budget = ContextBudgetMiddleware(200_000, output_reserve_tokens=4_096)
+    llm_mw.enable_inner_context_budget()
+    primary_only_budget = ContextBudgetMiddleware(200_000, output_reserve_tokens=16_384)
 
     old_q = HumanMessage(content="old history " + "x" * 6_000)
     old_a = AIMessage(content="old reply " + "y" * 6_000)
@@ -5158,3 +5161,145 @@ def test_unknown_limit_overflow_keeps_original_60_percent_total_target_when_atta
     assert delivered_totals[0] > 8_000
     assert delivered_totals[1] <= int(delivered_totals[0] * 0.6)
     assert delivered_totals[1] <= 6_000
+
+
+@pytest.mark.parametrize("chain", ["lead", "subagent"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_overflow_retry_recovers_with_usage_metadata_active_turn_and_passthrough_custom_tools(chain: str, mode: str) -> None:
+    from langchain_core.messages import ToolMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.model_response import last_ai_message
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=None, max_tokens=1_500)],
+        sandbox=SandboxConfig(use="test"),
+    )
+    stack = build_middlewares(config={"configurable": {}}, model_name="primary", app_config=app_config) if chain == "lead" else build_subagent_runtime_middlewares(app_config=app_config, model_name="primary")
+    next(mw for mw in stack if isinstance(mw, LLMErrorHandlingMiddleware)).retry_max_attempts = 1
+
+    # Active turn carries provider usage_metadata on its AIMessage followed by a
+    # large ToolMessage. Dropping old history shrinks the prefix before that AI
+    # message; overflow recovery must stay monotonic instead of jumping the
+    # usage_metadata scale factor to 1.25x and refusing to retry.
+    messages: list[Any] = [
+        HumanMessage(content="old question " + "o" * 2_000),
+        AIMessage(content="old answer " + "r" * 2_000),
+        HumanMessage(content="active question " + "q" * 4_000),
+        AIMessage(
+            content="active plan " + "p" * 4_000,
+            tool_calls=[{"id": "call-1", "name": "read_file", "args": {}}],
+            response_metadata={"model_provider": "openai"},
+            usage_metadata={"input_tokens": 2_000, "output_tokens": 1_000, "total_tokens": 3_000},
+        ),
+        ToolMessage(content="tool output " + "t" * 32_000, tool_call_id="call-1", name="read_file"),
+    ]
+    delivered_counts: list[tuple[int, int]] = []
+
+    def leaf_sync(request: _FallbackRequest) -> ModelResponse:
+        sys_tokens = count_tokens_approximately([request.system_message]) if isinstance(request.system_message, SystemMessage) else 0
+        total = count_tokens_approximately(request.messages) + sys_tokens
+        delivered_counts.append((len(request.messages), total))
+        if total + 1_500 > 12_000:
+            raise FakeError(
+                f"This model's maximum context length is 12000 tokens. However, you requested {total + 1_500} tokens ({total} in the messages, 1500 in the completion).",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return ModelResponse(result=[AIMessage(content="recovered-usage")])
+
+    async def leaf_async(request: _FallbackRequest) -> ModelResponse:
+        return leaf_sync(request)
+
+    req = _FallbackRequest(
+        model=SimpleNamespace(model_name="primary", max_tokens=1_500),
+        system_message=None,
+        messages=messages,
+        tools=[],
+        model_settings={},
+        state={"messages": messages},
+        runtime=SimpleNamespace(context={}),
+    )
+    res = _invoke_middleware_stack(stack, req, leaf_sync, leaf_async, mode=mode)
+    final_ai = last_ai_message(res)
+    assert final_ai is not None
+    assert final_ai.content == "recovered-usage"
+    assert len(delivered_counts) == 2
+    assert delivered_counts[1][0] < delivered_counts[0][0]
+    assert delivered_counts[1][1] + 1_500 <= 12_000
+
+    # With context_window=None, ContextBudgetMiddleware remains a passthrough
+    # even under LLMErrorHandlingMiddleware and does not crash on non-JSON-serializable
+    # provider tool dicts.
+    passthrough_calls: list[int] = []
+
+    def passthrough_sync(request: _FallbackRequest) -> ModelResponse:
+        passthrough_calls.append(len(request.messages))
+        return ModelResponse(result=[AIMessage(content="passthrough-ok")])
+
+    async def passthrough_async(request: _FallbackRequest) -> ModelResponse:
+        return passthrough_sync(request)
+
+    passthrough_req = _FallbackRequest(
+        model=SimpleNamespace(model_name="primary", max_tokens=1_500),
+        system_message=None,
+        messages=[HumanMessage(content="hi")],
+        tools=[{"type": "custom_provider_tool", "opaque": object()}],
+        model_settings={},
+        state={"messages": [HumanMessage(content="hi")]},
+        runtime=SimpleNamespace(context={}),
+    )
+    passthrough_res = _invoke_middleware_stack(stack, passthrough_req, passthrough_sync, passthrough_async, mode=mode)
+    passthrough_ai = last_ai_message(passthrough_res)
+    assert passthrough_ai is not None
+    assert passthrough_ai.content == "passthrough-ok"
+    assert passthrough_calls == [1]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_primary_only_inner_budget_does_not_leak_primary_output_reserve_onto_fallback_overflow(mode: str) -> None:
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = _FallbackModel("primary")
+    small_model = _FallbackModel("small-backup")
+    small_fb = ModelFallback("small-backup", small_model, context_window=12_000, output_cap=None)
+
+    llm_mw = _build_middleware(retry_max_attempts=1)
+    llm_mw.primary_model_name = "primary"
+    llm_mw.fallback_models = (small_fb,)
+    # Primary declares a huge output reserve (16,384) larger than small_fb's 8,192 provider limit.
+    primary_only_budget = ContextBudgetMiddleware(200_000, output_reserve_tokens=16_384)
+
+    messages = [
+        HumanMessage(content="old question " + "x" * 16_000),
+        AIMessage(content="old answer " + "y" * 16_000),
+        HumanMessage(content="short question"),
+    ]
+    seen_fallback_lengths: list[int] = []
+
+    def leaf_sync(request: _FallbackRequest) -> AIMessage:
+        if request.model is primary_model:
+            raise FakeError("primary unavailable", status_code=503)
+        seen_fallback_lengths.append(len(request.messages))
+        if len(seen_fallback_lengths) == 1:
+            raise FakeError("This model's maximum context length is 8192 tokens.", status_code=400, code="context_length_exceeded")
+        return AIMessage(content="fallback-recovered")
+
+    async def leaf_async(request: _FallbackRequest) -> AIMessage:
+        return leaf_sync(request)
+
+    req = _FallbackRequest(model=primary_model, messages=messages, runtime=SimpleNamespace(context={}))
+    if mode == "sync":
+        out = llm_mw.wrap_model_call(req, lambda r: primary_only_budget.wrap_model_call(r, leaf_sync))
+    else:
+        out = asyncio.run(llm_mw.awrap_model_call(req, lambda r: primary_only_budget.awrap_model_call(r, leaf_async)))
+
+    assert out.content == "fallback-recovered"
+    assert len(seen_fallback_lengths) == 2
+    assert seen_fallback_lengths[1] < seen_fallback_lengths[0]

@@ -53,7 +53,6 @@ def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
 
 
 def _parse_provider_usage_with_bound(exc: BaseException, detail: str) -> tuple[int | None, int | None, bool]:
-    """Return ``(prompt_tokens, completion_tokens, prompt_is_lower_bound)``."""
     text = f"{detail} {exc}"
     match = _REQUESTED_SPLIT_RE.search(text)
     if match is not None:
@@ -89,6 +88,33 @@ class OverflowTargetPlan:
     hard_input_limit: int | None
 
 
+def count_tool_tokens(tools: list[Any]) -> int:
+    """Estimate tool-schema tokens, falling back to 0 for non-JSON-serializable entries."""
+    if not tools:
+        return 0
+    try:
+        return count_tokens_approximately([], tools=tools)
+    except (TypeError, ValueError):
+        return 0
+
+
+def overflow_token_counter(counter: Callable[..., int] | None) -> Callable[..., int]:
+    """Return a monotonic counter for overflow retries.
+
+    LangChain's ``use_usage_metadata_scaling=True`` rescales the whole surviving
+    list against the last ``AIMessage``'s prior ``total_tokens``; dropping old
+    history shrinks that message's prefix and can jump the scale factor up to
+    1.25x, making the trimmed list count higher than the rejected list. Because
+    ``plan_overflow_target`` already calibrates against the provider's reported
+    prompt tokens, overflow recovery uses unscaled ``count_tokens_approximately``
+    when the guard uses the built-in scaled counter while preserving any custom
+    injected counter.
+    """
+    if counter is None or _is_builtin_scaled_counter(counter):
+        return count_tokens_approximately
+    return counter
+
+
 def plan_overflow_target(
     exc: BaseException,
     detail: str,
@@ -117,13 +143,16 @@ def plan_overflow_target(
             hard_input_limit=None,
         )
     reported_prompt, reported_completion, prompt_is_lower_bound = _parse_provider_usage_with_bound(exc, detail)
-    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and value > 0]
+    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and not isinstance(value, bool) and value > 0]
     max_reserve = max(reserves) if reserves else 0
     allowed = int(limit * 0.9)
     if reserves:
         allowed = min(allowed, limit - max_reserve)
     if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
-        allowed = current_tokens * allowed // reported_prompt
+        scaled_allowed = current_tokens * allowed // reported_prompt
+        # A lower-bound prompt report ("at least P tokens") can tighten the
+        # target when P > current_tokens, but never justifies scaling it up.
+        allowed = min(allowed, scaled_allowed) if prompt_is_lower_bound else scaled_allowed
     # A provider may report only a lower bound on the prompt size.
     if allowed >= current_tokens:
         return OverflowTargetPlan(
@@ -137,8 +166,6 @@ def plan_overflow_target(
         hard_input_limit = 0
     elif reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
         scaled_hard = current_tokens * hard_provider // reported_prompt
-        # A lower-bound prompt report ("at least P tokens") can tighten the
-        # ceiling when P > current_tokens, but never justifies scaling it up.
         hard_input_limit = min(hard_provider, scaled_hard) if prompt_is_lower_bound else scaled_hard
     else:
         hard_input_limit = hard_provider
@@ -348,51 +375,23 @@ def _partition_messages(messages: list[Any]) -> tuple[list[Any], list[Any], list
     return head, history, protected, pinned
 
 
-def undroppable_message_tokens(
-    messages: list[Any],
-    *,
-    token_counter: Callable[..., int] = count_tokens_approximately,
-) -> int | None:
-    """Return the token count of the undroppable messages, or None when nothing is droppable."""
-    partition = _partition_messages(messages)
-    if partition is None:
-        return None
-    head, history, protected, pinned = partition
-    undroppable = head + [message for message in history if id(message) in pinned] + protected
-    return token_counter(undroppable)
-
-
 def _is_builtin_scaled_counter(counter: Callable[..., int]) -> bool:
     # A partial subclass can override __call__ and count in different units.
     return type(counter) is partial and counter.func is count_tokens_approximately and not counter.args and counter.keywords == {"use_usage_metadata_scaling": True}
 
 
-def trim_messages_to_budget(
+def _trim_partition_to_budget(
     messages: list[Any],
+    partition: tuple[list[Any], list[Any], list[Any], set[int]],
+    undroppable_tokens: int,
     *,
     target_tokens: int,
     digest_tool_outputs: bool = True,
     token_counter: Callable[..., int] = count_tokens_approximately,
 ) -> list[Any] | None:
-    """Shrink the request view toward ``target_tokens`` and return the new list.
-
-    The leading system messages, the injected context blocks (memory, language,
-    durable context) and the current request with any attached quotes or
-    sidecar context always stay. Older tool outputs are digested first, then
-    the oldest remaining units are dropped. Returns None when the request cannot
-    be reduced (the protected messages exceed the budget, or nothing is
-    droppable), so callers surface or retry instead of sending a request they
-    know will fail.
-    """
-    partition = _partition_messages(messages)
-    if partition is None:
+    if undroppable_tokens > target_tokens:
         return None
     head, history, protected, pinned = partition
-    # Count the whole undroppable sequence as one list so a usage_metadata-scaled
-    # counter applies the same factor here as in the guard's whole-list check.
-    undroppable = head + [message for message in history if id(message) in pinned] + protected
-    if token_counter(undroppable) > target_tokens:
-        return None
 
     if digest_tool_outputs:
         digested = _digest_oldest_tool_outputs(
@@ -458,6 +457,40 @@ def trim_messages_to_budget(
     return [without_response_chain_id(message) for message in trimmed]
 
 
+def trim_messages_to_budget(
+    messages: list[Any],
+    *,
+    target_tokens: int,
+    digest_tool_outputs: bool = True,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> list[Any] | None:
+    """Shrink the request view toward ``target_tokens`` and return the new list.
+
+    The leading system messages, the injected context blocks (memory, language,
+    durable context) and the current request with any attached quotes or
+    sidecar context always stay. Older tool outputs are digested first, then
+    the oldest remaining units are dropped. Returns None when the request cannot
+    be reduced (the protected messages exceed the budget, or nothing is
+    droppable), so callers surface or retry instead of sending a request they
+    know will fail.
+    """
+    partition = _partition_messages(messages)
+    if partition is None:
+        return None
+    head, history, protected, pinned = partition
+    # Count the whole undroppable sequence as one list so a usage_metadata-scaled
+    # counter applies the same factor here as in the guard's whole-list check.
+    undroppable = head + [message for message in history if id(message) in pinned] + protected
+    return _trim_partition_to_budget(
+        messages,
+        partition,
+        token_counter(undroppable),
+        target_tokens=target_tokens,
+        digest_tool_outputs=digest_tool_outputs,
+        token_counter=token_counter,
+    )
+
+
 def trim_messages_for_overflow(
     messages: list[Any],
     *,
@@ -488,19 +521,38 @@ def trim_messages_for_overflow(
     if current_message_tokens <= 0:
         return None
 
+    partition = _partition_messages(messages)
+    if partition is None:
+        return None
+    head, history, protected, pinned = partition
+    undroppable = head + [message for message in history if id(message) in pinned] + protected
+    min_messages = token_counter(undroppable)
+    if min_messages >= current_message_tokens:
+        return None
+
     plan = plan_overflow_target(
         exc,
         detail,
         current_tokens,
         output_reserve_tokens=output_reserve_tokens,
     )
+    if not plan.used_heuristic and (plan.hard_input_limit is None or plan.hard_input_limit <= 0):
+        return None
 
     def _try_total_target(target_total: int) -> tuple[list[Any], int] | None:
         effective_total = min(target_total, current_tokens - 1)
-        target_messages = effective_total - overhead
-        if target_messages <= 0:
+        if not plan.used_heuristic and (plan.hard_input_limit is None or effective_total > plan.hard_input_limit):
             return None
-        trimmed = trim_messages_to_budget(messages, target_tokens=target_messages, token_counter=token_counter)
+        target_messages = effective_total - overhead
+        if target_messages <= 0 or target_messages < min_messages:
+            return None
+        trimmed = _trim_partition_to_budget(
+            messages,
+            partition,
+            min_messages,
+            target_tokens=target_messages,
+            token_counter=token_counter,
+        )
         if trimmed is None:
             return None
         if token_counter(trimmed) + overhead >= current_tokens:
@@ -520,8 +572,7 @@ def trim_messages_for_overflow(
             if reduced is not None:
                 return reduced
 
-    min_messages = undroppable_message_tokens(messages, token_counter=token_counter)
-    if min_messages is None or min_messages <= 0 or min_messages >= current_message_tokens:
+    if min_messages <= 0:
         return None
     min_total = overhead + min_messages
     if not plan.used_heuristic and (plan.hard_input_limit is None or min_total > plan.hard_input_limit):
