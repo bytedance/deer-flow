@@ -3388,6 +3388,8 @@ run_ownership:
 # stream_bridge:
 #   type: redis                  # recommended for Docker / multi-worker gateway
 #   redis_url: redis://redis:6379/0
+#   redis_mode: standalone       # cluster: DB 0 only; drain runs and restart all Gateways together.
+#   # redis_cluster_nodes: ["redis-b:6379", "redis-c:6379"]  # optional additional discovery seeds in cluster mode
 #   queue_maxsize: 256           # data events retained per run (Redis MAXLEN, min: 1).
 #                                # Older valid cursors receive SSE `gap`.
 #   heartbeat_interval_seconds: 15  # idle interval (max: 86400) between

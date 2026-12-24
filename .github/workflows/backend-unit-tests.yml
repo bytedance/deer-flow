@@ -135,6 +135,34 @@ jobs:
         working-directory: backend
         run: uv sync --group dev --extra postgres
 
+      # Keep the slot migration test on its own disposable cluster. The regular
+      # shards continue to use the standalone Redis service on port 6379.
+      - name: Test stream replay and redirects on three Redis Cluster primaries
+        if: matrix.shard == 1
+        working-directory: backend
+        timeout-minutes: 3
+        env:
+          TEST_REDIS_CLUSTER_URL: redis://127.0.0.1:7000/0
+        run: |
+          nodes=()
+          trap 'docker rm -f "${nodes[@]}"' EXIT
+          for port in 7000 7001 7002; do
+            nodes+=("$(docker run --rm -d --network host --tmpfs /data redis:7-alpine \
+              redis-server --bind 127.0.0.1 --port "$port" --cluster-enabled yes --save '')")
+          done
+          redis_cli() { docker exec "${nodes[0]}" redis-cli "$@"; }
+          for port in 7000 7001 7002; do
+            until redis_cli -p "$port" ping | grep -q PONG; do sleep 0.2; done
+          done
+          redis_cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-yes
+          for port in 7000 7001 7002; do
+            until redis_cli -p "$port" cluster info | grep -q 'cluster_state:ok'; do sleep 0.2; done
+          done
+          TEST_DISPOSABLE_REDIS_CLUSTER_URL="$TEST_REDIS_CLUSTER_URL" \
+            uv run --no-sync pytest -v -m integration -k cluster \
+              tests/test_stream_bridge.py tests/test_redis_stream_cleanup_gap.py \
+              tests/test_sandbox_ownership_store.py tests/test_e2b_capacity_store_redis.py
+
       - name: Run unit tests of backend (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
         working-directory: backend
         env:

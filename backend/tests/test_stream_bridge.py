@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import anyio
 import pytest
 from pydantic import ValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import SlotNotCoveredError
 
 from deerflow.config.stream_bridge_config import (
     MAX_HEARTBEAT_INTERVAL_SECONDS,
@@ -740,12 +742,11 @@ async def test_redis_bridge_ping_reports_reachable_backend():
 
 
 @pytest.mark.anyio
-async def test_redis_bridge_ping_reports_unreachable_backend_on_redis_error():
+@pytest.mark.parametrize("error", [RedisConnectionError("connection refused"), SlotNotCoveredError("missing slot")])
+async def test_redis_bridge_ping_reports_unreachable_backend_on_redis_error(error):
     """A Redis-side failure is a readiness answer (False), not an exception for the probe to unpack."""
-    from redis.exceptions import ConnectionError as RedisConnectionError
-
     fake = _FakeRedis()
-    fake.ping_error = RedisConnectionError("connection refused")
+    fake.ping_error = error
     bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=2, client=fake)
 
     assert await bridge.ping() is False
@@ -2518,6 +2519,7 @@ async def test_make_stream_bridge_uses_docker_redis_env(monkeypatch):
         async with make_stream_bridge() as bridge:
             assert isinstance(bridge, RedisStreamBridge)
             assert bridge._redis_url == "redis://redis:6379/0"
+            assert bridge._stream_key("run-a") == "deerflow:stream_bridge:run-a"
     finally:
         set_stream_bridge_config(None)
 
@@ -2559,6 +2561,48 @@ async def test_make_stream_bridge_passes_redis_options(monkeypatch):
         set_stream_bridge_config(None)
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"type": "memory", "redis_mode": "cluster"},
+        {"type": "redis", "redis_cluster_nodes": ["seed:7001"]},
+        {"type": "redis", "redis_mode": "cluster", "redis_cluster_nodes": ["seed:0"]},
+        {"type": "redis", "redis_mode": "cluster", "redis_url": "redis://seed/1"},
+        {"type": "redis", "redis_mode": "cluster", "redis_url": "redis://seed/0?read_from_replicas=true"},
+    ],
+)
+def test_stream_bridge_rejects_invalid_cluster_topology(settings):
+    with pytest.raises(ValidationError):
+        StreamBridgeConfig(**settings)
+
+
+@pytest.mark.anyio
+async def test_cluster_bridge_validates_resolved_seed_and_colocates_each_run(monkeypatch):
+    from redis.asyncio.cluster import RedisCluster
+    from redis.crc import key_slot
+
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_cluster_nodes=["[::1]:7001"], max_connections=12)
+    app = SimpleNamespace(stream_bridge=config)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", raising=False)
+    with pytest.raises(ValueError, match="seed redis_url"):
+        async with make_stream_bridge(app):
+            pass
+    monkeypatch.setenv("REDIS_URL", "redis://seed/0?db=3")
+    with pytest.raises(ValueError, match="database 0"):
+        async with make_stream_bridge(app):
+            pass
+
+    monkeypatch.setenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", "rediss://seed:7000/0")
+    async with make_stream_bridge(app) as bridge:
+        assert isinstance(bridge._redis, RedisCluster)
+        assert {(n.host, n.port) for n in bridge._redis.startup_nodes} == {("seed", 7000), ("::1", 7001)}
+        assert all(n.max_connections == 12 for n in bridge._redis.startup_nodes)
+        for run_id in ("run-a", "run-b"):
+            keys = [bridge._stream_key(run_id), bridge._producer_active_key(run_id), bridge._producer_tracking_key(run_id)]
+            assert {key_slot(key.encode()) for key in keys} == {key_slot(run_id.encode())}
+
+
 # ---------------------------------------------------------------------------
 # Integration tests against a real Redis server
 # ---------------------------------------------------------------------------
@@ -2570,6 +2614,10 @@ async def test_make_stream_bridge_passes_redis_options(monkeypatch):
 # cover what _FakeRedis only approximates: real XADD/XREAD semantics, live-tail
 # reconnects for malformed Last-Event-ID values, the server <ms>-<seq> ID
 # format, and MAXLEN trimming.
+#
+# TEST_REDIS_CLUSTER_URL enables cross-worker replay. The redirect test also
+# moves an empty slot, so only give TEST_DISPOSABLE_REDIS_CLUSTER_URL a fresh
+# three-primary cluster that will be discarded after the test run.
 
 REDIS_TEST_URL = os.environ.get("DEER_FLOW_TEST_REDIS_URL", "redis://localhost:6379/15")
 
@@ -2606,6 +2654,97 @@ async def real_redis_bridge():
         async for key in client.scan_iter(f"{key_prefix}:*"):
             await client.delete(key)
         await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not os.getenv("TEST_DISPOSABLE_REDIS_CLUSTER_URL"), reason="slot migration requires a disposable Redis Cluster")
+@pytest.mark.anyio
+async def test_cluster_follows_ask_and_moved_during_slot_migration():
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_DISPOSABLE_REDIS_CLUSTER_URL"])
+    async with make_stream_bridge(SimpleNamespace(stream_bridge=config)) as bridge:
+        assert await bridge.ping()
+        client = bridge._redis
+        run_id = uuid.uuid4().hex
+        key = bridge._stream_key(run_id)
+        slot = client.keyslot(key)
+        source = client.get_node_from_key(key)
+        target, *peers = (node for node in client.get_primaries() if node != source)
+        assert await source.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == 0
+        source_id = await source.execute_command("CLUSTER", "MYID")
+        target_id = await target.execute_command("CLUSTER", "MYID")
+
+        async def redirects(kind):
+            stats = await source.execute_command("INFO", "errorstats")
+            return stats.get(f"errorstat_{kind}", {}).get("count", 0)
+
+        # A missing key is temporarily served by the importing node via ASK.
+        await target.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", source_id)
+        await source.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", target_id)
+        asks = await redirects("ASK")
+        assert not await bridge.stream_exists(run_id)
+        assert await redirects("ASK") > asks
+        assert client.get_node_from_key(key) == source
+
+        # Complete the empty slot move without refreshing the bridge's slot map.
+        for node in (target, source, *peers):
+            await node.execute_command("CLUSTER", "SETSLOT", slot, "NODE", target_id)
+        moved = await redirects("MOVED")
+        try:
+            await bridge.publish(run_id, "metadata", {"run_id": run_id})
+            assert await redirects("MOVED") > moved
+            assert client.get_node_from_key(key) == target
+            await bridge.publish_end(run_id)
+            with anyio.fail_after(3):
+                event, end = [item async for item in bridge.subscribe(run_id)]
+            assert event.data == {"run_id": run_id}
+            assert end is END_SENTINEL
+        finally:
+            await bridge.cleanup(run_id)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not os.getenv("TEST_REDIS_CLUSTER_URL"), reason="TEST_REDIS_CLUSTER_URL is unset")
+@pytest.mark.anyio
+async def test_cluster_cross_worker_replay_and_producer_recovery():
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_REDIS_CLUSTER_URL"], queue_maxsize=2)
+    app = SimpleNamespace(stream_bridge=config)
+    async with make_stream_bridge(app) as owner, make_stream_bridge(app) as peer:
+        assert await owner.ping()
+        by_primary = {}
+        for _ in range(256):
+            run_id = uuid.uuid4().hex
+            primary = owner._redis.get_node_from_key(owner._stream_key(run_id))
+            by_primary.setdefault(primary.name, run_id)
+            if len(by_primary) == 2:
+                break
+        assert len(by_primary) == 2, "test requires at least two Redis primaries"
+
+        for run_id in by_primary.values():
+            try:
+                assert await owner.start_producer_lease(run_id)
+                await owner.publish(run_id, "metadata", {"run_id": run_id})
+                assert await peer.producer_lease_state(run_id) == StreamProducerLeaseState.active
+                with pytest.raises(RuntimeError, match="active producer"):
+                    await peer.publish_end(run_id)
+                await owner.publish(run_id, "values", {"step": 1})
+                # Expire the active key on the server without waiting for the renewal timer.
+                assert await owner._redis.expire(owner._producer_active_key(run_id), 0)
+                assert await peer.producer_lease_state(run_id) == StreamProducerLeaseState.expired
+                await peer.publish_end(run_id)
+                await peer.publish_end(run_id)
+                assert await peer.cleanup_expired_producer(run_id)
+                assert await peer.producer_lease_state(run_id) == StreamProducerLeaseState.untracked
+
+                with anyio.fail_after(3):
+                    first, last, end = [item async for item in peer.subscribe(run_id)]
+                    assert first.data == {"run_id": run_id}
+                    assert last.data == {"step": 1}
+                    assert end is END_SENTINEL
+                    assert [item async for item in peer.subscribe(run_id, last_event_id=first.id)] == [last, END_SENTINEL]
+                assert await peer._redis.xlen(peer._stream_key(run_id)) == 3
+            finally:
+                await owner.cleanup(run_id)
+            assert not await peer.stream_exists(run_id)
 
 
 @pytest.mark.integration

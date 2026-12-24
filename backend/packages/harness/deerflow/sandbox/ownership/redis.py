@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import math
 
-from deerflow.config.sandbox_config import parse_cluster_node, validate_cluster_redis_url
+from deerflow.config.redis_config import parse_cluster_node, validate_cluster_redis_url
 
 from .base import OwnershipBackendError, RenewOutcome, SandboxOwnershipStore
 
