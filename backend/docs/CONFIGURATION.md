@@ -1862,13 +1862,17 @@ and defers acquisition. A missing Service permits creation only after the provis
 confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
 reclaim or startup orphan adoption, which retain their existing liveness policy.
 
-During a handoff, losing the reaping lease does not close a remote client
-while a local execution or SDK operation still holds it. If the new Gateway
-abandons the handoff and the lease lapses, the previous Gateway can reclaim
-it on renewal. Otherwise it drops the idle client on a later renewal.
+During a handoff, the previous Gateway keeps the remote connection open for
+existing executions and SDK operations. Once it observes ownership loss, it
+stops lending that client to new callers. Acquisitions defer until existing
+work drains, then verify the Pod and endpoint through cold discovery. This
+also applies if the previous Gateway reclaims a lapsed lease after a failed
+handoff.
 
 Cold replacement rechecks the Pod's failure or policy mismatch under the
-teardown lease. Enabled shell and Bash capacity checks require positive
+teardown lease. The Gateway checks ownership immediately before recording
+the Pod UID in shared quarantine and again before sending DELETE.
+Enabled shell and Bash capacity checks require positive
 integer limits. Missing or invalid limits defer acquisition. Resuming a
 quarantined Pod deletion requires a record for its exact UID and follows
 the same cross-Gateway recovery grace as a new replacement. If the Service

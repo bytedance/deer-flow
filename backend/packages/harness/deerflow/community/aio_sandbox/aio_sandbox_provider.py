@@ -540,6 +540,9 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         with self._lock:
             if self._being_torn_down_locally(sandbox_id):
                 raise SandboxBeingDestroyedError(sandbox_id)
+            tracked = self._sandbox_infos.get(sandbox_id)
+            if tracked is not None and tracked.pending_recovery is not None and tracked.pending_recovery.ownership_lost:
+                raise SandboxRecoveryDeferredError(sandbox_id, "ownership was lost during acquisition")
             self._acquire_inflight[sandbox_id] = self._acquire_inflight.get(sandbox_id, 0) + 1
         try:
             if not self._ownership.take(sandbox_id):
@@ -1738,8 +1741,6 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         remote = isinstance(self._backend, RemoteSandboxBackend)
         reservation = get_sandbox_lease_manager(self).reserve_idle_teardown(sandbox_id) if remote else contextlib.nullcontext(True)
         with reservation as idle, self._lock:
-            if not idle:
-                return
             # A warm teardown deliberately keeps its entry visible until the
             # backend stop succeeds. Its own `del:` marker makes `renew()` report
             # LOST, but that is not a peer takeover and must not pop the retained
@@ -1766,7 +1767,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
             # Direct SDK operations do not necessarily have a manager lease.
             client = self._sandboxes.get(sandbox_id)
-            if remote and client is not None and not client.try_seal_for_recovery():
+            if not idle or (remote and client is not None and not client.try_seal_for_recovery()):
+                # Existing holders keep their exact transport. New callers must rediscover even if renewal later recovers the lease.
+                info = self._sandbox_infos.get(sandbox_id)
+                if info is not None:
+                    previous = info.pending_recovery
+                    info.pending_recovery = PendingRecovery(previous.evidence if previous else SandboxFailureEvidence.SUSPECT, ownership_lost=True)
                 return
             sandbox = self._sandboxes.pop(sandbox_id, None)
             info = self._sandbox_infos.pop(sandbox_id, None)
@@ -2456,7 +2462,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 previous = info.pending_recovery
                 if previous is not None and previous.evidence is SandboxFailureEvidence.GONE:
                     evidence = previous.evidence
-                info.pending_recovery = PendingRecovery(evidence, previous.retry_after if previous else 0.0)
+                info.pending_recovery = PendingRecovery(evidence, previous.retry_after if previous else 0.0, ownership_lost=previous is not None and previous.ownership_lost)
 
     @staticmethod
     def _accept_observation(info: SandboxInfo, observed: PendingRecovery | None) -> None:
@@ -2479,6 +2485,17 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 if info.pending_recovery is None:
                     info.pending_recovery = PendingRecovery(SandboxFailureEvidence.SUSPECT)
                 observation = info.pending_recovery
+        if observation.ownership_lost:
+            # The old endpoint may now serve a different Pod. Retire only the local transport and fall through to cold admission.
+            with self._lock:
+                if self._sandbox_infos.get(info.sandbox_id) is not info:
+                    return False, None
+                epoch = self._acquire_epoch.get(info.sandbox_id, 0)
+            self._forget_lost_sandbox(info.sandbox_id, expected_epoch=epoch)
+            with self._lock:
+                if self._sandbox_infos.get(info.sandbox_id) is info:
+                    raise SandboxRecoveryDeferredError(info.sandbox_id, "the previous client is still draining after ownership loss")
+            return False, None
         if observation.retry_after > time.monotonic():
             raise SandboxRecoveryDeferredError(info.sandbox_id, "runtime health remains unverified")
 
@@ -2604,6 +2621,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 self._defer_probe(info, "the observed client still has outstanding work")
             if remove_runtime:
                 if not resuming_teardown:
+                    if isinstance(self._backend, RemoteSandboxBackend):
+                        self._require_pod_teardown_ownership(sandbox_id)
                     store.mark(info)
                 remote_generation = info.generation if isinstance(self._backend, RemoteSandboxBackend) else None
                 if remote_generation is not None:
@@ -2949,8 +2968,18 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             backend.probe_discovered(current)
             if store.contains(current):
                 self._defer_probe(info, "a quarantine appeared during the endpoint probe")
+        self._require_pod_teardown_ownership(info.sandbox_id)
         store.mark(current)
         self._complete_quarantined_teardown(info.sandbox_id, store, retire_replaced=True, expected_remote_generation=current.generation)
+
+    def _require_pod_teardown_ownership(self, sandbox_id: str) -> None:
+        # A reset can erase the held marker during a probe. Reclaiming it would reuse evidence from before the loss.
+        try:
+            owner = self._ownership.owner(sandbox_id)
+        except OwnershipBackendError:
+            raise SandboxRecoveryDeferredError(sandbox_id, "could not verify Pod teardown ownership") from None
+        if owner != self._owner_id:
+            raise SandboxRecoveryDeferredError(sandbox_id, "ownership changed during Pod teardown")
 
     def _resume_quarantined_pod(self, sandbox_id: str) -> None:
         """A missing Service can hide a partially deleted Pod from discovery."""
@@ -3180,15 +3209,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 if isinstance(self._backend, RemoteSandboxBackend):
                     if not store.contains_generation(current):
                         raise SandboxRecoveryDeferredError(sandbox_id, "cannot verify the quarantined Pod UID")
-                    # A store reset can erase the teardown marker while
-                    # status and presence reads are in flight. Do not take
-                    # it back and use evidence from before the loss.
-                    try:
-                        owner = self._ownership.owner(sandbox_id)
-                    except OwnershipBackendError:
-                        raise SandboxRecoveryDeferredError(sandbox_id, "could not verify Pod teardown ownership") from None
-                    if owner != self._owner_id:
-                        self._defer_probe(current, "ownership changed before Pod deletion")
+                    self._require_pod_teardown_ownership(sandbox_id)
                     self._backend.destroy_generation(current)
                 else:
                     self._destroy_discovered_instance(current)

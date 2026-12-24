@@ -1830,11 +1830,14 @@ def cold_gateways(monkeypatch, tmp_path):
 
     import requests
 
+    from deerflow.community.aio_sandbox import aio_sandbox_provider
     from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
     from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.config.paths import Paths
     from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
-    sid = "cold"
+    monkeypatch.setattr(aio_sandbox_provider, "get_paths", lambda: Paths(base_dir=tmp_path))
+    sid = aio_sandbox_provider.AioSandboxProvider._deterministic_sandbox_id("t1", "u")
     pod = dict(
         sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", pod_ready=True, container_id="pod-a", service_pod_uid="pod-a", sandbox_crash_looping=False, lark_cli_broker=False, max_shell_sessions=10, max_bash_sessions=50
     )
@@ -1847,6 +1850,7 @@ def cold_gateways(monkeypatch, tmp_path):
         worker._backend = RemoteSandboxBackend("http://provisioner.test", required_shell_sessions=5, max_bash_sessions=50)
         worker._quarantine = SandboxQuarantine(tmp_path / "quarantine", "shared")
         monkeypatch.setattr(worker, "_lark_integration_active", lambda *_args: False)
+        monkeypatch.setattr(worker, "_ensure_skills_projection", lambda *_args: None)
 
     status_url = f"http://provisioner.test/api/sandboxes/{sid}"
 
@@ -1875,7 +1879,7 @@ def cold_gateways(monkeypatch, tmp_path):
                 state.before_presence()
             payload = dict(sandbox_id=sid, exists=not state.deleted, container_id=None if state.deleted else pod["container_id"])
         else:
-            assert (request.method, request.url) == ("GET", "http://sandbox.test/v1/sandbox")
+            assert (request.method, request.url) == ("GET", pod["sandbox_url"] + "/v1/sandbox")
             state.events.append("probe")
             if state.on_probe:
                 state.on_probe()
@@ -1932,7 +1936,7 @@ def test_cold_handoff_renewal_preserves_executing_client(cold_gateways, failure)
             assert incoming.get(sid) is None
         assert state.events == (["status", "probe"] if failure == "probe" else ["status", "probe", "status"])
         assert manager.bound_instance("running", sid) is client and not client._closed
-        assert previous.get(sid) is client
+        assert previous.get(sid) is (client if failure == "probe" else None)
         previous._renew_owned_leases()
         assert previous._ownership.owner(sid) == ("incoming" if failure == "success" else "previous")
         assert not client._closed
@@ -1941,6 +1945,13 @@ def test_cold_handoff_renewal_preserves_executing_client(cold_gateways, failure)
     previous._renew_owned_leases()
     if failure == "success":
         assert previous.get(sid) is None and client._closed
+    elif failure == "final-status":
+        # Reclaiming the lease after a failed handoff does not verify the endpoint.
+        assert previous.get(sid) is None
+        state.status_hook = None
+        state.events.clear()
+        assert previous.acquire_instance("t1", user_id="u").sandbox is not client
+        assert client._closed and state.events == ["status", "probe", "status"]
     else:
         assert previous.get(sid) is client and not client._closed
 
@@ -1954,10 +1965,79 @@ def test_cold_handoff_waits_for_direct_sdk_operations(cold_gateways):
         assert admitted
         incoming._register_discovered_sandbox("t1", incoming._backend.discover(sid), user_id="u")
         previous._renew_owned_leases()
-        assert previous.get(sid) is client and not client._closed
+        assert previous.get(sid) is None and not client._closed
     previous._renew_owned_leases()
     assert previous.get(sid) is None and client._closed
     assert incoming._ownership.owner(sid) == "incoming"
+
+
+@pytest.mark.parametrize("holder", ["execution", "sdk", "late-failure"])
+def test_cold_handoff_reacquires_successor_before_next_renewal(cold_gateways, monkeypatch, holder):
+    from contextlib import ExitStack
+
+    import httpx
+
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+    from deerflow.sandbox.recovery import SandboxFailureEvidence
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    downloads = []
+
+    def download(transport, request):
+        downloads.append((request.method, request.url.host, request.url.path))
+        return httpx.Response(200, content=b"result")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", download)
+    original = previous.acquire_instance("t1", user_id="u")
+    old = original.sandbox
+    with ExitStack() as stack:
+        if holder == "execution":
+            manager = get_sandbox_lease_manager(previous)
+            manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+            stack.callback(manager.release, "running")
+        else:
+            assert stack.enter_context(old._admit_operation())
+        state.pod.update(container_id="pod-b", service_pod_uid="pod-b", sandbox_url="http://successor.test")
+        incoming.acquire_instance("t1", user_id="u")
+        previous._renew_owned_leases()
+        if holder == "late-failure":
+            previous.report_failure(original, SandboxFailureEvidence.SUSPECT)
+        assert previous.get(sid) is None
+        assert previous.get_scoped(sid, thread_id="t1", user_id="u") is None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            previous.acquire_instance("t1", user_id="u")
+        assert not old._closed
+        assert previous._ownership.owner(sid) == "incoming"
+
+    state.events.clear()
+    current = previous.acquire_instance("t1", user_id="u").sandbox
+    assert current.download_file("/mnt/user-data/outputs/result.txt") == b"result"
+    assert downloads == [("GET", "successor.test", "/v1/file/download")]
+    assert state.events == ["status", "probe", "status"]
+    assert old._closed and current is not old
+
+
+def test_cold_handoff_lost_during_cached_health_check(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    old = previous.acquire_instance("t1", user_id="u").sandbox
+    incoming.acquire_instance("t1", user_id="u")
+
+    def status(count):
+        previous._renew_owned_leases()
+        return 200, state.pod
+
+    state.status_hook = status
+    with old._admit_operation() as admitted:
+        assert admitted
+        with pytest.raises(SandboxRecoveryDeferredError):
+            previous.acquire_instance("t1", user_id="u")
+        assert previous.get(sid) is None and not old._closed
+        assert incoming._ownership.owner(sid) == "incoming"
 
 
 @pytest.mark.parametrize("fence", ["current", "stale", "unknown"])
@@ -2043,6 +2123,38 @@ def test_cold_create_cannot_resume_a_newly_fenced_live_pod_without_grace(cold_ga
     assert state.events == ["status", "presence", "presence"]
     assert incoming._quarantine.contains_generation(info)
     assert incoming._ownership.owner(sid) is None
+
+
+@pytest.mark.parametrize("loss", ["peer", "expired", "unknown"])
+def test_cold_replacement_checks_lease_before_quarantine(cold_gateways, monkeypatch, loss):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    client = previous.acquire_instance("t1", user_id="u").sandbox
+    incoming._backend = RemoteSandboxBackend("http://provisioner.test", required_shell_sessions=20, max_bash_sessions=50)
+    state.now += 601
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+    state.events.clear()
+
+    def lose_lease():
+        assert incoming._ownership.owner(sid) == "incoming"
+        if loss == "unknown":
+            monkeypatch.setattr(incoming._ownership, "owner", MagicMock(side_effect=OwnershipBackendError("unavailable")))
+        else:
+            state.now += 601
+            if loss == "peer":
+                previous._renew_owned_leases()
+                assert previous._ownership.owner(sid) == "previous"
+
+    state.on_probe = lose_lease
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert "probe" in state.events
+    assert not previous._quarantine.contains(SandboxInfo(sid, ""))
+    assert previous.acquire_instance("t1", user_id="u").sandbox is client
+    assert not state.deleted and previous._ownership.owner(sid) == "previous"
 
 
 def test_cold_replacement_stops_if_lease_lost_during_inspection(cold_gateways):
