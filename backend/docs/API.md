@@ -346,6 +346,11 @@ attachments and reconcile partial transfers.
 
 Execute the agent with input.
 
+On a normal follow-up at the current thread head, the worker preserves completed
+tool results from the last batch that are visible in thread state even if the
+next checkpoint was never saved. Sending a message does not resume unfinished
+tools. Explicit checkpoint replay and approval resumes follow separate paths.
+
 ```http
 POST /api/langgraph/threads/{thread_id}/runs
 Content-Type: application/json

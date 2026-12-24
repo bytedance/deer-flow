@@ -14,16 +14,16 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Overwrite
+from langgraph.types import Overwrite, Send
 
 from deerflow.agents.thread_state import merge_message_writes
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
@@ -546,3 +546,76 @@ async def test_unmaterializable_resume_state_fails_closed():
             thread_id="thread-1",
             run_id="run-1",
         )
+
+
+@pytest.mark.parametrize(("mode", "schema"), [("full", _FullChannelState), ("delta", _DeltaChannelState)])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_fresh_input_preserves_completed_tool_writes_without_restarting_tools(mode, schema, partial):
+    """Fail the step before the next checkpoint, then submit a normal follow-up."""
+    saver = InMemorySaver()
+    config = _run_config("interrupted-tools")
+    calls = []
+    seen = []
+
+    def route(state):
+        if isinstance(state["messages"][-1], HumanMessage):
+            return "answer"
+        return [Send("tools", key) for key in ("a", "b")]
+
+    first_saved = asyncio.Event()
+    save_writes = saver.aput_writes
+
+    async def track_writes(config, writes, task_id, task_path=""):
+        await save_writes(config, writes, task_id, task_path)
+        if any(channel == "messages" and isinstance(value, list) and value and isinstance(value[0], ToolMessage) for channel, value in writes):
+            first_saved.set()
+
+    async def tools(key):
+        calls.append(key)
+        if partial and key == "b":
+            await asyncio.wait_for(first_saved.wait(), timeout=5)
+            raise RuntimeError("tool interrupted")
+        return {"messages": [ToolMessage(content=key, tool_call_id=key, id="result-" + key, status="success" if key == "a" else "error")]}
+
+    def answer(state):
+        seen.append([m.id for m in state["messages"]])
+        return {"messages": [AIMessage(content="done", id="answer")]}
+
+    builder = StateGraph(schema)
+    builder.add_node("tools", tools)
+    builder.add_node("answer", answer)
+    builder.set_conditional_entry_point(route)
+    graph = builder.compile(checkpointer=saver)
+    save = saver.aput
+
+    async def fail_before_commit(config, checkpoint, metadata, new_versions):
+        if metadata["step"] == 1:
+            raise RuntimeError("checkpoint interrupted")
+        return await save(config, checkpoint, metadata, new_versions)
+
+    ai = AIMessage(content="", id="batch", tool_calls=[{"id": k, "name": "read", "args": {}} for k in ("a", "b")])
+    with (
+        patch.object(saver, "aput", fail_before_commit),
+        patch.object(saver, "aput_writes", track_writes),
+        pytest.raises(RuntimeError, match="tool interrupted" if partial else "checkpoint interrupted"),
+    ):
+        await graph.ainvoke({"messages": [ai]}, config, durability="sync")
+
+    expected = ["batch", "result-a"] if partial else ["batch", "result-a", "result-b"]
+    assert _ids(await graph.aget_state(config)) == expected
+    manager = RunManager()
+    record = await manager.create("interrupted-tools")
+    await run_agent(
+        SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock()),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=saver, checkpoint_channel_mode=mode),
+        agent_factory=lambda *, config: graph,
+        graph_input={"messages": [HumanMessage(content="status?", id="question")]},
+        config=_run_config("interrupted-tools"),
+        stream_modes=["values"],
+    )
+    assert record.status == RunStatus.success
+    assert sorted(calls) == ["a", "b"]
+    assert seen == [[*expected, "question"]]
+    assert _ids(await graph.aget_state(config)) == [*expected, "question", "answer"]

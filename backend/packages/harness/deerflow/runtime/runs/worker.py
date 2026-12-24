@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
-from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command, Overwrite, StateSnapshot
@@ -1731,6 +1731,15 @@ async def run_agent(
                 if rollback_point is not None:
                     pre_run_checkpoint_id = rollback_point.config.get("configurable", {}).get("checkpoint_id")
                     pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": list(rollback_point.messages)})
+
+                # Only normal user turns on the current head inherit pending
+                # results. Check the selector before delta replay consumes it.
+                target = config.get("configurable", {})
+                if rollback_point is not None and not _is_edit_replay_run(record) and not target.get("checkpoint_id") and not target.get("checkpoint_ns"):
+                    incoming = _graph_input_messages(graph_input)
+                    if isinstance(graph_input, dict) and incoming and all(isinstance(message, HumanMessage) for message in incoming):
+                        if results := _pending_tool_results(rollback_point):
+                            graph_input = {**graph_input, "messages": [*results, *incoming]}
 
                 # Resuming from an older checkpoint is a fork, and a delta fork
                 # materializes the abandoned sibling's writes back into state
@@ -3632,6 +3641,39 @@ class RollbackPoint:
     messages: tuple[Any, ...]
     metadata: dict[str, Any]
     pending_writes: tuple[tuple[str, str, Any], ...]
+
+
+def _pending_tool_results(point: RollbackPoint) -> list[ToolMessage]:
+    """Carry only outputs of the trailing tool batch, in materialized graph order.
+
+    A fresh input discards the previous step's pending writes. Replaying the
+    step instead could execute unfinished tools. Match against the live view
+    so older turns (including reused call IDs) and unrelated writes stay out.
+    """
+    if not point.pending_writes or not point.messages or not isinstance(point.messages[-1], ToolMessage):
+        return []
+
+    start = len(point.messages)
+    while start and isinstance(point.messages[start - 1], ToolMessage):
+        start -= 1
+    if not start or not isinstance(batch := point.messages[start - 1], AIMessage):
+        return []
+
+    pending = set()
+    for _, channel, value in point.pending_writes:
+        if channel == "messages":
+            for message in value if isinstance(value, (list, tuple)) else [value]:
+                if isinstance(message, ToolMessage):
+                    pending.add(message.tool_call_id)
+
+    calls = {call["id"] for call in batch.tool_calls if call.get("id")}
+    if len(calls) != len(batch.tool_calls):
+        return []
+    eligible = calls & pending
+    results = [message for message in point.messages[start:] if isinstance(message, ToolMessage) and message.tool_call_id in eligible]
+    if len({message.tool_call_id for message in results}) != len(results):
+        return []
+    return results
 
 
 async def _capture_rollback_point(
