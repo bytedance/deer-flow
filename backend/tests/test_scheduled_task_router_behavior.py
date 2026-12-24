@@ -1570,6 +1570,21 @@ def _when(body):
     return datetime.fromisoformat(body["next_run_at"].replace("Z", "+00:00"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["clock", "zone"])
+async def test_cron_patch_before_due_poll(http, edit):
+    due = datetime.now(UTC).replace(second=0, microsecond=0)
+    cron = f"{due.minute} {due.hour} * * *"
+    await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": cron}, next_run_at=due)
+    new_cron = f"{due.minute} {(due.hour + 1) % 24} * * *" if edit == "clock" else cron
+    body = {"title": "Renamed", "schedule_spec": {"cron": new_cron}, "timezone": "Asia/Tokyo" if edit == "zone" else "UTC"}
+
+    saved = await http.client.patch("/api/scheduled-tasks/task-l", json=body)
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) > due
+    assert await http.repo.claim_due_tasks(now=due, lease_owner="worker", lease_seconds=60, limit=1) == []
+
+
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}
 
 
