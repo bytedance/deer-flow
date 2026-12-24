@@ -13,7 +13,6 @@ from typing import Any, Literal
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
-from deerflow.constants import MCP_TMP_SUBDIR
 from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_authority, validate_task_agent_reference
 from deerflow.mcp.client import build_server_params
 from deerflow.mcp.context_headers import build_context_headers_interceptor
@@ -28,6 +27,7 @@ from deerflow.mcp.session_pool import (
     get_session_pool,
     normalized_connection_fingerprint,
 )
+from deerflow.mcp.stdio_workspace import ensure_stdio_tmp_dir
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config_if_changed
@@ -55,9 +55,7 @@ def _prepare_stdio_connection(
     paths = get_paths()
     paths.ensure_thread_dirs(thread_id, user_id=user_id)
     work_dir = paths.sandbox_work_dir(thread_id, user_id=user_id)
-    tmp_dir = work_dir / MCP_TMP_SUBDIR
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir.chmod(0o700)
+    tmp_dir = ensure_stdio_tmp_dir(work_dir)
 
     prepared = dict(connection)
     prepared.setdefault("cwd", str(work_dir))
