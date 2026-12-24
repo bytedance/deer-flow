@@ -339,6 +339,12 @@ corresponding environment variables on the Provisioner process.
 | `initialDelaySeconds` | `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | 0 to 2147483647 |
 | `periodSeconds` | `SANDBOX_READINESS_PERIOD_SECONDS` | 1 to 2147483647 |
 
+The Gateway waits up to 60 seconds for the sandbox to become reachable,
+regardless of these settings. Leave enough time within that window for the
+container to start, the readiness probe to succeed, and the Kubernetes Service
+to begin routing traffic. If the wait times out, the Gateway initiates cleanup
+of the sandbox.
+
 Only new AIO sandbox Pods created by the updated Provisioner use these timings.
 The readiness probe still checks `/v1/sandbox` on the sandbox port. Existing Pods,
 liveness probes and the Provisioner's own health checks stay unchanged.
