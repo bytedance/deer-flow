@@ -795,6 +795,7 @@ class SubagentBatchService:
             max_live_items=max_live,
             max_running_items=max_running,
             max_attempts=self._config.max_attempts,
+            recovery_policy=self._config.recovery_policy,
             execution_spec=execution_spec,
             **({"continuation": continuation} if continuation is not None else {}),
         )
@@ -881,6 +882,8 @@ class SubagentBatchService:
             "position": item.get("position"),
             "status": item.get("status"),
             "attempt": item.get("attempt"),
+            "attempt_id": item.get("attempt_id"),
+            "dispatch_started_at": item.get("dispatch_started_at"),
             "model_name": item.get("model_name"),
             "report": item.get("result"),
             "report_truncated": item.get("result_truncated") is True,
@@ -970,6 +973,8 @@ class SubagentBatchService:
     async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        conservative = item["batch"].get("recovery_policy") == "conservative"
+        dispatch_attempted = False
         view_pin: ThreadSkillViewPin | None = None
         pin_heartbeat: asyncio.Future[None] | None = None
         result = None
@@ -1026,8 +1031,8 @@ class SubagentBatchService:
             # terminalized this item (or its lease may have been lost) while
             # assembly blocked in the worker thread — the poll loop's checks
             # only start after execute_async(), so launching without this
-            # check would run work the user already cancelled. Nothing is
-            # awaited between this check and execute_async().
+            # check would run work the user already cancelled. Conservative
+            # dispatch also fences ownership when it records intent below.
             if not await lease.renew():
                 logger.info(
                     "Durable batch item %s cancelled or lease lost during tool assembly; skipping launch",
@@ -1036,9 +1041,26 @@ class SubagentBatchService:
                 return
             if self._stopping or self._stop.is_set():
                 raise asyncio.CancelledError
+            if conservative:
+                # Record intent before selecting the executor's skill view:
+                # a database lock wait can outlive the pin. Even a lost commit
+                # acknowledgement is uncertain; only the repository can
+                # determine whether dispatch was recorded.
+                dispatch_attempted = True
+                if not await self._repository.mark_item_dispatch_started(item_id, lease_owner=lease.owner, now=datetime.now(UTC)):
+                    return
+                # Cancellation can commit after dispatch intent but before its
+                # acknowledgement returns, when no execution id exists to stop.
+                if not await lease.renew():
+                    logger.info("Durable batch item %s cancelled or lease lost during dispatch; skipping launch", item_id)
+                    return
+                # Shutdown can begin while either database write is in flight.
+                if self._stopping or self._stop.is_set():
+                    raise asyncio.CancelledError
+            # Keep this view check through execute_async() await-free.
             if view_pin is not None and not view_pin.is_live():
-                # The pin lapsed while the renewal was pending, so another run
-                # may already rebuild the view: launch on the item's own view.
+                # The pin lapsed during renewal or dispatch intent, so another
+                # run may already rebuild the view: launch on the item's own view.
                 # Released in the background to keep the launch await-free.
                 logger.info("Skill view pin of durable batch item %s lapsed before launch; the item keeps its own view", item_id)
                 _release_pin_in_background(view_pin)
@@ -1151,7 +1173,21 @@ class SubagentBatchService:
                     now=datetime.now(UTC),
                 )
                 return
-            if getattr(result, "provider_outage", False):
+            records = getattr(result, "token_usage_records", None)
+            usage = _usage(records, effective_model)
+            missing_usage = _missing_usage_by_model(records, effective_model)
+            if conservative and result.status is SubagentStatus.TIMED_OUT:
+                await self._repository.mark_item_outcome_unknown(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error="Execution timed out after dispatch; external effects may have occurred. Automatic replay is blocked.",
+                    token_usage=usage,
+                    missing_usage=missing_usage,
+                    model_name=effective_model,
+                    now=datetime.now(UTC),
+                )
+                return
+            if not conservative and getattr(result, "provider_outage", False):
                 # The endpoint, not this item, ended the attempt: hand the
                 # attempt back and let the item wait instead of spending the
                 # rest of its tries on a service that is down (#8972).
@@ -1160,8 +1196,8 @@ class SubagentBatchService:
                     lease_owner=lease.owner,
                     error=result.error,
                     now=datetime.now(UTC),
-                    token_usage=_usage(result.token_usage_records, effective_model),
-                    missing_usage=_missing_usage_by_model(result.token_usage_records, effective_model),
+                    token_usage=usage,
+                    missing_usage=missing_usage,
                     model_name=effective_model,
                     # Waiting out a rate limit is about this item; pausing the
                     # batch is a claim the endpoint is down for everyone, and it
@@ -1212,8 +1248,8 @@ class SubagentBatchService:
                 result_truncated=truncated,
                 error=result.error,
                 stop_reason=result.stop_reason,
-                token_usage=_usage(result.token_usage_records, effective_model),
-                missing_usage=_missing_usage_by_model(result.token_usage_records, effective_model),
+                token_usage=usage,
+                missing_usage=missing_usage,
                 model_name=effective_model,
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
@@ -1221,21 +1257,37 @@ class SubagentBatchService:
                 provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
-            if execution_id is None and lease.valid:
+            # Cancellation can race the dispatch commit acknowledgement.
+            # Only release a claim that has not attempted a durable dispatch.
+            if execution_id is None and lease.valid and not dispatch_attempted:
                 await self._release_unstarted_claims([(item_id, lease.owner)])
             # Do not finalize on process shutdown. The durable lease expires and
-            # another worker reclaims the same stable item key.
+            # recovery applies the batch's persisted retry/conservative policy.
             raise
         except Exception as exc:
             logger.exception(
                 "Durable subagent batch item failed (item_id=%s)",
                 item_id,
             )
-            # Keep the tokens this attempt spent, e.g. when the finalize that
-            # carried them rolled back. If that finalize committed, the lease
-            # is gone and this call writes nothing, so nothing counts twice.
+            # A failed acknowledgement may follow a rollback. Both writes below
+            # fence on the lease, so an already committed attempt cannot count twice.
             records = getattr(result, "token_usage_records", None)
             usage = _usage(records, effective_model)
+            missing_usage = _missing_usage_by_model(records, effective_model)
+            if conservative and dispatch_attempted:
+                # Do not convert missing execution state or a failed result
+                # acknowledgement into an ordinary retry. A committed result
+                # wins: this write cannot replace a terminal or newer attempt.
+                await self._repository.mark_item_outcome_unknown(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error="Execution outcome could not be recorded after dispatch; external effects may have occurred. Automatic replay is blocked.",
+                    token_usage=usage,
+                    missing_usage=missing_usage,
+                    model_name=effective_model if usage else None,
+                    now=datetime.now(UTC),
+                )
+                return
             await self._repository.finalize_item(
                 item_id,
                 lease_owner=lease.owner,
@@ -1246,7 +1298,7 @@ class SubagentBatchService:
                 error=str(exc)[:4_000],
                 stop_reason=None,
                 token_usage=usage,
-                missing_usage=_missing_usage_by_model(records, effective_model),
+                missing_usage=missing_usage,
                 model_name=effective_model if usage else None,
                 completed_at=datetime.now(UTC),
             )
