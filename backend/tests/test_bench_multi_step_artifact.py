@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 
-from scripts.benchmark.multi_step_artifact import DRAFT, FINAL, OUTPUT, STEPS, _git_revision, grade
+from scripts.benchmark.multi_step_artifact import DRAFT, FINAL, OUTPUT, STEPS, _git_revision, _observe, grade
 
 pytestmark = pytest.mark.benchmark
 
@@ -63,11 +64,16 @@ with patch.object(sandbox_provider, "shutdown_sandbox_provider", fail_after_shut
         assert "injected sandbox shutdown failure" in result.stderr
 
 
-def test_grader_rejects_incomplete_or_conflicting_evidence() -> None:
+def _scripted_messages() -> list[dict]:
     messages = []
     for step in STEPS:
         messages.append({"type": "ai", "tool_calls": [step]})
         messages.append({"type": "tool", "tool_call_id": step["id"], "status": "success", "content": DRAFT if step["id"] == "check" else "OK"})
+    return messages
+
+
+def test_grader_rejects_incomplete_or_conflicting_evidence() -> None:
+    messages = _scripted_messages()
     evidence = {"status": "success", "messages": messages, "artifacts": [OUTPUT], "receipts": [{"satisfied": True, "matched_paths": [OUTPUT]}], "download": FINAL}
     assert grade(**evidence)["passed"]
 
@@ -87,3 +93,34 @@ def test_grader_rejects_incomplete_or_conflicting_evidence() -> None:
         result = grade(**(evidence | change))
         assert not result["passed"], change
         assert [name for name, passed in result["checks"].items() if not passed] == [failed], change
+
+
+@pytest.mark.parametrize(
+    ("events", "has_more", "failed"),
+    [
+        ([{"event_type": "run.delivery"}], False, "delivery"),
+        ([{"event_type": "run.delivery", "content": "not a receipt"}], False, "delivery"),
+        ([{"event_type": "run.delivery", "content": {"satisfied": True, "matched_paths": [OUTPUT]}}], True, "trajectory"),
+    ],
+)
+def test_observe_incomplete_evidence(events: list[dict], has_more: bool, failed: str) -> None:
+    thread = "/api/threads/t"
+    run = f"{thread}/runs/r"
+    responses = {
+        "/api/threads": {"thread_id": "t"},
+        f"{thread}/runs/wait": {"artifacts": [OUTPUT]},
+        f"{thread}/runs": [{"run_id": "r", "status": "success"}],
+        f"{run}/events": events,
+        f"{run}/messages": {"has_more": has_more, "data": [{"content": msg} for msg in _scripted_messages()]},
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"{thread}/artifacts{OUTPUT}":
+            return httpx.Response(200, content=FINAL)
+        return httpx.Response(200, json=responses[request.url.path])
+
+    with httpx.Client(transport=httpx.MockTransport(respond), base_url="http://test") as client:
+        result = _observe(client)
+    assert not result["passed"]
+    assert [name for name, passed in result["checks"].items() if not passed] == [failed]
+    assert result.get("trajectory_error") == ("run_messages_truncated" if has_more else None)
