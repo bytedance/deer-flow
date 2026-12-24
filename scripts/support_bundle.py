@@ -13,6 +13,7 @@ import sys
 import zipfile
 from datetime import UTC, datetime
 from io import StringIO
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -1177,6 +1178,18 @@ def _issue_draft_sidecar_path(out_path: Path) -> Path:
     return out_path.with_name(f"{out_path.stem}-issue-draft.md")
 
 
+def _open_default_bundle(default_path: Path) -> tuple[Path, zipfile.ZipFile]:
+    for sequence in count(1):
+        path = default_path if sequence == 1 else default_path.with_stem(f"{default_path.stem}-{sequence}")
+        if path.is_dir() or _issue_summary_sidecar_path(path).exists() or _issue_draft_sidecar_path(path).exists():
+            continue
+        # Claim the name on the filesystem so simultaneous runs cannot share it.
+        try:
+            return path, zipfile.ZipFile(path, mode="x", compression=zipfile.ZIP_DEFLATED)
+        except FileExistsError:
+            continue
+
+
 def create_support_bundle(
     *,
     project_root: Path,
@@ -1201,10 +1214,11 @@ def create_support_bundle(
     else:
         config_path, config_error, config_error_is_resolution, launcher = resolve_config_path(project_root)
     extensions_config_path = (extensions_config_path or project_root / "extensions_config.json").resolve()
-    out_path = (out_path or _default_out_path(project_root)).resolve()
+    explicit_out = out_path is not None
+    out_path = out_path.resolve() if out_path is not None else _default_out_path(project_root)
     # `--out` names the zip, so a directory there would only fail inside
     # zipfile with a raw PermissionError/IsADirectoryError.
-    if out_path.is_dir():
+    if explicit_out and out_path.is_dir():
         raise ValueError(f"--out must be a file path, not a directory: {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if thread_id:
@@ -1244,7 +1258,11 @@ def create_support_bundle(
 
     issue_summary = render_issue_summary(triage)
     issue_draft = render_ai_issue_draft(triage, issue_summary, doctor)
-    with zipfile.ZipFile(out_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+    if explicit_out:
+        archive = zipfile.ZipFile(out_path, mode="w", compression=zipfile.ZIP_DEFLATED)
+    else:
+        out_path, archive = _open_default_bundle(out_path)
+    with archive as zf:
         _write_text(zf, "README.md", render_bundle_readme(triage))
         _write_text(zf, "issue-summary.md", issue_summary)
         _write_text(zf, "ai-issue-draft.md", issue_draft)
