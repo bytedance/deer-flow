@@ -332,6 +332,41 @@ async def test_internal_resolver_rechecks_current_retention_without_reading_even
 
 
 @pytest.mark.asyncio
+async def test_sealed_tool_results_match_single_event_reads(evidence):
+    from deerflow_extension_api import EvidenceLimits
+    from langchain_core.messages import ToolMessage
+
+    _, events, runs, reader = evidence
+    await put_run(runs, owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    journal = RunJournal("r", "t-r", events, user_id="alice")
+    statuses = ["success", "error"] * 3
+    try:
+        for i, status in enumerate(statuses):
+            journal.on_tool_end(ToolMessage(content="x" * 96000, status=status, tool_call_id=str(i)), run_id=str(i))
+        assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=await journal.finish_evidence())
+    finally:
+        await journal.close()
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    assert snap.seal_state == "sealed"
+
+    async def read_all(limits):
+        cursor, items = None, []
+        for _ in statuses:
+            page = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=cursor, limits=limits)
+            assert page.items and page_bytes(page) <= limits.max_bytes
+            items.extend(page.items)
+            if not page.has_more:
+                return items
+            assert page.next_cursor and page.next_cursor != cursor
+            cursor = page.next_cursor
+        pytest.fail("reader did not finish within one page per event")
+
+    results = await read_all(EvidenceLimits())
+    assert results == await read_all(EvidenceLimits(max_events=1))
+    assert [json.loads(item.content_json)["status"] for item in results] == statuses
+
+
+@pytest.mark.asyncio
 async def test_event_pages_preserve_structured_results_across_byte_boundary(evidence):
     from deerflow_extension_api import EvidenceLimits
 
