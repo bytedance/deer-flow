@@ -19,7 +19,7 @@ from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-from deerflow.config.checkpointer_config import CheckpointerConfig
+from deerflow.config.checkpointer_config import CheckpointerConfig, load_checkpointer_config_from_dict
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.persistence import engine as engine_mod
 
@@ -227,6 +227,47 @@ def test_legacy_checkpointer_section_can_override_the_inherited_level(tmp_path):
     assert _config(tmp_path, None, checkpointer=section).checkpointer.sqlite_synchronous is None
 
 
+@pytest.fixture
+def legacy_singletons(tmp_path):
+    """Set the legacy section without ``AppConfig``, as an embedded host can, and open both singletons."""
+    from deerflow.runtime.checkpointer import get_checkpointer, reset_checkpointer
+    from deerflow.runtime.store import get_store, reset_store
+
+    def reset():
+        reset_checkpointer()
+        reset_store()
+        load_checkpointer_config_from_dict(None)
+
+    def configure(**section):
+        load_checkpointer_config_from_dict({"type": "sqlite", "connection_string": str(tmp_path / "legacy.db"), **section})
+        return get_checkpointer, get_store
+
+    reset()
+    yield configure
+    reset()
+
+
+@pytest.mark.parametrize(
+    ("level", "section", "expected"),
+    [("normal", {}, NORMAL), ("full", {}, FULL), ("full", {"sqlite_synchronous": "normal"}, NORMAL), (None, {}, None)],
+    ids=["normal", "full", "explicit-override", "unset"],
+)
+def test_directly_set_legacy_section_inherits_the_level(tmp_path, use_config, legacy_singletons, level, section, expected):
+    use_config(_config(tmp_path, level))
+    for get in legacy_singletons(**section):
+        assert _read(get().conn) == ("wal", expected or _sqlite_default(tmp_path)), get.__name__
+
+
+def test_directly_set_legacy_section_works_without_an_app_config(tmp_path, monkeypatch, legacy_singletons):
+    def missing(*_args):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(AppConfig, "resolve_config_path", missing)
+    reset_app_config()
+    for get in legacy_singletons():
+        assert _read(get().conn) == ("wal", _sqlite_default(tmp_path)), get.__name__
+
+
 @pytest.mark.asyncio
 async def test_in_memory_checkpointer_accepts_a_level(tmp_path):
     from deerflow.runtime.checkpointer import make_checkpointer
@@ -316,6 +357,16 @@ async def test_async_checkpointer_and_store_refuse_a_level_without_wal(tmp_path,
         with pytest.raises(RuntimeError, match=r"legacy\.db reports journal_mode=delete"):
             async with getattr(runtime, opener)(config):
                 pass
+
+
+@needs_posix_vfs
+def test_directly_set_legacy_section_refuses_a_level_without_wal(tmp_path, monkeypatch, use_config, legacy_singletons):
+    use_config(_config(tmp_path, "full"))
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda path, **kwargs: connect(f"file:{path}?{_NO_WAL}", uri=True, **kwargs))
+    for get in legacy_singletons():
+        with pytest.raises(RuntimeError, match=r"legacy\.db reports journal_mode=delete"):
+            get()
 
 
 @pytest.mark.parametrize("value", ["off", False, True, "extra", 2])

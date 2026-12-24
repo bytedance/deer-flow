@@ -1,6 +1,6 @@
 """Configuration for LangGraph checkpointer."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -41,6 +41,18 @@ class CheckpointerConfig(BaseModel):
     @classmethod
     def _validate_postgres_schema(cls, value: str) -> str:
         return validate_postgres_schema(value)
+
+
+def inherit_sqlite_synchronous(config: CheckpointerConfig, app_config: Any) -> CheckpointerConfig:
+    """Return *config* with the level of ``database.sqlite_synchronous``, unless it sets its own.
+
+    The legacy section can name another SQLite file. Without this, its connections
+    would skip the configured level silently.
+    """
+    level = getattr(getattr(app_config, "database", None), "sqlite_synchronous", None)
+    if level is None or config.sqlite_synchronous is not None:
+        return config
+    return config.model_copy(update={"sqlite_synchronous": level})
 
 
 # Global configuration instance — None means no checkpointer is configured.

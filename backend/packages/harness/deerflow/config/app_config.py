@@ -18,7 +18,7 @@ from deerflow.config.auth_config import AuthAppConfig
 from deerflow.config.authorization_config import AuthorizationConfig, load_authorization_config_from_dict
 from deerflow.config.blob_storage_config import BlobStorageConfig, load_blob_storage_config_from_dict
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
-from deerflow.config.checkpointer_config import CheckpointerConfig, load_checkpointer_config_from_dict
+from deerflow.config.checkpointer_config import CheckpointerConfig, inherit_sqlite_synchronous, load_checkpointer_config_from_dict
 from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.dedupe_storage_config import DedupeStorageConfig
@@ -687,14 +687,9 @@ class AppConfig(BaseModel):
 
     @model_validator(mode="after")
     def _inherit_sqlite_synchronous(self) -> "AppConfig":
-        """Let the legacy ``checkpointer`` section follow ``database.sqlite_synchronous``.
-
-        That section can point checkpoints and the Store at another SQLite file.
-        Without this, those writers would skip the configured level silently.
-        """
-        level = self.database.sqlite_synchronous
-        if level is not None and self.checkpointer is not None and self.checkpointer.sqlite_synchronous is None:
-            self.checkpointer = self.checkpointer.model_copy(update={"sqlite_synchronous": level})
+        """Let the legacy ``checkpointer`` section follow ``database.sqlite_synchronous``."""
+        if self.checkpointer is not None:
+            self.checkpointer = inherit_sqlite_synchronous(self.checkpointer, self)
         return self
 
     @model_validator(mode="after")

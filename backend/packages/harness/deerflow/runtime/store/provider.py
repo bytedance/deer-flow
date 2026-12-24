@@ -28,8 +28,8 @@ from collections.abc import Iterator
 
 from langgraph.store.base import BaseStore
 
-from deerflow.config.app_config import AppConfig, get_app_config
-from deerflow.config.checkpointer_config import CheckpointerConfig, ensure_config_loaded, get_checkpointer_config
+from deerflow.config.app_config import AppConfig, get_app_config, peek_loaded_app_config
+from deerflow.config.checkpointer_config import CheckpointerConfig, ensure_config_loaded, get_checkpointer_config, inherit_sqlite_synchronous
 from deerflow.persistence.postgres_schema import dsn_with_search_path, ensure_postgres_schema
 from deerflow.persistence.sqlite_durability import apply_sqlite_synchronous
 from deerflow.runtime.store._sqlite_utils import ensure_sqlite_parent_dir, resolve_sqlite_conn_str
@@ -83,7 +83,9 @@ def _get_store_config() -> CheckpointerConfig:
     # Preserve callers that initialise the legacy config singleton directly.
     legacy_config = get_checkpointer_config()
     if legacy_config is not None:
-        return legacy_config
+        # An embedded host can set it without ``AppConfig``, whose validator applies the
+        # level otherwise. Do not load the config here: that replaces the legacy config.
+        return inherit_sqlite_synchronous(legacy_config, peek_loaded_app_config())
     try:
         app_config = get_app_config()
     except FileNotFoundError:
