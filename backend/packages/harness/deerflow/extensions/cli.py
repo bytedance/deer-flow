@@ -14,6 +14,7 @@ from deerflow.extensions.manager import ExtensionManager
 
 _NAME_ENV = "DEER_FLOW_EXTENSION_NAME"
 _SOURCE_ENV = "DEER_FLOW_EXTENSION_SOURCE"
+_CONFIG_ENV = "DEER_FLOW_EXTENSION_CONFIG"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,7 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Install and manage trusted Python extensions for this DeerFlow checkout.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    install = commands.add_parser("install", help="install an extension and enable it in config.yaml")
+    install = commands.add_parser("install", help="install an extension and enable it")
     install.add_argument("--source-env", action="store_true", help=argparse.SUPPRESS)
     install.add_argument("source", help="local directory, Python package requirement, or Git URL")
     install.add_argument(
@@ -52,9 +53,14 @@ def build_parser() -> argparse.ArgumentParser:
     enable = commands.add_parser("enable", help="enable an installed extension")
     enable.add_argument("--name-env", action="store_true", help=argparse.SUPPRESS)
     enable.add_argument("name", help="extension name, distribution, or module:install entry point")
+    configure = commands.add_parser("config", help="replace the private config of one extension")
+    configure.add_argument("--name-env", action="store_true", help=argparse.SUPPRESS)
+    configure.add_argument("--config-env", action="store_true", help=argparse.SUPPRESS)
+    configure.add_argument("name", help="extension name, distribution, or module:install entry point")
+    configure.add_argument("config", help="JSON object passed to the extension's install()")
     list_command = commands.add_parser("list", help="list configured extensions")
     list_command.add_argument("--json", action="store_true", help="output configured extension inventory as JSON")
-    remove = commands.add_parser("remove", help="uninstall an extension and remove its config entry")
+    remove = commands.add_parser("remove", help="uninstall an extension and remove its activation entry")
     remove.add_argument("--name-env", action="store_true", help=argparse.SUPPRESS)
     remove.add_argument("name", help="extension name, distribution, or module:install entry point")
     return parser
@@ -104,19 +110,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             name = manager.set_enabled(_name_argument(args), enabled=True)
             print(f"Enabled {name}. Restart DeerFlow to apply the change.")
             return 0
+        if args.command == "config":
+            name = manager.set_config(_name_argument(args), _config_argument(args))
+            print(f"Updated the config of {name}. Restart DeerFlow to apply the change.")
+            return 0
         if args.command == "list":
             configured = manager.list_configured()
             if args.json:
-                inventory = [
-                    {
+                inventory: list[dict[str, object]] = []
+                for extension in configured:
+                    item: dict[str, object] = {
                         "name": extension.name,
                         "package": extension.distribution,
                         "entry_point": extension.use,
                         "enabled": extension.enabled,
                         "required": extension.required,
                     }
-                    for extension in configured
-                ]
+                    if extension.origin == "overlay":
+                        # Audit surface for runtime-installed extensions: exact
+                        # version, content digest, installer and resolved deps.
+                        item.update(
+                            {
+                                "origin": "overlay",
+                                "version": extension.version,
+                                "artifact_sha256": extension.artifact_sha256,
+                                "installed_by": extension.installed_by,
+                                "dependencies": extension.dependencies or {},
+                            }
+                        )
+                    inventory.append(item)
                 print(json.dumps(inventory, indent=2))
                 return 0
             print("NAME\tSTATE\tPACKAGE\tENTRY POINT")
@@ -150,6 +172,22 @@ def _source_argument(args: argparse.Namespace) -> str:
     if source is None or not source.strip():
         raise ValueError(f"{_SOURCE_ENV} must contain an extension source")
     return source
+
+
+def _config_argument(args: argparse.Namespace) -> dict[str, object]:
+    if args.config_env:
+        raw = os.environ.get(_CONFIG_ENV)
+        if raw is None or not raw.strip():
+            raise ValueError(f"{_CONFIG_ENV} must contain a JSON object")
+    else:
+        raw = args.config
+    try:
+        config = json.loads(raw)
+    except ValueError as error:
+        raise ValueError(f"extension config must be a JSON object: {error}") from error
+    if not isinstance(config, dict):
+        raise ValueError("extension config must be a JSON object")
+    return config
 
 
 def find_project_root() -> Path:

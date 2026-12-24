@@ -639,6 +639,27 @@ def test_rendered_helm_extensions_config_is_writable_and_seeded(persistence_enab
         assert volumes["home"]["emptyDir"] == {}
 
 
+@pytest.mark.parametrize("persistence_enabled", [True, False])
+def test_runtime_extensions_live_in_their_own_directory_on_the_home_volume(persistence_enabled: bool) -> None:
+    template = GATEWAY_TEMPLATE.read_text(encoding="utf-8")
+    assert "/home-pvc/deer-flow/extensions" in template, "init-home must create the extensions directory so uid 1000 can write it"
+
+    pod_spec = _gateway_deployment(_render_chart(f"persistence.home.enabled={str(persistence_enabled).lower()}"))["spec"]["template"]["spec"]
+    gateway = _named(pod_spec["containers"], "gateway")
+    assert _env(gateway)["DEER_FLOW_EXTENSIONS_DIR"]["value"] == "/var/lib/deer-flow/extensions"
+
+    mounts = [mount for mount in gateway["volumeMounts"] if mount["mountPath"] == "/var/lib/deer-flow/extensions"]
+    assert mounts == [{"name": "home", "mountPath": "/var/lib/deer-flow/extensions", "subPath": "deer-flow/extensions"}]
+
+    # The directory follows the home volume: persistent only when the home
+    # claim is, because there is no second claim for it to live on.
+    volumes = {item["name"]: item for item in pod_spec["volumes"]}
+    if persistence_enabled:
+        assert volumes["home"]["persistentVolumeClaim"]["claimName"].endswith("-home")
+    else:
+        assert volumes["home"]["emptyDir"] == {}
+
+
 def test_default_workspace_pvc_is_kept_on_uninstall() -> None:
     pvc = _by_kind(_render_chart(), "PersistentVolumeClaim", "-home")
     assert pvc["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"

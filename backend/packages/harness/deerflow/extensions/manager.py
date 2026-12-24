@@ -96,6 +96,12 @@ class ConfiguredExtension:
     use: str
     enabled: bool
     required: bool
+    config: dict[str, Any]
+    version: str | None = None
+    artifact_sha256: str | None = None
+    installed_by: str | None = None
+    dependencies: dict[str, str] | None = None
+    origin: str | None = None
 
 
 def _write_bytes_atomically(path: Path, content: bytes, mode: int | None) -> None:
@@ -167,8 +173,46 @@ class ExtensionManager:
 
     def install(self, source: str, *, yes: bool = False, required: bool = False, replace: bool = False) -> InstalledExtension:
         """Install an extension source and enable its packaging entry point."""
+        if _overlay_extension_enabled():
+            from deerflow.extensions import overlay
+
+            if not yes:
+                action = "upgrading" if replace else "installing"
+                raise PermissionError(f"{action} an extension executes trusted third-party code; pass yes=True to continue")
+            self._reject_overlay_shadow(source)
+            return overlay.install_overlay_extension(source, project_root=self.project_root, required=required, replace=replace)
         with _manager_lock(self.project_root):
             return self._install(source, yes=yes, required=required, replace=replace)
+
+    def _reject_overlay_shadow(self, source: str) -> None:
+        """Refuse an overlay install that a ``config.yaml`` entry would shadow.
+
+        Configured plugins win over overlay entries at load time, so recording
+        a second entry for the same distribution would install code that never
+        loads and report a version the Gateway does not run.
+        """
+        if not self.config_path.is_file():
+            return
+        try:
+            distribution = _normalize_distribution(Requirement(source).name)
+        except InvalidRequirement:
+            # Not a named requirement; the overlay reports unsupported sources.
+            return
+        _, plugins = self._read_plugins()
+        for plugin in plugins:
+            if isinstance(plugin, dict) and _same_distribution(plugin.get("package"), distribution):
+                raise ValueError(f"config.yaml already configures {distribution}; remove its plugins entry before installing it into the overlay")
+
+    def _configures(self, identifier: str) -> bool:
+        """Whether ``config.yaml`` has a plugin *identifier* names.
+
+        Such an entry is the one that loads, so a mutation addressed to it
+        belongs in ``config.yaml`` and never in the overlay behind it.
+        """
+        if not self.config_path.is_file():
+            return False
+        _, plugins = self._read_plugins()
+        return any(isinstance(plugin, dict) and _plugin_matches(plugin, identifier) for plugin in plugins)
 
     def upgrade(self, source: str, *, yes: bool = False) -> InstalledExtension:
         """Replace an installed extension source without dropping its private config or enabled state."""
@@ -349,6 +393,12 @@ class ExtensionManager:
 
     def set_enabled(self, identifier: str, *, enabled: bool) -> str:
         """Enable or disable one configured extension without losing its config."""
+        if _overlay_extension_enabled() and not self._configures(identifier):
+            from deerflow.extensions import overlay
+
+            updated = overlay.set_overlay_enabled(identifier, enabled=enabled)
+            if updated is not None:
+                return updated
         with _manager_lock(self.project_root):
             return self._set_enabled(identifier, enabled=enabled)
 
@@ -359,8 +409,39 @@ class ExtensionManager:
         _write_plugins_block(self.config_path, original, plugins)
         return str(plugin.get("name") or plugin.get("use") or identifier)
 
+    def set_config(self, identifier: str, config: dict[str, Any]) -> str:
+        """Replace one configured extension's deployment config.
+
+        The plugin load switch (``enabled``) and identity fields are left
+        untouched: this writes only the ``config`` mapping that the extension's
+        ``install(registry, config)`` receives at Gateway startup.
+        """
+        if not isinstance(config, dict):
+            raise ValueError("extension config must be a mapping")
+        if _overlay_extension_enabled() and not self._configures(identifier):
+            from deerflow.extensions import overlay
+
+            updated = overlay.set_overlay_config(identifier, config)
+            if updated is not None:
+                return updated
+        with _manager_lock(self.project_root):
+            return self._set_config(identifier, config)
+
+    def _set_config(self, identifier: str, config: dict[str, Any]) -> str:
+        original, plugins = self._read_plugins()
+        plugin = _find_plugin(plugins, identifier)
+        plugin["config"] = config
+        _write_plugins_block(self.config_path, original, plugins)
+        return str(plugin.get("name") or plugin.get("use") or identifier)
+
     def remove(self, identifier: str) -> str:
         """Uninstall one managed distribution and remove its activation entry."""
+        if _overlay_extension_enabled() and not self._configures(identifier):
+            from deerflow.extensions import overlay
+
+            removed = overlay.remove_overlay_extension(identifier)
+            if removed is not None:
+                return removed
         with _manager_lock(self.project_root):
             return self._remove(identifier)
 
@@ -481,8 +562,16 @@ class ExtensionManager:
                     use=spec.use,
                     enabled=spec.enabled,
                     required=spec.required,
+                    config=dict(spec.config),
                 )
             )
+        if _overlay_extension_enabled():
+            from deerflow.extensions import overlay
+
+            for item in overlay.list_overlay_configured():
+                if any(_same_distribution(existing.distribution, item.distribution) or existing.use == item.use for existing in configured):
+                    continue
+                configured.append(item)
         return tuple(configured)
 
     def _enable_plugin(self, plugin: dict[str, Any], *, preserve_enabled: bool = False) -> None:
@@ -539,11 +628,9 @@ def _normalize_distribution(name: str) -> str:
 
 
 @contextmanager
-def _manager_lock(project_root: Path) -> Iterator[None]:
-    """Serialize extension mutations across processes for one checkout."""
-    lock_directory = project_root / ".deer-flow"
-    lock_directory.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_directory / "extension-manager.lock"
+def _lock_file(lock_path: Path) -> Iterator[None]:
+    """Serialize extension mutations across processes on one lock file."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as stream:
         if os.name == "nt":
             import msvcrt
@@ -571,6 +658,20 @@ def _manager_lock(project_root: Path) -> Iterator[None]:
                 yield
             finally:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _manager_lock(project_root: Path) -> Iterator[None]:
+    """Serialize extension mutations across processes for one checkout."""
+    with _lock_file(project_root / ".deer-flow" / "extension-manager.lock"):
+        yield
+
+
+def _overlay_extension_enabled() -> bool:
+    """Whether runtime extension management uses the persistent overlay."""
+    from deerflow.extensions import overlay
+
+    return overlay.overlay_enabled()
 
 
 def _same_distribution(left: object, right: object) -> bool:
@@ -1056,8 +1157,12 @@ def _trailing_section_comment_start(text: str) -> int:
     return sum(len(line) for line in lines[: index + 1])
 
 
+def _plugin_matches(plugin: dict[str, Any], identifier: str) -> bool:
+    return plugin.get("name") == identifier or plugin.get("use") == identifier or _same_distribution(plugin.get("package"), identifier)
+
+
 def _find_plugin(plugins: list[Any], identifier: str) -> dict[str, Any]:
-    matches = [plugin for plugin in plugins if isinstance(plugin, dict) and (plugin.get("name") == identifier or plugin.get("use") == identifier or _same_distribution(plugin.get("package"), identifier))]
+    matches = [plugin for plugin in plugins if isinstance(plugin, dict) and _plugin_matches(plugin, identifier)]
     if len(matches) != 1:
         raise ValueError(f"expected exactly one configured extension matching {identifier!r}")
     return matches[0]
