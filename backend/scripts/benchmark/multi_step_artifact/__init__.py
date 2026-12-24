@@ -74,12 +74,12 @@ def _trajectory_matches(messages: list[dict]) -> bool:
     return trace == expected
 
 
-def grade(*, status: str, messages: list[dict], artifacts: list[str], receipts: list[dict], download: bytes | None) -> dict:
+def grade(*, status: str, messages: list[dict], artifacts: list[str], receipts: list[object], download: bytes | None) -> dict:
     """Keep the saved tool history, host delivery and opened file independent."""
     checks = {
         "run": status == "success",
         "trajectory": _trajectory_matches(messages),
-        "delivery": artifacts == [OUTPUT] and any(receipt.get("satisfied") is True and receipt.get("matched_paths") == [OUTPUT] for receipt in receipts),
+        "delivery": artifacts == [OUTPUT] and any(isinstance(receipt, dict) and receipt.get("satisfied") is True and receipt.get("matched_paths") == [OUTPUT] for receipt in receipts),
         "outcome": download == FINAL,
     }
     return {
@@ -104,13 +104,16 @@ def _observe(client: Client) -> dict:
     events = client.get(f"{url}/events?event_types=run.delivery").raise_for_status().json()
     messages = client.get(f"{url}/messages").raise_for_status().json()
     artifact = client.get(f"{base}/artifacts{OUTPUT}")
-    return grade(
+    result = grade(
         status=run["status"],
         messages=[row["content"] for row in messages["data"]] if not messages["has_more"] else [],
         artifacts=state.get("artifacts", []),
-        receipts=[event["content"] for event in events],
+        receipts=[event.get("content") for event in events],
         download=artifact.content if artifact.status_code == 200 else None,
     )
+    if messages["has_more"]:
+        result["trajectory_error"] = "run_messages_truncated"
+    return result
 
 
 def _git_revision() -> str | None:

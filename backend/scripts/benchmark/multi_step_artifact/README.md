@@ -18,7 +18,8 @@ report separates five checks:
 
 - **Run:** the Gateway recorded success.
 - **Trajectory:** the persisted messages pair each call with its successful
-  result, in order, and the read returned the original draft.
+  result, in order, and the read returned the original draft. If the message
+  page is incomplete, this check fails with `trajectory_error: run_messages_truncated`.
 - **Delivery:** both the final checkpoint and the host's `run.delivery`
   receipt identify the requested file.
 - **Outcome:** downloading that file through the artifact API returns the
