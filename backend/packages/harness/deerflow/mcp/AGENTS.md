@@ -1,11 +1,9 @@
 # MCP (`deerflow/mcp/`)
 
-Connects MCP servers through `langchain-mcp-adapters` and turns their tools into
-agent tools. It also owns OAuth and per-user credentials, the stdio session pool,
-personal (per-user) server configs and the durable runtime for long-running MCP
-tasks in `mcp/tasks/`. Operator documentation:
-[MCP_SERVER.md](../../../../docs/MCP_SERVER.md). Task control leases:
-[mcp-control-leases.md](../../../../docs/mcp-control-leases.md).
+This package exposes MCP tools to agents through `langchain-mcp-adapters`. It
+manages OAuth, per-user credentials and server configs, pooled stdio sessions
+and durable tasks in `mcp/tasks/`. See the [operator guide](../../../../docs/MCP_SERVER.md)
+and [task control leases](../../../../docs/mcp-control-leases.md).
 
 ## Verify
 
@@ -17,25 +15,22 @@ make test-blocking-io
 
 ## Sessions and cache
 
-- **A stdio session belongs to one event loop and one ownership domain.** The pool
-  key contains the server, the scope, the owning loop and the domain
-  (`deployment` or `personal`). A session is never shared across loops, and two
-  servers with the same name in different domains never share one. Sync wrappers
-  use a fresh loop per call, so parallel sync calls have separate subprocesses.
-- **Drain before `loop.close()`.** A loop that closes while a session owner is
-  pending never runs the teardown. `asyncio.run()` drains for you; a manual loop
-  owner has to.
-- **Thread deletion closes every incarnation** of the user/thread pair
-  (`close_thread_scope`). Use `close_scope` only when the caller holds one exact
-  scope key.
-- **Staleness is a content signature of the resolved config path**, not an mtime
-  comparison. Several workers and coarse filesystem clocks make mtime unreliable.
-- **Discovery errors do not trigger a second discovery.** The `asyncio.run`
-  fallback in `get_cached_mcp_tools()` is for a missing or closed loop only.
-- **`mcp_tasks` is read at startup.** The installed submitter decides whether task
-  tools are exposed. Editing the config on disk does not change a running process.
-
-- **Disconnect cleanup is bounded.** A transport failure waits at most `SESSION_CLOSE_TIMEOUT` for session cleanup; if the owner is still unwinding, its teardown remains strongly tracked in `_teardown_tasks` while the caller receives the original transport error.
+- Key stdio sessions by server, scope, event loop and domain (`deployment` or
+  `personal`) to isolate same-named servers. Each sync call creates a loop,
+  so parallel calls use separate subprocesses.
+- Drain session owners before `loop.close()` so teardown runs. `asyncio.run()`
+  drains them automatically.
+- On thread deletion, use `close_thread_scope` to close every incarnation of the
+  user/thread pair. Reserve `close_scope` for one exact scope key.
+- Compare the resolved config path and content signature. Coarse timestamps
+  can hide changes across workers.
+- In `get_cached_mcp_tools()`, fall back to `asyncio.run()` only for a missing
+  or closed loop. Retrying discovery on error can respawn every stdio server.
+- The submitter installed at startup controls task tool availability. Restart
+  after changing `mcp_tasks`.
+- On disconnect, wait at most `SESSION_CLOSE_TIMEOUT` for cleanup and return
+  the original transport error. Keep strong references to unfinished teardown
+  tasks in `_teardown_tasks`.
 
 ## Credentials
 
