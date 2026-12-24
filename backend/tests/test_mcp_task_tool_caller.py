@@ -1,4 +1,6 @@
 import asyncio
+import os
+import stat
 import sys
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager, suppress
@@ -12,9 +14,11 @@ import anyio
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
+from support.symlinks import symlink_or_skip
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
 from deerflow.config.paths import Paths
+from deerflow.constants import MCP_TMP_SUBDIR
 from deerflow.mcp.session_pool import MCPSessionPool
 from deerflow.mcp.task_tool_caller import McpTaskToolCaller
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
@@ -1075,3 +1079,50 @@ async def test_sse_task_session_timeout_closes_real_connection(monkeypatch, phas
         results = await asyncio.gather(*handlers, return_exceptions=True)
         await server.wait_closed()
         assert all(not isinstance(result, BaseException) or isinstance(result, asyncio.CancelledError) for result in results), results
+
+
+def test_prepare_stdio_connection_pins_tmp_inside_workspace(tmp_path: Path) -> None:
+    from deerflow.mcp.task_tool_caller import _prepare_stdio_connection
+
+    paths = Paths(tmp_path)
+    with patch("deerflow.mcp.task_tool_caller.get_paths", return_value=paths):
+        prepared = _prepare_stdio_connection(
+            {"transport": "stdio", "command": "report-mcp", "args": [], "env": {"KEEP": "1"}},
+            user_id="user-1",
+            thread_id="thread-1",
+        )
+
+    workspace = paths.sandbox_work_dir("thread-1", user_id="user-1")
+    tmp_dir = workspace / MCP_TMP_SUBDIR
+    assert prepared["cwd"] == str(workspace)
+    assert prepared["env"]["KEEP"] == "1"
+    assert prepared["env"]["TMPDIR"] == str(tmp_dir)
+    assert prepared["env"]["TMP"] == str(tmp_dir)
+    assert prepared["env"]["TEMP"] == str(tmp_dir)
+    assert tmp_dir.is_dir()
+    if os.name == "posix":
+        assert stat.S_IMODE(tmp_dir.stat().st_mode) == 0o700
+
+
+def test_prepare_stdio_connection_refuses_symlinked_tmp_dir(tmp_path: Path) -> None:
+    from deerflow.mcp.task_tool_caller import _prepare_stdio_connection
+
+    paths = Paths(tmp_path)
+    workspace = paths.sandbox_work_dir("thread-1", user_id="user-1")
+    paths.ensure_thread_dirs("thread-1", user_id="user-1")
+    host_dir = tmp_path / "host-dir"
+    host_dir.mkdir()
+    host_dir.chmod(0o755)
+    (workspace / ".mcp").mkdir()
+    symlink_or_skip(workspace / ".mcp" / "tmp", host_dir, target_is_directory=True)
+
+    with patch("deerflow.mcp.task_tool_caller.get_paths", return_value=paths), pytest.raises(OSError):
+        _prepare_stdio_connection(
+            {"transport": "stdio", "command": "report-mcp", "args": []},
+            user_id="user-1",
+            thread_id="thread-1",
+        )
+
+    assert list(host_dir.iterdir()) == []
+    if os.name == "posix":
+        assert stat.S_IMODE(host_dir.stat().st_mode) == 0o755
