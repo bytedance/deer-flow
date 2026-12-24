@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -51,6 +52,21 @@ def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
     return None
 
 
+def _parse_provider_usage_with_bound(exc: BaseException, detail: str) -> tuple[int | None, int | None, bool]:
+    """Return ``(prompt_tokens, completion_tokens, prompt_is_lower_bound)``."""
+    text = f"{detail} {exc}"
+    match = _REQUESTED_SPLIT_RE.search(text)
+    if match is not None:
+        return int(match.group(1)), int(match.group(2)), False
+    match = _REQUESTED_OUTPUT_RE.search(text)
+    if match is not None:
+        return int(match.group(2)), int(match.group(1)), True
+    match = _MESSAGES_RESULTED_RE.search(text)
+    if match is not None:
+        return int(match.group(1)), None, False
+    return None, None, False
+
+
 def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, int | None]:
     """Return the prompt and completion token counts a rejection reports, if any.
 
@@ -60,62 +76,77 @@ def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, i
     older wording is "your messages resulted in P tokens". These are the
     provider's own token counts.
     """
-    text = f"{detail} {exc}"
-    match = _REQUESTED_SPLIT_RE.search(text)
-    if match is not None:
-        return int(match.group(1)), int(match.group(2))
-    match = _REQUESTED_OUTPUT_RE.search(text)
-    if match is not None:
-        return int(match.group(2)), int(match.group(1))
-    match = _MESSAGES_RESULTED_RE.search(text)
-    if match is not None:
-        return int(match.group(1)), None
-    return None, None
+    prompt, completion, _ = _parse_provider_usage_with_bound(exc, detail)
+    return prompt, completion
 
 
-def _heuristic_overflow_target(current_tokens: int, fixed_overhead_tokens: int) -> int:
-    """Reduce the variable portion of a rejected request while keeping fixed overhead."""
-    fixed = max(0, fixed_overhead_tokens)
-    variable = current_tokens - fixed
-    if variable > 0:
-        reduced = max(1, int(variable * _OVERFLOW_KEEP_RATIO))
-        if reduced >= variable:
-            reduced = variable - 1
-        if reduced > 0:
-            return fixed + reduced
-    return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
+@dataclass(frozen=True, slots=True)
+class OverflowTargetPlan:
+    """Overflow retry targets in the units of ``current_tokens``."""
+
+    primary_target: int
+    used_heuristic: bool
+    hard_input_limit: int | None
 
 
-def overflow_target_with_mode(
+def plan_overflow_target(
     exc: BaseException,
     detail: str,
     current_tokens: int,
     *,
     output_reserve_tokens: int | None = None,
-    fixed_overhead_tokens: int = 0,
-) -> tuple[int, bool]:
-    """Return ``(target_tokens, used_heuristic)`` for an overflow retry.
+) -> OverflowTargetPlan:
+    """Compute the primary and hard-ceiling overflow retry targets.
 
-    When the provider states a concrete limit that is below ``current_tokens``,
-    ``used_heuristic`` is ``False`` and the target tracks that limit. When the
-    limit is absent or does not tighten below ``current_tokens``, the heuristic
-    shrinks only the reducible portion above ``fixed_overhead_tokens`` and
-    marks ``used_heuristic`` as ``True``.
+    When the provider states a concrete limit that tightens below
+    ``current_tokens``, ``primary_target`` tracks the 90%-margin target (after
+    reserving completion tokens and scaling by any reported prompt count),
+    ``used_heuristic`` is ``False``, and ``hard_input_limit`` records the
+    corresponding unmargined input ceiling in ``current_tokens`` units so a
+    minimum-history retry blocked only by the safety margin can still proceed
+    when it demonstrably fits. When the limit is absent or does not tighten
+    below ``current_tokens``, ``primary_target`` keeps the original 60% of
+    ``current_tokens`` and ``used_heuristic`` is ``True``.
     """
+    heuristic_target = max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
     limit = parse_provider_limit(exc, detail)
     if limit is None:
-        return _heuristic_overflow_target(current_tokens, fixed_overhead_tokens), True
-    reported_prompt, reported_completion = parse_provider_usage(exc, detail)
+        return OverflowTargetPlan(
+            primary_target=heuristic_target,
+            used_heuristic=True,
+            hard_input_limit=None,
+        )
+    reported_prompt, reported_completion, prompt_is_lower_bound = _parse_provider_usage_with_bound(exc, detail)
     reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and value > 0]
+    max_reserve = max(reserves) if reserves else 0
     allowed = int(limit * 0.9)
     if reserves:
-        allowed = min(allowed, limit - max(reserves))
+        allowed = min(allowed, limit - max_reserve)
     if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
         allowed = current_tokens * allowed // reported_prompt
     # A provider may report only a lower bound on the prompt size.
     if allowed >= current_tokens:
-        return _heuristic_overflow_target(current_tokens, fixed_overhead_tokens), True
-    return max(1, allowed), False
+        return OverflowTargetPlan(
+            primary_target=heuristic_target,
+            used_heuristic=True,
+            hard_input_limit=None,
+        )
+
+    hard_provider = (limit - max_reserve) if reserves else (limit - 1)
+    if hard_provider <= 0:
+        hard_input_limit = 0
+    elif reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
+        scaled_hard = current_tokens * hard_provider // reported_prompt
+        # A lower-bound prompt report ("at least P tokens") can tighten the
+        # ceiling when P > current_tokens, but never justifies scaling it up.
+        hard_input_limit = min(hard_provider, scaled_hard) if prompt_is_lower_bound else scaled_hard
+    else:
+        hard_input_limit = hard_provider
+    return OverflowTargetPlan(
+        primary_target=max(1, allowed),
+        used_heuristic=False,
+        hard_input_limit=hard_input_limit,
+    )
 
 
 def overflow_target_tokens(
@@ -124,7 +155,6 @@ def overflow_target_tokens(
     current_tokens: int,
     *,
     output_reserve_tokens: int | None = None,
-    fixed_overhead_tokens: int = 0,
 ) -> int:
     """Estimate the input budget to trim toward after a provider overflow.
 
@@ -139,17 +169,14 @@ def overflow_target_tokens(
     the estimator's: Chinese text is about one provider token per character but
     four characters per estimated token. Scale the budget by the reported
     prompt count when available. If the resulting budget would still fit the
-    rejected request, use the same 60% target as for an unknown limit, applied
-    to the reducible portion above ``fixed_overhead_tokens``.
+    rejected request, use the same 60% target as for an unknown limit.
     """
-    target, _ = overflow_target_with_mode(
+    return plan_overflow_target(
         exc,
         detail,
         current_tokens,
         output_reserve_tokens=output_reserve_tokens,
-        fixed_overhead_tokens=fixed_overhead_tokens,
-    )
-    return target
+    ).primary_target
 
 
 def _has_dict_entries(value: Any) -> bool:
@@ -429,6 +456,77 @@ def trim_messages_to_budget(
         return None
     # A Responses API continuation would restore the untrimmed history on the server.
     return [without_response_chain_id(message) for message in trimmed]
+
+
+def trim_messages_for_overflow(
+    messages: list[Any],
+    *,
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    fixed_overhead_tokens: int = 0,
+    output_reserve_tokens: int | None = None,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> tuple[list[Any], int] | None:
+    """Trim ``messages`` for one bounded overflow retry and return ``(trimmed, total_budget)``.
+
+    1. Try the primary target first (the provider's 90%-margin target for a
+       tightening numeric limit, or the original 60% of total when using the
+       heuristic).
+    2. Under the heuristic, when fixed overhead or protected content makes 60%
+       of the total unattainable, scale only the reducible conversation tokens
+       above ``fixed_overhead_tokens``.
+    3. If neither target fits, drop removable history down to the undroppable
+       floor when that strictly shrinks the request and — for a numeric
+       provider limit — demonstrably fits ``hard_input_limit`` after accounting
+       for output reserve and token-count scaling.
+    """
+    if not isinstance(messages, list) or current_tokens <= 0:
+        return None
+    overhead = max(0, fixed_overhead_tokens)
+    current_message_tokens = current_tokens - overhead
+    if current_message_tokens <= 0:
+        return None
+
+    plan = plan_overflow_target(
+        exc,
+        detail,
+        current_tokens,
+        output_reserve_tokens=output_reserve_tokens,
+    )
+
+    def _try_total_target(target_total: int) -> tuple[list[Any], int] | None:
+        effective_total = min(target_total, current_tokens - 1)
+        target_messages = effective_total - overhead
+        if target_messages <= 0:
+            return None
+        trimmed = trim_messages_to_budget(messages, target_tokens=target_messages, token_counter=token_counter)
+        if trimmed is None:
+            return None
+        if token_counter(trimmed) + overhead >= current_tokens:
+            return None
+        return trimmed, effective_total
+
+    primary = _try_total_target(plan.primary_target)
+    if primary is not None:
+        return primary
+
+    if plan.used_heuristic:
+        reduced_messages = max(1, int(current_message_tokens * _OVERFLOW_KEEP_RATIO))
+        if reduced_messages >= current_message_tokens:
+            reduced_messages = current_message_tokens - 1
+        if reduced_messages > 0:
+            reduced = _try_total_target(overhead + reduced_messages)
+            if reduced is not None:
+                return reduced
+
+    min_messages = undroppable_message_tokens(messages, token_counter=token_counter)
+    if min_messages is None or min_messages <= 0 or min_messages >= current_message_tokens:
+        return None
+    min_total = overhead + min_messages
+    if not plan.used_heuristic and (plan.hard_input_limit is None or min_total > plan.hard_input_limit):
+        return None
+    return _try_total_target(min_total)
 
 
 def replace_request_messages(request: Any, messages: list[Any]) -> Any | None:

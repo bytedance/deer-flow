@@ -823,3 +823,92 @@ def test_trim_drops_relocated_tool_result_images_with_their_source_calls() -> No
         target_tokens=count_tokens_approximately([latest_q, *active_exchange]) + 10,
     )
     assert trimmed_active == [latest_q, *active_exchange]
+
+
+def test_trim_messages_for_overflow_numeric_and_heuristic_boundaries() -> None:
+    from deerflow.agents.middlewares.context_window import plan_overflow_target, trim_messages_for_overflow
+
+    messages = [
+        HumanMessage(content="old question " + "q" * 2_000),
+        AIMessage(content="old answer " + "a" * 2_000),
+        HumanMessage(content="current question"),
+    ]
+    msg_tokens = count_tokens_approximately(messages)
+    active_tokens = count_tokens_approximately([messages[-1]])
+
+    # 1. Numeric limit where only the 90% margin (7,372) sits below overhead (7,569),
+    #    while overhead + active_turn fits inside limit - output_reserve (7,936).
+    overhead = 7_569
+    current_total = overhead + msg_tokens
+    exc = ValueError(f"This model's maximum context length is 8192 tokens. However, you requested {current_total + 256} tokens ({current_total} in the messages, 256 in the completion).")
+    res = trim_messages_for_overflow(
+        messages,
+        exc=exc,
+        detail=str(exc),
+        current_tokens=current_total,
+        fixed_overhead_tokens=overhead,
+        output_reserve_tokens=256,
+    )
+    assert res is not None
+    trimmed, budget = res
+    assert trimmed == [messages[-1]]
+    assert budget == overhead + active_tokens <= 8_192 - 256
+
+    # 2. Numeric limit where output_reserve leaves no room for overhead + active_turn: refuses retry.
+    exc_too_tight = ValueError("This model's maximum context length is 8192 tokens.")
+    assert (
+        trim_messages_for_overflow(
+            messages,
+            exc=exc_too_tight,
+            detail=str(exc_too_tight),
+            current_tokens=current_total,
+            fixed_overhead_tokens=overhead,
+            output_reserve_tokens=700,
+        )
+        is None
+    )
+
+    # 3. vLLM lower-bound prompt report ("at least P input tokens") never scales hard_input_limit UP,
+    #    and scales it DOWN when P > current_tokens.
+    lb_smaller = ValueError("This model's maximum context length is 8192 tokens. However, you requested 256 output tokens and your prompt contains at least 9000 input tokens.")
+    plan_lb_smaller = plan_overflow_target(lb_smaller, str(lb_smaller), 10_000, output_reserve_tokens=256)
+    assert plan_lb_smaller.used_heuristic is False
+    assert plan_lb_smaller.hard_input_limit == 8_192 - 256
+
+    lb_larger = ValueError("This model's maximum context length is 8192 tokens. However, you requested 256 output tokens and your prompt contains at least 15000 input tokens.")
+    plan_lb_larger = plan_overflow_target(lb_larger, str(lb_larger), 10_000, output_reserve_tokens=256)
+    assert plan_lb_larger.used_heuristic is False
+    assert plan_lb_larger.hard_input_limit == 10_000 * (8_192 - 256) // 15_000
+
+    # 4. Unknown limit tries 60% of total first when attainable, and falls back to
+    #    reduced-history when fixed overhead makes 60% of total unattainable.
+    ten_turns: list = []
+    for idx in range(10):
+        ten_turns.append(HumanMessage(content=f"q{idx} " + "x" * 820))
+        ten_turns.append(AIMessage(content=f"a{idx} " + "y" * 820))
+    ten_turns.append(HumanMessage(content="latest"))
+    unknown_exc = ValueError("context_length_exceeded")
+
+    res_total60 = trim_messages_for_overflow(
+        ten_turns,
+        exc=unknown_exc,
+        detail="context_length_exceeded",
+        current_tokens=4_007 + count_tokens_approximately(ten_turns),
+        fixed_overhead_tokens=4_007,
+    )
+    assert res_total60 is not None
+    trimmed_total60, budget_total60 = res_total60
+    assert budget_total60 == int((4_007 + count_tokens_approximately(ten_turns)) * 0.6)
+    assert 4_007 + count_tokens_approximately(trimmed_total60) <= 6_000
+
+    res_reduced = trim_messages_for_overflow(
+        messages,
+        exc=unknown_exc,
+        detail="context_length_exceeded",
+        current_tokens=4_868 + msg_tokens,
+        fixed_overhead_tokens=4_868,
+    )
+    assert res_reduced is not None
+    trimmed_reduced, budget_reduced = res_reduced
+    assert 4_868 + count_tokens_approximately(trimmed_reduced) < 4_868 + msg_tokens
+    assert budget_reduced < 4_868 + msg_tokens

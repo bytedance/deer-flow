@@ -26,10 +26,8 @@ from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.context_window import (
     CONTEXT_TRIM_POLICY,
-    overflow_target_with_mode,
     replace_request_messages,
-    trim_messages_to_budget,
-    undroppable_message_tokens,
+    trim_messages_for_overflow,
 )
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
@@ -1182,25 +1180,18 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # retry over the same limit it was supposed to clear.
         system_message = getattr(request, "system_message", None)
         system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
-        current_messages = count_tokens_approximately(list(messages))
-        current = current_messages + system_tokens
-        target_total, used_heuristic = overflow_target_with_mode(
-            exc,
-            _extract_error_detail(exc),
-            current,
-            output_reserve_tokens=self._declared_output_cap(request, active_fallback=active_fallback),
+        current = count_tokens_approximately(list(messages)) + system_tokens
+        result = trim_messages_for_overflow(
+            messages,
+            exc=exc,
+            detail=_extract_error_detail(exc),
+            current_tokens=current,
             fixed_overhead_tokens=system_tokens,
+            output_reserve_tokens=self._declared_output_cap(request, active_fallback=active_fallback),
         )
-        target = target_total - system_tokens
-        trimmed = trim_messages_to_budget(messages, target_tokens=target) if target > 0 else None
-        if trimmed is None and used_heuristic:
-            min_messages = undroppable_message_tokens(messages)
-            if min_messages is not None and min_messages < current_messages:
-                trimmed = trim_messages_to_budget(messages, target_tokens=min_messages)
-        if trimmed is None:
+        if result is None:
             return None
-        if count_tokens_approximately(trimmed) >= current_messages:
-            return None
+        trimmed, _ = result
         return replace_request_messages(request, trimmed)
 
     def _tighten_inner_overflow_budget(self, probe: Any, exc: BaseException, *, active_fallback: Any = None) -> int | None:
@@ -1219,30 +1210,22 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return None
         token_counter = getattr(probe, "token_counter", None) or count_tokens_approximately
         overhead = int(getattr(probe, "system_tokens", 0)) + int(getattr(probe, "tool_tokens", 0))
-        delivered_message_tokens = delivered_tokens - overhead
-        if delivered_message_tokens <= 0:
-            return None
-        target_total, used_heuristic = overflow_target_with_mode(
-            exc,
-            _extract_error_detail(exc),
-            delivered_tokens,
-            output_reserve_tokens=self._declared_output_cap(delivered, active_fallback=active_fallback),
+        output_reserve = self._declared_output_cap(delivered, active_fallback=active_fallback)
+        if output_reserve is None:
+            probe_reserve = getattr(probe, "output_reserve_tokens", None)
+            output_reserve = probe_reserve if _is_output_cap(probe_reserve) else None
+        result = trim_messages_for_overflow(
+            messages,
+            exc=exc,
+            detail=_extract_error_detail(exc),
+            current_tokens=delivered_tokens,
             fixed_overhead_tokens=overhead,
+            output_reserve_tokens=output_reserve,
+            token_counter=token_counter,
         )
-        if target_total >= delivered_tokens:
-            target_total = delivered_tokens - 1
-        target_messages = target_total - overhead
-        trimmed = trim_messages_to_budget(messages, target_tokens=target_messages, token_counter=token_counter) if target_messages > 0 else None
-        if trimmed is None and used_heuristic:
-            min_messages = undroppable_message_tokens(messages, token_counter=token_counter)
-            if min_messages is not None and min_messages < delivered_message_tokens:
-                trimmed = trim_messages_to_budget(messages, target_tokens=min_messages, token_counter=token_counter)
-                if trimmed is not None:
-                    target_total = overhead + min_messages
-        if trimmed is None:
+        if result is None:
             return None
-        if token_counter(trimmed) + overhead >= delivered_tokens:
-            return None
+        _, target_total = result
         return target_total
 
     @override

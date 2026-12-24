@@ -5,7 +5,7 @@ import concurrent.futures
 import json
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
@@ -4901,3 +4901,260 @@ def test_fallback_budget_defers_only_to_fallback_aware_inner_guard(mode: str) ->
 
     assert len(standalone_tokens) == 1
     assert standalone_tokens[0] <= 1_000
+
+
+def _invoke_middleware_stack(
+    stack: Sequence[Any],
+    request: Any,
+    leaf_sync: Callable[[Any], Any],
+    leaf_async: Callable[[Any], Any],
+    *,
+    mode: str,
+) -> Any:
+    """Compose a real assembled middleware chain around a fake provider leaf."""
+    from deerflow.extensions.stack import middleware_implements
+
+    hook = "wrap_model_call" if mode == "sync" else "awrap_model_call"
+    active = [mw for mw in stack if middleware_implements(mw, hook)]
+    if mode == "sync":
+        handler: Callable[[Any], Any] = leaf_sync
+        for middleware in reversed(active):
+
+            def _wrap_sync(req: Any, mw: Any = middleware, nxt: Callable[[Any], Any] = handler) -> Any:
+                return mw.wrap_model_call(req, nxt)
+
+            handler = _wrap_sync
+        return handler(request)
+
+    async def _run() -> Any:
+        handler: Callable[[Any], Any] = leaf_async
+        for middleware in reversed(active):
+
+            def _wrap_async(req: Any, mw: Any = middleware, nxt: Callable[[Any], Any] = handler) -> Any:
+                return mw.awrap_model_call(req, nxt)
+
+            handler = _wrap_async
+        return await handler(request)
+
+    return asyncio.run(_run())
+
+
+@pytest.mark.parametrize("chain", ["lead", "subagent"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_numeric_limit_overflow_allows_fitting_min_history_retry_when_only_safety_margin_blocks_it(chain: str, mode: str) -> None:
+    from langchain_core.messages.utils import count_tokens_approximately
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.model_response import last_ai_message
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=None, max_tokens=256)],
+        sandbox=SandboxConfig(use="test"),
+    )
+    if chain == "lead":
+        stack = build_middlewares(config={"configurable": {}}, model_name="primary", app_config=app_config)
+    else:
+        stack = build_subagent_runtime_middlewares(app_config=app_config, model_name="primary")
+
+    llm_mw = next(mw for mw in stack if isinstance(mw, LLMErrorHandlingMiddleware))
+    llm_mw.retry_max_attempts = 1
+
+    # ~7,300 tool tokens + ~266 system tokens puts fixed overhead (~7,569) above
+    # the 90% safety target (7,372) of an 8,192-token limit, yet dropping old
+    # history leaves ~7,589 input tokens + 256 output <= 8,192.
+    visible_tools = [StructuredTool.from_function(func=lambda x: x, name=f"visible_tool_{i}", description="d" * 1_900) for i in range(14)]
+    system_message = SystemMessage(content="s" * 700)
+    messages: list[Any] = []
+    for idx in range(8):
+        messages.append(HumanMessage(content=f"turn {idx} question " + "q" * 600))
+        messages.append(AIMessage(content=f"turn {idx} answer " + "a" * 600))
+    messages.append(HumanMessage(content="latest question"))
+
+    delivered_totals: list[int] = []
+    provider_limit = 8_192
+    output_reserve = 256
+
+    def leaf_sync(request: _FallbackRequest) -> ModelResponse:
+        sys_tokens = count_tokens_approximately([request.system_message]) if isinstance(request.system_message, SystemMessage) else 0
+        tool_tokens = count_tokens_approximately([], tools=list(request.tools or []))
+        total = count_tokens_approximately(request.messages) + sys_tokens + tool_tokens
+        delivered_totals.append(total)
+        # Confirm test geometry matches the safety-margin-only regime.
+        assert sys_tokens + tool_tokens > int(provider_limit * 0.9)
+        assert sys_tokens + tool_tokens + count_tokens_approximately([messages[-1]]) + output_reserve <= provider_limit
+        if total + output_reserve > provider_limit:
+            raise FakeError(
+                f"This model's maximum context length is {provider_limit} tokens. However, you requested {total + output_reserve} tokens ({total} in the messages, {output_reserve} in the completion).",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return ModelResponse(result=[AIMessage(content="recovered")])
+
+    async def leaf_async(request: _FallbackRequest) -> ModelResponse:
+        return leaf_sync(request)
+
+    model = SimpleNamespace(model_name="primary", max_tokens=output_reserve)
+    req = _FallbackRequest(
+        model=model,
+        system_message=system_message,
+        messages=messages,
+        tools=visible_tools,
+        model_settings={},
+        state={"messages": messages},
+        runtime=SimpleNamespace(context={}),
+    )
+    result = _invoke_middleware_stack(stack, req, leaf_sync, leaf_async, mode=mode)
+    final_ai = last_ai_message(result)
+
+    assert final_ai is not None
+    assert final_ai.content == "recovered"
+    assert len(delivered_totals) == 2
+    assert delivered_totals[1] < delivered_totals[0]
+    assert delivered_totals[1] + output_reserve <= provider_limit
+
+    # When token-count scaling shows the minimum-history payload still cannot fit
+    # the provider limit, do not send a doomed retry.
+    doomed_calls: list[int] = []
+
+    def dense_leaf_sync(request: _FallbackRequest) -> ModelResponse:
+        sys_tokens = count_tokens_approximately([request.system_message]) if isinstance(request.system_message, SystemMessage) else 0
+        tool_tokens = count_tokens_approximately([], tools=list(request.tools or []))
+        total = count_tokens_approximately(request.messages) + sys_tokens + tool_tokens
+        doomed_calls.append(total)
+        # Provider counts 1.5x more tokens than estimator -> scaled ceiling < fixed overhead.
+        reported_prompt = int(total * 1.5)
+        raise FakeError(
+            f"This model's maximum context length is {provider_limit} tokens. However, you requested {reported_prompt + output_reserve} tokens ({reported_prompt} in the messages, {output_reserve} in the completion).",
+            status_code=400,
+            code="context_length_exceeded",
+        )
+
+    async def dense_leaf_async(request: _FallbackRequest) -> ModelResponse:
+        return dense_leaf_sync(request)
+
+    doomed_req = _FallbackRequest(
+        model=model,
+        system_message=system_message,
+        messages=messages,
+        tools=visible_tools,
+        model_settings={},
+        state={"messages": messages},
+        runtime=SimpleNamespace(context={}),
+    )
+    doomed_result = _invoke_middleware_stack(stack, doomed_req, dense_leaf_sync, dense_leaf_async, mode=mode)
+    doomed_ai = last_ai_message(doomed_result)
+
+    assert doomed_ai is not None
+    assert doomed_ai.additional_kwargs.get("error_reason") == "context_overflow"
+    assert len(doomed_calls) == 1
+
+    # When only the inner ContextBudgetMiddleware knows the configured output reserve
+    # (the error text omits completion tokens and the model object has no max_tokens),
+    # a reserve that leaves no room for fixed overhead + active turn blocks a doomed retry.
+    tight_reserve_config = AppConfig(
+        models=[ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=None, max_tokens=700)],
+        sandbox=SandboxConfig(use="test"),
+    )
+    tight_stack = build_middlewares(config={"configurable": {}}, model_name="primary", app_config=tight_reserve_config) if chain == "lead" else build_subagent_runtime_middlewares(app_config=tight_reserve_config, model_name="primary")
+    next(mw for mw in tight_stack if isinstance(mw, LLMErrorHandlingMiddleware)).retry_max_attempts = 1
+    reserve_blocked_calls: list[int] = []
+
+    def reserve_blocked_sync(request: _FallbackRequest) -> ModelResponse:
+        reserve_blocked_calls.append(len(request.messages))
+        raise FakeError(
+            f"This model's maximum context length is {provider_limit} tokens.",
+            status_code=400,
+            code="context_length_exceeded",
+        )
+
+    async def reserve_blocked_async(request: _FallbackRequest) -> ModelResponse:
+        return reserve_blocked_sync(request)
+
+    reserve_req = _FallbackRequest(
+        model=_FallbackModel("primary"),
+        system_message=system_message,
+        messages=messages,
+        tools=visible_tools,
+        model_settings={},
+        state={"messages": messages},
+        runtime=SimpleNamespace(context={}),
+    )
+    reserve_result = _invoke_middleware_stack(tight_stack, reserve_req, reserve_blocked_sync, reserve_blocked_async, mode=mode)
+    reserve_ai = last_ai_message(reserve_result)
+
+    assert reserve_ai is not None
+    assert reserve_ai.additional_kwargs.get("error_reason") == "context_overflow"
+    assert len(reserve_blocked_calls) == 1
+
+
+@pytest.mark.parametrize("chain", ["lead", "subagent"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_unknown_limit_overflow_keeps_original_60_percent_total_target_when_attainable(chain: str, mode: str) -> None:
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.model_response import last_ai_message
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=None)],
+        sandbox=SandboxConfig(use="test"),
+    )
+    if chain == "lead":
+        stack = build_middlewares(config={"configurable": {}}, model_name="primary", app_config=app_config)
+    else:
+        stack = build_subagent_runtime_middlewares(app_config=app_config, model_name="primary")
+
+    llm_mw = next(mw for mw in stack if isinstance(mw, LLMErrorHandlingMiddleware))
+    llm_mw.retry_max_attempts = 1
+
+    # ~4,007-token system prompt + 10 old exchanges (~8,247 tokens total) against
+    # a simulated 6,000-token window with no numeric limit in the error message.
+    # 60% of total (~4,948) fits the protected active turn and succeeds (~4,871 <= 6,000),
+    # whereas scaling only conversation and adding fixed overhead back (~6,342) fails.
+    system_message = SystemMessage(content="s" * 16_010)
+    messages: list[Any] = []
+    for idx in range(10):
+        messages.append(HumanMessage(content=f"question {idx} " + "x" * 820))
+        messages.append(AIMessage(content=f"answer {idx} " + "y" * 820))
+    messages.append(HumanMessage(content="latest question"))
+
+    delivered_totals: list[int] = []
+
+    def leaf_sync(request: _FallbackRequest) -> ModelResponse:
+        sys_tokens = count_tokens_approximately([request.system_message]) if isinstance(request.system_message, SystemMessage) else 0
+        total = count_tokens_approximately(request.messages) + sys_tokens
+        delivered_totals.append(total)
+        if total > 6_000:
+            raise FakeError("context_length_exceeded", status_code=400, code="context_length_exceeded")
+        return ModelResponse(result=[AIMessage(content="recovered")])
+
+    async def leaf_async(request: _FallbackRequest) -> ModelResponse:
+        return leaf_sync(request)
+
+    req = _FallbackRequest(
+        model=_FallbackModel("primary"),
+        system_message=system_message,
+        messages=messages,
+        tools=[],
+        model_settings={},
+        state={"messages": messages},
+        runtime=SimpleNamespace(context={}),
+    )
+    result = _invoke_middleware_stack(stack, req, leaf_sync, leaf_async, mode=mode)
+    final_ai = last_ai_message(result)
+
+    assert final_ai is not None
+    assert final_ai.content == "recovered"
+    assert len(delivered_totals) == 2
+    assert delivered_totals[0] > 8_000
+    assert delivered_totals[1] <= int(delivered_totals[0] * 0.6)
+    assert delivered_totals[1] <= 6_000

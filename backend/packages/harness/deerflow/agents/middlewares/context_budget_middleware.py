@@ -61,6 +61,7 @@ class InnerBudgetProbe:
     delivered_request: Any = None
     delivered_tokens: int | None = None
     effective_budget: int | None = None
+    output_reserve_tokens: int | None = None
     system_tokens: int = 0
     tool_tokens: int = 0
     token_counter: Callable[..., int] | None = None
@@ -203,7 +204,12 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 probe.known_fallback_models = self._known_fallback_models
             return request
 
-        normal_budget = self._budget_for(request)
+        window, output_reserve = self._resolve_window_and_reserve(request)
+        if window is None:
+            normal_budget = None
+        else:
+            reserve = output_reserve or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
+            normal_budget = max(1, window - reserve)
         override_budget = _positive_int(probe.override_budget) if probe is not None else None
         budget = override_budget if override_budget is not None else normal_budget
 
@@ -222,6 +228,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 probe.delivered_request = delivered
                 probe.delivered_tokens = delivered_tokens
                 probe.effective_budget = budget
+                probe.output_reserve_tokens = output_reserve
                 probe.system_tokens = system_tokens
                 probe.tool_tokens = tool_tokens
                 probe.token_counter = self._token_counter
