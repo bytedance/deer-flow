@@ -33,7 +33,7 @@ def make_managed_subagent_store(config: AppConfig) -> ManagedSubagentStore:
             raise ValueError("Managed subagent database storage requires database.backend to be 'sqlite' or 'postgres'.")
         from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
 
-        return SqlManagedSubagentStore(config.database.app_sync_sqlalchemy_url)
+        return SqlManagedSubagentStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
     return _file_store()
 
 

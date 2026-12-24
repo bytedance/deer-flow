@@ -111,6 +111,83 @@ test("installed documentation clears bundled requirements while retaining the RE
   }
 });
 
+test("installed guides of migrated examples open the package's own repository", () => {
+  const examples = "https://github.com/bytedance/deer-flow/tree/main/examples/";
+  const office =
+    "https://github.com/deer-flow/deerflow-extension-office-preview";
+  const usage = [{ title: "Start", description: "Open a file" }];
+  const registry = parseRegistry({
+    schema_version: 1,
+    entries: [
+      {
+        kind: "extension",
+        id: "deer-flow/deerflow-extension-office-preview",
+        namespace: "office-preview",
+        repository_url: office,
+        docs_url: `${office}#readme`,
+        distribution: {
+          type: "pypi",
+          package: "deerflow-extension-office-preview",
+        },
+        locales: { en: { title: "Office", description: "Preview", usage } },
+      },
+    ],
+  });
+  const guide = (
+    docs_url: string | undefined,
+    { namespace = "office-preview", locale = "en-US", catalog = registry } = {},
+  ) =>
+    extensionDirectory(
+      docs_url
+        ? [
+            {
+              ...contribution,
+              namespace,
+              documentation: {
+                schema_version: 1 as const,
+                id: namespace,
+                docs_url,
+                locales: {
+                  en: { title: "Office", description: "Preview", usage },
+                  zh: { title: "Office 文件预览", description: "预览", usage },
+                },
+              },
+            },
+          ]
+        : [],
+      enUS.extensions.catalog,
+      locale,
+      catalog,
+    ).find((item) => item.id === namespace)?.guide;
+
+  const legacy = `${examples}deerflow-extension-office-preview`;
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const url of [legacy, `${legacy}#readme`, `${legacy}/README.md`]) {
+      expect(guide(url, { locale })).toBe(`${office}#readme`);
+    }
+    // The registry alone, and the old manifest without a registry.
+    expect(guide(undefined, { locale })).toBe(`${office}#readme`);
+    expect(guide(legacy, { locale, catalog: [] })).toBe(`${office}#readme`);
+  }
+
+  // Sharing the namespace does not make a custom package the migrated one.
+  for (const url of [
+    "https://docs.example.com/office",
+    "https://github.com/acme/deer-flow/tree/main/examples/deerflow-extension-office-preview",
+    `${examples}deerflow-extension-office-preview-pro#readme`,
+    `${examples}deerflow-extension-example#readme`,
+  ]) {
+    expect(guide(url)).toBe(url);
+  }
+  // Examples that still live in the host repository.
+  for (const item of extensionCatalog) {
+    const url = `${examples}${item.package}#readme`;
+    expect(guide(url, { namespace: item.namespace ?? "company.example" })).toBe(
+      url,
+    );
+  }
+});
+
 test("documentation matches language tags by case-insensitive exact match then language", () => {
   const page = {
     ...contribution,
