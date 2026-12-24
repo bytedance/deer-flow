@@ -256,15 +256,18 @@ def _sends_text_only_tool_results(request: ModelRequest) -> bool:
     call: the model's own settings, the request's model settings and its
     provider tools. So a built-in tool such as ``{"type": "web_search"}`` or a
     Responses-only setting such as ``reasoning`` selects the Responses API, as
-    it does for the call. Function tools never select it, so only dict tools
-    are converted. A middleware inside this one runs after the rewrite, so a
+    it does for the call. Match bind_tools by converting every bound tool
+    (including custom tools), but keep the configured tools when the agent
+    uses bind instead. A middleware inside this one runs after the rewrite, so a
     tool or setting that it adds is not part of the check.
     """
     model = request.model
     if not isinstance(model, BaseChatOpenAI):
         return False
-    provider_tools = [convert_to_openai_tool(tool) for tool in request.tools if isinstance(tool, dict)]
-    return not model._use_responses_api({**model._default_params, **request.model_settings, "tools": provider_tools})
+    params = {**model._default_params, **request.model_settings}
+    if request.tools:
+        params["tools"] = [convert_to_openai_tool(tool) for tool in request.tools]
+    return not model._use_responses_api(params)
 
 
 def _is_tool_image(block: Any) -> bool:

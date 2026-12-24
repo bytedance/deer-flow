@@ -951,6 +951,72 @@ def test_request_tools_and_settings_select_the_api_for_tool_images(tools, model_
         assert prepared is request
 
 
+@pytest.fixture
+def openai_transport():
+    import json
+
+    import httpx
+
+    payloads = {}
+
+    def respond(request):
+        payload = json.loads(request.content)
+        payloads[request.url.path] = payload
+        if request.url.path == "/v1/chat/completions":
+            for index, sent in enumerate(payload["messages"]):
+                allowed = ("text",) if sent["role"] == "tool" else ("text", "image_url", "input_audio", "file")
+                if isinstance(sent.get("content"), list) and any(part.get("type") not in allowed for part in sent["content"]):
+                    return httpx.Response(400, json={"error": {"message": f"Invalid 'messages[{index}].content': unsupported content part.", "type": "invalid_request_error"}})
+            message = {"role": "assistant", "content": "Chat Completions answer"}
+            return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "gpt-4.1", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+        output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Responses answer", "annotations": []}]}]
+        return httpx.Response(200, json={"id": "resp_answer", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
+
+    return httpx.MockTransport(respond), payloads
+
+
+@pytest.mark.parametrize("binding", ["custom", "default", "override", "ordinary"])
+def test_tool_result_follows_bound_openai_tools(binding, openai_transport):
+    """An explicit tool list replaces model defaults; no binding leaves them intact."""
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+    from langchain_openai.tools import custom_tool
+
+    @tool
+    def some_tool() -> str:
+        """Fetch a caption."""
+        return "caption"
+
+    @custom_tool
+    def run_script(script: str) -> str:
+        """Run a script."""
+        return script
+
+    responses = binding in {"custom", "default"}
+    tools = {"custom": [some_tool, run_script], "default": [], "override": [some_tool], "ordinary": [some_tool]}[binding]
+    defaults = {"tools": [{"type": "web_search"}]} if binding in {"default", "override"} else {}
+    result = _tool_message(["caption", {"type": "file", "id": "file-123"}] if responses else ["caption"])
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    transport, payloads = openai_transport
+
+    with httpx.Client(transport=transport) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, max_retries=0, model_kwargs=defaults)
+        graph = create_agent(model, tools=tools, middleware=[ModelContentCompatibilityMiddleware()])
+        graph.invoke({"messages": [HumanMessage(content="Fetch"), call, result]})
+
+    if responses:
+        payload = payloads["/v1/responses"]
+        assert ("custom" if binding == "custom" else "web_search") in {t["type"] for t in payload["tools"]}
+        (item,) = [item for item in payload["input"] if item.get("type") == "function_call_output"]
+        assert isinstance(item["output"], str) and "caption" in item["output"] and "file-123" in item["output"]
+    else:
+        payload = payloads["/v1/chat/completions"]
+        assert [t["type"] for t in payload["tools"]] == ["function"]
+        assert payload["messages"][-1]["content"] == [{"type": "text", "text": "caption"}]
+
+
 def test_sdk_middleware_that_adds_a_built_in_tool_keeps_a_file_id_image():
     """A built-in tool added outside the compatibility middleware sends the call to the Responses API."""
     import json
@@ -988,10 +1054,8 @@ def test_sdk_middleware_that_adds_a_built_in_tool_keeps_a_file_id_image():
     assert stored in output["output"]
 
 
-def test_tool_image_stored_as_a_file_id_is_kept_for_a_later_responses_turn():
+def test_tool_image_stored_as_a_file_id_is_kept_for_a_later_responses_turn(openai_transport):
     """The note exists only in the Chat Completions request; the thread keeps the file reference."""
-    import json
-
     import httpx
     from langchain.agents import create_agent
     from langchain_openai import ChatOpenAI
@@ -1000,24 +1064,11 @@ def test_tool_image_stored_as_a_file_id_is_kept_for_a_later_responses_turn():
     stored = {"type": "input_image", "file_id": "file-screenshot", "detail": "high"}
     result = _tool_message([{"type": "text", "text": "Screenshot captured"}, stored])
     call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
-    payloads = {}
-
-    def respond(request):
-        payload = json.loads(request.content)
-        payloads[request.url.path] = payload
-        if request.url.path == "/v1/chat/completions":
-            for index, sent in enumerate(payload["messages"]):
-                allowed = ("text",) if sent["role"] == "tool" else ("text", "image_url", "input_audio", "file")
-                if isinstance(sent.get("content"), list) and any(part.get("type") not in allowed for part in sent["content"]):
-                    return httpx.Response(400, json={"error": {"message": f"Invalid 'messages[{index}].content': unsupported content part.", "type": "invalid_request_error"}})
-            message = {"role": "assistant", "content": "Chat Completions answer"}
-            return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "gpt-4.1", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
-        output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Responses answer", "annotations": []}]}]
-        return httpx.Response(200, json={"id": "resp_answer", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
+    transport, payloads = openai_transport
 
     checkpointer = InMemorySaver()
     config = {"configurable": {"thread_id": "file-id-image"}}
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+    with httpx.Client(transport=transport) as client:
         for use_responses_api, question in [(False, "Describe the screenshot"), (True, "And now?")]:
             model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=use_responses_api)
             graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)], checkpointer=checkpointer)
