@@ -268,6 +268,28 @@ def test_directly_set_legacy_section_works_without_an_app_config(tmp_path, monke
         assert _read(get().conn) == ("wal", _sqlite_default(tmp_path)), get.__name__
 
 
+@pytest.mark.parametrize(
+    ("level", "section", "expected"),
+    [("normal", {}, NORMAL), ("full", {}, FULL), ("full", {"sqlite_synchronous": "normal"}, NORMAL)],
+    ids=["normal", "full", "explicit-override"],
+)
+def test_store_opened_before_the_app_config_is_loaded_inherits_the_level(tmp_path, monkeypatch, legacy_singletons, level, section, expected):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\ndatabase:\n  backend: sqlite\n  sqlite_dir: {tmp_path}\n  sqlite_synchronous: {level}\ncheckpointer:\n  type: sqlite\n  connection_string: {tmp_path / 'legacy.db'}\n"
+    )
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(path))
+    reset_app_config()
+    try:
+        get_checkpointer, get_store = legacy_singletons(**section)
+        assert _read(get_store().conn) == ("wal", expected)
+        if not section:  # the load replaced the directly set section with the one of the file
+            assert _read(get_checkpointer().conn) == ("wal", expected)
+            assert _read(get_store().conn) == ("wal", expected)
+    finally:
+        reset_app_config()
+
+
 @pytest.mark.asyncio
 async def test_in_memory_checkpointer_accepts_a_level(tmp_path):
     from deerflow.runtime.checkpointer import make_checkpointer

@@ -177,6 +177,14 @@ def get_store() -> BaseStore:
     # config outside this provider lock to avoid lock-order inversion.
     config = _get_store_config()
 
+    # A directly set legacy section skips the load in ``_get_store_config()``, so
+    # this can be the first one in this process. The section read above stays in use.
+    try:
+        app_config = get_app_config()
+    except FileNotFoundError:
+        app_config = None
+    config = inherit_sqlite_synchronous(config, app_config)
+
     with _store_lock:
         if _store is not None:
             return _store
