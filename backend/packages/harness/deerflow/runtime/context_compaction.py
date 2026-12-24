@@ -76,6 +76,9 @@ class ThreadCompactionResult:
     summary_updated: bool = False
     checkpoint_id: str | None = None
     total_tokens: int = 0
+    # Internal handoff to the Gateway event writer. The HTTP response helper
+    # intentionally does not expose this field.
+    summary_text: str | None = None
 
 
 def _create_compaction_middleware(
@@ -284,4 +287,5 @@ async def compact_thread_context(
         summary_updated=True,
         checkpoint_id=new_checkpoint_id,
         total_tokens=result.total_tokens,
+        summary_text=result.summary_text,
     )

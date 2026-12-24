@@ -186,6 +186,30 @@ class RunEventStore(abc.ABC):
         user-scoped backends must apply it according to their isolation model.
         """
 
+    async def list_history_events(
+        self,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before_seq: int | None = None,
+        after_seq: int | None = None,
+        user_id: str | None | _AutoSentinel = AUTO,
+    ) -> list[dict]:
+        """Return message rows plus supported conversation annotations.
+
+        The default preserves compatibility for third-party stores. Built-in
+        stores override it to merge durable summary markers by the same thread
+        sequence used for messages.
+        """
+
+        return await self.list_messages(
+            thread_id,
+            limit=limit,
+            before_seq=before_seq,
+            after_seq=after_seq,
+            user_id=user_id,
+        )
+
     async def find_latest_ai_message_run_ids(
         self,
         thread_id: str,

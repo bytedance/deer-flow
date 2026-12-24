@@ -132,6 +132,8 @@ The write goes through the accessor — it needs a materialized `checkpoint_id` 
 
 Compaction failures keep their existing surface: a summary generation failure raises `ContextCompactionFailed("summary generation failed")` and becomes HTTP 500 `Failed to compact thread context.`; a disabled compaction switch is a 409 `Context compaction is disabled.`
 
+After the checkpoint update succeeds, the Gateway best-effort records one summary marker under the same checkpoint-write reservation. Paginated history places it by the durable event sequence. Marker persistence is fail-open, so an event-store outage does not roll back or report a false compaction failure.
+
 ## See also
 
 - [Channel Modes](/docs/harness/checkpoints/modes) — the fail-closed mode gate that a cross-mode resume hits first.

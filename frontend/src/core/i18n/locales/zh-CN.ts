@@ -1816,6 +1816,9 @@ export const zhCN: Translations = {
       `服务暂时不可用（HTTP ${status}），请稍后重试。`,
     outlineLabel: "对话章节",
     outlineAttachmentFallback: "图片或文件消息",
+    summaryMarker: (count) => `已摘要压缩 ${count} 条消息`,
+    showSummary: "展开摘要",
+    hideSummary: "收起摘要",
   },
 
   // Chats

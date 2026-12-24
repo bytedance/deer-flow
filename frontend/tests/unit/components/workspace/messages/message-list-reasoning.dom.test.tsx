@@ -1,6 +1,6 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { afterEach, expect, it, rs } from "@rstest/core";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 
 import { MessageList } from "@/components/workspace/messages/message-list";
@@ -149,4 +149,23 @@ it("reuses historical targets across actual streaming message updates", () => {
     rerender(view([...history, live(chunk)], true));
   }
   expect(selectReasoning).toHaveBeenCalledTimes(1);
+});
+
+it("renders a localized expandable summary marker outside message actions", () => {
+  const marker = {
+    id: "summary-marker-1",
+    type: "summary_marker",
+    content: "The user chose the **safe** rollout.",
+    additional_kwargs: { compacted_message_count: 4 },
+  } as unknown as Message;
+
+  const { container } = render(view([marker], false));
+
+  expect(screen.getByText("4 messages were summarized")).toBeDefined();
+  const details = container.querySelector("details");
+  expect(details?.open).toBe(false);
+  fireEvent.click(screen.getByText("Show summary"));
+  expect(details?.open).toBe(true);
+  expect(screen.getByText("safe")).toBeDefined();
+  expect(container.querySelector('[aria-label="Good response"]')).toBeNull();
 });

@@ -39,6 +39,7 @@ from deerflow.models import create_chat_model
 from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
+from deerflow.runtime.events.summary_marker import new_summary_marker_changes
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
@@ -1030,16 +1031,17 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 name=type(self).__name__,
                 hook="before_model",
                 action="summary_result",
-                changes={
-                    "noop": noop,
-                    "llm_call_skipped": llm_call_skipped,
-                    "summary_chars": len(summary),
-                    "previous_summary_chars": len(previous_summary) if previous_summary is not None else None,
-                    "summarized_message_count": summarized_count,
-                    "noop_count": noop_count,
-                    "call_count": call_count,
-                    "skip_count": skip_count,
-                },
+                changes=new_summary_marker_changes(
+                    summary=summary,
+                    compacted_message_count=summarized_count,
+                    noop=noop,
+                    llm_call_skipped=llm_call_skipped,
+                    summary_chars=len(summary),
+                    previous_summary_chars=len(previous_summary) if previous_summary is not None else None,
+                    noop_count=noop_count,
+                    call_count=call_count,
+                    skip_count=skip_count,
+                ),
             )
         except Exception:
             logger.warning("Summarization telemetry failed", exc_info=True)

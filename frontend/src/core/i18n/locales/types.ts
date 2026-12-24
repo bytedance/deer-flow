@@ -1638,6 +1638,9 @@ export interface Translations {
     streamServerError: (status: number) => string;
     outlineLabel: string;
     outlineAttachmentFallback: string;
+    summaryMarker: (count: number) => string;
+    showSummary: string;
+    hideSummary: string;
   };
 
   // Chats

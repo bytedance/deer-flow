@@ -175,6 +175,11 @@ async def test_skip_is_visible_in_p0_telemetry(asynchronous):
     assert [c["call_count"] for c in changes] == [1, 2]
     assert [c["skip_count"] for c in changes] == [0, 1]
     assert [c["noop_count"] for c in changes] == [1, 2]
+    assert [c["summary"] for c in changes] == ["S", "S"]
+    assert [c["summarized_message_count"] for c in changes] == [2, 2]
+    marker_ids = [c["marker_id"] for c in changes]
+    assert all(marker_id.startswith("summary-marker-") for marker_id in marker_ids)
+    assert len(set(marker_ids)) == 2
     assert mw.summary_noop_count == 2 and mw.summary_call_count == 2
     assert mw.summary_skip_count == 1
 

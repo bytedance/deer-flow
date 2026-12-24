@@ -99,6 +99,26 @@ describe("run duration display placement", () => {
     ]);
   });
 
+  test("summary markers never become a run duration anchor", () => {
+    const groups = getMessageGroups([
+      message("human-1", "human", "Do it"),
+      message("ai-answer", "ai", "Done", "run-1", 9),
+      {
+        id: "summary-marker-1",
+        type: "summary_marker",
+        content: "Older context",
+        run_id: "run-1",
+        additional_kwargs: { compacted_message_count: 2 },
+      } as unknown as Message,
+    ]);
+
+    expect(getRunDurationDisplaysByGroupIndex(groups)).toEqual([
+      [],
+      [{ runId: "run-1", durationSeconds: 9 }],
+      [],
+    ]);
+  });
+
   test("keeps zero but ignores missing, negative, and non-finite durations", () => {
     const groups = getMessageGroups([
       message("ai-zero", "ai", "Zero", "run-zero", 0),

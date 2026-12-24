@@ -42,6 +42,11 @@ interface AssistantClarificationGroup extends GenericMessageGroup<"assistant:cla
 
 interface AssistantSubagentGroup extends GenericMessageGroup<"assistant:subagent"> {}
 
+export interface AssistantSummaryMarkerGroup extends GenericMessageGroup<"assistant:summary-marker"> {
+  compactedMessageCount: number;
+  summary: string;
+}
+
 /**
  * A `schedule_task` result shown as a live card. Like a clarification it is a
  * standalone copy of a tool message that also stays in its processing group;
@@ -62,6 +67,7 @@ export type MessageGroup =
   | AssistantPresentFilesGroup
   | AssistantClarificationGroup
   | AssistantSubagentGroup
+  | AssistantSummaryMarkerGroup
   | AssistantScheduledTaskGroup
   | AssistantBackgroundTaskGroup;
 
@@ -71,6 +77,25 @@ export type MessageGroup =
  * (backend `SCHEDULED_ORIGIN_KEY`).
  */
 export const SCHEDULED_ORIGIN_KEY = "deerflow_scheduled_origin";
+
+export function summaryMarkerOf(
+  message: Message,
+): { compactedMessageCount: number; summary: string } | null {
+  const type = (message as unknown as { type?: unknown }).type;
+  const count = message.additional_kwargs?.compacted_message_count;
+  if (
+    type !== "summary_marker" ||
+    typeof message.id !== "string" ||
+    !message.id ||
+    typeof count !== "number" ||
+    !Number.isInteger(count) ||
+    count < 0 ||
+    typeof message.content !== "string"
+  ) {
+    return null;
+  }
+  return { compactedMessageCount: count, summary: message.content };
+}
 
 function stringOr<T>(value: unknown, fallback: T): string | T {
   return typeof value === "string" ? value : fallback;
@@ -217,7 +242,8 @@ export function getMessageGroups(
       last &&
       last.type !== "human" &&
       last.type !== "assistant" &&
-      last.type !== "assistant:clarification"
+      last.type !== "assistant:clarification" &&
+      last.type !== "assistant:summary-marker"
     ) {
       return last;
     }
@@ -226,6 +252,17 @@ export function getMessageGroups(
 
   for (const [messageIndex, message] of messages.entries()) {
     if (isHiddenFromUIMessage(message)) {
+      continue;
+    }
+
+    const summaryMarker = summaryMarkerOf(message);
+    if (summaryMarker) {
+      groups.push({
+        id: message.id,
+        type: "assistant:summary-marker",
+        messages: [message],
+        ...summaryMarker,
+      });
       continue;
     }
 
@@ -554,6 +591,9 @@ export function getAssistantTurnUsageMessages(groups: MessageGroup[]) {
   let turnStartIndex: number | null = null;
 
   for (const [index, group] of groups.entries()) {
+    if (group.type === "assistant:summary-marker") {
+      continue;
+    }
     if (group.type === "human") {
       turnStartIndex = null;
       continue;
@@ -561,7 +601,9 @@ export function getAssistantTurnUsageMessages(groups: MessageGroup[]) {
 
     turnStartIndex ??= index;
 
-    const nextGroup = groups[index + 1];
+    const nextGroup = groups
+      .slice(index + 1)
+      .find((candidate) => candidate.type !== "assistant:summary-marker");
     const isTurnEnd = !nextGroup || nextGroup.type === "human";
 
     if (!isTurnEnd) {

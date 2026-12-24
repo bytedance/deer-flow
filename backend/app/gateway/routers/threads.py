@@ -86,6 +86,13 @@ from deerflow.runtime.context_compaction import (
 )
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY, checkpoint_agent_binding_metadata
 from deerflow.runtime.events.message_seq import stamp_messages_with_seq
+from deerflow.runtime.events.producer import compaction_event_authority, producer_scope
+from deerflow.runtime.events.summary_marker import (
+    SUMMARY_EVENT_CATEGORY,
+    SUMMARY_EVENT_TYPE,
+    new_summary_marker_changes,
+    summary_event_content,
+)
 from deerflow.runtime.goal import (
     DEFAULT_MAX_GOAL_CONTINUATIONS,
     GOAL_OUTCOME_CHANNEL,
@@ -1997,6 +2004,41 @@ def _thread_compact_response(result: ThreadCompactionResult) -> ThreadCompactRes
     )
 
 
+async def _record_manual_compaction_event(
+    request: Request,
+    reservation: RunRecord,
+    result: ThreadCompactionResult,
+) -> None:
+    """Persist the manual marker without turning telemetry failure into API failure."""
+
+    if not result.compacted:
+        return
+    try:
+        authority = compaction_event_authority(reservation)
+        with producer_scope(authority):
+            await get_run_event_store(request).put(
+                thread_id=reservation.thread_id,
+                run_id=reservation.run_id,
+                event_type=SUMMARY_EVENT_TYPE,
+                category=SUMMARY_EVENT_CATEGORY,
+                content=summary_event_content(
+                    name="ManualContextCompaction",
+                    hook="manual_compaction",
+                    changes=new_summary_marker_changes(
+                        summary=result.summary_text,
+                        compacted_message_count=result.removed_message_count,
+                    ),
+                ),
+                metadata={},
+            )
+    except Exception:
+        logger.warning(
+            "Failed to record summary marker for thread %s",
+            sanitize_log_param(reservation.thread_id),
+            exc_info=True,
+        )
+
+
 @router.post("/{thread_id}/compact", response_model=ThreadCompactResponse)
 @require_permission("threads", "write", owner_check=True, require_existing=True)
 async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, request: Request) -> ThreadCompactResponse:
@@ -2018,7 +2060,7 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
     keep = body.keep.to_tuple() if body.keep is not None else None
     try:
-        async with reserve_checkpoint_write(request, thread_id, user_id=get_effective_user_id()):
+        async with reserve_checkpoint_write(request, thread_id, user_id=get_effective_user_id()) as reservation:
             # Migrate an older share copy under this reservation before its
             # copied turns can reach the memory flush.
             memory_flush = await prepare_share_copy_compaction(request, thread_id, accessor, read_config, as_node="manual_compaction", metadata_timeout=_THREAD_METADATA_SETUP_TIMEOUT_SECONDS)
@@ -2032,6 +2074,7 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
                 model_name=body.model_name,
                 memory_flush=memory_flush,
             )
+            await _record_manual_compaction_event(request, reservation, result)
     except ConflictError:
         raise HTTPException(status_code=409, detail="Thread has a run in flight. Compact after the run finishes.") from None
     except ContextCompactionPendingWork as exc:

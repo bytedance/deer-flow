@@ -740,6 +740,36 @@ test("flattenThreadHistoryPages prepends backward pages in global seq order", ()
   ).toEqual([1, 2, 3, 4, 5, 6]);
 });
 
+test("history summary markers keep stable placement without inheriting run metadata", () => {
+  const [marker] = buildVisibleHistoryMessages(
+    [
+      {
+        run_id: "compaction-reservation",
+        seq: 42,
+        created_at: "2026-04-11T00:00:00Z",
+        metadata: { caller: "" },
+        content: {
+          id: "summary-marker-1",
+          type: "summary_marker",
+          content: "Saved summary",
+          additional_kwargs: { compacted_message_count: 5 },
+        } as unknown as Message,
+      },
+    ],
+    new Set(),
+  );
+
+  expect(marker).toMatchObject({
+    id: "summary-marker-1",
+    type: "summary_marker",
+    additional_kwargs: {
+      compacted_message_count: 5,
+      deerflow_seq: 42,
+    },
+  });
+  expect(getMessageRunId(marker!)).toBeUndefined();
+});
+
 test("flattenThreadHistoryPages retains backward pages when the latest page refreshes", () => {
   const olderPage = {
     data: [runMessage(1), runMessage(2)],

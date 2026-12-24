@@ -291,9 +291,17 @@ event. Other event types retain their existing payload contracts.
 `SummarizationMiddleware` with `action` `summary_result`, including results
 reused from the no-op cache. The `changes` object carries the no-op and
 cache-skip flags, summary and previous-summary lengths, the number of
-summarized messages, and the middleware's cumulative counters; see
-[summarization.md](summarization.md). Summary text and message content are
-never copied into this event.
+summarized messages, the middleware's cumulative counters, a stable
+`marker_id`, and the optional generated `summary`; see
+[summarization.md](summarization.md). Manual `/compact` emits the same event
+shape once after its checkpoint write succeeds. Its host authority is tied to
+that live checkpoint-write reservation, and recorder failure is fail-open.
+
+The paginated conversation history reads message rows plus these summarize
+events in one thread-sequence window. The Gateway exposes an allowlisted
+`summary_marker` projection containing only the marker ID, compacted-message
+count, optional summary, sequence, and ordinary envelope timestamps. Raw
+middleware metadata and the remaining telemetry fields are not returned.
 
 Ordinary task-tool subagents forward loop-detection, tool-promotion, and
 tool-progress appends to the parent run loop through dedicated recorder context

@@ -169,6 +169,8 @@ The backend stamps bounded structured task-result and skill-read metadata before
 
 When the conversation grows long, summarizes older messages to reduce context size. The generated summary is stored in thread state and projected into later model calls as hidden durable context data, preserving meaning without keeping the original messages in the active transcript.
 
+After a successful automatic or manual compaction, conversation history shows an inline “messages were summarized” marker at the persisted event position. When summary text is available, the marker can expand to show it. The marker is informational: it has no feedback actions and is excluded from token usage, run duration, turn boundaries, and exports. Existing threads are not backfilled.
+
 The same middleware and the same `summarization.enabled` switch also compact subagent transcripts, so a single config covers both the Lead Agent and subagent chains (#3875).
 
 **Configuration**: `summarization:` section in `config.yaml`. See detailed configuration below.

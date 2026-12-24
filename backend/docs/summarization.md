@@ -82,6 +82,8 @@ same result for identical input; stochastic model outputs can vary.
 Each successful summary result emits a `middleware:summarize` journal event with
 `action="summary_result"`. Its `changes` include:
 
+- `marker_id`: a UUID-backed stable identity used by paginated history and the virtual list.
+- `summary`: the generated summary text shown only through the authenticated history marker projection.
 - `noop`: the result is byte-identical to the previous summary.
 - `llm_call_skipped`: every chunk in this pass came from the no-op cache.
 - `summary_chars`: length of the new summary.
@@ -96,6 +98,13 @@ The middleware's corresponding `summary_call_count`, `summary_noop_count`, and
 Event counter snapshots include their own result and remain consistent during
 concurrent compactions. Counters are cumulative across runs sharing that middleware
 instance; concurrent journal events may arrive in a different order.
+
+Manual `/compact` records the same marker contract after the checkpoint update
+has actually committed. It uses the checkpoint-write reservation as producer
+authority, writes exactly once per successful compaction request, and treats
+any event-store failure as telemetry loss rather than a compaction failure.
+The history API orders both automatic and manual markers by the event store's
+thread-global `seq`; it does not synthesize markers for older threads.
 
 `call_count` is not an LLM request count: a pass can process multiple chunks and
 try multiple candidates. Use per-call LLM journal events

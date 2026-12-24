@@ -7,6 +7,7 @@ import {
   extractReasoningContentFromMessage,
   hasContent,
   isHiddenFromUIMessage,
+  summaryMarkerOf,
   stripInternalMarkers,
 } from "../messages/utils";
 
@@ -38,6 +39,9 @@ function visibleMessages(
   options: ExportOptions,
 ): Message[] {
   return messages.filter((message) => {
+    if (summaryMarkerOf(message)) {
+      return false;
+    }
     if (!options.includeHidden && isHiddenFromUIMessage(message)) {
       return false;
     }

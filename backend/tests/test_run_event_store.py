@@ -429,6 +429,41 @@ class TestListMessagesByRun:
                 await close_engine()
 
 
+class TestListHistoryEvents:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
+    async def test_merges_only_messages_and_summary_events_by_seq(self, tmp_path, backend):
+        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+        from deerflow.runtime.events.store.db import DbRunEventStore
+        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
+
+        if backend == "db":
+            await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'history.db'}", sqlite_dir=str(tmp_path))
+            event_store = DbRunEventStore(get_session_factory())
+        elif backend == "jsonl":
+            event_store = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
+        else:
+            event_store = MemoryRunEventStore()
+
+        try:
+            for event_type, category in [
+                ("llm.human.input", "message"),
+                ("llm.request", "trace"),
+                ("middleware:summarize", "middleware"),
+                ("middleware:title", "middleware"),
+                ("llm.ai.response", "message"),
+            ]:
+                await event_store.put(thread_id="t1", run_id="r1", event_type=event_type, category=category)
+
+            assert [row["seq"] for row in await event_store.list_history_events("t1", limit=10, user_id=None)] == [1, 3, 5]
+            assert [row["seq"] for row in await event_store.list_history_events("t1", limit=2, user_id=None)] == [3, 5]
+            assert [row["seq"] for row in await event_store.list_history_events("t1", limit=10, before_seq=5, user_id=None)] == [1, 3]
+            assert [row["seq"] for row in await event_store.list_history_events("t1", limit=10, after_seq=1, user_id=None)] == [3, 5]
+        finally:
+            if backend == "db":
+                await close_engine()
+
+
 # -- count_messages --
 
 

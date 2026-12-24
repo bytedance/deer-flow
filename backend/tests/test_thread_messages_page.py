@@ -52,6 +52,33 @@ async def _put_message(store, run_id, message_type, message_id, *, caller="lead_
     )
 
 
+async def _put_summary_marker(
+    store,
+    run_id,
+    marker_id,
+    *,
+    compacted_message_count=2,
+    summary="Compressed context",
+):
+    return await store.put(
+        thread_id="thread-1",
+        run_id=run_id,
+        event_type="middleware:summarize",
+        category="middleware",
+        content={
+            "name": "DeerFlowSummarizationMiddleware",
+            "hook": "before_model",
+            "action": "summary_result",
+            "changes": {
+                "marker_id": marker_id,
+                "summarized_message_count": compacted_message_count,
+                "summary": summary,
+            },
+        },
+        metadata={"caller": "middleware:summarize", "secret": "must-not-leak"},
+    )
+
+
 def test_thread_page_orders_across_runs_and_paginates_without_gaps():
     store = MemoryRunEventStore()
 
@@ -72,6 +99,46 @@ def test_thread_page_orders_across_runs_and_paginates_without_gaps():
     assert [row["seq"] for row in older.json()["data"]] == [1, 2, 3]
     assert older.json()["has_more"] is False
     assert older.json()["next_before_seq"] is None
+
+
+def test_thread_page_merges_summary_markers_by_event_sequence_without_leaking_metadata():
+    store = MemoryRunEventStore()
+
+    async def seed():
+        await _put_message(store, "run-1", "human", "before")
+        await _put_message(store, "run-1", "ai", "answer")
+        await _put_summary_marker(store, "run-2", "summary-marker-stable")
+        await _put_message(store, "run-2", "human", "after")
+
+    asyncio.run(seed())
+    app = _make_app(store)
+    with TestClient(app) as client:
+        first = client.get("/api/threads/thread-1/messages/page?limit=2")
+        repeated = client.get("/api/threads/thread-1/messages/page?limit=2")
+        older = client.get("/api/threads/thread-1/messages/page?limit=2&before_seq=3")
+
+    assert first.status_code == 200, first.text
+    assert first.json() == repeated.json()
+    assert [row["seq"] for row in first.json()["data"]] == [3, 4]
+    marker = first.json()["data"][0]
+    assert marker == {
+        "thread_id": "thread-1",
+        "run_id": "run-2",
+        "event_type": "summary.marker",
+        "category": "message",
+        "content": {
+            "id": "summary-marker-stable",
+            "type": "summary_marker",
+            "content": "Compressed context",
+            "additional_kwargs": {"compacted_message_count": 2},
+        },
+        "metadata": {},
+        "seq": 3,
+        "created_at": marker["created_at"],
+        "feedback": None,
+    }
+    assert [row["seq"] for row in older.json()["data"]] == [1, 2]
+    assert older.json()["has_more"] is False
 
 
 @pytest.mark.parametrize("caller", ["middleware:title", "subagent:general-purpose"])
@@ -164,8 +231,8 @@ def test_thread_page_scans_large_middleware_only_region_with_production_batch_si
         await _put_message(store, "run-new", "ai", "visible-new-ai")
 
     asyncio.run(seed())
-    original_list_messages = store.list_messages
-    store.list_messages = AsyncMock(wraps=original_list_messages)
+    original_list_history_events = store.list_history_events
+    store.list_history_events = AsyncMock(wraps=original_list_history_events)
     app = _make_app(store)
     with TestClient(app) as client:
         response = client.get("/api/threads/thread-1/messages/page?limit=2")
@@ -175,7 +242,7 @@ def test_thread_page_scans_large_middleware_only_region_with_production_batch_si
     assert [row["seq"] for row in body["data"]] == [404, 405]
     assert body["has_more"] is True
     assert body["next_before_seq"] == 404
-    assert store.list_messages.await_count == 3
+    assert store.list_history_events.await_count == 3
 
 
 def test_thread_page_filters_all_successfully_superseded_runs_before_filling():
@@ -308,7 +375,7 @@ def test_thread_page_keeps_earlier_branch_turns_when_the_last_one_is_regenerated
 
 def test_thread_page_logs_rows_missing_sequence_values(caplog):
     store = AsyncMock()
-    store.list_messages.return_value = [{"run_id": "run-1", "content": {"type": "human"}}]
+    store.list_history_events.return_value = [{"run_id": "run-1", "content": {"type": "human"}}]
     app = _make_app(store)
 
     with caplog.at_level(logging.ERROR, logger="app.gateway.routers.thread_runs"):
@@ -323,7 +390,7 @@ def test_thread_page_logs_rows_missing_sequence_values(caplog):
 
 def test_thread_page_logs_when_scan_cursor_does_not_advance(caplog):
     store = AsyncMock()
-    store.list_messages.return_value = [{"run_id": "run-1", "seq": 10, "content": {"type": "human"}}]
+    store.list_history_events.return_value = [{"run_id": "run-1", "seq": 10, "content": {"type": "human"}}]
     app = _make_app(store)
 
     with caplog.at_level(logging.ERROR, logger="app.gateway.routers.thread_runs"):
@@ -346,9 +413,9 @@ def test_thread_page_feedback_only_attaches_to_global_last_ai_row():
         await _put_message(store, "run-1", "ai", "final")
 
     asyncio.run(seed())
-    original_list_messages = store.list_messages
+    original_list_history_events = store.list_history_events
     original_get_last_visible_ai_seq_by_run = store.get_last_visible_ai_seq_by_run
-    store.list_messages = AsyncMock(wraps=original_list_messages)
+    store.list_history_events = AsyncMock(wraps=original_list_history_events)
     store.get_last_visible_ai_seq_by_run = AsyncMock(wraps=original_get_last_visible_ai_seq_by_run)
     feedback = {"run-1": {"feedback_id": "fb-1", "rating": 1, "comment": "good"}}
     app = _make_app(store, feedback=feedback)
@@ -359,7 +426,7 @@ def test_thread_page_feedback_only_attaches_to_global_last_ai_row():
     assert data[0]["feedback"] is None
     assert data[1]["feedback"] is None
     assert data[2]["feedback"] == {"feedback_id": "fb-1", "rating": 1, "comment": "good"}
-    scan_user_id = store.list_messages.await_args.kwargs["user_id"]
+    scan_user_id = store.list_history_events.await_args.kwargs["user_id"]
     enrichment_user_id = store.get_last_visible_ai_seq_by_run.await_args.kwargs["user_id"]
     assert enrichment_user_id == scan_user_id
     feedback_repo = app.state.feedback_repo
@@ -369,7 +436,7 @@ def test_thread_page_feedback_only_attaches_to_global_last_ai_row():
 
 def test_thread_page_helpers_forward_explicit_user_without_request_context():
     event_store = AsyncMock()
-    event_store.list_messages.return_value = []
+    event_store.list_history_events.return_value = []
     event_store.get_last_visible_ai_seq_by_run.return_value = {}
     run_manager = AsyncMock()
     run_manager.list_successful_regenerate_sources.return_value = set()
@@ -396,13 +463,13 @@ def test_thread_page_helpers_forward_explicit_user_without_request_context():
 
     asyncio.run(exercise_helpers())
 
-    assert event_store.list_messages.await_args.kwargs["user_id"] == "background-user"
+    assert event_store.list_history_events.await_args.kwargs["user_id"] == "background-user"
     assert event_store.get_last_visible_ai_seq_by_run.await_args.kwargs["user_id"] == "background-user"
 
 
 def test_thread_page_scan_rejects_any_row_without_sequence():
     event_store = AsyncMock()
-    event_store.list_messages.return_value = [
+    event_store.list_history_events.return_value = [
         {"run_id": "run-1", "seq": 1, "content": {"type": "human"}},
         {"run_id": "run-1", "content": {"type": "ai"}},
     ]

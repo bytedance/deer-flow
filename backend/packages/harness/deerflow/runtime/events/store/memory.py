@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore
+from deerflow.runtime.events.summary_marker import is_conversation_history_event
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 
 
@@ -161,6 +162,13 @@ class MemoryRunEventStore(RunEventStore):
         else:
             # Return the latest `limit` records, ascending.
             return deepcopy(messages[-limit:])
+
+    async def list_history_events(self, thread_id, *, limit=50, before_seq=None, after_seq=None, user_id: str | None | _AutoSentinel = AUTO):
+        events = self._events.get(thread_id, [])
+        lo = 0 if after_seq is None else bisect.bisect_right(events, after_seq, key=lambda event: event["seq"])
+        hi = len(events) if before_seq is None else bisect.bisect_left(events, before_seq, key=lambda event: event["seq"])
+        window = [event for event in events[lo:hi] if is_conversation_history_event(event)]
+        return deepcopy(window[:limit] if after_seq is not None else window[-limit:])
 
     async def list_events(
         self,

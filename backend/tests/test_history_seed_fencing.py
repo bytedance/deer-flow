@@ -99,6 +99,31 @@ async def test_host_seed_commits_multiple_synthetic_turns(seed_db):
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_reservation_can_write_only_the_manual_compaction_marker(seed_db):
+    db = seed_db
+    async with db.manager.reserve_thread_operation("thread", kind=ThreadOperationKind.checkpoint_write, user_id="alice") as reservation:
+        authority = producer.compaction_event_authority(reservation)
+        assert authority is not None
+        with producer.producer_scope(authority):
+            row = await db.events.put(
+                thread_id="thread",
+                run_id=reservation.run_id,
+                event_type="middleware:summarize",
+                category="middleware",
+                content={"action": "summary_result", "changes": {"marker_id": "summary-marker-1", "summarized_message_count": 2}},
+            )
+            with pytest.raises(producer.RunEventProducerRejected):
+                await db.events.put(
+                    thread_id="thread",
+                    run_id=reservation.run_id,
+                    event_type="middleware:title",
+                    category="middleware",
+                    content={"action": "summary_result"},
+                )
+    assert row["seq"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["thread", "owner", "incarnation", "reservation", "worker", "revision", "run_id", "category", "type"])
 async def test_invalid_seed_grant_rejects_whole_batch(seed_db, mutation):
     db = seed_db

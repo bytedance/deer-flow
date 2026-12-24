@@ -1945,6 +1945,10 @@ export const enUS: Translations = {
       `The service is temporarily unavailable (HTTP ${status}). Please try again.`,
     outlineLabel: "Conversation outline",
     outlineAttachmentFallback: "Image or file message",
+    summaryMarker: (count) =>
+      `${count} ${count === 1 ? "message was" : "messages were"} summarized`,
+    showSummary: "Show summary",
+    hideSummary: "Hide summary",
   },
 
   // Chats

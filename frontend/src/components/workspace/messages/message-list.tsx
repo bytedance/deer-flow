@@ -149,6 +149,7 @@ import { ScheduledTaskCard } from "./scheduled-task-card";
 import { ScheduledTaskEventLine } from "./scheduled-task-event-line";
 import { MessageListSkeleton } from "./skeleton";
 import { SubtaskCard } from "./subtask-card";
+import { SummaryMarkerCard } from "./summary-marker-card";
 import {
   VirtualMessageList,
   type VirtualMessageListHandle,
@@ -1462,6 +1463,14 @@ function MessageListContent({
                 : undefined
             }
             renderGroup={(group, groupIndex) => {
+              if (group.type === "assistant:summary-marker") {
+                return (
+                  <SummaryMarkerCard
+                    compactedMessageCount={group.compactedMessageCount}
+                    summary={group.summary}
+                  />
+                );
+              }
               const turnUsageMessages =
                 turnUsageMessagesByGroupIndex[groupIndex];
               const groupIsLoading =

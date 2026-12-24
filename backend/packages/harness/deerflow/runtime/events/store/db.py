@@ -26,8 +26,9 @@ from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunRow
 from deerflow.persistence.run.sql import RunRepository
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.events.message_identity import message_identity
-from deerflow.runtime.events.producer import HistorySeedAuthority, RunEventProducerRejected, current_producer
+from deerflow.runtime.events.producer import CompactionEventAuthority, HistorySeedAuthority, RunEventProducerRejected, current_producer
 from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard
+from deerflow.runtime.events.summary_marker import SUMMARY_EVENT_TYPE
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user, resolve_user_id
 from deerflow.utils.time import coerce_iso
 
@@ -247,6 +248,9 @@ class DbRunEventStore(RunEventStore):
         if isinstance(authority, HistorySeedAuthority):
             await self._admit_history_seed(session, events, authority)
             return
+        if isinstance(authority, CompactionEventAuthority):
+            await self._admit_compaction_event(session, events, authority)
+            return
         for event in events:
             if (event["thread_id"], event["run_id"], event.get("user_id", authority.user_id)) != (authority.thread_id, authority.run_id, authority.user_id):
                 raise RunEventProducerRejected("Event batch must match one admitted Run and owner")
@@ -295,6 +299,23 @@ class DbRunEventStore(RunEventStore):
         if session.get_bind().dialect.name == "postgresql":
             await session.execute(text("SELECT set_config('deerflow.event_authority', :authority, true)"), {"authority": json.dumps(authority.to_storage())})
 
+    async def _admit_compaction_event(self, session: AsyncSession, events: list[dict], authority: CompactionEventAuthority) -> None:
+        if not all(authority.allows(event) for event in events):
+            raise RunEventProducerRejected("Compaction event is outside the host grant")
+        await self._acquire_thread_mutation_fence(session, authority.thread_id)
+        reservation = await session.scalar(select(RunRow).where(RunRow.run_id == authority.reservation_id).with_for_update().execution_options(populate_existing=True))
+        if (
+            reservation is None
+            or (reservation.thread_id, reservation.user_id, reservation.run_incarnation, reservation.producer_epoch, reservation.owner_worker_id, reservation.evidence_retention_revision)
+            != (authority.thread_id, authority.user_id, authority.reservation_incarnation, authority.producer_epoch, authority.owner_worker_id, authority.retention_revision)
+            or (reservation.operation_kind, reservation.status, reservation.producer_state) != ("checkpoint_write", "pending", "open")
+        ):
+            raise RunEventProducerRejected("Compaction reservation was revoked or replaced")
+        if reservation.lease_expires_at is not None and not await session.scalar(select(RunRepository._live_lease_predicate(session)).where(RunRow.run_id == authority.reservation_id)):
+            raise RunEventProducerRejected("Compaction reservation lease expired")
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(text("SELECT set_config('deerflow.event_authority', :authority, true)"), {"authority": json.dumps(authority.to_storage())})
+
     async def close_producer(self, authority) -> bool:
         """Persist explicit drained closure; never infer closure from Run.status."""
         if authority is None or authority.source != "producer":
@@ -329,7 +350,19 @@ class DbRunEventStore(RunEventStore):
         async with self._get_write_lock(thread_id):
             async with self._sf() as session:
                 async with session.begin():
-                    await self._admit_events(session, [{"thread_id": thread_id, "run_id": run_id, "user_id": user_id, "event_type": event_type}])
+                    await self._admit_events(
+                        session,
+                        [
+                            {
+                                "thread_id": thread_id,
+                                "run_id": run_id,
+                                "user_id": user_id,
+                                "event_type": event_type,
+                                "category": category,
+                                "content": content,
+                            }
+                        ],
+                    )
                     max_seq = await self._max_seq_for_thread(session, thread_id)
                     seq = (max_seq or 0) + 1
                     row = RunEventRow(
@@ -425,7 +458,19 @@ class DbRunEventStore(RunEventStore):
         async with self._get_write_lock(thread_id):
             async with self._sf() as session:
                 async with session.begin():
-                    await self._admit_events(session, [{"thread_id": thread_id, "run_id": run_id, "user_id": user_id, "event_type": event_type}])
+                    await self._admit_events(
+                        session,
+                        [
+                            {
+                                "thread_id": thread_id,
+                                "run_id": run_id,
+                                "user_id": user_id,
+                                "event_type": event_type,
+                                "category": category,
+                                "content": content,
+                            }
+                        ],
+                    )
                     max_seq = await self._max_seq_for_thread(session, thread_id)
                     if lifecycle_guard is not None:
                         admitted = await lifecycle_guard.check_in_session(session) if isinstance(lifecycle_guard, SessionAwareRunEventLifecycleGuard) else await lifecycle_guard()
@@ -491,6 +536,34 @@ class DbRunEventStore(RunEventStore):
                 result = await session.execute(stmt)
                 rows = list(result.scalars())
                 return [self._row_to_dict(r) for r in reversed(rows)]
+
+    async def list_history_events(
+        self,
+        thread_id,
+        *,
+        limit=50,
+        before_seq=None,
+        after_seq=None,
+        user_id: str | None | _AutoSentinel = AUTO,
+    ):
+        resolved_user_id = resolve_user_id(user_id, method_name="DbRunEventStore.list_history_events")
+        stmt = select(RunEventRow).where(
+            RunEventRow.thread_id == thread_id,
+            or_(RunEventRow.category == "message", RunEventRow.event_type == SUMMARY_EVENT_TYPE),
+        )
+        if resolved_user_id is not None:
+            stmt = stmt.where(RunEventRow.user_id == resolved_user_id)
+        if before_seq is not None:
+            stmt = stmt.where(RunEventRow.seq < before_seq)
+        if after_seq is not None:
+            stmt = stmt.where(RunEventRow.seq > after_seq)
+        stmt = stmt.order_by(RunEventRow.seq.asc() if after_seq is not None else RunEventRow.seq.desc()).limit(limit)
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            rows = list(result.scalars())
+        if after_seq is None:
+            rows.reverse()
+        return [self._row_to_dict(row) for row in rows]
 
     async def evidence_receipt(self, thread_id: str, run_id: str):
         """Capture acknowledged durable bounds after the journal's producer drain."""

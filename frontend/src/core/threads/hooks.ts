@@ -51,6 +51,7 @@ import {
   extractContentFromMessage,
   hasToolCalls,
   isHiddenFromUIMessage,
+  summaryMarkerOf,
 } from "../messages/utils";
 import type { FileInMessage } from "../messages/utils";
 import type { InputMode, ReasoningEffortValue } from "../models/reasoning";
@@ -746,7 +747,7 @@ export function buildVisibleHistoryMessages(
     // place a checkpoint copy that falls outside the loaded window (#4666).
     ...visibleRows.map((message) => ({
       ...message.content,
-      run_id: message.run_id,
+      ...(summaryMarkerOf(message.content) ? {} : { run_id: message.run_id }),
       additional_kwargs: {
         ...message.content.additional_kwargs,
         [MESSAGE_SEQ_KEY]: message.seq,

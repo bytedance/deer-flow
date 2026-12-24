@@ -31,7 +31,7 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0068_coordination_parent_thread"
+HEAD = "0069_compaction_event_authority"
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -391,11 +391,13 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     scheduled_task_subagents_revision = "0063_scheduled_task_subagents"
     batch_item_retry_revision = "0065_batch_item_retry_generation"
     provider_backoff_revision = "0067_batch_item_provider_backoff"
+    parent_thread_revision = "0068_coordination_parent_thread"
     task_list_index_revision = "0066_coord_task_list_index"
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == provider_backoff_revision
+    assert script.get_revision(HEAD).down_revision == parent_thread_revision
+    assert script.get_revision(parent_thread_revision).down_revision == provider_backoff_revision
     assert script.get_revision(provider_backoff_revision).down_revision == task_list_index_revision
     assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision
     revision = HEAD

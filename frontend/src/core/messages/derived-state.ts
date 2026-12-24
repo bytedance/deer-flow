@@ -58,6 +58,15 @@ function canReuseMessageGroup(
   ) {
     return false;
   }
+  if (
+    previous.type === "assistant:summary-marker" &&
+    next.type === "assistant:summary-marker"
+  ) {
+    return (
+      previous.compactedMessageCount === next.compactedMessageCount &&
+      previous.summary === next.summary
+    );
+  }
   return previous.messages.every((message, index) => {
     const nextMessage = next.messages[index];
     return (
@@ -200,12 +209,17 @@ export function deriveAssistantTurnUsageState(
   for (let index = recomputeStart; index < groups.length; index += 1) {
     const group = groups[index];
     if (!group) continue;
+    if (group.type === "assistant:summary-marker") {
+      continue;
+    }
     if (group.type === "human") {
       turnStartIndex = null;
       continue;
     }
     turnStartIndex ??= index;
-    const nextGroup = groups[index + 1];
+    const nextGroup = groups
+      .slice(index + 1)
+      .find((candidate) => candidate.type !== "assistant:summary-marker");
     if (nextGroup && nextGroup.type !== "human") continue;
     byGroupIndex[index] = groups
       .slice(turnStartIndex, index + 1)

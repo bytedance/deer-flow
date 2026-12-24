@@ -63,6 +63,35 @@ class HistorySeedAuthority:
         )
 
 
+@dataclass(frozen=True)
+class CompactionEventAuthority:
+    """Host grant for one marker written under a checkpoint reservation."""
+
+    thread_id: str
+    user_id: str | None
+    reservation_id: str
+    reservation_incarnation: str
+    producer_epoch: str
+    owner_worker_id: str
+    retention_revision: int
+    source: Literal["compaction"] = "compaction"
+
+    def to_storage(self) -> dict:
+        return asdict(self)
+
+    def allows(self, event: dict) -> bool:
+        content = event.get("content")
+        return (
+            event.get("thread_id") == self.thread_id
+            and event.get("run_id") == self.reservation_id
+            and event.get("user_id", self.user_id) == self.user_id
+            and event.get("category") == "middleware"
+            and event.get("event_type") == "middleware:summarize"
+            and isinstance(content, dict)
+            and content.get("action") == "summary_result"
+        )
+
+
 def history_seed_authority(reservation, thread: dict, *, seed_kind: Literal["checkpoint", "branch"]) -> HistorySeedAuthority:
     """Use only the host's committed reservation and captured thread identity."""
     if (
@@ -91,10 +120,31 @@ def history_seed_authority(reservation, thread: dict, *, seed_kind: Literal["che
     )
 
 
-_authority: ContextVar[RunEventAuthority | HistorySeedAuthority | None] = ContextVar("deerflow_event_authority", default=None)
+def compaction_event_authority(reservation) -> CompactionEventAuthority | None:
+    """Bind a manual marker to the live reservation that performed the write."""
+
+    if getattr(reservation, "operation_kind", None) != "checkpoint_write" or getattr(reservation, "store_only", False):
+        raise RunEventProducerRejected("Compaction events require a live host checkpoint reservation")
+    if not getattr(reservation, "run_incarnation", None) or not getattr(reservation, "producer_epoch", None) or not getattr(reservation, "owner_worker_id", None):
+        # Process-local RunManager + event-store deployments have no durable
+        # producer identity to fence. Their stores use the established
+        # authority-free contract; strict DB stores reject this scope.
+        return None
+    return CompactionEventAuthority(
+        thread_id=reservation.thread_id,
+        user_id=reservation.user_id,
+        reservation_id=reservation.run_id,
+        reservation_incarnation=reservation.run_incarnation,
+        producer_epoch=reservation.producer_epoch,
+        owner_worker_id=reservation.owner_worker_id,
+        retention_revision=reservation.evidence_retention_revision,
+    )
 
 
-def current_producer() -> RunEventAuthority | HistorySeedAuthority | None:
+_authority: ContextVar[RunEventAuthority | HistorySeedAuthority | CompactionEventAuthority | None] = ContextVar("deerflow_event_authority", default=None)
+
+
+def current_producer() -> RunEventAuthority | HistorySeedAuthority | CompactionEventAuthority | None:
     return _authority.get()
 
 
@@ -126,7 +176,7 @@ def run_producer_context(function):
 
 
 @contextmanager
-def producer_scope(authority: RunEventAuthority | HistorySeedAuthority | None):
+def producer_scope(authority: RunEventAuthority | HistorySeedAuthority | CompactionEventAuthority | None):
     token = _authority.set(authority)
     try:
         yield

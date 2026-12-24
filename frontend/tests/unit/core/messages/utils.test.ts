@@ -202,6 +202,41 @@ test("aggregates token usage messages once per assistant turn", () => {
   ).toEqual([null, null, ["ai-1", "ai-2"], null, ["ai-3"]]);
 });
 
+test("summary markers are standalone groups and transparent to turn usage", () => {
+  const messages = [
+    { id: "human-1", type: "human", content: "Question" },
+    {
+      id: "ai-1",
+      type: "ai",
+      content: "Answer",
+      usage_metadata: { input_tokens: 2, output_tokens: 3, total_tokens: 5 },
+    },
+    {
+      id: "summary-marker-1",
+      type: "summary_marker",
+      content: "Earlier context",
+      additional_kwargs: { compacted_message_count: 4 },
+    },
+    { id: "human-2", type: "human", content: "Next question" },
+  ] as unknown as Message[];
+
+  const groups = getMessageGroups(messages);
+  expect(groups.map((group) => group.type)).toEqual([
+    "human",
+    "assistant",
+    "assistant:summary-marker",
+    "human",
+  ]);
+  expect(groups[2]).toMatchObject({
+    id: "summary-marker-1",
+    compactedMessageCount: 4,
+    summary: "Earlier context",
+  });
+  const usage = getAssistantTurnUsageMessages(groups);
+  expect(usage[1]?.map((message) => message.id)).toEqual(["ai-1"]);
+  expect(usage[2]).toBeNull();
+});
+
 describe("branchable assistant groups", () => {
   const messages = [
     { id: "human-1", type: "human", content: "First question" },

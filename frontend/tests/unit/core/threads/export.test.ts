@@ -370,3 +370,19 @@ it("exports serialized calls as structured calls only when opted in", () => {
     JSON.parse(formatThreadAsJSON(makeThread(), [message])).messages,
   ).toEqual([]);
 });
+
+it("does not export summary marker cards", () => {
+  const marker = {
+    id: "summary-marker-1",
+    type: "summary_marker",
+    content: "Internal saved summary",
+    additional_kwargs: { compacted_message_count: 8 },
+  } as unknown as Message;
+
+  expect(formatThreadAsMarkdown(makeThread(), [marker])).not.toContain(
+    "Internal saved summary",
+  );
+  expect(
+    JSON.parse(formatThreadAsJSON(makeThread(), [marker])).messages,
+  ).toEqual([]);
+});

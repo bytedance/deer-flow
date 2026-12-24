@@ -131,6 +131,8 @@ updated_config = await accessor.aupdate(
 
 压缩失败保持原有对外表现：摘要生成失败抛出 `ContextCompactionFailed("summary generation failed")`，对应 HTTP 500 `Failed to compact thread context.`；压缩开关关闭则是 409 `Context compaction is disabled.`
 
+检查点更新成功后，Gateway 会在同一个 checkpoint-write reservation 下尽力记录一条摘要标记，分页历史按持久事件序号放置它。标记写入采用 fail-open；事件存储故障不会回滚压缩，也不会把成功的压缩误报为失败。
+
 ## 相关章节
 
 - [通道模式](/docs/harness/checkpoints/modes) —— 跨模式恢复首先会撞上的失败关闭模式门。

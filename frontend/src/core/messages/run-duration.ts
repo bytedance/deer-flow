@@ -43,6 +43,9 @@ export function getRunDurationDisplaysByGroupIndex(
   const lastGroupIndexByRunId = new Map<string, number>();
 
   groups.forEach((group, groupIndex) => {
+    if (group.type === "assistant:summary-marker") {
+      return;
+    }
     for (const message of group.messages) {
       const runId = getMessageRunId(message);
       if (!runId) {

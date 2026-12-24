@@ -11,6 +11,7 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from deerflow.runtime.events.summary_marker import project_summary_marker_event
 from deerflow.runtime.visible_conversation import VisibleMessage, project_visible_message
 
 if TYPE_CHECKING:
@@ -61,6 +62,7 @@ async def read_visible_message_page(
         include_extra=True,
         batch_size=batch_size,
         message_filter=message_filter,
+        include_summary_markers=True,
     )
 
 
@@ -108,6 +110,7 @@ async def scan_visible_thread_messages(
     include_extra: bool,
     batch_size: int,
     message_filter: Callable[[dict[str, Any]], bool] | None = None,
+    include_summary_markers: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Scan raw message rows until ``limit`` visible rows survive filtering."""
     needed = limit + 1 if include_extra else limit
@@ -116,7 +119,8 @@ async def scan_visible_thread_messages(
         visible: list[dict[str, Any]] = []
         scan_after = after_seq
         while len(visible) < needed:
-            raw = await event_store.list_messages(
+            reader = event_store.list_history_events if include_summary_markers else event_store.list_messages
+            raw = await reader(
                 thread_id,
                 limit=batch_size,
                 after_seq=scan_after,
@@ -126,7 +130,10 @@ async def scan_visible_thread_messages(
                 break
             _validate_message_scan_rows(raw, thread_id=thread_id, scan_before=None, scan_after=scan_after)
             reached_before_bound = False
-            for row in raw:
+            for raw_row in raw:
+                row = project_summary_marker_event(raw_row) if include_summary_markers else raw_row
+                if row is None:
+                    continue
                 if before_seq is not None and row["seq"] >= before_seq:
                     reached_before_bound = True
                     break
@@ -147,7 +154,8 @@ async def scan_visible_thread_messages(
     visible_desc: list[dict[str, Any]] = []
     scan_before = before_seq
     while len(visible_desc) < needed:
-        raw = await event_store.list_messages(
+        reader = event_store.list_history_events if include_summary_markers else event_store.list_messages
+        raw = await reader(
             thread_id,
             limit=batch_size,
             before_seq=scan_before,
@@ -156,7 +164,10 @@ async def scan_visible_thread_messages(
         if not raw:
             break
         _validate_message_scan_rows(raw, thread_id=thread_id, scan_before=scan_before, scan_after=None)
-        for row in reversed(raw):
+        for raw_row in reversed(raw):
+            row = project_summary_marker_event(raw_row) if include_summary_markers else raw_row
+            if row is None:
+                continue
             if (not include_middleware and _is_thread_history_hidden_message_row(row, thread_id=thread_id)) or row.get("run_id") in hidden_run_ids or (message_filter is not None and not message_filter(row)):
                 continue
             visible_desc.append(row)

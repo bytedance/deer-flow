@@ -34,7 +34,9 @@ from deerflow.persistence.thread_meta.memory import THREADS_NS, MemoryThreadMeta
 from deerflow.runtime import ConflictError, RunManager, ThreadOperationKind
 from deerflow.runtime.checkpoint_mode import CheckpointModeMismatchError, CheckpointModeReconfigurationError
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, CheckpointStateRead
+from deerflow.runtime.context_compaction import ThreadCompactionResult
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.goal import build_goal_outcome, build_goal_state, write_thread_goal
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
@@ -199,6 +201,63 @@ def test_compact_pending_approval_guard_uses_raw_checkpoint_signal(monkeypatch) 
 
     assert response.status_code == 409, response.text
     assert guard.await_args.kwargs == {}
+
+
+def test_manual_compact_records_one_summary_marker_and_event_failure_is_fail_open(monkeypatch) -> None:
+    app, _store, _checkpointer = _build_thread_app()
+    event_store = MemoryRunEventStore()
+    app.state.run_event_store = event_store
+    thread_id = "manual-summary-marker"
+    monkeypatch.setattr(
+        threads,
+        "build_checkpoint_state_mutation_accessor",
+        lambda *_args, **_kwargs: (
+            SimpleNamespace(),
+            {"configurable": {"thread_id": thread_id}},
+        ),
+    )
+    monkeypatch.setattr(
+        threads,
+        "prepare_share_copy_compaction",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        threads,
+        "compact_thread_context",
+        AsyncMock(
+            return_value=ThreadCompactionResult(
+                thread_id=thread_id,
+                compacted=True,
+                removed_message_count=3,
+                preserved_message_count=1,
+                summary_updated=True,
+                checkpoint_id="checkpoint-new",
+                summary_text="Manual summary",
+            )
+        ),
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/threads", json={"thread_id": thread_id}).status_code == 200
+        response = client.post(f"/api/threads/{thread_id}/compact", json={"force": True})
+
+    assert response.status_code == 200, response.text
+    [event] = asyncio.run(event_store.list_history_events(thread_id, limit=10))
+    changes = event["content"]["changes"]
+    assert event["event_type"] == "middleware:summarize"
+    assert changes["marker_id"].startswith("summary-marker-")
+    assert changes["summarized_message_count"] == 3
+    assert changes["summary"] == "Manual summary"
+
+    event_store.put = AsyncMock(side_effect=RuntimeError("event store unavailable"))
+    with TestClient(app) as client:
+        failed_event_response = client.post(
+            f"/api/threads/{thread_id}/compact",
+            json={"force": True},
+        )
+
+    assert failed_event_response.status_code == 200, failed_event_response.text
+    event_store.put.assert_awaited_once()
 
 
 @pytest.mark.anyio

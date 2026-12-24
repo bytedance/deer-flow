@@ -199,6 +199,31 @@ describe("incremental message derivation", () => {
     expect(next.byGroupIndex[1]).toBe(initial.byGroupIndex[1]);
     expect(next.byGroupIndex.at(-1)).not.toBe(initial.byGroupIndex.at(-1));
   });
+
+  it("reuses a summary marker group across repeated history reads", () => {
+    const marker = () =>
+      ({
+        id: "summary-marker-stable",
+        type: "summary_marker",
+        content: "Saved summary",
+        additional_kwargs: { compacted_message_count: 7 },
+      }) as unknown as Message;
+    const initial = deriveStableMessageGroups(
+      [message("human", "h-1", "before"), marker()],
+      false,
+      [],
+      false,
+    );
+    const refreshed = deriveStableMessageGroups(
+      [message("human", "h-1", "before"), marker()],
+      false,
+      initial,
+      false,
+    );
+
+    expect(refreshed[1]?.type).toBe("assistant:summary-marker");
+    expect(refreshed[1]).toBe(initial[1]);
+  });
 });
 
 it("keeps pre-clarification answers stable through hidden replies, reconnect, and settlement", () => {

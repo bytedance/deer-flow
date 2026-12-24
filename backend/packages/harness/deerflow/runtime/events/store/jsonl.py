@@ -406,6 +406,17 @@ class JsonlRunEventStore(RunEventStore):
         else:
             return messages[-limit:]
 
+    async def list_history_events(self, thread_id, *, limit=50, before_seq=None, after_seq=None, user_id: str | None | _AutoSentinel = AUTO):
+        from deerflow.runtime.events.summary_marker import is_conversation_history_event
+
+        events = [event for event in await asyncio.to_thread(self._read_thread_events, thread_id) if is_conversation_history_event(event)]
+        if before_seq is not None:
+            events = [event for event in events if event["seq"] < before_seq]
+        if after_seq is not None:
+            events = [event for event in events if event["seq"] > after_seq]
+            return events[:limit]
+        return events[-limit:]
+
     async def find_latest_ai_message_run_ids(
         self,
         thread_id: str,

@@ -42,6 +42,8 @@ BEGIN
     IF a->>'source'='history_seed' THEN
         SELECT * INTO r FROM runs WHERE run_id=a->>'reservation_id' FOR UPDATE;
         SELECT * INTO t FROM threads_meta WHERE thread_id=NEW.thread_id FOR UPDATE;
+    ELSIF a->>'source'='compaction' THEN
+        SELECT * INTO r FROM runs WHERE run_id=a->>'reservation_id' FOR UPDATE;
     ELSE
         SELECT * INTO r FROM runs WHERE run_id=NEW.run_id FOR UPDATE;
     END IF;
@@ -70,6 +72,25 @@ BEGIN
            OR substring(NEW.run_id FROM length(seed_prefix)+1) !~ '^(0|[1-9][0-9]*)$'
            OR NEW.category <> 'message' OR NEW.event_type NOT IN ('llm.human.input','llm.ai.response','llm.tool.result') THEN
             RAISE EXCEPTION 'History seed authority is missing, stale or outside the host grant' USING ERRCODE='42501';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF a->>'source'='compaction' THEN
+        IF r.run_id IS NULL
+           OR r.operation_kind <> 'checkpoint_write' OR r.status <> 'pending' OR r.producer_state IS DISTINCT FROM 'open'
+           OR r.run_id IS DISTINCT FROM NEW.run_id
+           OR r.thread_id IS DISTINCT FROM NEW.thread_id
+           OR r.user_id IS DISTINCT FROM NEW.user_id
+           OR a->>'reservation_id' IS DISTINCT FROM NEW.run_id
+           OR a->>'thread_id' IS DISTINCT FROM NEW.thread_id
+           OR a->>'user_id' IS DISTINCT FROM NEW.user_id
+           OR r.run_incarnation IS NULL OR a->>'reservation_incarnation' IS DISTINCT FROM r.run_incarnation
+           OR r.producer_epoch IS NULL OR a->>'producer_epoch' IS DISTINCT FROM r.producer_epoch
+           OR r.owner_worker_id IS NULL OR a->>'owner_worker_id' IS DISTINCT FROM r.owner_worker_id
+           OR (a->>'retention_revision')::bigint IS DISTINCT FROM r.evidence_retention_revision
+           OR (r.lease_expires_at IS NOT NULL AND r.lease_expires_at <= clock_timestamp())
+           OR NEW.category <> 'middleware' OR NEW.event_type <> 'middleware:summarize' THEN
+            RAISE EXCEPTION 'Compaction authority is missing, stale or outside the host grant' USING ERRCODE='42501';
         END IF;
         RETURN NEW;
     END IF;
