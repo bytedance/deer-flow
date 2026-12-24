@@ -468,6 +468,20 @@ class TestGuardrailMiddleware:
         assert "oap.denied" in result.content
         assert "Failed to record middleware:guardrail event" in caplog.text
 
+    # Journal: a task-tool subagent has no journal and records through its recorder.
+    def test_subagent_denial_records_through_task_tool_recorder(self):
+        recorder = _FakeJournal()
+        mw = GuardrailMiddleware(_DenyAllProvider())
+        req = _make_tool_call_request("bash", context={"__run_guardrail_recorder": recorder, "is_subagent": True})
+
+        mw.wrap_tool_call(req, MagicMock())
+
+        assert len(recorder.calls) == 1
+        event = recorder.calls[0]
+        assert event["tag"] == "guardrail"
+        assert event["action"] == "deny_tool_call"
+        assert event["changes"]["is_subagent"] is True
+
     # Journal: the async denial path records the same guardrail audit event.
     def test_async_denied_tool_records_guardrail_event(self):
         journal = _FakeJournal()
