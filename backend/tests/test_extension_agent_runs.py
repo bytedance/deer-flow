@@ -677,6 +677,56 @@ async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(run
 
 
 @pytest.mark.asyncio
+async def test_wait_returns_an_immediately_answerable_approval(worker_gateway, monkeypatch):
+    import asyncio
+
+    from langgraph.types import interrupt
+
+    from deerflow.config.app_config import get_app_config
+
+    _, runs, state, _, owner = worker_gateway
+    get_app_config().hitl_approval.enabled = True
+    payload = {
+        "kind": "hitl_approval",
+        "version": 2,
+        "request_id": "req-1",
+        "pending_tool_call_ids": ["call-1"],
+        "allowed_decisions": ["approve", "reject"],
+        "actions": [{"request_id": "req-1", "tool_call_id": "call-1", "tool_name": "write_file"}],
+    }
+
+    async def request_approval(prompt, runtime):
+        interrupt(payload)
+
+    state.present_worker_report = request_approval
+    committed, release = asyncio.Event(), asyncio.Event()
+    update_status = state.run_store.update_status
+
+    async def hold_pause_ack(run_id, status, **kwargs):
+        updated = await update_status(run_id, status, **kwargs)
+        if updated and status == "waiting_for_input":
+            # A reader can observe the committed row before the worker runs again.
+            committed.set()
+            await release.wait()
+        return updated
+
+    monkeypatch.setattr(state.run_store, "update_status", hold_pause_ack)
+    thread = await runs.create_thread(thread_id="approval-pause")
+    try:
+        first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "write"}]})
+        await asyncio.wait_for(committed.wait(), 5)
+        assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+        reply = {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}
+        resumed = await runs.resume(thread_id=thread, resume=reply)
+    finally:
+        release.set()
+    assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
+    answered = await state.run_store.get(first.run_id, user_id=owner)
+    assert answered["status"] == "success"
+    assert "hitl_approval" not in answered["metadata"]
+
+
+@pytest.mark.asyncio
 async def test_real_interrupt_resume_conflict_and_cancel(runtime):
     import asyncio
 
