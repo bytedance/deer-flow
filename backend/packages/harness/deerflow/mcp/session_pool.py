@@ -626,6 +626,9 @@ class MCPSessionPool:
                             ready.cancel()
                         else:
                             ready.set_exception(StaleMCPBindingError(server_name))
+                            # All waiters may have cancelled their shields. Observe the
+                            # error here without changing what remaining waiters receive.
+                            ready.exception()
 
                 task.add_done_callback(owner_done)
 
