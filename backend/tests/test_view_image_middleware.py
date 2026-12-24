@@ -151,26 +151,29 @@ async def test_revisited_image_returns_to_model_context(budget_image_runtime, us
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_failed_view_image_batch_skips_earlier_images(budget_image_runtime, use_async):
-    """A batch in which every view_image call failed must not reattach images
-    from earlier turns; the tool errors already carry the failure (#9756)."""
+@pytest.mark.parametrize("same_turn", [False, True], ids=["new-turn", "same-turn"])
+async def test_failed_view_image_batch_respects_turn_boundary(budget_image_runtime, use_async, same_turn):
+    """A later failed batch keeps A visible only if the user turn has not changed (#9756)."""
     runtime, payloads = budget_image_runtime
-    first = _view_budget_image(runtime, next(iter(payloads)), "a")
-    assert await _capture_budget_request(first, use_async)
+    image_a = next(iter(payloads))
+    first = _view_budget_image(runtime, image_a, "a")
+    first_urls = await _capture_budget_request(first, use_async)
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in first_urls] == [payloads[image_a]]
 
     path = "/mnt/user-data/outputs/B.png"
     result = view_image_tool.func(runtime=runtime, image_path=path, tool_call_id="b")
     error = result.update["messages"][0]
     assert error.status == "error"
     messages = [
+        HumanMessage(content="Compare A and B"),
         *first.messages,
-        AIMessage(content="Done"),
-        HumanMessage(content="View B.png"),
+        *([] if same_turn else [AIMessage(content="Done"), HumanMessage(content="View B.png")]),
         AIMessage(content="", tool_calls=[_view_image_call("b", path)]),
         error,
     ]
     request = first.override(messages=messages, state={**runtime.state, "messages": messages})
-    assert await _capture_budget_request(request, use_async) == []
+    assert await _capture_budget_request(request, use_async) == (first_urls if same_turn else [])
+    assert list(runtime.state["viewed_images"]) == [image_a]
 
 
 @pytest.mark.anyio

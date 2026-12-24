@@ -13,6 +13,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 
+from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, thread_directory_name, thread_id_from_directory
 from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
@@ -447,6 +448,21 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
         return content_blocks
 
+    @staticmethod
+    def _turn_has_successful_image_read(messages: list[AnyMessage]) -> bool:
+        """Match successful tool results to view_image calls within their own batch."""
+        successful_ids: set[str] = set()
+        for msg in reversed(messages):
+            if is_genuine_user_message(msg):
+                break
+            if isinstance(msg, ToolMessage) and msg.status == "success":
+                successful_ids.add(msg.tool_call_id)
+            elif isinstance(msg, AIMessage):
+                if any(call["name"] == "view_image" and call.get("id") in successful_ids for call in msg.tool_calls):
+                    return True
+                successful_ids.clear()
+        return False
+
     def _should_inject_image_message(self, messages: list[AnyMessage]) -> bool:
         """Determine if we should append an image details message.
 
@@ -474,23 +490,9 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
         assistant_idx = messages.index(last_assistant_msg)
 
-        # A batch in which every view_image call failed (e.g. all files
-        # missing) must not reattach images from earlier turns: the tool
-        # errors already carry the failure to the model, and re-injecting
-        # stale images would make the model answer about unrelated content
-        # (see #9756). When at least one call in the batch succeeded, keep
-        # the existing multi-image behavior and budget.
-        view_image_call_ids = {
-            tool_call.get("id")
-            for tool_call in last_assistant_msg.tool_calls
-            if tool_call.get("name") == "view_image" and tool_call.get("id")
-        }
-        view_image_results = [
-            msg
-            for msg in messages[assistant_idx + 1 :]
-            if isinstance(msg, ToolMessage) and msg.tool_call_id in view_image_call_ids
-        ]
-        if view_image_results and all(msg.status == "error" for msg in view_image_results):
+        # Keep the normal bounded image context after a later failed batch, but
+        # only if an image read succeeded in this user turn (#9756).
+        if not self._turn_has_successful_image_read(messages):
             return False
 
         # Skip when image details are already present. ``_inject`` has stripped
