@@ -1515,19 +1515,18 @@ class TestClientMcpSelection:
             def _generate(self, messages, *args, **kwargs):
                 reply = AIMessage(content="done")
                 if catalogs[-1] and not isinstance(messages[-1], ToolMessage):
-                    (name,) = catalogs[-1]
-                    reply = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": f"search-{len(messages)}"}])
+                    reply = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": f"search-{i}"} for i, name in enumerate(sorted(catalogs[-1]))])
                 return ChatResult(generations=[ChatGeneration(message=reply)])
 
         monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
 
-        def turn(expected=None, *, owner="alice"):
-            expected_name, url = expected or (None, None)
+        def turn(expected=None, *, owner="alice", companion=None):
+            targets = [pair for pair in (expected, companion) if pair is not None]
             catalogs.clear()
             discovery_session.sse_calls.clear()
             client.chat("catalog", user_id=owner, thread_id="same-thread")
-            assert catalogs and all(names == ({expected_name} if expected_name else set()) for names in catalogs)
-            assert discovery_session.sse_calls == ([("search", url)] if url else [])
+            assert catalogs and all(names == {name for name, _ in targets} for names in catalogs)
+            assert sorted(discovery_session.sse_calls) == sorted(("search", url) for _, url in targets)
             return client._agent
 
         return turn, path
@@ -1638,7 +1637,66 @@ class TestClientMcpSelection:
         assert discovery_session.listed == [servers["main"]["url"]]
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("edit", ["collision", "unrelated", "reinstall", "move", "excluded", "during", "disabled"])
+    @pytest.mark.parametrize("scenario", ["failed", "empty", "moved", "mixed", "moved-mixed", "partial", "excluded"])
+    def test_deployment_discovery_retries_only_missing_selected_servers(self, offline_client, catalog_turn, discovery_session, monkeypatch, scenario):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        plugins = ["shared", "mine"] if scenario in {"mixed", "moved-mixed"} else ["shared"]
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=plugins))
+        turn, path = catalog_turn
+        shared = {"type": "sse", "url": "https://shared.example", "tool_name_prefix": True, "capability": {"id": "shared"}}
+        servers = {"personal_shared": shared}
+        extra = {**shared, "url": "https://extra.example", "capability": {"id": "extra"}}
+        if scenario in {"partial", "excluded"}:
+            servers["extra"] = extra
+
+        def save():
+            deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            return "personal_shared_search", shared["url"]
+
+        chosen = save()
+        personal = None
+        if scenario in {"mixed", "moved-mixed"}:
+            mine = {**extra, "capability": {"id": "mine"}, "personal_public_network": True}
+            path.write_text(json.dumps({"mcpServers": {"notes": mine}}), encoding="utf-8", newline="\n")
+            personal = personal_server_name("alice", "notes", mine) + "_search", mine["url"]
+        if scenario in {"moved", "moved-mixed"}:
+            assert turn(chosen, companion=personal) is not None
+            shared["url"] = "https://moved.example"
+            chosen = save()
+        if scenario == "empty":
+            discovery_session.empty_urls.add(shared["url"])
+            chosen = None
+        connect = sessions.sse_client
+        failures = []
+
+        def unavailable(url, *args, **kwargs):
+            if scenario != "empty" and url == (extra if scenario == "excluded" else shared)["url"]:
+                failures.append(url)
+                raise OSError("offline")
+            return connect(url, *args, **kwargs)
+
+        with patch.object(sessions, "sse_client", unavailable):
+            first = turn(chosen if scenario == "excluded" else personal)
+        assert len(failures) == int(scenario != "empty")
+        discovery_session.listed.clear()
+        graph = turn(chosen, companion=personal)
+        assert graph is not None
+        if scenario in {"empty", "excluded"}:
+            assert first is graph and not discovery_session.listed
+        else:
+            assert first is None and discovery_session.listed.count(shared["url"]) == 1
+            if scenario == "partial":
+                assert extra["url"] not in discovery_session.listed
+        discovery_session.listed.clear()
+        assert turn(chosen, companion=personal) is graph and not discovery_session.listed
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("edit", ["collision", "unrelated", "reinstall", "move", "excluded", "during", "disabled", "after"])
     def test_mixed_selection_uses_current_installations(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
         from deerflow.mcp import cache, user_tools
 
@@ -1676,10 +1734,11 @@ class TestClientMcpSelection:
             discovery_session.listed.clear()
             assert turn(chosen) is first
             assert not discovery_session.listed
-        elif edit in {"reinstall", "during", "disabled"}:
+        elif edit in {"reinstall", "during", "disabled", "after"}:
             discover = cache.get_cached_mcp_tools
 
-            def replace_before_discovery(*args, **kwargs):
+            def replace_during_discovery():
+                prior = discover() if edit == "after" else None
                 if edit == "reinstall":
                     shared.update(url="https://other.example", capability={"id": "other"})
                     save()
@@ -1688,10 +1747,10 @@ class TestClientMcpSelection:
                 else:
                     extra = {**shared, "url": "https://extra.example", "capability": {"id": "other"}}
                     save(extra=extra)
-                return discover(*args, **kwargs)
+                return prior if prior is not None else discover()
 
-            with patch.object(cache, "get_cached_mcp_tools", side_effect=replace_before_discovery):
-                first = turn(chosen if edit == "during" else None)
+            with patch.object(cache, "get_cached_mcp_tools", side_effect=replace_during_discovery):
+                first = turn(chosen if edit in {"during", "after"} else None)
         else:
             first = turn(chosen)
             shared.update(url="https://edited.example")
@@ -1706,7 +1765,7 @@ class TestClientMcpSelection:
             personal()
         recovered = turn(chosen)
         assert recovered is not None and turn(chosen) is recovered
-        if edit in {"unrelated", "during"}:
+        if edit in {"unrelated", "during", "after"}:
             assert first is recovered
 
     @pytest.mark.no_auto_user

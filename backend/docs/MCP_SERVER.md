@@ -173,8 +173,11 @@ selection. A duplicate discovered on the second read also removes an
 ambiguous deployment tool from that turn. The client pairs deployment
 tools with their published configuration and refreshes a cached graph when
 a selected deployment endpoint changes, even under the same name.
-Changes to selected personal connections and retries after
-incomplete discovery take effect on the next turn. A successful empty tool
+If a selected deployment server fails discovery, the client can still use
+healthy tools on this turn. It retries missing groups on the next turn
+without rediscovering successful deployment servers. An unselected failure
+does not prevent graph reuse. Selected personal connection changes and
+retries after incomplete discovery take effect on the next turn. A successful empty tool
 list and a connection omitted by policy both allow reuse. For privileged
 connections the client checks current access before reuse and rebuilds
 when the authorized catalog changes. Tool calls still check access.

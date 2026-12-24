@@ -302,7 +302,7 @@ def get_available_tools(
     if include_mcp:
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
-            from deerflow.mcp.cache import get_deployment_catalog, refresh_mcp_cache_if_active
+            from deerflow.mcp.cache import get_deployment_catalog, refresh_mcp_cache_if_active, select_deployment_tools
             from deerflow.mcp.user_tools import get_user_mcp_tools, resolve_mcp_selection
 
             try:
@@ -318,9 +318,9 @@ def get_available_tools(
                 owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
                 personal_owner = owner if isinstance(personal_mcp_user_id, _AutoSentinel) else personal_mcp_user_id
 
-                deployment_tools = []
+                shared_tools = []
                 if extensions_config.get_discoverable_mcp_servers():
-                    extensions_config, deployment_tools = get_deployment_catalog(extensions_config, explicit=bool(mcp_plugins))
+                    extensions_config, shared_tools = get_deployment_catalog(extensions_config)
                 personal_tools = []
                 personal_status: McpDiscoveryStatus = {}
                 try:
@@ -337,6 +337,7 @@ def get_available_tools(
                 # A second personal read can invalidate a deployment ID, even
                 # when the personal connection itself failed to load.
                 selected = personal_status.get("selected_deployment", selection.deployment_names)
+                deployment_tools, shared_complete = select_deployment_tools(shared_tools, extensions_config, selected, retry_missing=mcp_discovery_status is not None)
                 if extensions_config.get_discoverable_mcp_servers():
                     if owner and mcp_discovery_status is not None:
                         expected_user_servers = [
@@ -382,6 +383,8 @@ def get_available_tools(
                     deployment_tools.extend(user_stdio_tools)
                 if mcp_discovery_status is not None:
                     # Deployment and personal discovery must both have completed.
+                    if not shared_complete:
+                        mcp_discovery_status["complete"] = False
                     if "personal_servers" in personal_status:
                         mcp_discovery_status["personal_servers"] = personal_status["personal_servers"]
                     else:
