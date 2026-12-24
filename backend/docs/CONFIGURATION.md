@@ -1590,6 +1590,33 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### Firecrawl source filters
+
+The filters work the same way with Firecrawl Cloud and a self-hosted `base_url`.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.firecrawl.tools:web_search_tool
+    max_results: 5
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each optional list accepts up to 10 domains before deduplication and follows
+the [DuckDuckGo domain rules](#duckduckgo-source-filters). Entries match the
+exact host and its subdomains, and exclusion takes precedence. Omit a list or
+use `[]` to leave it unrestricted. Explicit `null`, other non-list values and
+invalid domains return an error that names the field before any request.
+
+DeerFlow filters the original result URLs locally and keeps their order. The
+request stays unchanged: the lists are not sent to Firecrawl, `max_results`
+remains the requested count, and DeerFlow makes no extra requests to replace
+discarded results. The tool can therefore return fewer results than requested,
+and returns `[]` when Firecrawl finds none or filtering removes every result.
+Failed searches remain errors. These settings do not affect `web_fetch`.
+
 #### Serper source filters
 
 ```yaml

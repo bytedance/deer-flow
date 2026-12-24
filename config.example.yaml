@@ -1121,6 +1121,8 @@ tools:
   #   group: web
   #   use: deerflow.community.firecrawl.tools:web_search_tool
   #   max_results: 5
+  #   # include_domains: [example.com]     # Optional local filters, up to 10 domains per list
+  #   # exclude_domains: [ads.example.com] # Exclusion wins, including for subdomains
   #   # api_key: $FIRECRAWL_API_KEY
   #   # base_url: http://<host>:3002  # optional: self-hosted Firecrawl; no cloud API key needed
 

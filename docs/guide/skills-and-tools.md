@@ -654,6 +654,13 @@ matching articles even when it must clear an out-of-scope PDF link. See
 [Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
 for an example and details on empty results.
 
+For Firecrawl `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter results locally, with Firecrawl Cloud or a self-hosted
+instance. For example, include `example.com` and exclude `ads.example.com` to
+keep other subdomains. Filtering can leave fewer results than `max_results`.
+See [Firecrawl source filters](../../backend/docs/CONFIGURATION.md#firecrawl-source-filters)
+for limits and empty results.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from
