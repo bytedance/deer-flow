@@ -8,8 +8,10 @@ are lost as well, because no model call is left to read them.
 
 This middleware tells the model when it is on its last turn, so that turn is
 spent on the report. The notice exists only in that model request. It is not
-written to state, and no extra turn is granted. A model that calls tools anyway
-runs into the existing ``GraphRecursionError`` handling in the executor.
+written to state, and no extra turn is granted. ``ContextBudgetMiddleware``
+leaves it out when the gathered results would not fit next to it. A model that
+calls tools anyway runs into the existing ``GraphRecursionError`` handling in
+the executor.
 """
 
 from collections.abc import Awaitable, Callable
@@ -20,6 +22,8 @@ from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import HumanMessage
 from langgraph.runtime import Runtime
+
+from deerflow.utils.messages import FINAL_TURN_MESSAGE_NAME
 
 FINAL_TURN_NOTICE = (
     "[FINAL TURN] This is your last turn: the turn budget for this task ends with this reply. "
@@ -67,6 +71,7 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
             return request
         notice = HumanMessage(
             content=FINAL_TURN_NOTICE,
+            name=FINAL_TURN_MESSAGE_NAME,
             additional_kwargs={"hide_from_ui": True, **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "final_turn")},
         )
         return request.override(messages=[*request.messages, notice])
