@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -2335,6 +2336,37 @@ class TestStagnationCycleAndJitterDetection:
         assert len(warnings) == 1
         assert "Unconverged error churn" in str(warnings[0])
 
+    @pytest.mark.parametrize(("diff_changes", "stop_reason"), [(False, "loop_capped"), (True, None)], ids=["same-diff", "new-diff"])
+    def test_parallel_success_resets_cross_edit_churn_only_while_it_is_new(self, diff_changes, stop_reason):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        errors = ["TypeError", "KeyError", "ValueError", "NameError", "IndexError", "ZeroDivisionError", "AttributeError", "OSError"]
+        edits = []
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            edits.append(new_str)
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            if command == "git diff":
+                return f"+{edits[-1]}" if diff_changes else "+same line"
+            return f"Error: {errors[len(edits) - 1]}: failure"
+
+        responses = []
+        for i in range(len(errors)):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"pe{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"a{i}", "new_str": f"b{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"pt{i}", "name": "bash", "args": {"command": "pytest"}}, {"id": f"pd{i}", "name": "bash", "args": {"command": "git diff"}}]))
+        responses.append(AIMessage(content="Done."))
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "pchurn-t", "run_id": "pchurn-r"})
+
+        assert mw.consume_stop_reason("pchurn-r") == stop_reason
+
     def test_extract_error_signature_ignores_trailing_warning_noise(self):
         content = "\n".join(
             [
@@ -2497,6 +2529,80 @@ class TestStagnationCycleAndJitterDetection:
         assert "zip -r outputs.zip ." in ran
         assert mw.consume_stop_reason("mix-r") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    @pytest.mark.parametrize("one_page_succeeds", [True, False])
+    def test_parallel_fetches_only_stop_when_the_whole_batch_keeps_failing(self, one_page_succeeds):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        rounds = 6
+        fetched: list[str] = []
+
+        @as_tool
+        def web_fetch(url: str) -> str:
+            """Fetch URL."""
+            if url.endswith("/blocked"):
+                return "Error: HTTP 403 Forbidden"
+            fetched.append(url)
+            return f"article at {url}"
+
+        paths = ["blocked", "article"] if one_page_succeeds else ["blocked", "other/blocked"]
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": f"f{i}-{n}", "name": "web_fetch", "args": {"url": f"https://site{i}.example/{path}"}} for n, path in enumerate(paths)],
+            )
+            for i in range(rounds)
+        ] + [AIMessage(content="Research complete.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_fetch], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Research these sites")]}, context={"thread_id": "par-t", "run_id": "par-r"})
+
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        if one_page_succeeds:
+            assert len(fetched) == rounds
+            assert result["messages"][-1].content == "Research complete."
+            assert mw.consume_stop_reason("par-r") is None
+            assert warnings == []
+        else:
+            assert mw.consume_stop_reason("par-r") == "loop_capped"
+            assert warnings
+
+    @pytest.mark.parametrize(
+        ("window_size", "reads_between"),
+        [
+            pytest.param(20, 0, id="every-batch-in-window"),
+            pytest.param(5, 0, id="first-success-evicted"),
+            pytest.param(20, 3, id="first-success-evicted-by-other-calls"),
+        ],
+    )
+    def test_repeated_success_does_not_hide_a_failing_parallel_sibling(self, window_size, reads_between):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            return "/workspace" if command == "pwd" else "Error: ModuleNotFoundError: No module named 'x'"
+
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            return f"text of {path}"
+
+        scripts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+        responses = []
+        for i, name in enumerate(scripts):
+            bad = {"id": f"bad{i}", "name": "bash", "args": {"command": f"python {name}.py"}}
+            pwd = {"id": f"pwd{i}", "name": "bash", "args": {"command": "pwd"}}
+            responses.append(AIMessage(content="", tool_calls=[bad, pwd]))
+            for n in range(reads_between):
+                responses.append(AIMessage(content="", tool_calls=[{"id": f"read{i}-{n}", "name": "read_file", "args": {"path": f"/{name}{n}.txt"}}]))
+        responses.append(AIMessage(content="done"))
+        mw = LoopDetectionMiddleware(window_size=window_size)
+        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[bash, read_file], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "run them")]}, context={"thread_id": "rep-t", "run_id": "rep-r"})
+
+        assert mw.consume_stop_reason("rep-r") == "loop_capped"
 
     def test_successful_batch_commands_on_distinct_files_are_not_stopped(self):
         ran: list[str] = []
@@ -2802,7 +2908,8 @@ class TestStagnationCycleAndJitterDetection:
         assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3, 7]
         assert mw.consume_stop_reason("cities-r") is None
 
-    def test_cjk_search_time_ranges_are_distinct_targets(self):
+    @pytest.mark.parametrize("query", ["北京天气预报", "Beijing weather forecast"])
+    def test_search_time_ranges_are_distinct_targets(self, query):
         ran = []
 
         @as_tool
@@ -2812,7 +2919,7 @@ class TestStagnationCycleAndJitterDetection:
             return "No results found."
 
         ranges = [None, "day", "week", "month", "year"]
-        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": "北京天气预报", "time_range": period}} for i, period in enumerate(ranges)]
+        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": query, "time_range": period}} for i, period in enumerate(ranges)]
         model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
         mw = LoopDetectionMiddleware()
         graph = create_agent(model=model, tools=[web_search], middleware=[mw])
@@ -2822,6 +2929,36 @@ class TestStagnationCycleAndJitterDetection:
         assert len({loop_detection_module._extract_target_signature([call]) for call in calls}) == len(ranges)
         assert mw.consume_stop_reason("range-r") is None
         assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
+
+    @pytest.mark.parametrize("configured_limit", [5, None])
+    def test_search_limit_retries_only_stop_when_results_stagnate(self, monkeypatch, configured_limit):
+        from ddgs.ddgs import DDGS
+        from ddgs.results import TextResult
+
+        from deerflow.community.ddg_search.tools import web_search_tool
+        from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+        from deerflow.config.tool_config import ToolConfig
+
+        options = {"max_results": configured_limit} if configured_limit is not None else {}
+        tool = ToolConfig(name="web_search", group="web", use="deerflow.community.ddg_search.tools:web_search_tool", **options)
+        rows = [TextResult(title=f"Result {i}", href=f"https://example.com/{i}", body="Weather") for i in range(6)]
+        engine = SimpleNamespace(provider="offline", name="offline", search=MagicMock(return_value=rows))
+        monkeypatch.setattr(DDGS, "_get_network_client", lambda self: None)
+        monkeypatch.setattr(DDGS, "_get_engines", lambda self, category, backend: [engine])
+
+        calls = [{"id": f"limit-{i}", "name": "web_search", "args": {"query": "Beijing weather forecast", "time_range": "week", "max_results": i}} for i in range(1, 7)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search_tool], middleware=[mw])
+        push_current_app_config(AppConfig(sandbox={"use": "test"}, tools=[tool]))
+        try:
+            result = graph.invoke({"messages": [("user", "Check the weather")]}, context={"thread_id": "limit-t", "run_id": "limit-r"})
+        finally:
+            pop_current_app_config()
+
+        counts = [json.loads(m.content)["total_results"] for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert counts == ([5] * 4 if configured_limit else [1, 2, 3, 4, 5, 6])
+        assert mw.consume_stop_reason("limit-r") == ("loop_capped" if configured_limit else None)
 
     @pytest.mark.parametrize("base", ["比亚迪 2026 财报", "AAPL 2026 财报", "AAPL 财报 2026"])
     def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self, base):

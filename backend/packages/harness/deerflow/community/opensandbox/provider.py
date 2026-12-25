@@ -233,6 +233,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         # Remotes out of the pool whose deletion is not confirmed yet: id -> monotonic release time,
         # or None while the deletion runs or when the remote has no server-side lifetime.
         self._retiring: dict[str, float | None] = {}
+        self._pending_deletions: dict[str, dict[str, str]] = {}
         self._acquire_serializer: AcquireSerializer[str] = AcquireSerializer(thread_name_prefix="opensandbox-acquire-wait")
         # Thread views being installed: remote id -> signature of the host view
         # captured under its projection lock, or _NOT_CAPTURED until then
@@ -446,10 +447,23 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             retiring_key = self._mark_retiring_locked(sandbox)
         self._retire(retiring_key, sandbox, reason=reason)
 
+    def _clear_retiring_locked(self, sandbox_id: str, retiring_key: str) -> None:
+        self._retiring.pop(retiring_key, None)
+        pending = self._pending_deletions.get(sandbox_id)
+        if pending is not None:
+            pending.pop(retiring_key, None)
+            if not pending:
+                self._pending_deletions.pop(sandbox_id, None)
+
     def _retiring_count_locked(self) -> int:
         now = time.monotonic()
         for sandbox_id in [key for key, until in self._retiring.items() if until is not None and until <= now]:
             del self._retiring[sandbox_id]
+        for scope_id, pending in list(self._pending_deletions.items()):
+            for retiring_key in [key for key in pending if key not in self._retiring]:
+                del pending[retiring_key]
+            if not pending:
+                del self._pending_deletions[scope_id]
         return len(self._retiring)
 
     @staticmethod
@@ -836,14 +850,81 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
     def prepare_thread_storage_deletion(self, thread_id: str, *, user_id: str | None) -> Iterator[Callable[[], None]]:
         """Reserve a remote for the purge without emptying the workspace claim.
 
-        Without ``thread_workspace`` the files live only in the remote, which ends
-        with its lifetime. With it, the claim outlives every remote: the scope's
-        live remote, or a short-lived one, deletes the files. A claim that the
-        short-lived remote had to create is deleted with it; an emptied existing
-        claim is left to the operator's retention job.
+        Without ``thread_workspace`` the files live only in the remote, so the
+        yielded purge destroys any live remote without starting a new one. With
+        it, the claim outlives every remote: the scope's live remote, or a
+        short-lived one, deletes the files. A claim that the short-lived remote
+        had to create is deleted with it; an emptied existing claim is left to
+        the operator's retention job.
         """
         if self._config["thread_workspace"] is None:
-            yield lambda: None
+            sandbox_id = self._sandbox_id(thread_id, user_id or "")
+
+            def destroy_live_remotes() -> None:
+                with self._acquire_serializer.hold(sandbox_id):
+                    with self._lock:
+                        self._retiring_count_locked()
+                        active = self._sandboxes.pop(sandbox_id, None)
+                        warm = self._warm_pool.pop(sandbox_id, None)
+                        remotes = [remote for remote in (active, warm[0] if warm is not None else None) if remote is not None]
+                        if len(remotes) == 2 and remotes[0] is remotes[1]:
+                            remotes = remotes[:1]
+                        for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
+                            self._thread_sandboxes.pop(key, None)
+                        existing_pending = self._pending_deletions.get(sandbox_id)
+                        retrying = list(existing_pending.items()) if existing_pending else []
+                        newly_retiring = []
+                        if remotes:
+                            pending = self._pending_deletions.setdefault(sandbox_id, {})
+                            for sandbox in remotes:
+                                retiring_key = self._mark_retiring_locked(sandbox)
+                                pending[retiring_key] = sandbox.remote_id
+                                newly_retiring.append((retiring_key, sandbox))
+
+                    first_error: Exception | None = None
+                    for retiring_key, sandbox in newly_retiring:
+                        try:
+                            sandbox.destroy()
+                        except Exception as exc:
+                            lifetime = self._config["sandbox_timeout"]
+                            with self._lock:
+                                if retiring_key in self._retiring:
+                                    self._retiring[retiring_key] = None if lifetime is None else time.monotonic() + lifetime
+                            if first_error is None:
+                                first_error = exc
+                        else:
+                            with self._lock:
+                                self._clear_retiring_locked(sandbox_id, retiring_key)
+
+                    if retrying:
+                        manager = None
+                        try:
+                            manager_cls, _ = _import_manager()
+                            _, connection_config_cls, _ = self._get_sdk()
+                            manager = manager_cls.create(self._new_connection_config(connection_config_cls))
+                            for retiring_key, remote_id in retrying:
+                                try:
+                                    manager.kill_sandbox(remote_id)
+                                except Exception as exc:
+                                    if not _is_not_found(exc):
+                                        if first_error is None:
+                                            first_error = exc
+                                        continue
+                                with self._lock:
+                                    self._clear_retiring_locked(sandbox_id, retiring_key)
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error = exc
+                        finally:
+                            if manager is not None:
+                                try:
+                                    manager.close()
+                                except Exception:
+                                    logger.warning("Failed to close OpenSandbox manager after thread deletion retry", exc_info=True)
+                    if first_error is not None:
+                        raise first_error
+
+            yield destroy_live_remotes
             return
         sandbox_id = self._sandbox_id(thread_id, user_id or "")
         with self._acquire_serializer.hold(sandbox_id):
@@ -1348,13 +1429,37 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 self._shutdown_called = False
             raise
         with self._lock:
+            if self._pending_deletions:
+                self._retiring_count_locked()
             sandboxes = list(self._sandboxes.values()) + [entry for entry, _ in self._warm_pool.values()]
+            pending_remote_ids = [remote_id for pending in self._pending_deletions.values() for remote_id in pending.values()]
+            self._pending_deletions.clear()
             self._sandboxes.clear()
             self._warm_pool.clear()
             self._thread_sandboxes.clear()
             self._acquire_serializer.close()
         for sandbox in sandboxes:
             self._destroy_quietly(sandbox, context="shutdown")
+        if pending_remote_ids:
+            manager = None
+            try:
+                manager_cls, _ = _import_manager()
+                _, connection_config_cls, _ = self._get_sdk()
+                manager = manager_cls.create(self._new_connection_config(connection_config_cls))
+                for remote_id in pending_remote_ids:
+                    try:
+                        manager.kill_sandbox(remote_id)
+                    except Exception as exc:
+                        if not _is_not_found(exc):
+                            logger.warning("Error terminating pending OpenSandbox %s during shutdown: %s", remote_id, exc)
+            except Exception as exc:
+                logger.warning("Could not clean up pending OpenSandbox remotes during shutdown: %s", exc)
+            finally:
+                if manager is not None:
+                    try:
+                        manager.close()
+                    except Exception as exc:
+                        logger.warning("Could not close OpenSandbox manager during shutdown: %s", exc)
 
 
 __all__ = ["OpenSandboxProvider"]

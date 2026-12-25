@@ -476,7 +476,7 @@ async def delete_project(project_id: str, request: Request) -> None:
 @router.get("/{project_id}/threads", response_model=list[ProjectThreadResponse])
 @require_permission("projects", "read")
 @require_permission("threads", "read")
-async def list_project_threads(project_id: str, request: Request, limit: int = Query(default=100, ge=1, le=1000), offset: int = Query(default=0, ge=0)) -> list[ProjectThreadResponse]:
+async def list_project_threads(project_id: str, request: Request, limit: int = Query(default=100, ge=1, le=1000), offset: int = Query(default=0, ge=0, le=2**63 - 1)) -> list[ProjectThreadResponse]:
     if await get_project_repo(request).get(project_id) is None:
         raise _not_found()
     # Active members only, mirroring the sidebar's `archived: false` lists:

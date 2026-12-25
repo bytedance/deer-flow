@@ -562,7 +562,7 @@ async def list_scheduled_task_runs(
     task_id: str,
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     status: ScheduledTaskRunStatus | None = None,
 ):
     """Run history, newest first, with run numbers, token totals and summaries."""

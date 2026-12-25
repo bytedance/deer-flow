@@ -737,6 +737,9 @@ class CoordinationWorkers:
         return run_id
 
     async def cancel(self, runs, owner, task_id, revision):
+        # The fence cannot be rolled back, so a caller that may not stop runs
+        # must be rejected before it is committed, not after.
+        await self._host.authorize_cancellation(runs, user_id=owner, required_permissions=WORKER_CANCEL_PERMISSIONS)
         task = await self.repo.request_cancel(owner, task_id, expected_revision=revision)
         if task["status"] == TaskStatus.CANCELLED:
             return task

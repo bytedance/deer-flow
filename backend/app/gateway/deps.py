@@ -306,6 +306,43 @@ def multi_process_deployment(config: AppConfig) -> bool:
     return _multi_process_signal(config) is not None
 
 
+def _validate_checkpoint_lease_storage(config: AppConfig) -> None:
+    """Keep PostgreSQL checkpoint writes in the run lease database."""
+    ownership = getattr(config, "run_ownership", None)
+    if ownership is None or not ownership.heartbeat_enabled:
+        return
+    checkpointer = getattr(config, "checkpointer", None)
+    database = config.database
+    if database.backend != "postgres":
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires database.backend='postgres'.")
+    if checkpointer is None:
+        return
+    if checkpointer.type != "postgres":
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires checkpointer.type='postgres'.")
+    if checkpointer.postgres_schema != database.postgres_schema:
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires one schema for database and checkpointer.")
+
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    def identity(raw: str):
+        if not isinstance(raw, str) or not raw:
+            raise SystemExit("PostgreSQL checkpoint lease fencing requires valid database URLs.")
+        try:
+            url = make_url(raw)
+        except (ArgumentError, TypeError, ValueError):
+            raise SystemExit("PostgreSQL checkpoint lease fencing requires valid database URLs.") from None
+        if url.drivername not in {"postgres", "postgresql", "postgresql+asyncpg", "postgresql+psycopg"}:
+            raise SystemExit("PostgreSQL checkpoint lease fencing requires PostgreSQL database URLs.")
+        return (
+            url.set(drivername="postgresql", port=url.port or 5432, query={}),
+            tuple(sorted(url.query.items())),
+        )
+
+    if identity(checkpointer.connection_string) != identity(database.postgres_url):
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires one database URL for database and checkpointer.")
+
+
 def _channel_leader_lease(config: AppConfig) -> ChannelLeaderLeaseConfig:
     """Parse ``channels.leader_lease``; a malformed block exits with the dotted path in the message."""
     try:
@@ -892,13 +929,14 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     from deerflow.runtime import make_store, make_stream_bridge
     from deerflow.runtime.checkpoint_mode import freeze_checkpoint_channel_mode, freeze_checkpoint_snapshot_frequency
     from deerflow.runtime.checkpointer.async_provider import make_checkpointer
-    from deerflow.runtime.events.store import make_run_event_store
+    from deerflow.runtime.events.store import MemoryRunEventStore, make_run_event_store
 
     # ------------------------------------------------------------------
     # Multi-worker safety gate: reject SQLite when GATEWAY_WORKERS > 1.
     # SQLite write-locks cannot support concurrent multi-process access.
     # ------------------------------------------------------------------
     _enforce_postgres_for_multi_worker(startup_config)
+    _validate_checkpoint_lease_storage(startup_config)
     # Reject a malformed DEER_FLOW_CREDENTIALS_KEY, or a missing one where
     # declared instances store credentials but cannot share the generated file.
     _enforce_credentials_key(startup_config)
@@ -1044,6 +1082,15 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             failed = sorted({d.source for d in getattr(app.state, "extension_diagnostics", None) or () if d.level == "error"})
             detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
             raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
+        # A db event store also resolves to memory when there is no SQL engine.
+        if isinstance(app.state.run_event_store, MemoryRunEventStore):
+            logger.warning(
+                "The Gateway keeps chat history and execution traces only in memory (run_events.backend=%s, database.backend=%s). "
+                "A restart will discard these events. Export any chats you need before restarting. "
+                "To persist future events, use run_events.backend=db with database.backend=sqlite or postgres.",
+                getattr(run_events_config, "backend", "db"),
+                config.database.backend,
+            )
         if sf is not None:
             from deerflow.persistence.run.producer import validate_producer_fencing
 

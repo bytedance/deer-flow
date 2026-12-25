@@ -13,6 +13,13 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    community can help create the repository and set up and maintain its
    integration CI and release workflows through
    [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+4. For organization hosting, select **Yes, I would like a repository under
+   deer-flow** in the proposal. After confirming scope, package name, license,
+   attribution and maintainers, a maintainer adds
+   `extension:provision-approved`. The `extension` label is only for
+   classification and is not provisioning approval. The separate approval
+   label triggers a draft provisioning PR; its review and merge remain a
+   maintainer decision. Do not add the approval label during routine triage.
 
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.
@@ -382,7 +389,7 @@ make test TEST_JOBS=1
 # Strict blocking-I/O tests
 make test-blocking-io
 
-# Behavior suites of the bundled extension examples
+# Behavior suite of the Bookmarks example
 make test-bundled-extensions
 
 # Offline tests for benchmark scripts
@@ -542,7 +549,8 @@ This command requires a valid root `config.yaml` and API credentials.
 It can incur API costs and create local sandboxes, artifacts, or files.
 Direct pytest runs additionally require `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
-Bundled extension examples keep their behavior suites in `backend/tests/` under
+The reference example runs its package tests in [Extension Package Check](.github/workflows/extension-package-check.yml).
+Bookmarks keeps its behavior tests in `backend/tests/` under
 the `bundled_extension` pytest marker. The core shards exclude them so an
 optional example cannot fail an unrelated core PR, and a separate CI workflow
 runs them when an example, the public extension contract or the bundled tests

@@ -175,14 +175,17 @@ coverage contract. Consumers claiming this protocol must validate the event
 inside the captured boundary; a code upgrade or Seal state alone is insufficient.
 Later recovery appends do not silently upgrade that historical coverage.
 
-`run_events.backend` names one of the built-in stores (`memory`, `db`,
+`run_events.backend` defaults to [database storage](CONFIGURATION.md#chat-history-across-gateway-restarts).
+It names one of the built-in stores (`memory`, `db`,
 `jsonl`) or a store an enabled extension registers with
 `ExtensionRegistry.run_event_store(name, factory)`. Config load checks only the
 name's syntax (`^[a-z][a-z0-9_-]{0,63}$`), because extensions load after config.
 The Gateway resolves the name against its own loaded extensions at startup and
 stops when none provides it, naming the backend, the extension-provided
-backends and any extension that failed to load. It never falls back to another
-backend. `producer_fencing: strict` still requires `db`.
+backends and any extension that failed to load. An unresolved extension name
+never falls back to another backend. With a memory-only database, `db`
+uses the in-memory event store and the Gateway warns at startup.
+`producer_fencing: strict` requires `db` with PostgreSQL.
 
 For maintainers: the registry only collects factories. `make_run_event_store`
 resolves against the extension snapshot it is passed, never a process-global

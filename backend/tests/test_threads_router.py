@@ -33,7 +33,7 @@ from deerflow.persistence.thread_meta import (
 from deerflow.persistence.thread_meta.memory import THREADS_NS, MemoryThreadMetaStore
 from deerflow.runtime import ConflictError, RunManager, ThreadOperationKind
 from deerflow.runtime.checkpoint_mode import CheckpointModeMismatchError, CheckpointModeReconfigurationError
-from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, CheckpointStateRead
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
 from deerflow.runtime.goal import build_goal_outcome, build_goal_state, write_thread_goal
 from deerflow.runtime.user_context import reset_current_user, set_current_user
@@ -305,6 +305,16 @@ class _RawStateAccessor:
         checkpoint_tuple = await self.checkpointer.aget_tuple(config)
         return self._snapshot(checkpoint_tuple, config)
 
+    async def aget_with_pending_writes(self, config):
+        checkpoint_tuple = await self.checkpointer.aget_tuple(config)
+        if checkpoint_tuple is None:
+            return CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+        snapshot = self._snapshot(checkpoint_tuple, config)
+        helper = CheckpointStateAccessor(graph=None, checkpointer=self.checkpointer, mode="full")
+        writes, writes_known, statuses = helper._read_pending_task_statuses(checkpoint_tuple, snapshot)
+        configurable = checkpoint_tuple.config.get("configurable", {})
+        return CheckpointStateRead(snapshot, configurable.get("checkpoint_id"), writes, writes_known, False, False, "normal", statuses)
+
     async def aget_metadata(self, config):
         checkpoint_tuple = await self.checkpointer.aget_tuple(config)
         return dict(getattr(checkpoint_tuple, "metadata", {}) or {})
@@ -401,11 +411,27 @@ def _patch_checkpoint_state_builder(monkeypatch):
 
 
 class _FakeStateAccessor:
-    def __init__(self, snapshot: SimpleNamespace):
+    def __init__(self, snapshot: SimpleNamespace, *, pending_writes=(), task_statuses=None, pending_writes_known=True):
         self.snapshot = snapshot
+        self.pending_writes = tuple(pending_writes)
+        self.task_statuses = task_statuses or {}
+        self.pending_writes_known = pending_writes_known
 
     async def aget(self, config):
         return self.snapshot
+
+    async def aget_with_pending_writes(self, config):
+        configurable = self.snapshot.config.get("configurable", {})
+        return CheckpointStateRead(
+            self.snapshot,
+            configurable.get("checkpoint_id"),
+            self.pending_writes,
+            self.pending_writes_known,
+            getattr(self.snapshot, "tasks_known", True),
+            True,
+            "normal",
+            self.task_statuses,
+        )
 
     async def ahistory(self, config, *, limit=None):
         return [self.snapshot][:limit]
@@ -1886,9 +1912,15 @@ def test_latest_thread_readers_use_materialized_snapshot_values() -> None:
     assert [call.kwargs["thread_id"] for call in thread_accessor.await_args_list] == [thread_id, thread_id]
 
 
-def test_get_thread_status_uses_raw_pending_writes_for_materialized_checkpoint() -> None:
+@pytest.mark.parametrize("kind", ["error", "interrupt"])
+def test_get_thread_preserves_selected_head_outcome_when_legacy_second_read_disappears(kind: str) -> None:
+    """Retention must not erase the outcome attached to the materialized head."""
+
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
     app, store, _checkpointer = _build_thread_app()
-    thread_id = "thread-1"
+    thread_id = f"thread-vanished-{kind}"
 
     async def _seed() -> None:
         await store.aput(
@@ -1904,19 +1936,26 @@ def test_get_thread_status_uses_raw_pending_writes_for_materialized_checkpoint()
         )
 
     asyncio.run(_seed())
-    requested_configs = []
-
-    class _AdvancingCheckpointer:
-        async def aget_tuple(self, config):
-            requested_configs.append(config)
-            checkpoint_id = config.get("configurable", {}).get("checkpoint_id")
-            return SimpleNamespace(
-                pending_writes=[] if checkpoint_id == "ckpt-2" else [("task-old", "__error__", "stale")],
-            )
-
-    app.state.checkpointer = _AdvancingCheckpointer()
     snapshot = _materialized_snapshot()
-    accessor = _FakeStateAccessor(snapshot)
+    snapshot.metadata = {"source": "loop", "step": 2}
+    if kind == "error":
+        pending_writes = [("task-old", "__error__", "failed")]
+        task_statuses = {}
+    else:
+        pending = Interrupt(id="interrupt-old", value={"kind": "hitl_approval"})
+        pending_writes = [("task-old", "__interrupt__", pending)]
+        task_statuses = {"task-old": TaskStatus(interrupts=(pending,))}
+    accessor = _FakeStateAccessor(snapshot, pending_writes=pending_writes, task_statuses=task_statuses)
+
+    class _VanishedCheckpointer:
+        reads = 0
+
+        async def aget_tuple(self, config):
+            self.reads += 1
+            return None
+
+    checkpointer = _VanishedCheckpointer()
+    app.state.checkpointer = checkpointer
 
     with (
         patch(
@@ -1928,9 +1967,293 @@ def test_get_thread_status_uses_raw_pending_writes_for_materialized_checkpoint()
         response = client.get(f"/api/threads/{thread_id}")
 
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "idle"
-    assert requested_configs[0] == snapshot.config
-    assert requested_configs[-1]["configurable"].get("checkpoint_id") is None
+    body = response.json()
+    assert body["status"] == ("error" if kind == "error" else "interrupted")
+    assert checkpointer.reads == 0
+    if kind == "interrupt":
+        assert body["interrupts"]["task-old"][0]["id"] == "interrupt-old"
+    else:
+        assert body["interrupts"] == {}
+
+
+@pytest.mark.parametrize("scenario", ["output", "error", "mixed-resume"])
+def test_get_thread_does_not_expose_unknown_confidence_raw_interrupts(scenario: str) -> None:
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = f"thread-unknown-{scenario}"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "running",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    stale = Interrupt(id="stale-interrupt", value={"kind": "hitl_approval"})
+    if scenario == "mixed-resume":
+        task_statuses = {
+            "matched": TaskStatus(interrupts=(stale,)),
+            "unmatched": TaskStatus(),
+        }
+        pending_writes = [("matched", "__resume__", "yes"), ("matched", "__interrupt__", stale)]
+    else:
+        task_statuses = {
+            "finished": TaskStatus(
+                output=(("no_writes", None),) if scenario == "output" else (),
+                error=RuntimeError("failed") if scenario == "error" else None,
+                interrupts=(stale,),
+            )
+        }
+        pending_writes = [("finished", "__interrupt__", stale), ("finished", "__error__" if scenario == "error" else "no_writes", "failed" if scenario == "error" else None)]
+    snapshot = _materialized_snapshot()
+    snapshot.metadata = {"source": "loop", "step": 2}
+    accessor = _FakeStateAccessor(snapshot, pending_writes=pending_writes, task_statuses=task_statuses, pending_writes_known=False)
+
+    class _SameHeadHistory:
+        reads = 0
+
+        async def alist(self, config, *, limit):
+            self.reads += 1
+            yield SimpleNamespace(pending_writes=pending_writes)
+
+    history = _SameHeadHistory()
+    accessor.checkpointer = history
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("error" if scenario == "error" else "running")
+    assert body["interrupts"] == {}
+    assert history.reads == 0
+
+
+def test_get_thread_prioritizes_confirmed_raw_pause_over_unknown_snapshot_tasks() -> None:
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-raw-confirmed-pause"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "idle",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    pending = Interrupt(id="confirmed-pause", value={"kind": "hitl_approval"})
+    snapshot = _materialized_snapshot()
+    snapshot.tasks_known = False
+    snapshot.metadata = {"source": "loop", "step": 2}
+    accessor = _FakeStateAccessor(snapshot, task_statuses={"paused": TaskStatus(interrupts=(pending,))})
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "interrupted"
+    assert body["interrupts"]["paused"][0]["id"] == "confirmed-pause"
+
+
+def test_get_thread_recovers_interrupts_only_from_selected_ancestry() -> None:
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-selected-ancestry"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "idle",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    parent_interrupt = Interrupt(id="parent-interrupt", value={"kind": "hitl_approval"})
+    newer_interrupt = Interrupt(id="newer-interrupt", value={"kind": "hitl_approval"})
+
+    class _LineageSaver:
+        latest_reads = 0
+
+        async def aget_tuple(self, config):
+            configurable = config["configurable"]
+            assert configurable["thread_id"] == thread_id
+            assert configurable["checkpoint_ns"] == ""
+            checkpoint_id = configurable["checkpoint_id"]
+            if checkpoint_id == "ckpt-1":
+                return SimpleNamespace(pending_writes=[], parent_config={"configurable": {"checkpoint_id": "ckpt-0"}})
+            if checkpoint_id == "ckpt-0":
+                return SimpleNamespace(pending_writes=[("parent-task", "__interrupt__", parent_interrupt)], parent_config=None)
+            raise AssertionError(f"Unexpected checkpoint selector: {checkpoint_id}")
+
+        async def alist(self, config, *, limit):
+            self.latest_reads += 1
+            yield SimpleNamespace(pending_writes=[("newer-task", "__interrupt__", newer_interrupt)], parent_config=None)
+
+    checkpointer = _LineageSaver()
+    snapshot = _materialized_snapshot()
+    snapshot.metadata = {"source": "update", "step": 3}
+    accessor = _FakeStateAccessor(snapshot)
+    accessor.checkpointer = checkpointer
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "idle"
+    assert [message["id"] for message in body["values"]["messages"]] == ["h1", "a1"]
+    assert body["interrupts"]["parent-task"][0]["id"] == "parent-interrupt"
+    assert "newer-task" not in body["interrupts"]
+    assert checkpointer.latest_reads == 0
+
+
+def test_get_thread_does_not_resurrect_interrupt_after_selected_resume_and_error() -> None:
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-resume-then-error"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "idle",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    old_interrupt = Interrupt(id="answered-interrupt", value={"kind": "hitl_approval"})
+
+    class _LineageSaver:
+        reads = 0
+
+        async def aget_tuple(self, config):
+            self.reads += 1
+            return SimpleNamespace(pending_writes=[("old-task", "__interrupt__", old_interrupt)], parent_config=None)
+
+    checkpointer = _LineageSaver()
+    snapshot = _materialized_snapshot()
+    snapshot.metadata = {"source": "update", "step": 3}
+    accessor = _FakeStateAccessor(
+        snapshot,
+        pending_writes=[("task", "__resume__", "yes"), ("task", "__error__", RuntimeError("failed"))],
+        task_statuses={"task": TaskStatus(error=RuntimeError("failed"))},
+    )
+    accessor.checkpointer = checkpointer
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "error"
+    assert body["interrupts"] == {}
+    assert checkpointer.reads == 0
+
+
+def test_get_thread_empty_read_does_not_mix_in_a_newer_checkpoint() -> None:
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-empty-race"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "running",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    empty_read = CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+    newer_interrupt = Interrupt(id="newer-interrupt", value={"kind": "hitl_approval"})
+    newer_snapshot = SimpleNamespace(
+        tasks=(SimpleNamespace(id="newer-task", interrupts=(newer_interrupt,)),),
+        metadata={"source": "loop"},
+        config={"configurable": {"thread_id": thread_id, "checkpoint_id": "newer-checkpoint"}},
+    )
+    accessor = SimpleNamespace(
+        aget=AsyncMock(return_value=newer_snapshot),
+        aget_with_pending_writes=AsyncMock(return_value=empty_read),
+    )
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "running"
+    assert body["values"] == {}
+    assert body["interrupts"] == {}
+    accessor.aget.assert_not_awaited()
 
 
 @pytest.mark.parametrize("stored_status", ["running", "error"])

@@ -441,6 +441,7 @@ def _build_runtime_middlewares(
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
+    inner_context_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
@@ -506,6 +507,7 @@ def _build_runtime_middlewares(
             app_config=app_config,
             primary_model_name=primary_model_name,
             fallback_models=model_fallbacks,
+            inner_context_budget=inner_context_budget,
         )
     )
 
@@ -653,6 +655,7 @@ def build_lead_runtime_middlewares(
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
+    inner_context_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
@@ -672,6 +675,7 @@ def build_lead_runtime_middlewares(
         skill_storage=skill_storage,
         model_fallbacks=model_fallbacks,
         primary_model_name=primary_model_name,
+        inner_context_budget=inner_context_budget,
     )
 
 
@@ -730,6 +734,7 @@ def build_subagent_runtime_middlewares(
         skill_storage=skill_storage,
         model_fallbacks=model_fallbacks,
         primary_model_name=model_name,
+        inner_context_budget=True,
     )
 
     # Enabled/configured skills are discoverable metadata, not authority over
@@ -962,6 +967,19 @@ def build_subagent_runtime_middlewares(
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     middlewares.append(SystemMessageCoalescingMiddleware())
+
+    # Backstop for turns where compaction was skipped, disabled, or a fallback
+    # switches to a smaller-window model: enforce the active model's declared
+    # context window after deferred tools are filtered and system messages are
+    # coalesced.
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
 
     from deerflow_extension_api import AgentScope
 
