@@ -14,7 +14,8 @@ from support.postgres import asyncpg_test_url
 from deerflow.persistence import bootstrap
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
-HEAD = "0069_batch_recovery"
+HEAD = "0070_batch_claim_order_index"
+RECOVERY_HEAD = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISIONS = ("0067_batch_item_provider_backoff", UPSTREAM_HEAD)
 RETRY_GENERATION_REVISIONS = ("0065_batch_item_retry_generation", "0066_coord_task_list_index", *PROVIDER_BACKOFF_REVISIONS)
@@ -34,6 +35,14 @@ async def assert_upstream_data(conn, provider, coordination):
     assert tuple((await conn.execute(PROVIDER_DATA)).one()) == provider
     row = (await conn.execute(COORDINATION_DATA)).one_or_none()
     assert (tuple(row) if row is not None else None) == coordination
+
+
+async def assert_claim_order_index(conn, present):
+    indexes = await conn.run_sync(lambda sync: {index["name"]: index["column_names"] for index in sa.inspect(sync).get_indexes("subagent_batches")})
+    if present:
+        assert indexes.get("ix_subagent_batches_claim_order") == ["created_at", "id"]
+    else:
+        assert "ix_subagent_batches_claim_order" not in indexes
 
 
 @pytest.mark.asyncio
@@ -57,14 +66,22 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, True)
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [RECOVERY_HEAD]
+            await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, False)
         await asyncio.to_thread(command.downgrade, cfg, "-1")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [UPSTREAM_HEAD]
             await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, False)
         await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, True)
     finally:
         if schema:
             async with engine.begin() as conn:
@@ -74,7 +91,7 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-@pytest.mark.parametrize("previous", ["0052_batch_continuation", "0055_thread_shares", "0058_mcp_browser_oauth", "0060_coordination_run_settings", "0064_coordination_channel_origin", *RETRY_GENERATION_REVISIONS])
+@pytest.mark.parametrize("previous", ["0052_batch_continuation", "0055_thread_shares", "0058_mcp_browser_oauth", "0060_coordination_run_settings", "0064_coordination_channel_origin", *RETRY_GENERATION_REVISIONS, RECOVERY_HEAD])
 async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade(tmp_path, backend, previous):
     schema = None
     if backend == "postgres":
@@ -140,6 +157,7 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, True)
             await assert_upstream_data(conn, expected_provider, expected_coordination)
             assert (await conn.execute(sa.text("SELECT recovery_policy FROM subagent_batches"))).scalar_one() is None
             assert tuple((await conn.execute(sa.text("SELECT status,result,attempt_id,dispatch_started_at FROM subagent_batch_items"))).one()) == ("succeeded", "old report", None, None)
@@ -148,7 +166,7 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
         async with engine.begin() as conn:
             await conn.execute(sa.text("UPDATE subagent_batches SET recovery_policy='conservative', status='running'"))
             await conn.execute(sa.text("UPDATE subagent_batch_items SET status='outcome_unknown', attempt_id='attempt', dispatch_started_at=CURRENT_TIMESTAMP"))
-        for target in ("-1", "0052_batch_continuation"):
+        for target in (UPSTREAM_HEAD, "0052_batch_continuation"):
             with pytest.raises(RuntimeError, match="conservative batches remain active"):
                 await asyncio.to_thread(command.downgrade, cfg, target)
             await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
@@ -158,11 +176,13 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
             await assert_upstream_data(conn, expected_provider, expected_coordination)
             assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == expected_generation
             await conn.execute(sa.text("UPDATE subagent_batches SET status='cancelled'"))
-        remove_recovery = "-1"
+        remove_recovery = UPSTREAM_HEAD
         with pytest.raises(RuntimeError, match="outcomes remain unknown"):
             await asyncio.to_thread(command.downgrade, cfg, remove_recovery)
+        await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
+            await assert_claim_order_index(conn, True)
             assert (await conn.execute(sa.text("SELECT status,attempt_id FROM subagent_batch_items"))).one() == ("outcome_unknown", "attempt")
             await assert_upstream_shape(conn)
             await assert_upstream_data(conn, expected_provider, expected_coordination)
@@ -174,6 +194,7 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == UPSTREAM_HEAD
             await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, False)
             await assert_upstream_data(conn, expected_provider, expected_coordination)
             columns = await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("subagent_batch_items")})
             assert not {"attempt_id", "dispatch_started_at"} & columns
@@ -184,6 +205,7 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
+            await assert_claim_order_index(conn, True)
             await assert_upstream_data(conn, expected_provider, expected_coordination)
             assert (await conn.execute(sa.text("SELECT attempt_id FROM subagent_batch_items"))).scalar_one() is None
             assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == 9
