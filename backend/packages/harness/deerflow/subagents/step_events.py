@@ -28,6 +28,7 @@ from deerflow.runtime.events.catalog import (
     SUBAGENT_START_EVENT,
     SUBAGENT_STEP_EVENT,
 )
+from deerflow.runtime.serialization import serialize_lc_object
 from deerflow.utils.messages import message_content_to_text
 
 from .status_contract import normalize_token_usage
@@ -148,12 +149,23 @@ def _bounded_tool_call(call: dict[str, Any], max_chars: int) -> dict[str, Any]:
     row and streamed frame. When the JSON-serialized args exceed ``max_chars`` we
     replace the structured value with a truncated serialized preview and flag it
     with ``args_truncated`` — small args stay structured for the card to inspect.
+
+    Structured args that fit are normalized through the canonical serializer so
+    the persisted history carries the same JSON-safe values as the live custom
+    event (#9760): non-finite floats become ``null``. Because ``null`` is longer
+    than ``NaN``, the bound is re-applied to the normalized serialization;
+    previews truncated before normalization stay byte-identical.
     """
     name = call.get("name")
     args = call.get("args")
     serialized = args if isinstance(args, str) else json.dumps(args, default=str, ensure_ascii=False)
     if max_chars >= 0 and len(serialized) > max_chars:
         return {"name": name, "args": serialized[:max_chars], "args_truncated": True}
+    if not isinstance(args, str):
+        args = serialize_lc_object(args)
+        normalized = json.dumps(args, default=str, ensure_ascii=False)
+        if max_chars >= 0 and len(normalized) > max_chars:
+            return {"name": name, "args": normalized[:max_chars], "args_truncated": True}
     return {"name": name, "args": args}
 
 
