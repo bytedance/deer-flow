@@ -22,7 +22,7 @@ from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionM
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
 from deerflow.agents.thread_state import DeltaThreadState, ThreadState
-from deerflow.config.agents_config import AgentConfig
+from deerflow.config.agents_config import AgentConfig, AgentDefinition
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.loop_detection_config import LoopDetectionConfig
@@ -65,7 +65,7 @@ def model_control_assembly(monkeypatch):
     model_factory = MagicMock(return_value=object())
     monkeypatch.setattr(selection, "authorize_selected_model", strict)
     monkeypatch.setattr(lead_agent_module, "_authorize_model_name", fallback)
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda *args, **kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")
@@ -409,9 +409,9 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
 
     import deerflow.tools as tools_module
 
-    def _load_agent_config(name, *, user_id=None):
+    def _load_agent_definition(name, *, user_id=None):
         captured["agent_config_user_id"] = user_id
-        return AgentConfig(name=name)
+        return AgentDefinition(AgentConfig(name=name))
 
     def _load_skills(available_skills, *, app_config, user_id=None, skill_storage=None):
         captured["skills_user_id"] = user_id
@@ -425,7 +425,7 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
         captured["prompt_user_id"] = kwargs.get("user_id")
         return "system prompt"
 
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", _load_agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", _load_agent_definition)
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", _load_skills)
     monkeypatch.setattr(lead_agent_module, "build_middlewares", _build_middlewares)
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", _apply_prompt_template)
@@ -471,8 +471,8 @@ def test_make_lead_agent_applies_custom_agent_memory_opt_out(monkeypatch):
 
     monkeypatch.setattr(
         lead_agent_module,
-        "load_agent_config",
-        lambda name, *, user_id=None: AgentConfig(name=name, memory_enabled=False),
+        "load_agent_definition",
+        lambda name, *, user_id=None: AgentDefinition(AgentConfig(name=name, memory_enabled=False)),
     )
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [])
 
@@ -1771,7 +1771,7 @@ def test_switching_to_required_thinking_only_rejects_explicit_off(model_control_
     required = ModelConfig(name="required", model="required", use="langchain_openai:ChatOpenAI", reasoning={"thinking": "required", "on_disable_request": "reject"})
     app_config = _make_app_config([optional, required])
     agent = AgentConfig(name="dispatcher", model="optional", thinking_enabled=False)
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: agent)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda *args, **kwargs: AgentDefinition(agent))
 
     def assemble(name, **reasoning):
         config = {}
@@ -1809,7 +1809,7 @@ def test_make_lead_agent_applies_agent_model_settings(monkeypatch):
 
     import deerflow.tools as tools_module
 
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
     monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
 
@@ -1838,7 +1838,7 @@ def test_request_thinking_overrides_agent_default(monkeypatch):
 
     import deerflow.tools as tools_module
 
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
     monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
 
@@ -1870,7 +1870,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
     import deerflow.tools as tools_module
 
     get_available_tools = MagicMock(return_value=[])
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
     monkeypatch.setattr(tools_module, "get_available_tools", get_available_tools)
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
