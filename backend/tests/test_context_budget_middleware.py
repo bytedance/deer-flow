@@ -685,3 +685,245 @@ def test_overflow_trim_drops_raw_tool_call_and_tool_result_together() -> None:
     trimmed = trim_messages_to_budget([sys_msg, raw_ai, raw_result, latest], target_tokens=3, token_counter=len)
 
     assert trimmed == [sys_msg, latest]
+
+
+def test_fallback_model_uses_its_own_window_and_output_cap() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = SimpleNamespace(name="primary")
+    small_model = SimpleNamespace(name="small-backup")
+    unbounded_model = SimpleNamespace(name="unbounded-backup")
+    small_fallback = ModelFallback("small-backup", small_model, context_window=1_200, output_cap=200)
+    unbounded_fallback = ModelFallback("unbounded-backup", unbounded_model, context_window=None, output_cap=None)
+
+    primary_config = SimpleNamespace(context_window=200_000, max_tokens=4_096)
+    middleware = ContextBudgetMiddleware.from_model_config(
+        primary_config,
+        fallback_models=(small_fallback, unbounded_fallback),
+    )
+
+    messages = _history(turns=8)
+    primary_seen: list[list] = []
+    small_seen: list[list] = []
+    unbounded_seen: list[list] = []
+
+    middleware.wrap_model_call(
+        SimpleNamespace(messages=messages, system_message=None, model=primary_model, tools=[]),
+        lambda req: (primary_seen.append(list(req.messages)), AIMessage(content="ok"))[1],
+    )
+    middleware.wrap_model_call(
+        SimpleNamespace(messages=messages, system_message=None, model=small_model, tools=[]),
+        lambda req: (small_seen.append(list(req.messages)), AIMessage(content="ok"))[1],
+    )
+    middleware.wrap_model_call(
+        SimpleNamespace(messages=messages, system_message=None, model=unbounded_model, tools=[]),
+        lambda req: (unbounded_seen.append(list(req.messages)), AIMessage(content="ok"))[1],
+    )
+
+    assert len(primary_seen[0]) == len(messages)
+    assert len(small_seen[0]) < len(messages)
+    assert count_tokens_approximately(small_seen[0]) <= 1_000
+    # A fallback without a declared window does not inherit the primary's window.
+    assert len(unbounded_seen[0]) == len(messages)
+    assert middleware.release_policy_parameters()["fallback_budgets"] == [
+        {"name": "small-backup", "context_window": 1_200, "output_cap": 200},
+        {"name": "unbounded-backup", "context_window": None, "output_cap": None},
+    ]
+
+
+def test_subagent_and_lead_stacks_mount_fallback_aware_context_budget_inner_of_filter_and_coalescing() -> None:
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    app_config = AppConfig(
+        models=[
+            ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=200_000, fallbacks=["backup"]),
+            ModelConfig(name="backup", use="langchain_openai:ChatOpenAI", model="backup", context_window=16_000, max_tokens=2_048),
+        ],
+        sandbox=SandboxConfig(use="test"),
+    )
+    fallback = ModelFallback("backup", SimpleNamespace(name="backup"), context_window=16_000, output_cap=2_048)
+    deferred_setup = SimpleNamespace(deferred_names={"mcp_big_tool"}, catalog_hash="hash-1", tool_search_tool=None)
+
+    lead_stack = build_middlewares(
+        config={"configurable": {}},
+        model_name="primary",
+        app_config=app_config,
+        deferred_setup=deferred_setup,
+        model_fallbacks=(fallback,),
+    )
+    subagent_stack = build_subagent_runtime_middlewares(
+        app_config=app_config,
+        model_name="primary",
+        deferred_setup=deferred_setup,
+        model_fallbacks=(fallback,),
+    )
+
+    for stack in (lead_stack, subagent_stack):
+        llm_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, LLMErrorHandlingMiddleware))
+        filter_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, DeferredToolFilterMiddleware))
+        coalesce_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, SystemMessageCoalescingMiddleware))
+        budget_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, ContextBudgetMiddleware))
+        assert llm_idx < filter_idx < coalesce_idx < budget_idx
+        assert stack[llm_idx]._inner_context_budget is True
+        assert stack[budget_idx]._fallback_models == (fallback,)
+
+
+def test_trim_drops_relocated_tool_result_images_with_their_source_calls() -> None:
+    from deerflow_extension_api import ContentKind, provenance_kwargs
+
+    from deerflow.agents.middlewares.context_window import message_units, trim_messages_to_budget
+
+    def _screenshot_exchange(idx: int) -> list:
+        call_id = f"call-{idx}"
+        ai = AIMessage(content="", tool_calls=[{"id": call_id, "name": "screenshot", "args": {}}])
+        tool_msg = ToolMessage(
+            content=[{"type": "text", "text": "[Image 1: attached in the next user message]"}],
+            tool_call_id=call_id,
+            name="screenshot",
+        )
+        relocated = HumanMessage(
+            id=f"tool-result-images:{call_id}",
+            content=[
+                {"type": "text", "text": "Images returned by the tool calls above. " + "x" * 1_200},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{'A' * 1_200}"}},
+            ],
+            additional_kwargs={"hide_from_ui": True, **provenance_kwargs(ContentKind.IMAGE_PAYLOAD, "tool_result")},
+        )
+        return [ai, tool_msg, relocated]
+
+    exchange_1 = _screenshot_exchange(1)
+    exchange_2 = _screenshot_exchange(2)
+    latest_q = HumanMessage(content="current question")
+
+    # Relocated tool-result-images stay grouped with their source AI+Tool unit.
+    assert message_units([*exchange_1, *exchange_2]) == [exchange_1, exchange_2]
+
+    # Dropping old exchanges removes their relocated images too (no orphan image message).
+    trimmed = trim_messages_to_budget([*exchange_1, *exchange_2, latest_q], target_tokens=count_tokens_approximately([latest_q]) + 10)
+    assert trimmed == [latest_q]
+
+    # Partial trim drops the oldest exchange (call + result + image) while keeping the newer one intact.
+    mid_budget = count_tokens_approximately([*exchange_2, latest_q]) + 10
+    assert count_tokens_approximately([*exchange_1, *exchange_2, latest_q]) > mid_budget
+    trimmed_mid = trim_messages_to_budget([*exchange_1, *exchange_2, latest_q], target_tokens=mid_budget)
+    assert trimmed_mid == [*exchange_2, latest_q]
+
+    # Active-turn relocated images remain protected while older ones are dropped.
+    active_exchange = _screenshot_exchange(3)
+    trimmed_active = trim_messages_to_budget(
+        [*exchange_1, *exchange_2, latest_q, *active_exchange],
+        target_tokens=count_tokens_approximately([latest_q, *active_exchange]) + 10,
+    )
+    assert trimmed_active == [latest_q, *active_exchange]
+
+
+def test_trim_messages_for_overflow_numeric_and_heuristic_boundaries() -> None:
+    from deerflow.agents.middlewares.context_window import plan_overflow_target, trim_messages_for_overflow
+
+    messages = [
+        HumanMessage(content="old question " + "q" * 2_000),
+        AIMessage(content="old answer " + "a" * 2_000),
+        HumanMessage(content="current question"),
+    ]
+    msg_tokens = count_tokens_approximately(messages)
+    active_tokens = count_tokens_approximately([messages[-1]])
+
+    # 1. Numeric limit where only the 90% margin (7,372) sits below overhead (7,569),
+    #    while overhead + active_turn fits inside limit - output_reserve (7,936).
+    overhead = 7_569
+    current_total = overhead + msg_tokens
+    exc = ValueError(f"This model's maximum context length is 8192 tokens. However, you requested {current_total + 256} tokens ({current_total} in the messages, 256 in the completion).")
+    res = trim_messages_for_overflow(
+        messages,
+        exc=exc,
+        detail=str(exc),
+        current_tokens=current_total,
+        fixed_overhead_tokens=overhead,
+        output_reserve_tokens=256,
+    )
+    assert res is not None
+    trimmed, budget = res
+    assert trimmed == [messages[-1]]
+    assert budget == overhead + active_tokens <= 8_192 - 256
+
+    # 2. Numeric limit where output_reserve leaves no room for overhead + active_turn: refuses retry.
+    exc_too_tight = ValueError("This model's maximum context length is 8192 tokens.")
+    assert (
+        trim_messages_for_overflow(
+            messages,
+            exc=exc_too_tight,
+            detail=str(exc_too_tight),
+            current_tokens=current_total,
+            fixed_overhead_tokens=overhead,
+            output_reserve_tokens=700,
+        )
+        is None
+    )
+    # Zero remaining input capacity (output_reserve >= limit) never retries even with unit counters.
+    assert (
+        trim_messages_for_overflow(
+            messages,
+            exc=exc_too_tight,
+            detail=str(exc_too_tight),
+            current_tokens=len(messages),
+            output_reserve_tokens=8_192,
+            token_counter=len,
+        )
+        is None
+    )
+
+    # 3. vLLM lower-bound prompt report ("at least P input tokens") never scales
+    #    primary_target or hard_input_limit UP, and scales both DOWN when P > current_tokens.
+    lb_smaller = ValueError("This model's maximum context length is 8192 tokens. However, you requested 256 output tokens and your prompt contains at least 9000 input tokens.")
+    plan_lb_smaller = plan_overflow_target(lb_smaller, str(lb_smaller), 10_000, output_reserve_tokens=256)
+    assert plan_lb_smaller.used_heuristic is False
+    assert plan_lb_smaller.primary_target == int(8_192 * 0.9)
+    assert plan_lb_smaller.hard_input_limit == 8_192 - 256
+    assert plan_lb_smaller.primary_target <= plan_lb_smaller.hard_input_limit
+
+    lb_larger = ValueError("This model's maximum context length is 8192 tokens. However, you requested 256 output tokens and your prompt contains at least 15000 input tokens.")
+    plan_lb_larger = plan_overflow_target(lb_larger, str(lb_larger), 10_000, output_reserve_tokens=256)
+    assert plan_lb_larger.used_heuristic is False
+    assert plan_lb_larger.primary_target == 10_000 * int(8_192 * 0.9) // 15_000
+    assert plan_lb_larger.hard_input_limit == 10_000 * (8_192 - 256) // 15_000
+
+    # 4. Unknown limit tries 60% of total first when attainable, and falls back to
+    #    reduced-history when fixed overhead makes 60% of total unattainable.
+    ten_turns: list = []
+    for idx in range(10):
+        ten_turns.append(HumanMessage(content=f"q{idx} " + "x" * 820))
+        ten_turns.append(AIMessage(content=f"a{idx} " + "y" * 820))
+    ten_turns.append(HumanMessage(content="latest"))
+    unknown_exc = ValueError("context_length_exceeded")
+
+    res_total60 = trim_messages_for_overflow(
+        ten_turns,
+        exc=unknown_exc,
+        detail="context_length_exceeded",
+        current_tokens=4_007 + count_tokens_approximately(ten_turns),
+        fixed_overhead_tokens=4_007,
+    )
+    assert res_total60 is not None
+    trimmed_total60, budget_total60 = res_total60
+    assert budget_total60 == int((4_007 + count_tokens_approximately(ten_turns)) * 0.6)
+    assert 4_007 + count_tokens_approximately(trimmed_total60) <= 6_000
+
+    res_reduced = trim_messages_for_overflow(
+        messages,
+        exc=unknown_exc,
+        detail="context_length_exceeded",
+        current_tokens=4_868 + msg_tokens,
+        fixed_overhead_tokens=4_868,
+    )
+    assert res_reduced is not None
+    trimmed_reduced, budget_reduced = res_reduced
+    assert 4_868 + count_tokens_approximately(trimmed_reduced) < 4_868 + msg_tokens
+    assert budget_reduced < 4_868 + msg_tokens

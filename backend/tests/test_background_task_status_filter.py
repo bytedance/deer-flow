@@ -1,13 +1,17 @@
+import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
+from sqlalchemy import text
+from support.postgres import asyncpg_test_url
 
 from app.mcp_tasks.service import McpTaskService
 from deerflow.config.database_config import DatabaseConfig
-from deerflow.mcp.tasks import McpTaskDriverRegistry, TaskStatus
+from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, TaskStatus
 from deerflow.mcp.tasks.runtime import set_mcp_task_submitter
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.mcp_tasks import McpTaskRepository
@@ -17,8 +21,17 @@ from deerflow.tools.builtins.background_tasks_tool import list_background_tasks
 
 
 @pytest_asyncio.fixture
-async def task_store(tmp_path):
-    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+async def task_store(tmp_path, request):
+    schema = None
+    if getattr(request, "param", None) == "postgres":
+        uri = os.getenv("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = f"task_filter_{uuid.uuid4().hex}"
+        config = DatabaseConfig(backend="postgres", postgres_url=asyncpg_test_url(uri), postgres_schema=schema)
+    else:
+        config = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path))
+    await init_engine_from_config(config)
     sf = get_session_factory()
     assert sf is not None
     repo = McpTaskRepository(sf)
@@ -31,7 +44,12 @@ async def task_store(tmp_path):
         yield sf
     finally:
         set_mcp_task_submitter(None)
-        await close_engine()
+        try:
+            if schema:
+                async with sf.begin() as session:
+                    await session.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        finally:
+            await close_engine()
 
 
 def _runtime():
@@ -51,6 +69,34 @@ def _row(task_id, status, offset=0, **scope):
         status=status,
         created_at=datetime(2026, 9, 1, tzinfo=UTC) + timedelta(seconds=offset),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_store", ["sqlite", "postgres"], indirect=True)
+async def test_task_caller_filters_before_limit_and_cancel(task_store):
+    repo = McpTaskRepository(task_store)
+    scope = {"user_id": "default", "thread_id": "thread-1", "thread_incarnation": "current"}
+    async with task_store() as session:
+        meta = await session.get(ThreadMetaRow, "thread-1")
+        meta.user_id = "default"
+        for index, flag in enumerate([{}, {"anonymous": False}, {"anonymous": True}, {"anonymous": "true"}, {"anonymous": 1}, {"anonymous": None}]):
+            row = _row(str(index), "working", index, **scope)
+            row.driver_name = ORDINARY_MCP_TASK_DRIVER
+            row.driver_data = flag
+            session.add(row)
+        await session.commit()
+
+    now = datetime.now(UTC)
+    for anonymous, visible, hidden in [(True, ["2"], "1"), (False, ["1", "0"], "2")]:
+        caller = {**scope, "anonymous": anonymous}
+        assert [row["id"] for row in await repo.list_by_thread(**caller)] == visible
+        assert [row["id"] for row in await repo.list_by_thread(limit=1, **caller)] == visible[:1]
+        assert await repo.get(hidden, **caller) is None
+        assert await repo.request_cancel(hidden, requested_at=now, **caller) is None
+    for anonymous, task_id in [(True, "2"), (False, "0")]:
+        caller = {**scope, "anonymous": anonymous}
+        assert (await repo.get(task_id, **caller))["cancel_requested_at"] is None
+        assert (await repo.request_cancel(task_id, requested_at=now, **caller))["cancel_requested_at"]
 
 
 @pytest.mark.asyncio

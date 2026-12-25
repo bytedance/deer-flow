@@ -24,7 +24,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config.paths import SkillSandboxScope
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox import get_sandbox_provider
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.identity import SKILL_SANDBOX_SCOPE_KEY, sandbox_thread_id
@@ -515,7 +515,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             # bypass the new filesystem view.
             try:
                 authorize_sandbox_execution(
-                    context=runtime.context or {},
+                    context=runtime_authorization_context(runtime),
                     app_config=safe_app_config(),
                 )
             except SandboxAuthorizationError:
@@ -637,7 +637,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             # policy-scoped runs abort before an older sandbox can be reused.
             try:
                 await authorize_sandbox_execution_async(
-                    context=runtime.context or {},
+                    context=runtime_authorization_context(runtime),
                     app_config=await safe_app_config_async(),
                 )
             except SandboxAuthorizationError:

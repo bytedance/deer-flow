@@ -540,6 +540,11 @@ class _CallObservation:
     is_error: bool = False
     error_signature: str | None = None
     failed_tools: frozenset[str] = frozenset()
+    # (tool, call hash, result hash) of each successful call in the batch.
+    successes: frozenset[tuple[str, str, str]] = frozenset()
+    # Tools with a success that was new when the batch settled. Decided once, so
+    # it cannot change when the earlier call leaves the window.
+    new_success_tools: frozenset[str] = frozenset()
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
     search_key: str | None = None
@@ -640,6 +645,7 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
         any_error = False
         error_sigs: list[str] = []
         failed_tools: set[str] = set()
+        successes: set[tuple[str, str, str]] = set()
         tool_error_pairs: set[tuple[str, str]] = set()
         for occurrence in occurrences:
             result = occurrence.result
@@ -663,6 +669,8 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
                     error_sigs.append(sig)
                     if call_name:
                         tool_error_pairs.add((call_name, sig))
+            elif call_name:
+                successes.add((call_name, _hash_tool_calls([call]), result_hash))
             if result.status == "success" and not is_err and call_name in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
@@ -678,6 +686,7 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             is_error=any_error,
             error_signature=merged_err_sig,
             failed_tools=frozenset(failed_tools),
+            successes=frozenset(successes),
             tool_error_signatures=tuple(sorted(tool_error_pairs)),
             settled=(len(outcomes) == len(ids)),
         )
@@ -1271,9 +1280,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     continue
                 if tool_name not in entry.tool_names:
                     continue
-                # Attribute errors strictly to the paired tool that failed; if
-                # *tool_name* succeeded in a mixed batch, reset its streak.
-                if tool_name not in entry.failed_tools:
+                # Attribute errors strictly to the paired tool that failed. A
+                # parallel success of *tool_name* resets its streak too, unless it
+                # only repeats an earlier call with the same result.
+                if tool_name not in entry.failed_tools or tool_name in entry.new_success_tools:
                     break
                 sigs_for_tool = [sig for t_name, sig in entry.tool_error_signatures if t_name == tool_name]
                 if not sigs_for_tool:
@@ -1401,7 +1411,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             history = self._history.get(scope_key)
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
                 # Keep the grouping chosen before this call ran.
-                history[-1] = replace(previous, search_key=history[-1].search_key)
+                seen = {item for entry in history[:-1] for item in entry.successes}
+                history[-1] = replace(
+                    previous,
+                    search_key=history[-1].search_key,
+                    new_success_tools=frozenset(item[0] for item in previous.successes - seen),
+                )
             if not tool_calls:
                 return None
 

@@ -158,7 +158,7 @@ they resolve from the `secrets` map):
 
 ```yaml
 config: |
-  config_version: 70
+  config_version: 71
   models:
     - name: gpt-4
       use: langchain_openai:ChatOpenAI
@@ -548,6 +548,8 @@ triggers a rolling restart.
 `gateway.initContainers.resources` and `gateway.initContainers.image`.
 Set `provisioner.sandboxResources` for each new sandbox Pod. See
 [Kubernetes sandbox Pod resources](../../../docs/guide/sandbox.md#kubernetes-sandbox-pod-resources).
+Use `provisioner.sandboxReadinessProbe` to adjust the
+[readiness timing for new sandbox Pods](../../../docs/guide/sandbox.md#kubernetes-sandbox-readiness).
 
 ### Not yet enforced (deferred hardening)
 
