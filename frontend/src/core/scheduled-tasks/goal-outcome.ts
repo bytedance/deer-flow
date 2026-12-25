@@ -1,3 +1,4 @@
+import { instantMs } from "./timezones";
 import type { ScheduledTask, ScheduledTaskRun } from "./types";
 
 export type GoalReasonKey =
@@ -238,11 +239,8 @@ export function describeTaskOutcome(
   if (typeof task.max_runs === "number" && used >= task.max_runs) {
     return { kind: "limitReached", used, max: task.max_runs };
   }
-  if (task.end_at) {
-    const endAt = new Date(task.end_at);
-    if (!Number.isNaN(endAt.getTime()) && endAt.getTime() <= now.getTime()) {
-      return { kind: "endReached", endAt: task.end_at };
-    }
+  if (task.end_at && instantMs(task.end_at) <= now.getTime()) {
+    return { kind: "endReached", endAt: task.end_at };
   }
   return null;
 }

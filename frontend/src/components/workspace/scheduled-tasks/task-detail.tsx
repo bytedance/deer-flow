@@ -51,6 +51,7 @@ import {
   displayTimeZone,
   formatTaskTime,
   formatWithViewerTime,
+  storedTimeText,
 } from "@/core/scheduled-tasks/format";
 import { describeTaskOutcome } from "@/core/scheduled-tasks/goal-outcome";
 import {
@@ -66,6 +67,7 @@ import {
   presentTaskStatus,
   taskStatusLabel,
 } from "@/core/scheduled-tasks/status";
+import { instantMs } from "@/core/scheduled-tasks/timezones";
 import { isTaskBusy, type ScheduledTask } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
 
@@ -120,9 +122,7 @@ export function nextRunLine(
     return st.detail.noMoreRuns;
   }
   const future =
-    task.next_run_at && Date.parse(task.next_run_at) > now.getTime()
-      ? task.next_run_at
-      : null;
+    instantMs(task.next_run_at) > now.getTime() ? task.next_run_at : null;
   if (task.status === "paused") {
     return future
       ? `${st.detail.notWhilePaused} · ${fill(st.detail.ifResumed, { time: at(future) })}`
@@ -133,7 +133,7 @@ export function nextRunLine(
   }
   const neverRan = task.run_count === 0 && !task.last_run_at;
   return fill(neverRan ? st.detail.firstRun : st.detail.next, {
-    time: at(task.next_run_at),
+    time: at(task.next_run_at) || storedTimeText(task.next_run_at),
   });
 }
 
@@ -153,7 +153,8 @@ export function stopLines(
   const st = t.scheduledTasks;
   const tz = displayTimeZone(task);
   const at = (iso: string) =>
-    formatTaskTime(iso, { timeZone: tz, locale, labels: st.time });
+    formatTaskTime(iso, { timeZone: tz, locale, labels: st.time }) ||
+    storedTimeText(iso);
   const used = task.automatic_runs_used ?? 0;
   const max = task.max_runs ?? null;
   const end = task.end_at ?? null;

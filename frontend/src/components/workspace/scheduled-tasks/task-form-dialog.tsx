@@ -42,19 +42,20 @@ import type {
 } from "@/core/scheduled-tasks/api";
 import {
   editedZonedLocalToUtcIso,
+  endTimeInput,
   hasScheduleSpec,
   onceRunAtInstant,
   parseCron,
   serializeCron,
   storedScheduleSpec,
-  utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
-import { browserTimeZone } from "@/core/scheduled-tasks/format";
+import { browserTimeZone, storedTimeText } from "@/core/scheduled-tasks/format";
 import {
   useCreateScheduledTask,
   useUpdateScheduledTask,
 } from "@/core/scheduled-tasks/hooks";
 import { RECIPES, type Recipe } from "@/core/scheduled-tasks/recipes";
+import { instantMs, timeZoneFormatter } from "@/core/scheduled-tasks/timezones";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
 
@@ -79,8 +80,8 @@ export type TaskFormState = {
   stopCondition: string;
   goal: string;
   maxRuns: string;
-  /** datetime-local wall value in the schedule's timezone; "" = no end time. */
-  endAtLocal: string;
+  /** "" means no end time. null keeps a saved time we cannot display locally. */
+  endAtLocal: string | null;
   schedule: ScheduleValue;
   assistantId: string;
   contextMode: ContextMode;
@@ -133,9 +134,7 @@ export function initialFormState(
   }
   const schedule = scheduleOf(task);
   const endAtPassed =
-    request.mode === "duplicate" &&
-    task.end_at != null &&
-    Date.parse(task.end_at) <= now.getTime();
+    request.mode === "duplicate" && instantMs(task.end_at) <= now.getTime();
   return {
     state: {
       title:
@@ -146,10 +145,9 @@ export function initialFormState(
       stopCondition: task.stop_condition ?? "",
       goal: task.goal_objective ?? "",
       maxRuns: task.max_runs != null ? String(task.max_runs) : "",
-      endAtLocal:
-        task.end_at && !endAtPassed
-          ? utcToZonedLocalInput(task.end_at, schedule.timezone)
-          : "",
+      endAtLocal: endAtPassed
+        ? ""
+        : endTimeInput(task.end_at, schedule.timezone),
       schedule,
       assistantId: task.assistant_id ?? DEFAULT_ASSISTANT_ID,
       contextMode: task.context_mode,
@@ -163,17 +161,19 @@ export function initialFormState(
 
 function sameSchedule(task: ScheduledTask, value: ScheduleValue): boolean {
   if (task.schedule_type !== value.schedule_type) return false;
-  if ((task.timezone || "UTC") !== (value.timezone || "UTC")) return false;
+  const timezone = task.timezone || browserTimeZone();
+  if (timezone !== (value.timezone || browserTimeZone())) return false;
   const spec = storedScheduleSpec(task);
   if (!hasScheduleSpec(spec)) return false;
   const next = value.schedule_spec;
   switch (value.schedule_type) {
     case "once":
+      if (spec.run_at === next.run_at) return true;
       return (
         typeof spec.run_at === "string" &&
         typeof next.run_at === "string" &&
-        Date.parse(onceRunAtInstant(spec.run_at, task.timezone || "UTC")) ===
-          Date.parse(onceRunAtInstant(next.run_at, value.timezone || "UTC"))
+        Date.parse(onceRunAtInstant(spec.run_at, timezone)) ===
+          Date.parse(onceRunAtInstant(next.run_at, timezone))
       );
     case "interval":
       return spec.every_seconds === next.every_seconds;
@@ -227,7 +227,7 @@ export function validateForm(
     }
     maxRuns = value;
   }
-  let endAt: string | null = null;
+  let endAt = state.endAtLocal === null ? (storedEndAt ?? null) : null;
   if (state.endAtLocal) {
     endAt = editedZonedLocalToUtcIso(
       state.endAtLocal,
@@ -313,12 +313,12 @@ export function updatePayload(
   }
   // The input has minute precision: an untouched end time with seconds must
   // not count as a change.
-  const minute = (iso: string) => Math.floor(Date.parse(iso) / 60_000);
+  const minute = (iso: string) => Math.floor(instantMs(iso) / 60_000);
   const endChanged =
     valid.endAt === null
       ? task.end_at != null
       : !task.end_at || minute(valid.endAt) !== minute(task.end_at);
-  if (endChanged) updates.end_at = valid.endAt;
+  if (state.endAtLocal !== null && endChanged) updates.end_at = valid.endAt;
   const notificationGroup = state.notificationGroupConnectionId || null;
   if (notificationGroup !== (task.notification_group_connection_id ?? null)) {
     updates.notification_group_connection_id = notificationGroup;
@@ -425,11 +425,29 @@ function TaskForm({
       state.schedule.schedule_spec,
     ) &&
     !state.maxRuns.trim() &&
-    !state.endAtLocal;
+    state.endAtLocal === "";
   const [advancedOpen, setAdvancedOpen] = useState(
     reuse || state.assistantId !== DEFAULT_ASSISTANT_ID,
   );
   const timeZone = state.schedule.timezone || browserTimeZone();
+  const unavailable = !timeZoneFormatter(timeZone);
+  const needsZone =
+    unavailable && (!editing || !sameSchedule(task, state.schedule));
+
+  function changeSchedule(schedule: ScheduleValue) {
+    setState((prev) => ({
+      ...prev,
+      schedule,
+      // Reveal a previously unavailable instant once, on repair. Subsequent
+      // timezone changes keep the user's visible wall time as usual.
+      endAtLocal:
+        prev.endAtLocal === null &&
+        task?.end_at &&
+        prev.schedule.timezone !== schedule.timezone
+          ? endTimeInput(task.end_at, schedule.timezone)
+          : prev.endAtLocal,
+    }));
+  }
 
   const applyRecipe = (recipe: Recipe) => {
     const labels = st.recipes[recipe.titleKey];
@@ -445,6 +463,11 @@ function TaskForm({
   };
 
   const submit = () => {
+    if (needsZone) return;
+    if (!editing && state.endAtLocal === null) {
+      setError(st.form.invalidEndAt);
+      return;
+    }
     const valid = validateForm(state, task?.end_at);
     if (!valid.ok) {
       setError(
@@ -564,7 +587,7 @@ function TaskForm({
           <ScheduledTaskScheduleInput
             key={scheduleNonce}
             initial={scheduleInitial}
-            onChange={(value) => set("schedule", value)}
+            onChange={changeSchedule}
             scheduleTypeLocked={editing}
             minIntervalSeconds={minIntervalSeconds}
           />
@@ -644,14 +667,16 @@ function TaskForm({
             <div className="flex gap-2">
               <Input
                 id={id("end-at")}
-                type="datetime-local"
-                value={state.endAtLocal}
+                type={state.endAtLocal === null ? "text" : "datetime-local"}
+                value={state.endAtLocal ?? storedTimeText(task?.end_at ?? "")}
+                disabled={unavailable || state.endAtLocal === null}
+                className="disabled:opacity-75"
                 aria-describedby={
                   initial.endAtDropped ? `${id("end-at")}-hint` : undefined
                 }
                 onChange={(event) => set("endAtLocal", event.target.value)}
               />
-              {state.endAtLocal && (
+              {!unavailable && state.endAtLocal !== "" && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -784,7 +809,11 @@ function TaskForm({
           <Button
             type="button"
             onClick={submit}
-            disabled={pending || !hasScheduleSpec(state.schedule.schedule_spec)}
+            disabled={
+              pending ||
+              needsZone ||
+              !hasScheduleSpec(state.schedule.schedule_spec)
+            }
           >
             {editing ? st.form.save : st.form.create}
           </Button>

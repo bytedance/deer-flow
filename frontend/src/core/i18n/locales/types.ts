@@ -1128,6 +1128,8 @@ export interface Translations {
       runAt: string;
       invalidRunAt: string;
       timezone: string;
+      unsupportedTimezone: string;
+      chooseTimezone: string;
       intervalAmount: string;
       intervalUnit: string;
       intervalUnitSeconds: string;
@@ -1259,6 +1261,7 @@ export interface Translations {
       bodyEnd: string;
       removeCap: string;
       removeCapBlocked: string;
+      unsupportedTimezone: string;
       submit: string;
     };
     notificationGroup: {

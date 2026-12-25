@@ -1247,6 +1247,9 @@ export const zhCN: Translations = {
       runAt: "运行时间",
       invalidRunAt: "所选时区中不存在这个本地时间，请选择其他时间。",
       timezone: "时区",
+      unsupportedTimezone:
+        "当前浏览器不支持此时区。如需更改执行计划或结束时间，请先选择其他时区。",
+      chooseTimezone: "当前浏览器不支持此时区。请选择其他时区后再创建任务。",
       intervalAmount: "每",
       intervalUnit: "间隔单位",
       intervalUnitSeconds: "秒",
@@ -1391,6 +1394,8 @@ export const zhCN: Translations = {
         "已用 {used}/{max} 次自动运行。提高上限或取消这项上限后即可恢复。",
       bodyEnd: "结束时间 {time} 已过，设置更晚的时间后即可恢复。",
       removeCap: "取消这项上限",
+      unsupportedTimezone:
+        "当前浏览器不支持此时区。如需更改结束时间，请编辑任务并选择其他时区。",
       removeCapBlocked:
         "在对话中创建、且比每小时更频繁的任务需要设置保险上限。",
       submit: "恢复",
@@ -1581,7 +1586,7 @@ export const zhCN: Translations = {
       invalidRequest: "部分内容填写有误。",
       invalidSchedule: "运行时间设置无效。",
       invalidScheduleType: "不支持这种运行方式。",
-      invalidTimezone: "无法识别这个时区。",
+      invalidTimezone: "服务器无法识别这个时区。",
       intervalTooShort: "间隔至少要 {min_seconds} 秒。",
       intervalTooLong: "间隔不能超过 30 天。",
       onceInPast: "请选择一个未来的时间。",

@@ -559,6 +559,17 @@ describe("zonedLocalToUtcIso DST transitions", () => {
 });
 
 describe("onceRunAtInstant", () => {
+  test("an unavailable zone cannot turn a wall time into a browser-local instant", () => {
+    const zone = "Not/AZone";
+    for (const value of ["2027-12-07", "2027-12-07T09:00:45.123456"]) {
+      expect(onceRunAtInstant(value, zone)).toBe("");
+    }
+    expect(onceRunAtInstant("2027-12-07T09:00:45.123-05", zone)).toBe(
+      "2027-12-07T09:00:45.123-05:00",
+    );
+    expect(utcToZonedLocalInput("2027-12-07T09:00:00Z", zone)).toBeNull();
+  });
+
   test.each([
     ["2026-12-07T09:00.5", "Asia/Shanghai", "2026-12-07T01:00:00.5+00:00"],
     ["2026-12-07T09:00,5", "Asia/Shanghai", "2026-12-07T01:00:00.5+00:00"],
@@ -644,6 +655,23 @@ describe("onceRunAtInstant", () => {
 });
 
 describe("describeTaskSchedule", () => {
+  test.each(["2027-12-07T09:00:45", "2027-12-07T09:00:45Z"])(
+    "keeps the saved time and zone visible without a conversion (%s)",
+    (run_at) => {
+      const { text } = describeTaskSchedule(
+        {
+          schedule_type: "once",
+          schedule_spec: { run_at },
+          timezone: "Not/AZone",
+        },
+        "en-US",
+      );
+      expect(text).toContain("09:00");
+      expect(text).toContain("Not/AZone");
+      expect(text.includes("UTC")).toBe(run_at.endsWith("Z"));
+    },
+  );
+
   const cronTask = (cron: string, timezone = "Asia/Shanghai") => ({
     schedule_type: "cron" as const,
     schedule_spec: { cron },

@@ -15,16 +15,21 @@ import { Input } from "@/components/ui/input";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   editedZonedLocalToUtcIso,
+  endTimeInput,
   storedScheduleSpec,
-  utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
 import { ErrorDetails } from "@/core/scheduled-tasks/error-toast";
 import {
   describeScheduledTaskError,
   type ScheduledTaskErrorDescription,
 } from "@/core/scheduled-tasks/errors";
-import { displayTimeZone, formatTaskTime } from "@/core/scheduled-tasks/format";
+import {
+  displayTimeZone,
+  formatTaskTime,
+  storedTimeText,
+} from "@/core/scheduled-tasks/format";
 import { useResumeScheduledTask } from "@/core/scheduled-tasks/hooks";
+import { instantMs, timeZoneFormatter } from "@/core/scheduled-tasks/timezones";
 import type {
   ScheduledTask,
   ScheduledTaskRenewal,
@@ -73,7 +78,7 @@ export function renewalFromForm(
     renewal.end_at = null;
   } else if (form.endAt) {
     const changed =
-      !task.end_at || Date.parse(form.endAt) !== Date.parse(task.end_at);
+      !task.end_at || instantMs(form.endAt) !== instantMs(task.end_at);
     if (changed) {
       renewal.end_at = form.endAt;
     }
@@ -101,14 +106,15 @@ export function RenewLimitsDialog({
   const { t, locale } = useI18n();
   const st = t.scheduledTasks;
   const timeZone = displayTimeZone(task);
+  const unavailable = !timeZoneFormatter(timeZone);
   const used = task.automatic_runs_used ?? 0;
   const ids = useId();
   const [maxRuns, setMaxRuns] = useState(
     task.max_runs != null ? String(task.max_runs) : "",
   );
   const [removeMaxRuns, setRemoveMaxRuns] = useState(false);
-  const [endAtLocal, setEndAtLocal] = useState(
-    task.end_at ? utcToZonedLocalInput(task.end_at, timeZone) : "",
+  const [endAtLocal, setEndAtLocal] = useState(() =>
+    endTimeInput(task.end_at, timeZone),
   );
   const [removeEndAt, setRemoveEndAt] = useState(false);
   const [error, setError] = useState<ScheduledTaskErrorDescription | null>(
@@ -119,7 +125,7 @@ export function RenewLimitsDialog({
   const hasRunsCap = task.max_runs != null;
   const hasEndCap = task.end_at != null;
   const runsExhausted = hasRunsCap && used >= (task.max_runs ?? 0);
-  const endPassed = hasEndCap && Date.parse(task.end_at ?? "") <= Date.now();
+  const endPassed = instantMs(task.end_at) <= Date.now();
   const needsCap =
     task.origin_thread_id != null &&
     isFrequentSchedule(task.schedule_type, storedScheduleSpec(task));
@@ -224,12 +230,19 @@ export function RenewLimitsDialog({
               </label>
               <Input
                 id={`${ids}-end-at`}
-                type="datetime-local"
-                value={endAtLocal}
-                disabled={removeEndAt}
+                type={endAtLocal === null ? "text" : "datetime-local"}
+                value={endAtLocal ?? storedTimeText(task.end_at ?? "")}
+                disabled={unavailable || endAtLocal === null || removeEndAt}
+                className="disabled:opacity-75"
+                aria-describedby={unavailable ? `${ids}-zone` : undefined}
                 aria-invalid={Boolean(endAtLocal && !endAtIso)}
                 onChange={(event) => setEndAtLocal(event.target.value)}
               />
+              {unavailable && (
+                <p id={`${ids}-zone`} className="text-sm">
+                  {st.renew.unsupportedTimezone}
+                </p>
+              )}
               {hasEndCap && (
                 <RemoveCapToggle
                   id={`${ids}-remove-end-at`}

@@ -72,6 +72,7 @@ rs.mock("sonner", () => ({
 const clients: QueryClient[] = [];
 afterEach(() => {
   cleanup();
+  rs.restoreAllMocks();
   clients.splice(0).forEach((client) => client.clear());
   createTask.mockReset();
   updateTask.mockReset();
@@ -124,11 +125,11 @@ function renderForm(
     defaultOptions: { queries: { retry: false } },
   });
   clients.push(client);
-  const tree = () => (
+  const tree = (current = request) => (
     <QueryClientProvider client={client}>
       <I18nProvider initialLocale={locale}>
         <TaskFormDialog
-          request={request}
+          request={current}
           toolEnabled={toolEnabled}
           onOpenChange={rs.fn()}
         />
@@ -136,10 +137,183 @@ function renderForm(
     </QueryClientProvider>
   );
   const view = render(tree());
-  return { ...view, rerenderForm: () => view.rerender(tree()) };
+  return {
+    ...view,
+    rerenderForm: (next?: TaskFormRequest) => view.rerender(tree(next)),
+  };
+}
+
+async function selectZone(name: string) {
+  fireEvent.keyDown(screen.getByTestId("schedule-timezone"), {
+    key: "ArrowDown",
+  });
+  fireEvent.click(await screen.findByRole("option", { name }));
 }
 
 describe("TaskFormDialog", () => {
+  test("switching tasks replaces the rescued alias", async () => {
+    rs.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Europe/London"]);
+    const { rerenderForm } = renderForm({
+      mode: "edit",
+      task: task({ timezone: "US/Pacific" }),
+    });
+    expect(screen.getByTestId("schedule-timezone").textContent).toBe(
+      "US/Pacific",
+    );
+    rerenderForm({
+      mode: "edit",
+      task: task({ id: "other", timezone: "US/Eastern" }),
+    });
+    fireEvent.keyDown(screen.getByTestId("schedule-timezone"), {
+      key: "ArrowDown",
+    });
+    await screen.findByRole("option", { name: "US/Eastern" });
+    expect(screen.queryByRole("option", { name: "US/Pacific" })).toBeNull();
+  });
+
+  test.each([
+    ["cron", { cron: "0 09 * * 0,6" }],
+    ["interval", { every_seconds: 90 }],
+    ["once", { run_at: "2099-01-01T09:00:30.123456Z" }],
+    ["once", { run_at: "2099-01-01T09:00:30.123456" }],
+  ] as const)(
+    "a %s task stays editable when this browser cannot use its zone (%#)",
+    async (schedule_type, schedule_spec) => {
+      // Simulate a browser missing a real zone, independently of the runner's ICU.
+      const Real = Intl.DateTimeFormat;
+      rs.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+        ...args: ConstructorParameters<typeof Real>
+      ) {
+        if (args[1]?.timeZone === "Pacific/Chatham") throw new RangeError();
+        return new Real(...args);
+      });
+      const source = task({
+        schedule_type,
+        schedule_spec,
+        timezone: "Pacific/Chatham",
+        status: "completed",
+      });
+      updateTask.mockResolvedValue(source);
+      renderForm({ mode: "edit", task: source });
+      expect(screen.getByTestId("schedule-timezone").textContent).toBe(
+        source.timezone,
+      );
+      expect(screen.getByLabelText(/end by/)).toHaveProperty("disabled", true);
+      fireEvent.change(screen.getByLabelText("Title"), {
+        target: { value: "New title" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() =>
+        expect(updateTask).toHaveBeenCalledWith(source.id, {
+          title: "New title",
+        }),
+      );
+    },
+  );
+
+  test("requires a usable zone for schedule edits but allows an independent prompt edit", async () => {
+    const source = task({
+      timezone: "Not/AZone",
+      status: "paused",
+      end_at: null,
+    });
+    updateTask.mockResolvedValue(source);
+    renderForm({ mode: "edit", task: source });
+    const save = screen.getByRole("button", { name: "Save changes" });
+    const time = screen.getByLabelText("Time");
+    fireEvent.change(time, { target: { value: "10:00" } });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.change(time, { target: { value: "09:00" } });
+    fireEvent.change(screen.getByLabelText("Instructions"), {
+      target: { value: "New prompt" },
+    });
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith(source.id, {
+        prompt: "New prompt",
+      }),
+    );
+  });
+
+  test.each(["edit", "duplicate"] as const)(
+    "repairs a zone without losing either instant on %s",
+    async (mode) => {
+      rs.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Asia/Shanghai"]);
+      const run_at = "2099-01-01T09:00:30.123456Z";
+      const end_at = "2099-12-31T10:00:31.654321Z";
+      const source = task({
+        timezone: "Not/AZone",
+        schedule_type: "once",
+        schedule_spec: { run_at },
+        end_at,
+      });
+      renderForm({ mode, task: source });
+      const submit = screen.getByRole("button", {
+        name: mode === "edit" ? "Save changes" : "Create",
+      });
+      expect(screen.getByLabelText("Run at")).toHaveProperty("disabled", true);
+      if (mode === "duplicate") expect(submit).toHaveProperty("disabled", true);
+      await selectZone("Asia/Shanghai");
+      expect(screen.getByLabelText("Run at")).toHaveProperty(
+        "value",
+        "2099-01-01T17:00",
+      );
+      expect(
+        screen.getByLabelText("Safety cap: end by (Asia/Shanghai)"),
+      ).toHaveProperty("value", "2099-12-31T18:00");
+      fireEvent.click(submit);
+      const schedule = { timezone: "Asia/Shanghai", schedule_spec: { run_at } };
+      if (mode === "edit") {
+        await waitFor(() =>
+          expect(updateTask).toHaveBeenCalledWith(source.id, schedule),
+        );
+      } else {
+        await waitFor(() =>
+          expect(createTask).toHaveBeenCalledWith(
+            expect.objectContaining({ ...schedule, end_at }),
+          ),
+        );
+      }
+    },
+  );
+
+  test("repairing a wall time keeps its precision and only an explicit clear removes the cap", async () => {
+    rs.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Asia/Shanghai"]);
+    const run_at = "2099-01-01T09:00:30.123456";
+    const source = task({
+      timezone: "Not/AZone",
+      schedule_type: "once",
+      schedule_spec: { run_at },
+    });
+    renderForm({ mode: "edit", task: source });
+    await selectZone("Asia/Shanghai");
+    expect(screen.getByLabelText("Run at")).toHaveProperty(
+      "value",
+      "2099-01-01T09:00",
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Clear .*end by/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith(source.id, {
+        timezone: "Asia/Shanghai",
+        schedule_spec: { run_at },
+        end_at: null,
+      }),
+    );
+  });
+
+  test("a copy cannot silently drop an end time without an offset", () => {
+    const saved = task({ end_at: "2099-01-01T10:00:31" });
+    renderForm({ mode: "duplicate", task: saved });
+    expect(screen.getByLabelText("Safety cap: end by (UTC)")).toHaveProperty(
+      "value",
+      "2099-01-01 10:00:31",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(screen.getByRole("alert").textContent).toMatch(/end time/i);
+    expect(createTask).not.toHaveBeenCalled();
+  });
+
   test("a pending capability preserves the saved group through a title edit and then shows the enabled selector", async () => {
     groupNotifications.value = false;
     groupNotifications.isLoading = true;
@@ -871,19 +1045,35 @@ describe("form payload helpers", () => {
     ).toBeUndefined();
   });
 
-  test("an untouched form produces an empty update", () => {
-    const source = task({ end_at: "2099-12-31T10:00:30Z" });
-    const { state } = initialFormState(
-      { mode: "edit", task: source },
-      "(copy)",
-    );
-    const valid = validateForm(state);
-    expect(valid.ok).toBe(true);
-    if (!valid.ok) return;
-    expect(
-      updatePayload(source, state, valid, { includeStopCondition: true }),
-    ).toEqual({});
-  });
+  test.each([
+    ["UTC", "2099-12-31T10:00:30Z"],
+    ["Not/AZone", "2099-12-31T10:00:30Z"],
+    ["", "2099-12-31T10:00:30Z"],
+    ["UTC", "2099-12-31T10:00:30"],
+  ] as const)(
+    "an untouched form produces an empty update for %s and %s",
+    (timezone, end_at) => {
+      const browser = Intl.DateTimeFormat().resolvedOptions();
+      rs.spyOn(
+        Intl.DateTimeFormat.prototype,
+        "resolvedOptions",
+      ).mockReturnValue({
+        ...browser,
+        timeZone: "Asia/Shanghai",
+      });
+      const source = task({ timezone, end_at });
+      const { state } = initialFormState(
+        { mode: "edit", task: source },
+        "(copy)",
+      );
+      const valid = validateForm(state);
+      expect(valid.ok).toBe(true);
+      if (!valid.ok) return;
+      expect(
+        updatePayload(source, state, valid, { includeStopCondition: true }),
+      ).toEqual({});
+    },
+  );
 
   test("duplicate drops a passed end time and copies everything else", () => {
     const { state, endAtDropped } = initialFormState(

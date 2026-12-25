@@ -396,6 +396,14 @@ test("describeTaskOutcome: finished by the run limit or the end time", () => {
       new Date("2026-10-06T00:00:00Z"),
     ),
   ).toEqual({ kind: "endReached", endAt: "2026-10-01T10:00:00+00:00" });
+  // A timestamp without an offset cannot prove the cap elapsed in the viewer's zone.
+  expect(
+    describeTaskOutcome(
+      outcomeTask({ status: "completed", end_at: "2026-10-01T10:00:00" }),
+      [],
+      new Date("2026-10-06T00:00:00Z"),
+    ),
+  ).toBeNull();
   expect(
     describeTaskOutcome(
       outcomeTask({ status: "completed", end_at: "2026-12-01T10:00:00+00:00" }),

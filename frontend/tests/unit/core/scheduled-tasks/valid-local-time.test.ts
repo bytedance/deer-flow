@@ -33,6 +33,14 @@ describe("one-time local time validation", () => {
 });
 
 describe("edited local time keeps the stored instant while it is unchanged", () => {
+  test("an unavailable zone cannot validate an edit or a blank input as the stored time", () => {
+    for (const local of ["2027-06-01T12:00", ""]) {
+      expect(
+        editedZonedLocalToUtcIso(local, "Not/AZone", "2027-06-01T12:00:30Z"),
+      ).toBeNull();
+    }
+  });
+
   test.each([
     // The second 01:30 of the New York fall-back (EST), which the wall value
     // alone would read as the first (EDT, 05:30Z).

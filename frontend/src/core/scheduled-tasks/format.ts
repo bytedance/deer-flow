@@ -4,6 +4,7 @@
  * `t.scheduledTasks.time` so this module never bundles a locale itself.
  */
 
+import { instantMs, timeZoneFormatter } from "./timezones";
 import type { ScheduledTask } from "./types";
 
 /** `t.scheduledTasks.time`: "{time}" templates for relative days and the viewer's own time. */
@@ -44,9 +45,8 @@ const WEEKDAY_INDEX: Record<string, number> = {
   Sat: 6,
 };
 
-function zonedParts(date: Date, timeZone: string): ZonedParts {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
+function calendarFormatter(timeZone: string) {
+  return timeZoneFormatter(timeZone, {
     hourCycle: "h23",
     year: "numeric",
     month: "numeric",
@@ -54,7 +54,11 @@ function zonedParts(date: Date, timeZone: string): ZonedParts {
     hour: "numeric",
     minute: "numeric",
     weekday: "short",
-  }).formatToParts(date);
+  });
+}
+
+function zonedParts(date: Date, formatter: Intl.DateTimeFormat): ZonedParts {
+  const parts = formatter.formatToParts(date);
   const get = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((part) => part.type === type)?.value ?? "";
   return {
@@ -90,6 +94,11 @@ const EN_MONTHS = [
 
 function isZh(locale: string): boolean {
   return locale.toLowerCase().startsWith("zh");
+}
+
+/** Read-only text when the browser cannot calculate the task's local time. */
+export function storedTimeText(value: string): string {
+  return value.replace(/T/i, " ").replace(/(?:Z|\+00:00)$/i, " UTC");
 }
 
 /**
@@ -141,30 +150,32 @@ function render(
   options: Omit<FormatTaskTimeOptions, "labels"> & {
     labels?: FormatTaskTimeOptions["labels"];
   },
-): { day: string; time: string; text: string } | null {
-  const date = new Date(iso);
+): {
+  day: string;
+  time: string;
+  text: string;
+  parts: ZonedParts;
+  unavailable: boolean;
+} | null {
+  const date = new Date(instantMs(iso));
   if (Number.isNaN(date.getTime())) {
     return null;
   }
-  let parts: ZonedParts;
-  let nowParts: ZonedParts;
-  try {
-    parts = zonedParts(date, options.timeZone);
-    nowParts = zonedParts(options.now ?? new Date(), options.timeZone);
-  } catch {
-    // Unknown zone name.
-    return null;
-  }
-  const time = `${pad2(parts.hour)}:${pad2(parts.minute)}`;
+  const taskFormatter = calendarFormatter(options.timeZone);
+  const formatter = taskFormatter ?? calendarFormatter("UTC");
+  if (!formatter) return null;
+  const parts = zonedParts(date, formatter);
+  const nowParts = zonedParts(options.now ?? new Date(), formatter);
+  const unavailable = !taskFormatter;
+  const time = `${pad2(parts.hour)}:${pad2(parts.minute)}${unavailable ? " UTC" : ""}`;
   const { relative, absolute } = dayPart(parts, nowParts, options);
-  if (relative !== null) {
-    return {
-      day: relative,
-      time,
-      text: relative.replace("{time}", time),
-    };
-  }
-  return { day: absolute, time, text: `${absolute} ${time}` };
+  return {
+    parts,
+    unavailable,
+    day: relative ?? absolute,
+    time,
+    text: relative?.replace("{time}", time) ?? `${absolute} ${time}`,
+  };
 }
 
 /**
@@ -206,50 +217,38 @@ export function formatWithViewerTime(
   if (!task) {
     return "";
   }
+  if (task.unavailable) return task.text;
   const viewerTimeZone = options.viewerTimeZone ?? browserTimeZone();
-  if (sameZone(viewerTimeZone, taskTimeZone, iso)) {
+  if (viewerTimeZone === taskTimeZone) {
     return task.text;
   }
   const viewer = render(iso, { ...options, timeZone: viewerTimeZone });
-  if (!viewer) {
+  if (!viewer || viewer.unavailable || sameWallTime(viewer.parts, task.parts)) {
     return task.text;
   }
   const viewerText = viewer.day === task.day ? viewer.time : viewer.text;
   return `${task.text} · ${options.labels.yourTime.replace("{time}", viewerText)}`;
 }
 
-/** Same zone name, or two names that show the same wall time for this instant. */
-function sameZone(a: string, b: string, iso: string): boolean {
-  if (a === b) {
-    return true;
-  }
-  try {
-    const date = new Date(iso);
-    const left = zonedParts(date, a);
-    const right = zonedParts(date, b);
-    return (
-      left.year === right.year &&
-      left.month === right.month &&
-      left.day === right.day &&
-      left.hour === right.hour &&
-      left.minute === right.minute
-    );
-  } catch {
-    return false;
-  }
+function sameWallTime(left: ZonedParts, right: ZonedParts): boolean {
+  return (
+    left.year === right.year &&
+    left.month === right.month &&
+    left.day === right.day &&
+    left.hour === right.hour &&
+    left.minute === right.minute
+  );
 }
 
 /** The viewer's IANA zone, or "UTC" when the browser cannot tell. */
 export function browserTimeZone(): string {
   try {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (typeof timeZone === "string" && timeZone.length > 0) {
-      return timeZone;
-    }
-  } catch {
-    // resolvedOptions unavailable
+    return timeZoneFormatter(timeZone) ? timeZone : "UTC";
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return "UTC";
   }
-  return "UTC";
 }
 
 /**
