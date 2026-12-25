@@ -42,12 +42,12 @@ import type {
 } from "@/core/scheduled-tasks/api";
 import {
   editedZonedLocalToUtcIso,
-  endTimeInput,
   hasScheduleSpec,
   onceRunAtInstant,
   parseCron,
   serializeCron,
   storedScheduleSpec,
+  utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
 import { browserTimeZone, storedTimeText } from "@/core/scheduled-tasks/format";
 import {
@@ -135,6 +135,8 @@ export function initialFormState(
   const schedule = scheduleOf(task);
   const endAtPassed =
     request.mode === "duplicate" && instantMs(task.end_at) <= now.getTime();
+  const endAt = endAtPassed ? null : task.end_at;
+  const local = endAt ? utcToZonedLocalInput(endAt, schedule.timezone) : "";
   return {
     state: {
       title:
@@ -145,9 +147,7 @@ export function initialFormState(
       stopCondition: task.stop_condition ?? "",
       goal: task.goal_objective ?? "",
       maxRuns: task.max_runs != null ? String(task.max_runs) : "",
-      endAtLocal: endAtPassed
-        ? ""
-        : endTimeInput(task.end_at, schedule.timezone),
+      endAtLocal: endAt && !local ? null : local,
       schedule,
       assistantId: task.assistant_id ?? DEFAULT_ASSISTANT_ID,
       contextMode: task.context_mode,
@@ -227,7 +227,7 @@ export function validateForm(
     }
     maxRuns = value;
   }
-  let endAt = state.endAtLocal === null ? (storedEndAt ?? null) : null;
+  let endAt: string | null = null;
   if (state.endAtLocal) {
     endAt = editedZonedLocalToUtcIso(
       state.endAtLocal,
@@ -430,24 +430,14 @@ function TaskForm({
     reuse || state.assistantId !== DEFAULT_ASSISTANT_ID,
   );
   const timeZone = state.schedule.timezone || browserTimeZone();
-  const unavailable = !timeZoneFormatter(timeZone);
-  const needsZone =
-    unavailable && (!editing || !sameSchedule(task, state.schedule));
-
-  function changeSchedule(schedule: ScheduleValue) {
-    setState((prev) => ({
-      ...prev,
-      schedule,
-      // Reveal a previously unavailable instant once, on repair. Subsequent
-      // timezone changes keep the user's visible wall time as usual.
-      endAtLocal:
-        prev.endAtLocal === null &&
-        task?.end_at &&
-        prev.schedule.timezone !== schedule.timezone
-          ? endTimeInput(task.end_at, schedule.timezone)
-          : prev.endAtLocal,
-    }));
-  }
+  // Keep an unsupported schedule out of the editor. Other edits can still
+  // omit its timing fields, but a copy would have to submit them.
+  const [unsupported] = useState(() => {
+    const zone = initial.state.schedule.timezone;
+    return !!zone && !timeZoneFormatter(zone);
+  });
+  const cannotCopy =
+    mode === "duplicate" && (unsupported || state.endAtLocal === null);
 
   const applyRecipe = (recipe: Recipe) => {
     const labels = st.recipes[recipe.titleKey];
@@ -463,11 +453,7 @@ function TaskForm({
   };
 
   const submit = () => {
-    if (needsZone) return;
-    if (!editing && state.endAtLocal === null) {
-      setError(st.form.invalidEndAt);
-      return;
-    }
+    if (cannotCopy) return;
     const valid = validateForm(state, task?.end_at);
     if (!valid.ok) {
       setError(
@@ -584,13 +570,19 @@ function TaskForm({
           <legend className="mb-1.5 text-sm font-medium">
             {st.form.schedule}
           </legend>
-          <ScheduledTaskScheduleInput
-            key={scheduleNonce}
-            initial={scheduleInitial}
-            onChange={changeSchedule}
-            scheduleTypeLocked={editing}
-            minIntervalSeconds={minIntervalSeconds}
-          />
+          {unsupported ? (
+            <p role="status" className="text-sm">
+              {fill(st.fields.unsupportedTimezone, { tz: timeZone })}
+            </p>
+          ) : (
+            <ScheduledTaskScheduleInput
+              key={scheduleNonce}
+              initial={scheduleInitial}
+              onChange={(value) => set("schedule", value)}
+              scheduleTypeLocked={editing}
+              minIntervalSeconds={minIntervalSeconds}
+            />
+          )}
         </fieldset>
 
         {toolEnabled && (
@@ -669,14 +661,14 @@ function TaskForm({
                 id={id("end-at")}
                 type={state.endAtLocal === null ? "text" : "datetime-local"}
                 value={state.endAtLocal ?? storedTimeText(task?.end_at ?? "")}
-                disabled={unavailable || state.endAtLocal === null}
+                disabled={unsupported || state.endAtLocal === null}
                 className="disabled:opacity-75"
                 aria-describedby={
                   initial.endAtDropped ? `${id("end-at")}-hint` : undefined
                 }
                 onChange={(event) => set("endAtLocal", event.target.value)}
               />
-              {!unavailable && state.endAtLocal !== "" && (
+              {!unsupported && state.endAtLocal !== "" && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -811,7 +803,7 @@ function TaskForm({
             onClick={submit}
             disabled={
               pending ||
-              needsZone ||
+              cannotCopy ||
               !hasScheduleSpec(state.schedule.schedule_spec)
             }
           >

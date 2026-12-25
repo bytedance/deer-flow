@@ -745,45 +745,6 @@ test("Duplicate prefills the dialog, including goal and caps, without creating",
   expect(creates).toHaveLength(0);
 });
 
-test("a timezone this browser cannot use stays repairable beside a healthy task", async ({
-  page,
-}) => {
-  const patches = writesTo(page, "PATCH", "/api/scheduled-tasks/repair");
-  const run_at = "2099-01-01T09:00:45.123456Z";
-  await openPage(
-    page,
-    {
-      scheduledTasks: [
-        task({
-          id: "repair",
-          title: "Release check",
-          schedule_type: "once",
-          schedule_spec: { run_at },
-          next_run_at: run_at,
-          timezone: "Not/AZone",
-          end_at: "2099-01-02T10:00:30Z",
-        }),
-        task({ id: "healthy", timezone: "US/Eastern" }),
-      ],
-    },
-    "?task_id=repair",
-  );
-  await expect(detail(page)).toContainText("09:00 UTC");
-  await detail(page).getByRole("button", { name: "Edit" }).click();
-  const zone = form(page).getByTestId("schedule-timezone");
-  await expect(zone).toHaveText("Not/AZone");
-  await expect(form(page).getByLabel("Run at")).toBeDisabled();
-  await zone.press("ArrowDown");
-  await page.getByRole("option", { name: "UTC", exact: true }).click();
-  await expect(form(page).getByLabel("Run at")).toHaveValue("2099-01-01T09:00");
-  await form(page).getByRole("button", { name: "Save changes" }).click();
-  await expect(form(page)).toHaveCount(0);
-  expect(patches).toEqual([{ timezone: "UTC", schedule_spec: { run_at } }]);
-  await page.getByTestId("scheduled-task-item-healthy").click();
-  await detail(page).getByRole("button", { name: "Edit" }).click();
-  await expect(zone).toHaveText("US/Eastern");
-});
-
 test("editing only the title keeps the one-time instant and the agent untouched", async ({
   page,
 }) => {
@@ -796,12 +757,19 @@ test("editing only the title keeps the one-time instant and the agent untouched"
         title: "Original title",
         schedule_type: "once",
         schedule_spec: { run_at: "2027-06-01T12:30:45Z" },
-        timezone: "America/New_York",
+        timezone: "US/Eastern",
         next_run_at: "2027-06-01T12:30:45Z",
       }),
     ],
   });
   await detail(page).getByRole("button", { name: "Edit" }).click();
+  const timezone = form(page).getByTestId("schedule-timezone");
+  await expect(timezone).toHaveText("US/Eastern");
+  for (const name of ["UTC", "US/Eastern"]) {
+    await timezone.press("ArrowDown");
+    await page.getByRole("option", { name, exact: true }).click();
+    await expect(timezone).toHaveText(name);
+  }
   await form(page).getByLabel("Title", { exact: true }).fill("Renamed task");
   await form(page).getByRole("button", { name: "Save changes" }).click();
   await expect(detail(page).getByRole("heading")).toHaveText("Renamed task");

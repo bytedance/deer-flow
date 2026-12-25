@@ -1342,9 +1342,7 @@ export const enUS: Translations = {
         "This local time does not exist in the selected timezone. Choose another time.",
       timezone: "Timezone",
       unsupportedTimezone:
-        "This browser can’t use this timezone. Choose another to change the schedule or end time.",
-      chooseTimezone:
-        "This browser can’t use this timezone. Choose another to create the task.",
+        "This browser doesn’t support {tz}. To change times or copy the task, use a browser that supports this timezone.",
       intervalAmount: "Every",
       intervalUnit: "Interval unit",
       intervalUnitSeconds: "seconds",
@@ -1494,8 +1492,6 @@ export const enUS: Translations = {
       removeCap: "Remove this limit",
       removeCapBlocked:
         "Tasks created in chat that run more often than hourly need a safety cap.",
-      unsupportedTimezone:
-        "This browser can’t use this timezone. To change the end time, edit the task and choose another timezone.",
       submit: "Resume",
     },
     notificationGroup: {
@@ -1693,7 +1689,7 @@ export const enUS: Translations = {
       invalidRequest: "Some fields are invalid.",
       invalidSchedule: "This schedule isn't valid.",
       invalidScheduleType: "This kind of schedule isn't supported.",
-      invalidTimezone: "The server doesn’t recognize this timezone.",
+      invalidTimezone: "Unknown timezone.",
       intervalTooShort: "Choose an interval of at least {min_seconds} seconds.",
       intervalTooLong: "Choose an interval of 30 days or less.",
       onceInPast: "Pick a time in the future.",

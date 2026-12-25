@@ -497,6 +497,12 @@ describe("utcToZonedLocalInput", () => {
     ).toBe("2026-07-02T09:00");
   });
 
+  test("fractional seconds stay in the correct wall minute at a DST boundary", () => {
+    expect(
+      utcToZonedLocalInput("2026-11-01T06:00:00.123456Z", "America/New_York"),
+    ).toBe("2026-11-01T01:00");
+  });
+
   test("invalid -> empty string", () => {
     expect(utcToZonedLocalInput("not-a-date", "UTC")).toBe("");
   });

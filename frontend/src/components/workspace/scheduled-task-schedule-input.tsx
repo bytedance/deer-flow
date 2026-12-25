@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -23,7 +23,6 @@ import {
   parseCron,
   secondsToInterval,
   serializeCron,
-  storedWallMinute,
   utcToZonedLocalInput,
   WEEKDAYS,
   validZonedLocalToUtcIso,
@@ -35,7 +34,7 @@ import {
   type ScheduleType,
   type Weekday,
 } from "@/core/scheduled-tasks/cron";
-import { browserTimeZone, storedTimeText } from "@/core/scheduled-tasks/format";
+import { browserTimeZone } from "@/core/scheduled-tasks/format";
 import { timezoneOptions } from "@/core/scheduled-tasks/timezones";
 
 export type ScheduleValue = {
@@ -97,38 +96,30 @@ export function ScheduledTaskScheduleInput({
   const [timezone, setTimezone] = useState<string>(
     () => initial.timezone || browserTimeZone(),
   );
+  // Retain the saved spelling even after switching to another zone.
   const [timezones] = useState(() => timezoneOptions(timezone));
-  const unavailable = !timezones.includes(timezone);
-  const zoneHint = useId();
+  const [runAtLocal, setRunAtLocal] = useState(() =>
+    initial.schedule_type === "once" && initial.schedule_spec.run_at
+      ? (utcToZonedLocalInput(
+          onceRunAtInstant(initial.schedule_spec.run_at, timezone),
+          timezone,
+        ) ?? "")
+      : "",
+  );
 
   // Minute-precision wall time cannot retain seconds or identify the later
   // occurrence of a repeated DST time. Keep the mounted task's original
   // instant while its schedule fields match, even if the parent echoes edits
   // back through initial. Task switches remount this component with a key.
-  const [initialOnce, setInitialOnce] = useState(() => {
-    const runAt = initial.schedule_spec.run_at;
-    if (initial.schedule_type !== "once" || !runAt) return null;
-    const local = utcToZonedLocalInput(
-      onceRunAtInstant(runAt, timezone),
-      timezone,
-    );
-    return { runAt, local, timezone };
-  });
-  const [runAtLocal, setRunAtLocal] = useState(initialOnce?.local ?? "");
-
-  function changeTimezone(next: string) {
-    if (initialOnce?.local === null) {
-      // The first usable zone reveals an explicit instant. A stored wall time
-      // keeps its clock reading and must pass gap validation in the new zone.
-      const { runAt } = initialOnce;
-      const local =
-        storedWallMinute(runAt) ??
-        utcToZonedLocalInput(onceRunAtInstant(runAt, next), next);
-      setInitialOnce({ runAt, local, timezone: next });
-      setRunAtLocal(local ?? "");
-    }
-    setTimezone(next);
-  }
+  const [initialOnce] = useState(() =>
+    initial.schedule_type === "once" && initial.schedule_spec.run_at
+      ? {
+          runAt: initial.schedule_spec.run_at,
+          local: runAtLocal,
+          timezone,
+        }
+      : null,
+  );
   const initialInterval = parseInitialInterval(initial);
   const [intervalAmount, setIntervalAmount] = useState(initialInterval.amount);
   const [intervalAmountText, setIntervalAmountText] = useState(
@@ -157,9 +148,7 @@ export function ScheduledTaskScheduleInput({
   useEffect(() => {
     if (scheduleType === "once") {
       const unchanged =
-        timezone === initialOnce?.timezone &&
-        (initialOnce.local === null ||
-          (onceRunAt && runAtLocal === initialOnce.local));
+        runAtLocal === initialOnce?.local && timezone === initialOnce.timezone;
       const runAt = unchanged ? initialOnce.runAt : onceRunAt;
       onChangeRef.current({
         schedule_type: "once",
@@ -468,27 +457,21 @@ export function ScheduledTaskScheduleInput({
         </div>
       ) : (
         <Input
-          type={unavailable ? "text" : "datetime-local"}
-          value={
-            unavailable ? storedTimeText(initialOnce?.runAt ?? "") : runAtLocal
-          }
-          disabled={unavailable}
-          className="disabled:opacity-75"
-          aria-describedby={unavailable ? zoneHint : undefined}
+          type="datetime-local"
+          value={runAtLocal}
           onChange={(e) => setRunAtLocal(e.target.value)}
           aria-label={labels.fields.runAt}
           aria-invalid={invalidOnceTime}
         />
       )}
 
-      <Select value={timezone} onValueChange={changeTimezone}>
+      <Select value={timezone} onValueChange={setTimezone}>
         <SelectTrigger
           aria-label={labels.fields.timezone}
-          aria-describedby={unavailable ? zoneHint : undefined}
           className="w-full"
           data-testid="schedule-timezone"
         >
-          <SelectValue>{timezone}</SelectValue>
+          <SelectValue />
         </SelectTrigger>
         <SelectContent>
           {timezones.map((tzOption) => (
@@ -499,28 +482,19 @@ export function ScheduledTaskScheduleInput({
         </SelectContent>
       </Select>
 
-      {unavailable && (
-        <p id={zoneHint} role="status" className="text-sm">
-          {scheduleTypeLocked
-            ? labels.fields.unsupportedTimezone
-            : labels.fields.chooseTimezone}
-        </p>
-      )}
       {invalidOnceTime && (
         <p role="alert" className="text-destructive text-sm">
           {labels.fields.invalidRunAt}
         </p>
       )}
-      {!(unavailable && scheduleType === "once") && (
-        <div
-          className="text-muted-foreground text-sm"
-          data-testid="schedule-preview"
-        >
-          {scheduleType === "interval" && intervalAmount === null
-            ? labels.apiErrors.invalidSchedule
-            : preview}
-        </div>
-      )}
+      <div
+        className="text-muted-foreground text-sm"
+        data-testid="schedule-preview"
+      >
+        {scheduleType === "interval" && intervalAmount === null
+          ? labels.apiErrors.invalidSchedule
+          : preview}
+      </div>
       {scheduleType === "interval" &&
         (intervalUnit === "seconds" ||
           minIntervalAmount(intervalUnit, minIntervalSeconds) > 1) && (

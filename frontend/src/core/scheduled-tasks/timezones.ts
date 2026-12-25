@@ -32,23 +32,19 @@ export function timeZoneFormatter(
   }
 }
 
-/** Enumerate once per editor. Keep the original spelling even if Intl resolves an alias. */
+/** Trust Intl's own list. Only probe an extra saved or detected name. */
 export function timezoneOptions(initial: string): string[] {
-  let zones: string[] = [];
+  let zones: string[] | undefined;
   try {
     if (typeof Intl.supportedValuesOf === "function") {
       zones = Intl.supportedValuesOf("timeZone");
     }
   } catch (error) {
-    // Some runtimes expose the method but don't support the timeZone key.
     if (!(error instanceof RangeError)) throw error;
   }
-  const options = new Set(["UTC"]);
-  function add(zone: string) {
-    if (!options.has(zone) && timeZoneFormatter(zone)) options.add(zone);
-  }
-  if (Array.isArray(zones)) zones.forEach(add);
-  if (options.size === 1) FALLBACK_TIMEZONES.forEach(add);
-  add(initial);
+  const names =
+    Array.isArray(zones) && zones.length ? zones : FALLBACK_TIMEZONES;
+  const options = new Set(["UTC", ...names]);
+  if (!options.has(initial) && timeZoneFormatter(initial)) options.add(initial);
   return [...options];
 }

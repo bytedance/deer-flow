@@ -538,15 +538,11 @@ export function describeTaskSchedule(
   if (task.schedule_type === "once") {
     const stored = spec.run_at ?? "";
     const runAt = onceRunAtInstant(stored, timezone);
-    // Without an offset or a usable zone, only the stored wall time is known.
     if (!runAt) {
+      // Without a usable zone, keep the wall time as entered.
       return {
         text: describeSchedule(
-          {
-            scheduleType: "once",
-            runAtLocal: stored,
-            timezone,
-          },
+          { scheduleType: "once", runAtLocal: stored, timezone },
           lang,
         ),
         raw: null,
@@ -645,36 +641,14 @@ export function utcToZonedLocalInput(
 ): string | null {
   const formatter = offsetFormatter(timezone);
   if (!formatter) return null;
+  if (!iso) return "";
   const d = new Date(instantMs(iso));
-  if (Number.isNaN(d.getTime())) {
-    return "";
-  }
+  if (Number.isNaN(d.getTime())) return "";
   const offsetMs = tzOffsetMs(formatter, d);
   const local = new Date(d.getTime() + offsetMs);
   return `${local.getUTCFullYear()}-${pad2(local.getUTCMonth() + 1)}-${pad2(
     local.getUTCDate(),
   )}T${pad2(local.getUTCHours())}:${pad2(local.getUTCMinutes())}`;
-}
-
-/** An existing cap that cannot be displayed must never become an empty (cleared) input. */
-export function endTimeInput(
-  endAt: string | null | undefined,
-  timezone: string,
-): string | null {
-  if (!endAt) return "";
-  const local = utcToZonedLocalInput(endAt, timezone);
-  return local === "" ? null : local;
-}
-
-// Calendar date, optional wall time with Python's fraction syntax, short offset.
-const LOCAL_TIMESTAMP =
-  /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}(?::\d{2})?)(?::([0-5]\d))?([.,]\d+)?([+-]\d{2})?)?$/i;
-
-/** On repair, validate the original wall minute in the new zone before any DST shift. */
-export function storedWallMinute(runAt: string): string | null {
-  const local = LOCAL_TIMESTAMP.exec(runAt.trim());
-  if (!local || local[5]) return null;
-  return `${local[1]}T${(local[2] ?? "00").padEnd(5, ":00")}`;
 }
 
 /**
@@ -690,14 +664,30 @@ export function storedWallMinute(runAt: string): string | null {
  */
 export function onceRunAtInstant(runAt: string, timezone: string): string {
   const value = runAt.trim();
-  const local = LOCAL_TIMESTAMP.exec(value);
-  if (!local) return Number.isFinite(instantMs(value)) ? value : "";
-  const wallMinute = (local[2] ?? "00").padEnd(5, ":00");
-  if (local[5]) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return zonedLocalToUtcIso(`${value}T00:00`, timezone || "UTC");
+  }
+  // Reuse the local timestamp grammar for Python's optional minutes/seconds and
+  // comma fractions. Browsers need explicit seconds and offset minutes.
+  const local =
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}(?::\d{2})?)(?::([0-5]\d))?([.,]\d+)?([+-]\d{2})?$/i.exec(
+      value,
+    );
+  const wallMinute = local ? String(local[2]).padEnd(5, ":00") : "";
+  if (local?.[5]) {
     return `${local[1]}T${wallMinute}:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}${local[5]}:00`;
   }
-  const minute = zonedLocalToUtcIso(`${local[1]}T${wallMinute}`, timezone);
-  // Keep sub-minute precision. An unresolved wall time must never reach Date.parse.
+  if (!value || /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(value)) {
+    return value;
+  }
+  if (!local) return "";
+
+  const minute = zonedLocalToUtcIso(
+    `${local[1]}T${wallMinute}`,
+    timezone || "UTC",
+  );
+  // Offset selection uses the wall minute; retain the stored sub-minute
+  // precision rather than rounding API/chat-created execution times down.
   return minute.replace(
     /:00\+00:00$/,
     `:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}+00:00`,

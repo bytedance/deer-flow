@@ -21,8 +21,7 @@ import type {
 import { expectNoRawIdentifiers } from "../../../helpers/readable";
 import { loadLiveMinuteTask } from "../../../helpers/scheduled-fixtures";
 
-const { fetchRuns, listConnections, resume } = rs.hoisted(() => ({
-  resume: rs.fn(),
+const { fetchRuns, listConnections } = rs.hoisted(() => ({
   fetchRuns: rs.fn(),
   listConnections: rs.fn(async (): Promise<ChannelConnection[]> => []),
 }));
@@ -34,7 +33,7 @@ rs.mock("@/core/channels/api", () => ({
 rs.mock("@/core/scheduled-tasks/api", () => ({
   fetchScheduledTaskRuns: fetchRuns,
   pauseScheduledTask: rs.fn(),
-  resumeScheduledTask: resume,
+  resumeScheduledTask: rs.fn(),
   triggerScheduledTask: rs.fn(),
   deleteScheduledTask: rs.fn(),
 }));
@@ -64,7 +63,6 @@ afterEach(() => {
   cleanup();
   clients.splice(0).forEach((client) => client.clear());
   fetchRuns.mockReset();
-  resume.mockReset();
   listConnections.mockReset();
   listConnections.mockResolvedValue([]);
   document.cookie = "locale=; max-age=0; path=/";
@@ -346,51 +344,7 @@ describe("TaskDetail", () => {
     }
   });
 
-  test("a paused task never predicts a run from the viewer's wall clock", async () => {
-    renderDetail(
-      task({
-        status: "paused",
-        timezone: "Not/AZone",
-        next_run_at: "2099-10-07T09:00:00",
-        end_at: "2099-10-08T10:00:31",
-      }),
-    );
-    await screen.findByText("No runs yet");
-    expect(screen.getByTestId("scheduled-task-next").textContent).toBe(
-      "Not running while paused",
-    );
-    expect(
-      screen.getByTestId("scheduled-task-stops-when").textContent,
-    ).toContain("2099-10-08 10:00:31");
-  });
-
-  test("an unavailable zone still allows a run limit increase without dropping the end time", async () => {
-    const source = task({
-      status: "completed",
-      next_run_at: null,
-      timezone: "Not/AZone",
-      max_runs: 5,
-      automatic_runs_used: 5,
-      end_at: "2099-12-31T10:00:31Z",
-    });
-    resume.mockResolvedValue(source);
-    renderDetail(source);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Extend limit" }),
-    );
-    const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByLabelText(/end by/)).toHaveProperty("disabled", true);
-    expect(dialog.getByText(/this browser/i)).toBeTruthy();
-    fireEvent.change(dialog.getByRole("spinbutton"), {
-      target: { value: "6" },
-    });
-    fireEvent.click(dialog.getByRole("button", { name: "Resume" }));
-    await waitFor(() =>
-      expect(resume).toHaveBeenCalledWith(source.id, { max_runs: 6 }),
-    );
-  });
-
-  test("an unavailable zone cannot remove a frequent chat task's only cap", async () => {
+  test("an unsupported timezone does not make the last safety cap removable", async () => {
     renderDetail(
       task({
         status: "completed",
@@ -405,10 +359,7 @@ describe("TaskDetail", () => {
       await screen.findByRole("button", { name: "Extend limit" }),
     );
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByLabelText(/end by/)).toHaveProperty(
-      "value",
-      "2020-01-01 10:00:31 UTC",
-    );
+    expect(dialog.getByLabelText(/end by/)).toHaveProperty("disabled", true);
     expect(dialog.getByRole("checkbox")).toHaveProperty("disabled", true);
     expect(dialog.getByRole("button", { name: "Resume" })).toHaveProperty(
       "disabled",

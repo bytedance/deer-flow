@@ -166,34 +166,6 @@ test("changing timezone recomputes the instant and reverting restores seconds", 
   expect(onChange).toHaveBeenLastCalledWith(initial);
 });
 
-test("repairing a zone cannot silently shift a stored wall time across a DST gap", () => {
-  const initial = once("2027-03-14T02:30:45.123", "Not/AZone");
-  const onChange = rs.fn();
-  const ui = render(
-    <ScheduledTaskScheduleInput
-      initial={initial}
-      onChange={onChange}
-      scheduleTypeLocked
-    />,
-  );
-  expect(onChange).toHaveBeenLastCalledWith(initial);
-  fireEvent.change(ui.getByRole("combobox"), {
-    target: { value: "America/New_York" },
-  });
-  expect(ui.getByLabelText("Run at")).toHaveProperty(
-    "value",
-    "2027-03-14T02:30",
-  );
-  expect(ui.getByRole("alert").textContent).toContain(
-    "This local time does not exist",
-  );
-  expect(onChange).toHaveBeenLastCalledWith({
-    ...initial,
-    timezone: "America/New_York",
-    schedule_spec: {},
-  });
-});
-
 test("clearing the date removes run_at", () => {
   const onChange = rs.fn();
   const ui = render(

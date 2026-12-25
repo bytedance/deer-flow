@@ -121,6 +121,31 @@ describe("ScheduledTaskScheduleInput", () => {
     return emitted;
   }
 
+  test("opening the picker only probes names missing from the browser list", async () => {
+    const formatter = rs.spyOn(Intl, "DateTimeFormat");
+    try {
+      zones.mockReturnValueOnce([
+        "Europe/London",
+        "UTC",
+        "Europe/London",
+        "UTC",
+      ]);
+      renderCron("0 9 * * *", "Europe/London");
+      expect(formatter).not.toHaveBeenCalled();
+      fireEvent.keyDown(screen.getByTestId("schedule-timezone"), {
+        key: "ArrowDown",
+      });
+      await screen.findByRole("option", { name: "UTC" });
+      expect(screen.getAllByRole("option")).toHaveLength(2);
+      cleanup();
+      formatter.mockClear();
+      renderCron("0 9 * * *", "US/Eastern");
+      expect(formatter).toHaveBeenCalledTimes(1);
+    } finally {
+      formatter.mockRestore();
+    }
+  });
+
   test.each(["UTC", "Etc/UTC", "US/Eastern", "US/Pacific", "Asia/Kolkata"])(
     "keeps %s selectable by its saved name after switching zones",
     async (timezone) => {
@@ -139,7 +164,6 @@ describe("ScheduledTaskScheduleInput", () => {
     undefined,
     false,
     () => [],
-    () => ["Not/AZone"],
     () => {
       throw new RangeError();
     },
@@ -166,27 +190,6 @@ describe("ScheduledTaskScheduleInput", () => {
       } finally {
         browser.mockRestore();
       }
-    },
-  );
-
-  test.each(["Not/AZone", "+08:00"])(
-    "shows %s for repair but never offers it as a named timezone",
-    async (timezone) => {
-      zones.mockReturnValueOnce([
-        "Europe/London",
-        "UTC",
-        timezone,
-        "Europe/London",
-        "UTC",
-      ]);
-      renderCron("0 9 * * *", timezone);
-      const picker = screen.getByTestId("schedule-timezone");
-      expect(picker.textContent).toBe(timezone);
-      expect(screen.getByText(/this browser/i)).toBeTruthy();
-      fireEvent.keyDown(picker, { key: "ArrowDown" });
-      await screen.findByRole("option", { name: "Europe/London" });
-      expect(screen.getAllByRole("option", { name: "UTC" })).toHaveLength(1);
-      expect(screen.queryByRole("option", { name: timezone })).toBeNull();
     },
   );
 

@@ -45,8 +45,9 @@ const WEEKDAY_INDEX: Record<string, number> = {
   Sat: 6,
 };
 
-function calendarFormatter(timeZone: string) {
-  return timeZoneFormatter(timeZone, {
+function zonedParts(date: Date, timeZone: string): ZonedParts {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
     hourCycle: "h23",
     year: "numeric",
     month: "numeric",
@@ -54,11 +55,7 @@ function calendarFormatter(timeZone: string) {
     hour: "numeric",
     minute: "numeric",
     weekday: "short",
-  });
-}
-
-function zonedParts(date: Date, formatter: Intl.DateTimeFormat): ZonedParts {
-  const parts = formatter.formatToParts(date);
+  }).formatToParts(date);
   const get = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((part) => part.type === type)?.value ?? "";
   return {
@@ -150,32 +147,34 @@ function render(
   options: Omit<FormatTaskTimeOptions, "labels"> & {
     labels?: FormatTaskTimeOptions["labels"];
   },
-): {
-  day: string;
-  time: string;
-  text: string;
-  parts: ZonedParts;
-  unavailable: boolean;
-} | null {
+): { day: string; time: string; text: string; fallback?: boolean } | null {
   const date = new Date(instantMs(iso));
   if (Number.isNaN(date.getTime())) {
     return null;
   }
-  const taskFormatter = calendarFormatter(options.timeZone);
-  const formatter = taskFormatter ?? calendarFormatter("UTC");
-  if (!formatter) return null;
-  const parts = zonedParts(date, formatter);
-  const nowParts = zonedParts(options.now ?? new Date(), formatter);
-  const unavailable = !taskFormatter;
-  const time = `${pad2(parts.hour)}:${pad2(parts.minute)}${unavailable ? " UTC" : ""}`;
+  let parts: ZonedParts;
+  let nowParts: ZonedParts;
+  try {
+    parts = zonedParts(date, options.timeZone);
+    nowParts = zonedParts(options.now ?? new Date(), options.timeZone);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // An explicit instant is still known. Label it instead of guessing a zone.
+    const utc = date.toISOString();
+    const day = utc.slice(0, 10);
+    const time = `${utc.slice(11, 16)} UTC`;
+    return { day, time, text: `${day} ${time}`, fallback: true };
+  }
+  const time = `${pad2(parts.hour)}:${pad2(parts.minute)}`;
   const { relative, absolute } = dayPart(parts, nowParts, options);
-  return {
-    parts,
-    unavailable,
-    day: relative ?? absolute,
-    time,
-    text: relative?.replace("{time}", time) ?? `${absolute} ${time}`,
-  };
+  if (relative !== null) {
+    return {
+      day: relative,
+      time,
+      text: relative.replace("{time}", time),
+    };
+  }
+  return { day: absolute, time, text: `${absolute} ${time}` };
 }
 
 /**
@@ -217,27 +216,39 @@ export function formatWithViewerTime(
   if (!task) {
     return "";
   }
-  if (task.unavailable) return task.text;
+  if (task.fallback) return task.text;
   const viewerTimeZone = options.viewerTimeZone ?? browserTimeZone();
-  if (viewerTimeZone === taskTimeZone) {
+  if (sameZone(viewerTimeZone, taskTimeZone, iso)) {
     return task.text;
   }
   const viewer = render(iso, { ...options, timeZone: viewerTimeZone });
-  if (!viewer || viewer.unavailable || sameWallTime(viewer.parts, task.parts)) {
+  if (!viewer || viewer.fallback) {
     return task.text;
   }
   const viewerText = viewer.day === task.day ? viewer.time : viewer.text;
   return `${task.text} · ${options.labels.yourTime.replace("{time}", viewerText)}`;
 }
 
-function sameWallTime(left: ZonedParts, right: ZonedParts): boolean {
-  return (
-    left.year === right.year &&
-    left.month === right.month &&
-    left.day === right.day &&
-    left.hour === right.hour &&
-    left.minute === right.minute
-  );
+/** Same zone name, or two names that show the same wall time for this instant. */
+function sameZone(a: string, b: string, iso: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  try {
+    const date = new Date(iso);
+    const left = zonedParts(date, a);
+    const right = zonedParts(date, b);
+    return (
+      left.year === right.year &&
+      left.month === right.month &&
+      left.day === right.day &&
+      left.hour === right.hour &&
+      left.minute === right.minute
+    );
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return false;
+  }
 }
 
 /** The viewer's IANA zone, or "UTC" when the browser cannot tell. */
