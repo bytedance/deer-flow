@@ -348,7 +348,7 @@ def _active_turn_start(messages: list[Any]) -> int:
     return start
 
 
-def _ends_with_final_turn_notice(messages: Any) -> bool:
+def ends_with_final_turn_notice(messages: Any) -> bool:
     """Return True when the request ends with the subagent's final-turn notice."""
     if not isinstance(messages, list) or not messages:
         return False
@@ -374,7 +374,7 @@ def _partition_messages(messages: list[Any]) -> tuple[list[Any], list[Any], list
     while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
         head_end += 1
     # The notice asks about the work before it, so it never starts a turn itself.
-    tail_start = _active_turn_start(messages[:-1] if _ends_with_final_turn_notice(messages) else messages)
+    tail_start = _active_turn_start(messages[:-1] if ends_with_final_turn_notice(messages) else messages)
     if tail_start <= head_end:
         return None
     head = list(messages[:head_end])
@@ -485,7 +485,7 @@ def trim_messages_to_budget(
     messages is left out, because it is worth less than the results it asks for.
     """
     trimmed = _trim_history_to_budget(messages, target_tokens=target_tokens, digest_tool_outputs=digest_tool_outputs, token_counter=token_counter)
-    if trimmed is not None or not _ends_with_final_turn_notice(messages):
+    if trimmed is not None or not ends_with_final_turn_notice(messages):
         return trimmed
     without_notice = messages[:-1]
     if token_counter(without_notice) <= target_tokens:
@@ -551,7 +551,7 @@ def trim_messages_for_overflow(
         token_counter=token_counter,
     )
     result = trim(messages)
-    if result is not None or not _ends_with_final_turn_notice(messages):
+    if result is not None or not ends_with_final_turn_notice(messages):
         return result
     without_notice = messages[:-1]
     total = token_counter(without_notice) + max(0, fixed_overhead_tokens)

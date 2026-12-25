@@ -23,6 +23,8 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import HumanMessage
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.context_budget_middleware import delivered_model_request
+from deerflow.agents.middlewares.context_window import ends_with_final_turn_notice
 from deerflow.utils.messages import FINAL_TURN_MESSAGE_NAME
 
 FINAL_TURN_NOTICE = (
@@ -35,13 +37,14 @@ FINAL_TURN_NOTICE = (
 class FinalTurnMiddleware(AgentMiddleware[AgentState]):
     """Ask for the final report on the last turn of one subagent execution.
 
-    Construct a fresh instance per execution: the turn count lives on it.
+    Construct a fresh instance per execution: its state covers one run.
     """
 
     def __init__(self, max_turns: int) -> None:
         super().__init__()
         self._max_turns = max_turns
         self._turn = 0
+        self._report_requested = False
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {"max_turns": self._max_turns}
@@ -53,8 +56,12 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
         return self._max_turns > 1 and self._turn >= self._max_turns
 
     def consume_stop_reason(self, run_id: str | None) -> str | None:
-        """Report ``turn_capped`` when the final report was requested."""
-        return "turn_capped" if self._is_final_turn else None
+        """Report ``turn_capped`` when the model was asked to wrap up.
+
+        A last turn without the notice ended on its own, or runs out of turns
+        and is marked by the executor.
+        """
+        return "turn_capped" if self._report_requested else None
 
     # Turns are counted here rather than in ``wrap_model_call``, which runs
     # again for every retry of a failed model request.
@@ -78,8 +85,16 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
 
     @override
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
-        return handler(self._with_notice(request))
+        self._report_requested = False
+        request = self._with_notice(request)
+        response = handler(request)
+        self._report_requested = ends_with_final_turn_notice(delivered_model_request(request).messages)
+        return response
 
     @override
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
-        return await handler(self._with_notice(request))
+        self._report_requested = False
+        request = self._with_notice(request)
+        response = await handler(request)
+        self._report_requested = ends_with_final_turn_notice(delivered_model_request(request).messages)
+        return response

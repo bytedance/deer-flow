@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
@@ -49,12 +50,14 @@ class _ResearchModel(BaseChatModel):
     fail_on_request: int | None = None
     usage: dict | None = None
     requests: list = []
+    tools: list = []
 
     @property
     def _llm_type(self) -> str:
         return "research"
 
     def bind_tools(self, tools, **kwargs):
+        self.tools[:] = tools
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
@@ -74,11 +77,12 @@ class _ResearchModel(BaseChatModel):
         return [request[-1].content == FINAL_TURN_NOTICE for request in self.requests]
 
 
-async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None):
+async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None, input_budget=None):
     monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
+    window = {"context_window": input_budget + 1000, "max_tokens": 1000} if input_budget else {}
     app_config = AppConfig.model_validate(
         {
-            "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline"}],
+            "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", **window}],
             "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
             "summarization": {"enabled": False},
             "llm_call": {"retry_base_delay_ms": 0},
@@ -164,6 +168,22 @@ async def test_single_turn_agent_gets_no_notice(executor_module, monkeypatch):
     assert result.result == "report: "
     assert result.stop_reason is None
     assert model.was_told() == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("items", "result", "stop_reason"), [(1, "report: fact-1", None), (10, None, "turn_capped")])
+async def test_a_last_turn_without_room_for_the_notice_is_only_capped_when_it_runs_out(executor_module, monkeypatch, items, result, stop_reason):
+    roomy = _ResearchModel(items=items, requests=[], tools=[])
+    assert (await _run(executor_module, monkeypatch, roomy, max_turns=2)).stop_reason == "turn_capped"
+    assert roomy.was_told() == [False, True]
+
+    model = _ResearchModel(items=items, requests=[], tools=[])
+    tokens = count_tokens_approximately(roomy.requests[-1]) + count_tokens_approximately([], tools=roomy.tools)
+    outcome = await _run(executor_module, monkeypatch, model, max_turns=2, input_budget=tokens - 10)
+
+    assert model.was_told() == [False, False]
+    assert outcome.result == result
+    assert outcome.stop_reason == stop_reason
 
 
 @pytest.mark.asyncio
