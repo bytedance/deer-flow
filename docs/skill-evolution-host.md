@@ -63,8 +63,10 @@ All methods are asynchronous; DTOs come from `deerflow_extension_api`.
    upper sequence; deletion/retention invalidates old references.
    Follow `next_cursor` while `has_more` is true. When a full event fits on
    a fresh page, the reader can end the current page early to preserve it.
-   Check `truncated` before interpreting an event as a structured result.
-   An oversized event may contain only a preview.
+   The page budget includes the envelope and compact JSON. A structured result
+   can fit even when its stored `content_bytes` exceeds that budget. Check
+   `truncated` before interpreting a preview. For legacy events without stored
+   digests, only events included on the page consume its verification budget.
 2. `read_skill(source_ref=..., name=...)` obtains the opaque target and revision.
 3. `stage(source_refs=..., target_ref=..., expected_revision=..., content=...,
    idempotency_key=...)` persists an immutable candidate.
