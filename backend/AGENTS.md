@@ -66,5 +66,9 @@ no API key.
   [run interaction policy](docs/RUN_INTERACTION_POLICY.md#hitl-tool-approval).
 - **Add a schema change with `make migrate-rev MSG="..."`** and follow the
   migrations guide.
+- **A Worker reads a [pinned delivery](docs/task-coordination-state.md#read-a-prerequisite-file) through its own run.**
+  Bind the reader at admission and recheck the grant and current operator
+  policy on each read. A run's config snapshot can outlive permission to
+  share raw bytes. A stored file reference carries no authority.
 
 - **Notification preferences are a send-time trust boundary.** Malformed provider or per-event resolver output must fail closed and remain retryable without consuming an attempt; never treat malformed data as opt-in.
