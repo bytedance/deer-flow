@@ -168,6 +168,24 @@ Run `make config-upgrade` to merge new fields into your config.
 
 ## Configuration Sections
 
+### Follow-up suggestions
+
+```yaml
+suggestions:
+  enabled: true
+```
+
+After a successful reply, the web client can request one editable next
+message for the empty composer. It sends the six most recent nonempty,
+visible user and assistant messages to the selected chat model. The
+request excludes the unsent draft. The composer keeps its usual
+placeholder when there is no clear next step.
+
+Set `suggestions.enabled` to `false` to turn off suggestions and reload open
+chat pages. Existing `max_suggestions` settings and request counts (`n`) are
+ignored. The suggestions endpoint still returns an array with zero or one
+entry. The configuration endpoint returns only `enabled`.
+
 ### Extensions
 
 MCP servers and skill enabled states live in `extensions_config.json`, separate
