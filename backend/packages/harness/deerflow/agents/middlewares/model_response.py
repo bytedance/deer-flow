@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.messages import AIMessage
 
 
 def last_ai_message(response: Any) -> AIMessage | None:
     """Return the last assistant message from a middleware model result."""
+    if isinstance(response, ExtendedModelResponse):
+        response = response.model_response
     if isinstance(response, AIMessage):
         return response
     result = getattr(response, "result", None)
@@ -54,6 +57,22 @@ def append_visible_text(message: AIMessage, text: str) -> Any:
     if isinstance(message.content, str) and message.content.strip():
         return f"{message.content}\n\n{text}"
     return text
+
+
+def is_empty_stop_response(response: Any) -> bool:
+    """Return whether a model call completed without any content.
+
+    ``LLMErrorHandlingMiddleware`` turns such a response into
+    ``EmptyModelResponseError`` and retries the call by running the inner
+    model wrappers again. A wrapper that took queued hints out for this call
+    puts them back on this response, as it does when the call raises.
+    """
+    message = last_ai_message(response)
+    if message is None:
+        return True
+    if has_visible_content(message) or has_tool_call_intent(message):
+        return False
+    return finish_reason(message) in (None, "", "stop", "end_turn")
 
 
 def finish_reason(message: AIMessage) -> str | None:

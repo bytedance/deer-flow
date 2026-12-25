@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
+from langgraph.errors import GraphRecursionError
 
 from deerflow.runtime.events.store.base import RunEventStoreNotCommittedError
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
@@ -854,7 +855,7 @@ def _make_llm_response(content="Hello", usage=None, tool_calls=None, additional_
 
     model_dump() returns checkpoint-aligned format matching real AIMessage.
     """
-    msg = MagicMock()
+    msg = MagicMock(spec=AIMessage)
     msg.type = "ai"
     msg.content = content
     msg.id = f"msg-{id(msg)}"
@@ -1279,23 +1280,25 @@ class TestOperationOwnership:
 
 class TestLlmCallbacks:
     @pytest.mark.anyio
-    async def test_on_chat_model_start_persists_original_user_input_without_mutating_model_message(self, journal_setup):
-        j, store = journal_setup
+    @pytest.mark.parametrize("model_id", ["human-1", "human-1__user"])
+    async def test_on_chat_model_start_persists_original_user_input_without_mutating_model_message(self, model_id):
+        store = MemoryRunEventStore()
+        j = RunJournal("r1", "t1", store, admitted_messages=[HumanMessage(content="Show revenue", id="human-1")])
         wrapped_content = "--- BEGIN USER INPUT ---\nShow revenue\n--- END USER INPUT ---"
         model_message = HumanMessage(
             content=wrapped_content,
-            id="human-1",
+            id=model_id,
             additional_kwargs={ORIGINAL_USER_CONTENT_KEY: "Show revenue", "channel": "web"},
         )
 
-        j.on_chat_model_start({}, [[model_message]], run_id=uuid4(), tags=["lead_agent"])
+        j.on_chat_model_start({}, [[model_message, HumanMessage(id="other", content="Unrelated prompt")]], run_id=uuid4(), tags=["lead_agent"])
         await j.flush()
 
         assert j._first_human_msg == "Show revenue"
         events = await store.list_events("t1", "r1")
         human_event = next(event for event in events if event["event_type"] == "llm.human.input")
         assert human_event["content"]["content"] == "Show revenue"
-        assert human_event["content"]["id"] == "human-1"
+        assert human_event["content"]["id"] == model_id
         assert human_event["content"]["additional_kwargs"] == {"channel": "web"}
         assert model_message.content == wrapped_content
         assert model_message.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == "Show revenue"
@@ -1360,7 +1363,7 @@ class TestLlmCallbacks:
         j, store = journal_setup
         run_id = uuid4()
         j.on_llm_end(
-            _make_llm_response("Let me search", tool_calls=[{"id": "call_1", "name": "search", "args": {}}]),
+            _make_llm_response("", tool_calls=[{"id": "call_1", "name": "search", "args": {}}]),
             run_id=run_id,
             parent_run_id=None,
             tags=["lead_agent"],
@@ -1370,6 +1373,7 @@ class TestLlmCallbacks:
         assert len(messages) == 1
         assert messages[0]["event_type"] == "llm.ai.response"
         assert len(messages[0]["content"]["tool_calls"]) == 1
+        assert j.get_completion_data()["llm_call_count"] == 1
 
     @pytest.mark.anyio
     async def test_on_llm_end_subagent_no_ai_message(self, journal_setup):
@@ -1418,10 +1422,16 @@ class TestLlmCallbacks:
         assert j._llm_call_count == 3
 
     @pytest.mark.anyio
-    async def test_usage_metadata_none_no_crash(self, journal_setup):
-        j, store = journal_setup
-        j.on_llm_end(_make_llm_response("No usage", usage=None), run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
+    async def test_failed_and_empty_responses_do_not_count_as_completed_calls(self, journal_setup):
+        j, _ = journal_setup
+        j.on_llm_error(RuntimeError("provider unavailable"), run_id=uuid4())
+        j.on_llm_end(_make_llm_response("Unavailable", additional_kwargs={"deerflow_error_fallback": True}), run_id=uuid4())
+        j.on_llm_end(LLMResult(generations=[]), run_id=uuid4())
+        empty = AIMessage(content=" ", response_metadata={"finish_reason": "stop"})
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=empty)]]), run_id=uuid4())
         await j.flush()
+        assert j.get_completion_data()["llm_call_count"] == 0
+        assert j.get_completion_data()["token_usage_by_model"] == {}
 
     @pytest.mark.anyio
     async def test_latency_tracking(self, journal_setup):
@@ -1438,16 +1448,26 @@ class TestLlmCallbacks:
 
 class TestLifecycleCallbacks:
     @pytest.mark.anyio
-    async def test_chain_start_end_produce_trace_events(self, journal_setup):
+    async def test_chain_start_emits_trace_and_chain_end_captures_output(self, journal_setup):
+        """A root end captures the output; the worker, not the Journal, publishes run.end."""
         j, store = journal_setup
         j.on_chain_start({}, {}, run_id=uuid4(), parent_run_id=None)
-        j.on_chain_end({}, run_id=uuid4())
+        j.on_chain_end({"messages": ["done"]}, run_id=uuid4())
         await asyncio.sleep(0.05)
         await j.flush()
         events = await store.list_events("t1", "r1")
         types = {e["event_type"] for e in events}
         assert "run.start" in types
-        assert "run.end" in types
+        assert "run.end" not in types
+        assert j.latest_root_outputs() == {"messages": ["done"]}
+
+    @pytest.mark.anyio
+    async def test_later_root_end_replaces_the_captured_output(self, journal_setup):
+        """A goal continuation invokes the root graph again; the last output wins."""
+        j, _store = journal_setup
+        j.on_chain_end({"turn": 1}, run_id=uuid4())
+        j.on_chain_end({"turn": 2}, run_id=uuid4())
+        assert j.latest_root_outputs() == {"turn": 2}
 
     @pytest.mark.anyio
     async def test_nested_chain_no_run_lifecycle_events(self, journal_setup):
@@ -1656,6 +1676,29 @@ class TestFinalToolMessageReconciliation:
         tool_results = [m for m in messages if m["event_type"] == "llm.tool.result"]
         assert len(tool_results) == 1
         assert tool_results[0]["content"]["name"] == "write_file"
+
+    @pytest.mark.anyio
+    async def test_root_chain_end_reconciles_a_rejection_for_a_call_adopted_from_the_paused_run(self, journal_setup):
+        """A HITL resume answers calls an earlier Run dispatched.
+
+        The rejection is written in ``after_model`` with no tool callback, so the
+        resume journal only persists it for the calls the paused Run handed over;
+        an earlier result outside that handover stays with its own Run.
+        """
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        j, store = journal_setup
+        earlier_ai = AIMessage(content="", tool_calls=[{"id": "call_old", "name": "bash", "args": {}}])
+        earlier = ToolMessage(content="ran earlier", tool_call_id="call_old", name="bash")
+        paused_ai = AIMessage(content="", tool_calls=[{"id": "call_write", "name": "write_file", "args": {}}])
+        rejected = ToolMessage(content="The tool was not executed.", tool_call_id="call_write", name="write_file", status="error")
+
+        j.adopt_resumed_tool_calls({"call_write": "write_file"})
+        j.on_chain_end({"messages": [earlier_ai, earlier, paused_ai, rejected]}, run_id=uuid4())
+        await j.flush()
+
+        tool_results = [m for m in await store.list_messages("t1") if m["event_type"] == "llm.tool.result"]
+        assert [result["content"]["tool_call_id"] for result in tool_results] == ["call_write"]
 
     @pytest.mark.anyio
     async def test_root_chain_end_does_not_reconcile_old_result_when_tool_call_id_is_reused(self, journal_setup):
@@ -1973,16 +2016,18 @@ class TestIdentifyCaller:
 
 class TestChainErrorCallback:
     @pytest.mark.anyio
-    async def test_on_chain_error_writes_run_error(self, journal_setup):
+    @pytest.mark.parametrize("error", [ValueError("boom"), GraphRecursionError("boom")])
+    async def test_on_chain_error_writes_run_error(self, journal_setup, error):
         j, store = journal_setup
-        j.on_chain_error(ValueError("boom"), run_id=uuid4())
+        j.step_limit_root = uuid4()
+        j.on_chain_error(error, run_id=uuid4())
         await asyncio.sleep(0.05)
         await j.flush()
         events = await store.list_events("t1", "r1")
         error_events = [e for e in events if e["event_type"] == "run.error"]
         assert len(error_events) == 1
         assert "boom" in error_events[0]["content"]
-        assert error_events[0]["metadata"]["error_type"] == "ValueError"
+        assert error_events[0]["metadata"]["error_type"] == type(error).__name__
 
 
 class TestTokenTrackingDisabled:
@@ -1990,6 +2035,7 @@ class TestTokenTrackingDisabled:
     async def test_track_token_usage_false(self):
         store = MemoryRunEventStore()
         j = RunJournal("r1", "t1", store, track_token_usage=False, flush_threshold=100)
+        j.on_llm_end(_make_llm_response("No report"), run_id=uuid4())
         j.on_llm_end(
             _make_llm_response("X", usage={"input_tokens": 50, "output_tokens": 50, "total_tokens": 100}),
             run_id=uuid4(),
@@ -1999,6 +2045,7 @@ class TestTokenTrackingDisabled:
         data = j.get_completion_data()
         assert data["total_tokens"] == 0
         assert data["llm_call_count"] == 0
+        assert data["token_usage_by_model"] == {}
 
 
 class TestConvenienceFields:
@@ -2274,6 +2321,9 @@ class TestCallerBucketing:
         assert await store.count_messages("t1") == 1
         # The run summary counts the message exactly once as well.
         assert j._msg_count == 1
+        data = j.get_completion_data()
+        assert data["llm_call_count"] == 1
+        assert data["token_usage_by_model"]["test-model"]["missing_usage_calls"] == 1
 
     @pytest.mark.anyio
     async def test_adjacent_late_usage_enriches_canonical_response_only(self, journal_setup):
@@ -2357,6 +2407,7 @@ class TestCallerBucketing:
         }
         assert messages[0]["metadata"]["usage"] == expected_usage
         assert messages[0]["content"]["usage_metadata"] == expected_usage
+        assert j.get_completion_data()["token_usage_by_model"]["unknown"]["cache_read_tokens"] == 3
         assert j.get_completion_data()["message_count"] == 1
         assert j.get_completion_data()["last_ai_message"] == "Canonical answer"
 
@@ -2428,8 +2479,11 @@ class TestCallerBucketing:
         assert j._buffer == []
         assert j._pending_llm_response is not None
         assert j.get_completion_data()["message_count"] == 0
+        assert j.get_completion_data()["llm_call_count"] == 1
+        assert j.get_completion_data()["token_usage_by_model"] == {}
 
-        j.on_llm_end(_make_llm_response("Replay payload", usage=positive_usage), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
+        replay = AIMessage(content="", usage_metadata=positive_usage)
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=replay)]]), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
         await j.flush()
 
         messages = await store.list_messages("t1")
@@ -2439,6 +2493,8 @@ class TestCallerBucketing:
         assert messages[0]["metadata"]["usage"] == positive_usage
         assert j.get_completion_data()["message_count"] == 1
         assert j.get_completion_data()["last_ai_message"] == "Zero usage"
+        assert j.get_completion_data()["llm_call_count"] == 1
+        assert j.get_completion_data()["token_usage_by_model"] == {"test-model": positive_usage}
 
     @pytest.mark.anyio
     async def test_replay_generation_length_cannot_change_canonical_set(self, journal_setup):
@@ -2491,6 +2547,8 @@ class TestCallerBucketing:
         assert messages[2]["content"]["usage_metadata"] == extra_usage
         assert j.get_completion_data()["message_count"] == 3
         assert j.get_completion_data()["last_ai_message"] == "Single canonical"
+        assert j.get_completion_data()["llm_call_count"] == 2
+        assert j.get_completion_data()["total_tokens"] == 13
 
     @pytest.mark.anyio
     async def test_interleaved_late_usage_updates_summary_only(self, journal_setup):
@@ -2501,6 +2559,7 @@ class TestCallerBucketing:
 
         j.on_llm_end(_make_llm_response("First canonical"), run_id=first_run_id, parent_run_id=None, tags=["lead_agent"])
         j.on_llm_end(_make_llm_response("Second canonical"), run_id=second_run_id, parent_run_id=None, tags=["lead_agent"])
+        before = j.get_completion_data()
         j.on_llm_end(
             _make_llm_response(
                 "Late replay",
@@ -2518,6 +2577,9 @@ class TestCallerBucketing:
         assert [message["content"]["content"] for message in messages] == ["First canonical", "Second canonical"]
         assert messages[0]["metadata"]["usage"] == {}
         assert messages[0]["content"]["usage_metadata"] is None
+        assert before["token_usage_by_model"]["test-model"]["missing_usage_calls"] == 2
+        assert j.get_completion_data()["llm_call_count"] == 2
+        assert j.get_completion_data()["token_usage_by_model"] == {"test-model": {**usage, "missing_usage_calls": 1}}
         assert j.get_completion_data()["total_tokens"] == 13
         assert j.get_completion_data()["lead_agent_tokens"] == 13
         assert j.get_completion_data()["subagent_tokens"] == 0
@@ -2760,6 +2822,18 @@ class TestProgressSnapshots:
         assert snapshots[-1]["message_count"] == 1
         assert snapshots[-1]["last_ai_message"] == "Answer"
 
+        rid = uuid4()
+        j.on_llm_end(_make_llm_response("No usage"), run_id=rid)
+        await j.flush()
+        partial = snapshots[-1]
+        assert partial["llm_call_count"] == 2
+
+        j.on_llm_end(_make_llm_response("", usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), run_id=rid)
+        await j.flush()
+        assert partial["token_usage_by_model"] == {"test-model": {**usage, "missing_usage_calls": 1}}
+        assert snapshots[-1]["llm_call_count"] == 2
+        assert snapshots[-1]["token_usage_by_model"] == {"test-model": usage}
+
     @pytest.mark.anyio
     async def test_throttled_progress_flush_emits_trailing_snapshot(self):
         snapshots: list[dict] = []
@@ -2882,6 +2956,25 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["content"] == "What is AI?"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("prior_input_id", "current_input_id"), [("a1", "b1"), ("revision", "revision")], ids=["distinct-ids", "reused-id"])
+    async def test_steer_inputs_are_recorded_once_in_their_own_run(self, journal_setup, prior_input_id, current_input_id):
+        j, store = journal_setup
+        history = [
+            HumanMessage(content="Include totals", additional_kwargs={"run_id": "r0", "run_input_id": prior_input_id}),
+            AIMessage(content="Done"),
+            HumanMessage(content="Draft the report"),
+        ]
+        update = HumanMessage(content="Add an appendix", additional_kwargs={"run_id": "r1", "run_input_id": current_input_id})
+        steered = [*history, update]
+        for batch in (history, steered, steered):
+            j.on_chat_model_start({}, [batch], run_id=uuid4(), tags=["lead_agent"])
+        await j.flush()
+
+        rows = await store.list_messages_by_run("t1", "r1")
+        assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.human.input", "Draft the report"), ("llm.human.input", "Add an appendix")]
+        assert j.get_completion_data()["message_count"] == 2
+
+    @pytest.mark.anyio
     async def test_skips_hidden_human_messages(self, journal_setup):
         """HumanMessages hidden from the UI are internal context, not user input."""
         from langchain_core.messages import HumanMessage
@@ -2926,7 +3019,17 @@ class TestChatModelStartHumanMessage:
         assert not any(e["event_type"] == "llm.human.input" for e in events)
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network"])
+    async def test_hidden_wakeup_cannot_claim_an_idless_checkpoint_prompt(self):
+        store = MemoryRunEventStore()
+        update = HumanMessage(content="Worker done", id="update", additional_kwargs={"hide_from_ui": True})
+        j = RunJournal("r1", "t1", store, admitted_messages=[update])
+        j.on_chat_model_start({}, [[HumanMessage(content="Prior question"), update]], run_id=uuid4())
+        await j.flush()
+        assert await store.list_messages_by_run("t1", "r1") == []
+        assert j.get_completion_data()["first_human_message"] is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network", "computer_takeover"])
     async def test_hidden_human_input_response_is_captured(self, journal_setup, source):
         """Hidden HumanInputCard replies are user-authored and must survive compaction."""
         from langchain_core.messages import HumanMessage
@@ -2951,19 +3054,21 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["additional_kwargs"]["human_input_response"]["request_id"] == "clarification:call-abc"
 
     @pytest.mark.anyio
-    async def test_hidden_human_input_response_wins_over_older_visible_prompt(self, journal_setup):
+    async def test_hidden_human_input_response_wins_over_older_visible_prompt(self):
         """The latest hidden card reply is the run input, not an older visible prompt."""
         from langchain_core.messages import HumanMessage
 
-        j, store = journal_setup
+        store = MemoryRunEventStore()
         older_prompt = HumanMessage(content="Write a quicksort PDF")
         hidden_response = HumanMessage(
+            id="reply",
             content='For your clarification "Which format?", my answer is: tutorial',
             additional_kwargs={
                 "hide_from_ui": True,
                 "human_input_response": self._human_input_response(),
             },
         )
+        j = RunJournal("r1", "t1", store, admitted_messages=[hidden_response])
         j.on_chat_model_start({}, [[older_prompt, hidden_response]], run_id=uuid4(), tags=["lead_agent"])
         await j.flush()
 

@@ -11,12 +11,18 @@ None and fall back to in-memory implementations.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+from deerflow.persistence.json_compat import dumps_json_safe
+from deerflow.persistence.sqlite_durability import configure_app_connection
 from deerflow.utils.file_io import await_drained
+
+if TYPE_CHECKING:
+    # ``deerflow.config`` imports the extension loader, which imports this package.
+    from deerflow.config.database_config import SqliteSynchronous
 
 # Recycle pooled Postgres connections before stale idle sockets can hang
 # pool_pre_ping. The command timeout bounds stalled ORM queries independently.
@@ -25,8 +31,15 @@ POSTGRES_COMMAND_TIMEOUT_SECONDS = 30
 
 
 def _json_serializer(obj: object) -> str:
-    """JSON serializer with ensure_ascii=False for Chinese character support."""
-    return json.dumps(obj, ensure_ascii=False)
+    """JSON serializer for every JSON column written through the ORM engine.
+
+    ensure_ascii=False keeps Chinese character support; non-finite floats are
+    normalized to ``None`` first — PostgreSQL jsonb rejects the bare
+    ``NaN`` / ``Infinity`` token as invalid JSON, so a lenient dump turns a
+    reachable non-finite value (caller metadata, model verdict JSON, provider
+    usage numbers) into a ``DataError`` on the whole write.
+    """
+    return dumps_json_safe(obj)
 
 
 def _postgres_engine_kwargs(
@@ -56,6 +69,49 @@ logger = logging.getLogger(__name__)
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 
+# SQLSTATE invalid_catalog_name: the database named in the URL does not exist.
+_MISSING_DATABASE_SQLSTATE = "3D000"
+# SQLSTATE duplicate_database: the CREATE DATABASE issued by
+# ``_auto_create_postgres_db`` lost a race against another Gateway booting the same
+# target. The winner's catalog row is committed by the time the loser is refused, so
+# the database exists and is usable.
+_DUPLICATE_DATABASE_SQLSTATE = "42P04"
+
+
+def _has_sqlstate(exc: BaseException, code: str) -> bool:
+    """Return whether *exc*, or anything it wraps, carries SQLSTATE *code*.
+
+    Postgres words missing relations, columns and roles as "does not exist"
+    too, so the message cannot tell them apart; only the SQLSTATE can.
+    asyncpg raises these unwrapped from connect(); follow ``orig``,
+    ``__cause__`` and ``__context__`` (as ``_is_unique_violation`` in
+    ``runtime/runs/manager.py`` does) so a wrapped copy is recognized as well.
+    """
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == code:
+            return True
+        for attr in ("orig", "__cause__", "__context__"):
+            inner = getattr(current, attr, None)
+            if isinstance(inner, BaseException):
+                pending.append(inner)
+    return False
+
+
+def _is_missing_database_error(exc: BaseException) -> bool:
+    """Return whether *exc* means the target PostgreSQL database is absent."""
+    return _has_sqlstate(exc, _MISSING_DATABASE_SQLSTATE)
+
+
+def _is_duplicate_database_error(exc: BaseException) -> bool:
+    """Return whether *exc* means the target PostgreSQL database already exists."""
+    return _has_sqlstate(exc, _DUPLICATE_DATABASE_SQLSTATE)
+
 
 async def _auto_create_postgres_db(url: str) -> None:
     """Connect to the ``postgres`` maintenance DB and CREATE DATABASE.
@@ -77,9 +133,20 @@ async def _auto_create_postgres_db(url: str) -> None:
     maint_url = parsed.set(database="postgres")
     maint_engine = create_async_engine(maint_url, isolation_level="AUTOCOMMIT")
     try:
-        async with maint_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
-        logger.info("Auto-created PostgreSQL database: %s", db_name)
+        try:
+            async with maint_engine.connect() as conn:
+                await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+            logger.info("Auto-created PostgreSQL database: %s", db_name)
+        except Exception as exc:
+            # Two Gateways booting the same missing database both reach this point and
+            # only one can win; for the loser the database exists and is usable, so the
+            # caller's retry should proceed instead of the boot failing. Everything else
+            # -- including "permission denied to create database" -- propagates
+            # untouched, because a CREATE DATABASE failure is not a reason to mask the
+            # bootstrap error that led here.
+            if not _is_duplicate_database_error(exc):
+                raise
+            logger.info("PostgreSQL database %s was created by a peer process; continuing", db_name)
     finally:
         # Drain: the maintenance engine is local to this helper, so an
         # abandoned dispose leaves its pool to the ``postgres`` database with
@@ -97,6 +164,7 @@ async def init_engine(
     pool_recycle: int = POSTGRES_POOL_RECYCLE_SECONDS,
     command_timeout: float | None = POSTGRES_COMMAND_TIMEOUT_SECONDS,
     sqlite_dir: str = "",
+    sqlite_synchronous: SqliteSynchronous | None = None,
     postgres_schema: str = "",
 ) -> None:
     """Create the async engine and session factory, then auto-create tables.
@@ -109,6 +177,8 @@ async def init_engine(
         pool_recycle: Seconds before Postgres connections are recycled.
         command_timeout: Timeout in seconds for app ORM Postgres commands, or None to disable.
         sqlite_dir: Directory to create for SQLite (ensured to exist).
+        sqlite_synchronous: Commit durability for the ORM and migration connections.
+            None keeps the defaults. Ignored for non-sqlite.
         postgres_schema: Target PostgreSQL schema. When set, the engine
             pins the connection ``search_path`` to it via asyncpg
             ``server_settings`` and the schema is created (if missing)
@@ -147,31 +217,12 @@ async def init_engine(
         await asyncio.to_thread(os.makedirs, sqlite_dir or ".", exist_ok=True)
         _engine = create_async_engine(url, echo=echo, json_serializer=_json_serializer)
 
-        # Enable WAL on every new connection. SQLite PRAGMA settings are
-        # per-connection, so we wire the listener instead of running PRAGMA
-        # once at startup. WAL gives concurrent reads + writers without
-        # blocking and is the standard recommendation for any production
-        # SQLite deployment (TC-UPG-06 in AUTH_TEST_PLAN.md). The companion
-        # ``synchronous=NORMAL`` is the safe-and-fast pairing — fsync only
-        # at WAL checkpoint boundaries instead of every commit.
-        # We also widen ``busy_timeout`` to 30s here. Python's sqlite3 driver
-        # defaults to 5s, which is fine for transient row contention but too
-        # tight for cross-process bootstrap: the second-N-th Gateway process
-        # may need to wait while the first runs ``ALTER TABLE`` /
-        # ``CREATE TABLE`` for a fresh schema. The same widened timeout is
-        # mirrored on the alembic-spawned engine in
-        # ``migrations/env.py::run_migrations_online`` so its connections
-        # behave identically.
+        # PRAGMA settings are per connection, so a listener applies them to every
+        # new one. ``migrations/env.py::run_migrations_online`` sets the same
+        # ``busy_timeout`` and durability on the engine that alembic creates.
         @event.listens_for(_engine.sync_engine, "connect")
-        def _enable_sqlite_wal(dbapi_conn, _record):  # noqa: ARG001 — SQLAlchemy contract
-            cursor = dbapi_conn.cursor()
-            try:
-                cursor.execute("PRAGMA journal_mode=WAL;")
-                cursor.execute("PRAGMA synchronous=NORMAL;")
-                cursor.execute("PRAGMA foreign_keys=ON;")
-                cursor.execute("PRAGMA busy_timeout=30000;")
-            finally:
-                cursor.close()
+        def _configure_sqlite(dbapi_conn, _record):  # noqa: ARG001 — SQLAlchemy contract
+            configure_app_connection(dbapi_conn, sqlite_synchronous)
     elif backend == "postgres":
         from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
@@ -216,10 +267,13 @@ async def init_engine(
 
     try:
         await _ensure_postgres_schema()
-        await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema)
+        await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema, sqlite_synchronous=sqlite_synchronous)
     except Exception as exc:
-        if backend == "postgres" and "does not exist" in str(exc):
+        if backend == "postgres" and _is_missing_database_error(exc):
             # Database not yet created -- attempt to auto-create it, then retry.
+            # Any other bootstrap failure is re-raised untouched: a
+            # CREATE DATABASE attempt would replace it with "already exists"
+            # or "permission denied to create database".
             await _auto_create_postgres_db(url)
             # Rebuild engine against the now-existing database. The rebuilt
             # engine MUST keep the same connect_args so the retried bootstrap
@@ -257,6 +311,7 @@ async def init_engine_from_config(config) -> None:
         pool_recycle=config.pool_recycle,
         command_timeout=config.command_timeout,
         sqlite_dir=config.sqlite_dir if config.backend == "sqlite" else "",
+        sqlite_synchronous=config.sqlite_synchronous if config.backend == "sqlite" else None,
         postgres_schema=config.postgres_schema if config.backend == "postgres" else "",
     )
 

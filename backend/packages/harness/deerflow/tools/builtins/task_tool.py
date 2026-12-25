@@ -8,6 +8,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -17,6 +18,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.config import get_stream_writer
 from langgraph.types import Command
 
+from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.receipt_verification import verify_receipt_citations
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.community.ragflow.sources import cited_source_artifact
@@ -29,12 +31,13 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.models.selection import authorize_selected_model
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, resolve_runtime_owner
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
+from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
-from deerflow.subagents.acceptance_checks import check_acceptance_criteria, render_acceptance_section
-from deerflow.subagents.capacity import SubagentExecutionCapacity
-from deerflow.subagents.config import resolve_subagent_model_name
+from deerflow.subagents.acceptance_checks import check_acceptance_criteria_async, render_acceptance_section
+from deerflow.subagents.capacity import SubagentExecutionCapacity, configured_subagent_queue_timeout_seconds
+from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name, resolve_subagent_skills
 from deerflow.subagents.context_snapshot import ParentContextSnapshot
 from deerflow.subagents.executor import (
     SubagentStatus,
@@ -55,9 +58,12 @@ from deerflow.tools.types import Runtime
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
+from deerflow.utils.file_io import await_drained, run_file_io
+from deerflow.utils.messages import find_tool_dispatch_message_id
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
+    from deerflow.skills.projection import ThreadSkillViewPin
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +85,12 @@ _UNEXPECTED_EXIT_GRACE_SECONDS = 5.0
 # window so callbacks emitted during cleanup are not lost.
 _TERMINAL_USAGE_TAIL_POLLS = 12
 
+# Completion margin for the main wait. The executor's execution timeout starts
+# at admission, so the main wait covers queue wait plus execution time; the
+# cancellation/deferred-cleanup unwinds run after admission and stay bounded by
+# execution time alone.
+_POLL_COMPLETION_MARGIN_SECONDS = 60
+
 # Sentinel returned by ``_peek_subagent_result`` when the registry entry exists
 # but cannot be read (persistent status-lookup / status-object failure).
 _STATUS_UNREADABLE = object()
@@ -91,6 +103,67 @@ _explicit_app_config: ContextVar[Any | None] = ContextVar(
     "deerflow_explicit_subagent_app_config",
     default=None,
 )
+
+
+def _preflight_delegation_checks(
+    *,
+    subagent_type: str,
+    context_mode: str,
+    runtime_app_config: Any | None,
+    allowed_subagents: Any | None,
+) -> tuple[SubagentConfig, None] | tuple[None, str]:
+    """Read-only preflight (validate-then-mutate).
+
+    Runs every precondition check in one pass before any side-effecting
+    delegation work (tool assembly, SubagentExecutor creation, background task
+    registration) is triggered.
+
+    This helper has zero side effects of its own:
+    - Does not create a SubagentExecutor
+    - Does not register background tasks
+    - Does not assemble MCP/business tools
+    - Does not snapshot the parent context
+    - Does not preempt or cancel any source task
+
+    Returns (config, None) when every check passes; returns (None, error_str)
+    when rejected, and the caller should return the failure directly. The
+    helper's internal state is unchanged, so callers can retry safely.
+    Note: before this helper runs, the caller has already registered a child
+    gateway entry on RunInputControl; that entry can be reused for benign
+    retries and is not a side effect of this helper itself.
+
+    If the recovery feature lands later, add read-only source-task
+    recoverability checks here (type compatibility, extractable history,
+    non-empty), and have the caller run supersede_and_claim_resumable_task only
+    after all checks pass, so a rejected recovery request does not consume the
+    source task (see issue #7633).
+    """
+    if context_mode not in {"isolated", "snapshot"}:
+        return None, f"Unknown context_mode '{context_mode}'. Use isolated or snapshot."
+
+    if subagent_type == "bash":
+        host_bash_allowed = is_host_bash_allowed(runtime_app_config) if runtime_app_config is not None else is_host_bash_allowed()
+        if not host_bash_allowed:
+            return None, LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
+
+    # Catalog discovery only after the cheapest guards pass: an invalid
+    # context_mode must not reach the managed-subagent store lookup.
+    if allowed_subagents is None:
+        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config) if runtime_app_config is not None else get_available_subagent_names()
+    else:
+        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents) if runtime_app_config is not None else get_available_subagent_names(allowed_subagents=allowed_subagents)
+
+    config = get_subagent_config(subagent_type, app_config=runtime_app_config) if runtime_app_config is not None else get_subagent_config(subagent_type)
+    if config is None or subagent_type not in available_subagent_names:
+        if available_subagent_names:
+            available = ", ".join(available_subagent_names)
+        elif allowed_subagents is not None:
+            available = "none permitted by caller policy"
+        else:
+            available = "none"
+        return None, f"Unknown subagent type '{subagent_type}'. Available: {available}"
+
+    return config, None
 
 
 def _record_middleware_on_parent_loop(journal: Any, kwargs: dict[str, Any]) -> None:
@@ -240,6 +313,109 @@ async def _await_subagent_terminal(execution_id: str, max_polls: int, *, trace_i
         else:
             await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
         polls += 1
+
+
+def _task_view_pin_ttl_seconds(config: SubagentConfig, capacity: SubagentExecutionCapacity | None) -> float:
+    """Cover queue wait plus execution, like the poller's own budget."""
+    queue_timeout_seconds = getattr(capacity, "queue_timeout_seconds", None)
+    if queue_timeout_seconds is None:
+        queue_timeout_seconds = configured_subagent_queue_timeout_seconds()
+    return float(queue_timeout_seconds + config.timeout_seconds + _POLL_COMPLETION_MARGIN_SECONDS * 2)
+
+
+async def _pin_resumed_shared_skill_view(
+    snapshot: SharedThreadSkillViewSnapshot,
+    *,
+    config: SubagentConfig,
+    thread_id: str,
+    user_id: str,
+    app_config: "AppConfig | None",
+    tool_call_id: str,
+    capacity: SubagentExecutionCapacity | None,
+) -> "ThreadSkillViewPin | None":
+    """Verify and pin a checkpointed view before a resumed task reuses it.
+
+    The pin both checks the revision against the current projection and the
+    provider's copy, and keeps that view from being rebuilt while the
+    subagent runs. Any failure keeps the task on its own isolated view.
+    """
+    from deerflow.subagents.batch_service import pin_parent_sandbox_skill_view
+
+    revision = snapshot.revision
+    if revision is None:
+        return None
+    pin: ThreadSkillViewPin | None = None
+
+    async def reserve() -> None:
+        nonlocal pin
+        pin_app_config = app_config if app_config is not None else await run_assembly(get_app_config)
+        pin = await run_assembly(
+            pin_parent_sandbox_skill_view,
+            {"skills": list(snapshot.skills), "revision": revision.to_json()},
+            item_skills=config.skills,
+            thread_id=thread_id,
+            user_id=user_id,
+            app_config=pin_app_config,
+            owner=f"task:{tool_call_id}:{uuid.uuid4().hex}",
+            holder=f"task {tool_call_id}",
+            ttl_seconds=_task_view_pin_ttl_seconds(config, capacity),
+        )
+
+    try:
+        await await_drained(reserve())
+    except asyncio.CancelledError:
+        # The offloaded write can create a pin after the caller is cancelled.
+        await _release_task_view_pin(pin)
+        raise
+    except Exception:
+        logger.warning("Could not verify the checkpointed skill view of thread %s; the task keeps its own view", thread_id, exc_info=True)
+        return None
+    return pin
+
+
+async def _release_task_view_pin(pin: "ThreadSkillViewPin | None", *, execution_id: str | None = None, result: object | None = None) -> None:
+    if pin is None:
+        return
+    if execution_id is not None:
+        if result is None or result is _STATUS_UNREADABLE:
+            logger.warning("Could not confirm teardown of execution %s; its skill view pin will expire", execution_id)
+            return
+        execution_done = getattr(result, "execution_done_event", None)
+        if isinstance(execution_done, threading.Event) and not execution_done.is_set():
+            from deerflow.subagents.batch_service import defer_parent_skill_view_pin_release
+
+            defer_parent_skill_view_pin_release(execution_id, result, pin, poll_seconds=_SUBAGENT_POLL_INTERVAL_SECONDS, max_wait_seconds=pin.ttl_seconds)
+            return
+    try:
+        await await_drained(run_file_io(pin.release))
+    except Exception:
+        logger.warning("Could not release a task skill view pin; it expires on its own", exc_info=True)
+
+
+def _main_wait_poll_budget(timeout_seconds: int, queue_timeout_seconds: int | None = None) -> int:
+    """Polls the tool waits for a queued execution and its execution.
+
+    A subagent can wait in the capacity queue before its execution clock
+    starts; ``queue_timeout_seconds`` bounds that stage separately. Waiting only
+    ``timeout_seconds`` would report a healthy queued subagent as
+    ``polling_timed_out`` before it ran a turn.
+
+    The bound comes from the injected capacity when there is one, because the
+    SDK runtime builds its own controller and never installs a process-wide
+    snapshot. Without an injected capacity the startup snapshot applies.
+    """
+    if queue_timeout_seconds is None:
+        queue_timeout_seconds = configured_subagent_queue_timeout_seconds()
+    return int((queue_timeout_seconds + timeout_seconds + _POLL_COMPLETION_MARGIN_SECONDS) // _SUBAGENT_POLL_INTERVAL_SECONDS)
+
+
+def _cleanup_poll_budget(timeout_seconds: int) -> int:
+    """Polls available to cancellation and deferred cleanup.
+
+    These paths run after admission, so they wait for execution teardown only
+    and must not inherit the queue-wait allowance.
+    """
+    return int((timeout_seconds + _POLL_COMPLETION_MARGIN_SECONDS) // _SUBAGENT_POLL_INTERVAL_SECONDS)
 
 
 async def _finalize_interrupted_subagent(
@@ -602,11 +778,12 @@ def _summarize_usage(records: list[dict] | None) -> dict | None:
     """Summarize token usage records into a compact dict for SSE events."""
     if not records:
         return None
-    return {
+    usage = {
         "input_tokens": sum(r.get("input_tokens", 0) or 0 for r in records),
         "output_tokens": sum(r.get("output_tokens", 0) or 0 for r in records),
         "total_tokens": sum(r.get("total_tokens", 0) or 0 for r in records),
     }
+    return usage if any(usage.values()) else None
 
 
 def _report_usage_records(recorder: Any, result: Any, *, final: bool = False) -> None:
@@ -683,20 +860,10 @@ def _get_runtime_app_config(runtime: Any) -> "AppConfig | None":
     return None
 
 
-def _merge_skill_allowlists(parent: list[str] | None, child: list[str] | None) -> list[str] | None:
-    """Return the effective subagent skill allowlist under the parent policy."""
-    if parent is None:
-        return child
-    if child is None:
-        return list(parent)
-
-    parent_set = set(parent)
-    return [skill for skill in child if skill in parent_set]
-
-
 def _task_result_command(
     *,
     tool_call_id: str,
+    message_id: str | None = None,
     status: SubagentStatusValue,
     result: str | None = None,
     error: str | None = None,
@@ -728,6 +895,7 @@ def _task_result_command(
         update={
             "messages": [
                 ToolMessage(
+                    id=message_id,
                     content=content,
                     tool_call_id=tool_call_id,
                     name="task",
@@ -774,9 +942,8 @@ async def task_tool(
       when the assignment has clear specialist or context-isolation benefit, or is
       one of several independent, non-overlapping tasks that can actually run in
       parallel.
-    - **bash**: Command execution specialist for running bash commands. This is only
-      available when host bash is explicitly allowed or when using an isolated shell
-      sandbox such as `AioSandboxProvider`. Use it only for a bounded shell workflow
+    - **bash**: Command execution specialist that requires an isolated sandbox provider
+      such as `AioSandboxProvider`. Use it only for a bounded shell workflow
       with clear context-isolation or independent-parallel benefit.
       Routine git, build, test, or deploy operations are not sufficient reason to delegate.
 
@@ -826,10 +993,18 @@ async def task_tool(
       syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files, incomplete reads,
       or parser resource limits return UNVERIFIED. No schema or business validation;
       .json files are not checked automatically.
+    - JSON objects can opt into `file:<path> json-keys:["summary","expectations"]`
+      to require exact top-level names using the same complete-read limits.
+      Extra keys and any values are allowed.
     - CSV deliverables can opt into `file:<path> csv-columns:["id","name"]`: check the
       first UTF-8 header record (optional BOM), with exact required names and extra columns
       allowed. Empty/duplicate headers fail; incomplete or oversized headers are UNVERIFIED.
       The header budget is 50,000 bytes; data rows are not validated.
+    - Markdown deliverables can opt into `file:<path> markdown-headings:["Summary","Risks"]`
+      to require exact, case-sensitive ATX heading text in a complete
+      UTF-8 file up to 50,000 bytes. The check skips fenced code blocks, HTML blocks,
+      and opening YAML frontmatter.
+      Invalid lists, oversize files, or incomplete reads return UNVERIFIED.
     - `completed` means execution ended, not task acceptance. Read each criterion
       and retain useful work. For `does not hold`, inspect the reason and repair
       or recheck only the unmet condition, reusing unaffected outputs.
@@ -870,42 +1045,67 @@ async def task_tool(
             keep the subagent's configured/inherited model. Does not change the
             parent conversation or the saved subagent configuration.
     """
-    if context_mode not in {"isolated", "snapshot"}:
-        return _task_result_command(tool_call_id=tool_call_id, status="failed", error=f"Unknown context_mode '{context_mode}'. Use isolated or snapshot.")
+    # Standalone ToolNodes do not go through the SDK's per-step binding.
+    # Scope assembly and the context copied to the child loop together.
+    owner = resolve_runtime_owner(runtime)
+    with bind_embedded_user(get_current_user(), owner, get_authenticated_user_id()):
+        return await _delegate_task(runtime, prompt, subagent_type, tool_call_id, user_id=owner, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
+
+
+async def _delegate_task(
+    runtime: Runtime,
+    prompt: str,
+    subagent_type: str,
+    tool_call_id: str,
+    *,
+    user_id: str | None,
+    acceptance_criteria: list[str] | None,
+    description: str,
+    context_mode: Literal["isolated", "snapshot"],
+    model_name: str | None,
+) -> str | Command:
+    from deerflow.runtime.runs.input_control import run_input_control
+
+    event_identity = {"task_id": tool_call_id}
+    dispatch_message_id = find_tool_dispatch_message_id(getattr(runtime, "state", None), tool_call_id)
+    if dispatch_message_id is not None:
+        event_identity["dispatch_message_id"] = dispatch_message_id
+
+    parent_context = getattr(runtime, "context", None)
+    parent_context = parent_context if isinstance(parent_context, dict) else {}
+    input_control = run_input_control(parent_context)
+    input_gate = input_control.child(tool_call_id) if input_control is not None else None
+    result_command = partial(_task_result_command, message_id=input_gate.result_id) if input_gate is not None else _task_result_command
     runtime_app_config = _get_runtime_app_config(runtime)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
     allowed_subagents = metadata.get("allowed_subagents")
-    if allowed_subagents is None:
-        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config) if runtime_app_config is not None else get_available_subagent_names()
-    else:
-        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents) if runtime_app_config is not None else get_available_subagent_names(allowed_subagents=allowed_subagents)
 
-    # Preserve the dedicated sandbox-policy guidance before the generic
-    # registry/policy membership gate filters bash from the visible catalog.
-    if subagent_type == "bash":
-        host_bash_allowed = is_host_bash_allowed(runtime_app_config) if runtime_app_config is not None else is_host_bash_allowed()
-        if not host_bash_allowed:
-            return _task_result_command(
-                tool_call_id=tool_call_id,
-                status="failed",
-                error=LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE,
-            )
-
-    # Get subagent configuration
-    config = get_subagent_config(subagent_type, app_config=runtime_app_config) if runtime_app_config is not None else get_subagent_config(subagent_type)
-    if config is None or subagent_type not in available_subagent_names:
-        if available_subagent_names:
-            available = ", ".join(available_subagent_names)
-        elif allowed_subagents is not None:
-            available = "none permitted by caller policy"
-        else:
-            available = "none"
-        error = f"Unknown subagent type '{subagent_type}'. Available: {available}"
-        return _task_result_command(
+    # Preflight: read-only checks with zero side effects. Complete every
+    # precondition check in one pass before any side-effecting delegation work
+    # (tool assembly, executor creation, background task registration). Return
+    # immediately on failure; the helper's internal state is unchanged, so the
+    # caller can retry safely. The context_mode guard is the first branch
+    # executed inside the helper, and catalog discovery was moved after the
+    # guard so an invalid mode never triggers a managed-subagent store access.
+    # The helper sweeps the managed-definition store for its signature (file
+    # stats, or a SQL query) on every TTL miss, and the sandbox-policy check
+    # may read config files, so it resolves on the assembly pool like every
+    # other blocking hop below (issue #5172).
+    preflight_config, preflight_error = await run_assembly(
+        _preflight_delegation_checks,
+        subagent_type=subagent_type,
+        context_mode=context_mode,
+        runtime_app_config=runtime_app_config,
+        allowed_subagents=allowed_subagents,
+    )
+    if preflight_error is not None:
+        return result_command(
             tool_call_id=tool_call_id,
             status="failed",
-            error=error,
+            error=preflight_error,
         )
+    assert preflight_config is not None
+    config = preflight_config
     # Rejected delegations must not serialize the retained history. Capture
     # after delegation validation, before child setup (including tool loading).
     context_snapshot = ParentContextSnapshot.from_state(runtime.state) if context_mode == "snapshot" and runtime is not None else None
@@ -925,7 +1125,6 @@ async def task_tool(
     thread_id = None
     parent_model = None
     trace_id = None
-    user_id = None
     deerflow_trace_id = None
     if runtime is not None:
         sandbox_state = runtime.state.get("sandbox")
@@ -949,9 +1148,6 @@ async def task_tool(
         # Get or generate trace_id for distributed tracing
         trace_id = metadata.get("trace_id") or str(uuid.uuid4())[:8]
 
-    # Get user_id for tracing (uses standard resolution order)
-    user_id = resolve_runtime_user_id(runtime)
-
     # Propagate the authenticated runtime context so delegated tool calls are
     # evaluated by GuardrailMiddleware with the same identity/attribution as
     # the lead agent. Sourced from the server-side context written by
@@ -959,20 +1155,18 @@ async def task_tool(
     # None when absent (e.g. internal-auth runs) so guardrail behavior is
     # unchanged. Without this, role-aware policy silently mis-attributes any
     # tool call delegated to a subagent (user_role=None).
-    parent_context = runtime.context if runtime is not None else None
-    parent_context = parent_context if isinstance(parent_context, dict) else {}
     requested_model = parent_context.get("subagent_model_name")
     if model_name is not None and requested_model is not None and model_name != requested_model:
-        return _task_result_command(tool_call_id=tool_call_id, status="failed", error="The child model conflicts with the user's selection.")
+        return result_command(tool_call_id=tool_call_id, status="failed", error="The child model conflicts with the user's selection.")
     selected_model = model_name if model_name is not None else requested_model
     if selected_model is not None:
         resolved_config = runtime_app_config or await run_assembly(get_app_config)
         try:
             if not isinstance(selected_model, str) or not selected_model.strip():
                 raise ValueError("A configured model name is required.")
-            await run_assembly(authorize_selected_model, selected_model, context=parent_context, app_config=resolved_config)
+            await run_assembly(authorize_selected_model, selected_model, context={**parent_context, "user_id": user_id}, app_config=resolved_config)
         except ValueError as exc:
-            return _task_result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
+            return result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
         runtime_app_config = resolved_config
         config = replace(config, model=selected_model)
     if parent_context.get(THREAD_INCARNATION_METADATA_GUARD_KEY) is True:
@@ -1002,12 +1196,15 @@ async def task_tool(
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in parent_context:
         knowledge_scope = execution_scope(parent_context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
 
-    parent_available_skills = metadata.get("available_skills")
-    if parent_available_skills is not None:
-        overrides["skills"] = _merge_skill_allowlists(list(parent_available_skills), config.skills)
+    resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
+    if resolved_skills != config.skills:
+        overrides["skills"] = resolved_skills
 
     if overrides:
         config = replace(config, **overrides)
+
+    interaction_policy = resolve_run_interaction_policy({"configurable": runtime.config.get("configurable", {}) if runtime is not None else {}, "context": parent_context})
+    config = interaction_policy.apply_to_subagent(config)
 
     # Get available tools (excluding task tool to prevent nesting)
     # Lazy import to avoid circular dependency
@@ -1017,7 +1214,11 @@ async def task_tool(
     parent_tool_groups = metadata.get("tool_groups")
     resolved_app_config = runtime_app_config
     if config.model == "inherit" and parent_model is None and resolved_app_config is None:
-        resolved_app_config = get_app_config()
+        # get_app_config() reads config/extension files (and may fully reload
+        # them) on every miss. Resolve it on the assembly pool like every other
+        # fallback above so the inherit path cannot stall the calling event
+        # loop (issue #5172).
+        resolved_app_config = await run_assembly(get_app_config)
     effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved_app_config)
 
     # Subagents should not have subagent tools enabled (prevent recursive
@@ -1030,6 +1231,7 @@ async def task_tool(
         "groups": parent_tool_groups,
         "subagent_enabled": False,
         "include_upload_tool": upload_state_available,
+        "mcp_user_id": user_id,
     }
     if metadata.get("mcp_plugins") is not None:
         available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]
@@ -1042,6 +1244,8 @@ async def task_tool(
     tools = await run_assembly(get_available_tools, **available_tools_kwargs)
 
     # Create executor
+    from deerflow.mcp.agent_auth import runtime_agent_authority
+
     executor_kwargs = {
         "config": config,
         "tools": tools,
@@ -1061,6 +1265,7 @@ async def task_tool(
         "authz_attributes": authz_attributes,
         "deerflow_trace_id": deerflow_trace_id,
         "knowledge_scope": knowledge_scope,
+        "agent_mcp_authority": runtime_agent_authority(runtime),
         # RFC #4651 PR3: lead-supplied acceptance criteria are handed to the
         # executor, which appends them to the subagent's task HumanMessage as
         # untrusted data (sanitized and boundary-framed by
@@ -1069,6 +1274,10 @@ async def task_tool(
         # system-channel authority over framework instructions.
         "acceptance_criteria": acceptance_criteria,
     }
+    explicit_capacity = _explicit_execution_capacity.get()
+    approval_runtime = parent_context.get("__tool_approval_runtime")
+    if approval_runtime is not None:
+        executor_kwargs["approval_runtime"] = approval_runtime.child()
     # Carry the host-captured lifecycle, including legacy None, without
     # inventing a legacy scope for missing context or re-reading thread state.
     if THREAD_INCARNATION_CONTEXT_KEY in parent_context:
@@ -1092,26 +1301,83 @@ async def task_tool(
         executor_kwargs["app_config"] = resolved_app_config
     if run_extensions is not None:
         executor_kwargs["extensions"] = run_extensions
-    explicit_capacity = _explicit_execution_capacity.get()
     if explicit_capacity is not None:
         executor_kwargs["execution_capacity"] = explicit_capacity
-    executor = SubagentExecutor(**executor_kwargs)
-
-    # Keep the provider tool-call ID for stream/message correlation, but use a
-    # server-generated execution ID for process-wide background task control.
-    execution_id = executor.execute_async(prompt, task_id=tool_call_id)
-
+    if input_gate is not None:
+        executor_kwargs["input_gate"] = input_gate
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0
     last_status = None
     last_message_count = 0  # Track how many AI messages we've already sent
-    # Polling timeout: execution timeout + 60s buffer, checked every 5s
-    max_poll_count = (config.timeout_seconds + 60) // 5
+    # Polling timeout: queue wait + execution timeout + 60s buffer, checked every 5s
+    max_poll_count = _main_wait_poll_budget(
+        config.timeout_seconds,
+        getattr(explicit_capacity, "queue_timeout_seconds", None),
+    )
+
+    view_pin = None
+    try:
+        # Checkpoint continuations skip before_agent. Saved names may outlive
+        # their projection, so reuse requires a verified revision.
+        view_snapshot = resolve_shared_thread_skill_view_snapshot(parent_context, getattr(runtime, "state", None))
+        if view_snapshot is not None:
+            if not view_snapshot.from_checkpoint:
+                executor_kwargs["parent_sandbox_skills"] = view_snapshot.skills
+            elif thread_id is not None:
+                view_pin = await _pin_resumed_shared_skill_view(
+                    view_snapshot,
+                    config=config,
+                    thread_id=str(thread_id),
+                    user_id=user_id or DEFAULT_USER_ID,
+                    app_config=resolved_app_config or runtime_app_config,
+                    tool_call_id=tool_call_id,
+                    capacity=explicit_capacity,
+                )
+                if view_pin is not None and not view_pin.is_live():
+                    await _release_task_view_pin(view_pin)
+                    view_pin = None
+                if view_pin is not None:
+                    executor_kwargs["parent_sandbox_skills"] = view_pin.skills
+        executor = SubagentExecutor(**executor_kwargs)
+        # Keep the provider tool-call ID for correlation and use the server's
+        # execution ID for process-wide background task control.
+        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    except BaseException:
+        try:
+            await _release_task_view_pin(view_pin)
+        finally:
+            if middleware_recorder is not None:
+                await middleware_recorder.aclose()
+        raise
 
     logger.info(f"[trace={trace_id}] Started background task {tool_call_id} (execution_id={execution_id}, subagent={subagent_type}, timeout={config.timeout_seconds}s, polling_limit={max_poll_count} polls)")
 
-    writer = get_stream_writer()
+    # Keep the teardown fence even if registry cleanup removes the result.
+    pinned_result = _peek_subagent_result(execution_id, trace_id=trace_id) if view_pin is not None else None
+
+    # A pinned view can be rebuilt while the subagent runs: refresh the pin on
+    # the same cadence the durable batch workers use, and stop the child when
+    # the pin is lost so it never keeps running on a view that was revoked.
+    pin_heartbeat: asyncio.Future[None] | None = None
+    if view_pin is not None:
+        from deerflow.subagents.batch_service import _keep_view_pin, _pin_refresh_seconds
+
+        def pin_lost() -> None:
+            logger.warning(f"[trace={trace_id}] Resumed task {tool_call_id} lost its skill view pin; cancelling it")
+            request_cancel_background_task(execution_id)
+
+        pin_heartbeat = asyncio.ensure_future(
+            _keep_view_pin(
+                view_pin,
+                every=_pin_refresh_seconds(view_pin.ttl_seconds / 2),
+                on_lost=pin_lost,
+            )
+        )
+
     try:
+        if input_control is not None:
+            input_control.bind_execution(tool_call_id, execution_id)
+        writer = get_stream_writer()
         # Send Task Started message. This is a real await point (registered
         # handlers run here), so it belongs inside the guarded region: an emit
         # failure must take the same cooperative-cancel + deferred-cleanup
@@ -1119,7 +1385,7 @@ async def task_tool(
         await aemit_custom_event(
             {
                 "type": "task_started",
-                "task_id": tool_call_id,
+                **event_identity,
                 "description": description or prompt,
                 "model_name": effective_model,
             },
@@ -1132,12 +1398,12 @@ async def task_tool(
             if result is None:
                 logger.error(f"[trace={trace_id}] Task {tool_call_id} execution {execution_id} not found in background tasks")
                 await aemit_custom_event(
-                    {"type": "task_failed", "task_id": tool_call_id, "error": "Task disappeared from background tasks"},
+                    {"type": "task_failed", **event_identity, "error": "Task disappeared from background tasks"},
                     writer=writer,
                 )
                 cleanup_background_task(execution_id)
                 error = f"Task {tool_call_id} disappeared from background tasks"
-                return _task_result_command(
+                return result_command(
                     tool_call_id=tool_call_id,
                     status="failed",
                     error=error,
@@ -1163,7 +1429,7 @@ async def task_tool(
                     await aemit_custom_event(
                         {
                             "type": "task_running",
-                            "task_id": tool_call_id,
+                            **event_identity,
                             "message": message,
                             "message_index": i + 1,  # 1-based index for display
                             "total_messages": current_message_count,
@@ -1181,7 +1447,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_completed",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "result": result.result,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1210,8 +1476,10 @@ async def task_tool(
                 acceptance_verdict = None
                 if acceptance_criteria:
                     try:
-                        acceptance_verdict = await asyncio.to_thread(
-                            check_acceptance_criteria,
+                        # The async entry point decides sandbox:execute on this
+                        # event loop (loop-affine providers must be constructed
+                        # here) and offloads the checklist itself.
+                        acceptance_verdict = await check_acceptance_criteria_async(
                             acceptance_criteria,
                             runtime=runtime,
                             thread_data=thread_data,
@@ -1219,7 +1487,7 @@ async def task_tool(
                         )
                     except Exception:
                         logger.warning(f"[trace={trace_id}] Acceptance checklist failed for task {tool_call_id}; result flows back unchecked", exc_info=True)
-                return _task_result_command(
+                return result_command(
                     tool_call_id=tool_call_id,
                     status="completed",
                     result=result.result,
@@ -1237,7 +1505,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_failed",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1249,7 +1517,7 @@ async def task_tool(
                 # A turn-capped run with no usable output surfaces as failed +
                 # stop_reason=turn_capped; the cap note lets the lead tell "out
                 # of budget" from "broken subagent".
-                return _task_result_command(
+                return result_command(
                     tool_call_id=tool_call_id,
                     status="failed",
                     error=result.error,
@@ -1264,7 +1532,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_cancelled",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1273,7 +1541,7 @@ async def task_tool(
                 )
                 logger.info(f"[trace={trace_id}] Task {tool_call_id} cancelled: {result.error}")
                 cleanup_background_task(execution_id)
-                return _task_result_command(
+                return result_command(
                     tool_call_id=tool_call_id,
                     status="cancelled",
                     error=result.error,
@@ -1287,7 +1555,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_timed_out",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1303,7 +1571,7 @@ async def task_tool(
                     result,
                 )
                 cleanup_background_task(execution_id)
-                return _task_result_command(
+                return result_command(
                     tool_call_id=tool_call_id,
                     status="timed_out",
                     error=result.error,
@@ -1314,33 +1582,41 @@ async def task_tool(
                 )
 
             # Still running, wait before next poll
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
             poll_count += 1
 
             # Polling timeout as a safety net (in case thread pool timeout doesn't work)
-            # Set to execution timeout + 60s buffer, in 5s poll intervals
+            # Set to queue wait + execution timeout + 60s buffer, in 5s poll intervals
             # This catches edge cases where the background task gets stuck
             if poll_count > max_poll_count:
-                timeout_minutes = config.timeout_seconds // 60
+                result = get_background_task_result(execution_id)
+                if result is None:
+                    continue
+                # Report the window this poller actually waited: the execution
+                # timeout alone understates it by the whole queue allowance.
+                timeout_minutes = int(max_poll_count * _SUBAGENT_POLL_INTERVAL_SECONDS // 60)
+                message = f"Task polling timed out after {timeout_minutes} minutes. This may indicate the background task is stuck. Status: {result.status.value}"
+                # Use the executor's terminal write to decide the race before
+                # emitting an event. If it already finished, handle its result.
+                if not result.try_set_terminal(SubagentStatus.TIMED_OUT, error=message):
+                    continue
+                request_cancel_background_task(execution_id)
                 logger.error(f"[trace={trace_id}] Task {tool_call_id} polling timed out after {poll_count} polls (should have been caught by thread pool timeout)")
                 _report_subagent_usage(runtime, result)
                 usage = _summarize_usage(getattr(result, "token_usage_records", None))
                 await aemit_custom_event(
                     {
                         "type": "task_timed_out",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "usage": usage,
                         "model_name": effective_model,
                     },
                     writer=writer,
                 )
-                # The task may still be running in the background. Signal cooperative
-                # cancellation and schedule deferred cleanup to remove the entry from
-                # _background_tasks once the background thread reaches a terminal state.
-                request_cancel_background_task(execution_id)
-                _schedule_deferred_subagent_cleanup(runtime, execution_id, trace_id, max_poll_count)
-                message = f"Task polling timed out after {timeout_minutes} minutes. This may indicate the background task is stuck. Status: {result.status.value}"
-                return _task_result_command(
+                # Keep the entry until the background execution settles and
+                # deferred cleanup can report its final usage.
+                _schedule_deferred_subagent_cleanup(runtime, execution_id, trace_id, _cleanup_poll_budget(config.timeout_seconds))
+                return result_command(
                     tool_call_id=tool_call_id,
                     status="polling_timed_out",
                     error=message,
@@ -1362,7 +1638,7 @@ async def task_tool(
                 f"[trace={trace_id}] Failed to request cancellation for background task {execution_id} during unwind",
                 exc_info=True,
             )
-        await _finalize_interrupted_subagent(runtime, execution_id, trace_id, max_poll_count)
+        await _finalize_interrupted_subagent(runtime, execution_id, trace_id, _cleanup_poll_budget(config.timeout_seconds))
         raise
     except Exception:
         # Unexpected poller failure (emit error, status-lookup bug, writer
@@ -1381,7 +1657,7 @@ async def task_tool(
                 f"[trace={trace_id}] Failed to request cancellation for background task {execution_id} during unwind",
                 exc_info=True,
             )
-        await _finalize_interrupted_subagent(runtime, execution_id, trace_id, max_poll_count, grace_seconds=_UNEXPECTED_EXIT_GRACE_SECONDS)
+        await _finalize_interrupted_subagent(runtime, execution_id, trace_id, _cleanup_poll_budget(config.timeout_seconds), grace_seconds=_UNEXPECTED_EXIT_GRACE_SECONDS)
         current_task = asyncio.current_task()
         if current_task is not None and current_task.cancelling():
             # A graph-node cancellation landed inside the grace wait and was
@@ -1392,5 +1668,12 @@ async def task_tool(
             raise asyncio.CancelledError
         raise
     finally:
-        if middleware_recorder is not None:
-            await middleware_recorder.aclose()
+        try:
+            if pin_heartbeat is not None:
+                from deerflow.subagents.batch_service import _stop_pin_heartbeat
+
+                _stop_pin_heartbeat(pin_heartbeat)
+            await _release_task_view_pin(view_pin, execution_id=execution_id, result=pinned_result)
+        finally:
+            if middleware_recorder is not None:
+                await middleware_recorder.aclose()

@@ -7,6 +7,7 @@ import {
   MessageCircleIcon,
   MessageSquarePlusIcon,
   RefreshCcwIcon,
+  ShieldCheckIcon,
 } from "lucide-react";
 import {
   useCallback,
@@ -14,6 +15,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type MouseEvent,
   type ReactNode,
 } from "react";
@@ -23,6 +25,7 @@ import {
   Conversation,
   ConversationContent,
   type ConversationProps,
+  ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
 import { Button } from "@/components/ui/button";
 import { KnowledgeSourcesProvider } from "@/components/workspace/citations/knowledge-source";
@@ -35,6 +38,11 @@ import {
   createKnowledgeSourceReader,
   type RetrievalSource,
 } from "@/core/citations/sources";
+import {
+  countComputerToolActivity,
+  extractComputerTakeoverRequests,
+} from "@/core/computer/takeover";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
@@ -50,6 +58,8 @@ import {
   deriveHumanInputThreadState,
   extractHumanInputRequest,
   shouldClearPendingHumanInputOnThreadError,
+  type HitlApprovalRequest,
+  type HitlApprovalResponse,
   type HumanInputRequest,
   type HumanInputResponse,
 } from "@/core/messages/human-input";
@@ -76,6 +86,7 @@ import {
   hasContent,
   hasPresentFiles,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   type MessageGroup as ThreadMessageGroup,
@@ -94,25 +105,31 @@ import {
   getSkillUsageByGroupIndex,
   type SkillUsage,
 } from "@/core/skills/usage";
-import type { Subtask } from "@/core/tasks";
+import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { useUpdateSubtask } from "@/core/tasks/context";
-import {
-  collectRenderedSubtasks,
-  findSubtaskResultMessage,
-} from "@/core/tasks/subtask-render";
+import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import type { AgentThreadState } from "@/core/threads";
+import { LOCAL_HUMAN_MESSAGE_ID_PREFIX } from "@/core/threads/hooks";
 import { cn } from "@/lib/utils";
 
 import { ArtifactFileList } from "../artifacts/artifact-file-list";
 import { useMaybeBrowserView } from "../browser-view";
+import {
+  ComputerSessionPanel,
+  ComputerViewProvider,
+  useComputerHeldByYou,
+} from "../computer";
+import { BackgroundTaskReceiptCard } from "../coordination/background-task-receipt";
 import { CopyButton } from "../copy-button";
 import { useMaybeSidecar } from "../sidecar/context";
 import { SkillUsageMenu } from "../skill-usage/skill-usage-menu";
 import { Tooltip } from "../tooltip";
 
+import { ComputerTakeoverCard } from "./computer-takeover-card";
 import { ConversationOutline } from "./conversation-outline";
 import {
   HumanInputCard,
+  ToolApprovalCard,
   type HumanInputSubmitResult,
 } from "./human-input-card";
 import { MarkdownContent } from "./markdown-content";
@@ -320,7 +337,45 @@ function LoadMoreHistoryIndicator({
   );
 }
 
-export function MessageList({
+/**
+ * The conversation of one thread. It owns the thread's desktop session view so
+ * the takeover cards and the live panel share one stream connection.
+ */
+export function MessageList(props: ComponentProps<typeof MessageListContent>) {
+  const messages = props.thread.messages;
+  const computerToolActivity = useMemo(
+    () => countComputerToolActivity(messages),
+    [messages],
+  );
+  // Only the primary surface attaches to the desktop: the Gateway allows one
+  // viewer per session, and the sidecar shows a different thread. A thread
+  // without Computer Use activity sends no status request.
+  const computerViewEnabled =
+    !props.sidecarSurface && !isStaticWebsiteOnly() && computerToolActivity > 0;
+  return (
+    <ComputerViewProvider
+      activityKey={computerToolActivity}
+      enabled={computerViewEnabled}
+      threadId={props.threadId}
+    >
+      <MessageListContent {...props} />
+    </ComputerViewProvider>
+  );
+}
+
+/**
+ * The jump-to-bottom button floats over the conversation. While this browser
+ * controls the desktop it would sit on top of the live frame and swallow
+ * clicks meant for the desktop, so it steps aside until control is released.
+ */
+function MessageListScrollButton(
+  props: ComponentProps<typeof ConversationScrollButton>,
+) {
+  const heldByYou = useComputerHeldByYou();
+  return heldByYou ? null : <ConversationScrollButton {...props} />;
+}
+
+function MessageListContent({
   archiveDownloadsEnabled = true,
   className,
   testId,
@@ -334,12 +389,22 @@ export function MessageList({
   onRegenerateMessage,
   onEditAndRegenerateMessage,
   onSubmitHumanInput,
+  activeHumanInputRequestId,
+  approvalRequests = [],
+  approvalMetadataLoading = false,
+  approvalMetadataError = false,
+  onReloadApprovalMetadata,
+  waitingForInputRunIds = new Set<string>(),
+  onSubmitApproval,
   onBranchTurn,
   canRegenerate = false,
+  activeRunId,
+  activeRunStartedAt = null,
   canEdit = false,
   editLockedByGoal = false,
   canBranch = false,
   enableSidecarActions = true,
+  enableConversationQuotes = true,
   enableConversationOutline = false,
   sidecarSurface = false,
   initialScroll = "smooth",
@@ -363,21 +428,36 @@ export function MessageList({
   onEditAndRegenerateMessage?: (
     messageId: string,
     replacementText: string,
+    workerReferences?: WorkerReferencePayload[],
   ) => boolean | Promise<boolean>;
+  activeHumanInputRequestId?: string;
   onSubmitHumanInput?: (
     request: HumanInputRequest,
     response: HumanInputResponse,
+  ) => HumanInputSubmitResult | Promise<HumanInputSubmitResult>;
+  approvalRequests?: readonly HitlApprovalRequest[];
+  approvalMetadataLoading?: boolean;
+  approvalMetadataError?: boolean;
+  onReloadApprovalMetadata?: () => unknown;
+  waitingForInputRunIds?: ReadonlySet<string>;
+  onSubmitApproval?: (
+    request: HitlApprovalRequest,
+    responses: HitlApprovalResponse[],
   ) => HumanInputSubmitResult | Promise<HumanInputSubmitResult>;
   onBranchTurn?: (
     messageId: string,
     messageIds: string[],
   ) => void | Promise<void>;
   canRegenerate?: boolean;
+  activeRunId?: string;
+  /** Server start (epoch ms) of the active run, when known. */
+  activeRunStartedAt?: number | null;
   canEdit?: boolean;
   /** Edit would be allowed but for an active goal: show the pencil locked. */
   editLockedByGoal?: boolean;
   canBranch?: boolean;
   enableSidecarActions?: boolean;
+  enableConversationQuotes?: boolean;
   enableConversationOutline?: boolean;
   sidecarSurface?: boolean;
   initialScroll?: ConversationProps["initial"];
@@ -418,6 +498,15 @@ export function MessageList({
     return byMessage;
   }, [messages, readMessageKnowledgeSources]);
   const groupedMessages = useStableMessageGroups(messages, thread.isLoading);
+  const isSteeredRun = useCallback(
+    (message: Message) => {
+      const runId =
+        getMessageRunId(message) ?? message.additional_kwargs?.run_id;
+      const progress = thread.values.applied_run_inputs;
+      return !!progress?.ids.length && runId === progress.run_id;
+    },
+    [thread.values.applied_run_inputs],
+  );
   // Schedule event lines sit at the end of the turn they followed.
   const placedTaskEvents = useMemo(
     () =>
@@ -490,8 +579,8 @@ export function MessageList({
   const browserView = useMaybeBrowserView();
   const pushBrowserFrame = browserView?.pushFrame;
   const messageCount = messages.length;
-  // The backend exposes no live start timestamp, so a mid-run mount measures
-  // from mount until authoritative persisted turn_duration replaces it.
+  // Start from mount or the loading edge, then move back to the active run's
+  // server start once known: a run observed mid-flight began before this view.
   const [turnStartTime, setTurnStartTime] = useState<number | null>(() =>
     thread.isLoading ? Date.now() : null,
   );
@@ -528,6 +617,79 @@ export function MessageList({
     }
     prevIsLoading.current = thread.isLoading;
   }, [groupedMessages, thread.error, thread.isLoading, threadId]);
+
+  // Pin a freshly sent user turn to the top of the viewport, ChatGPT-style:
+  // the reply then grows downward below the reading position instead of the
+  // viewport chasing the bottom. The list escapes the stick lock and grows a
+  // flexible end spacer so the last row can actually reach the top (see
+  // `pinGroupKey` in VirtualMessageList); scrolling down or the
+  // scroll-to-bottom button re-locks the follow.
+  //
+  // "Freshly sent" is identified by the optimistic message identity
+  // (LOCAL_HUMAN_MESSAGE_ID_PREFIX, minted once per turn in the thread hooks
+  // and shared with the server echo), not by comparing group tails: the
+  // optimistic append can render before `isLoading` flips, and a regenerate
+  // masks the superseded assistant messages first, which exposes an existing
+  // human turn as the last group mid-run. Identity also excludes history
+  // loads (prepend), thread switches and restoring a mid-run thread.
+  const [pinGroupKey, setPinGroupKey] = useState<string | null>(null);
+  const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
+  const lastSeenThreadIdRef = useRef(threadId);
+  const pinnedKeysRef = useRef<Set<string>>(new Set());
+  // Captured during the first render, not inside the effect: React StrictMode
+  // (the dev default) runs effects mount → cleanup → mount with refs
+  // preserved, so a run-once flag mutated in the effect would let the second
+  // pass fall through and pin a restored mid-run thread. The mount-time tail
+  // absorbs idempotently on every pass.
+  const mountTailKeyRef = useRef<string | null | undefined>(undefined);
+  if (mountTailKeyRef.current === undefined) {
+    const firstGroup = groupedMessages.at(-1);
+    mountTailKeyRef.current =
+      firstGroup?.id ?? firstGroup?.messages[0]?.id ?? null;
+  }
+  useEffect(() => {
+    const lastGroup = groupedMessages.at(-1);
+    const lastGroupKey = lastGroup?.id ?? lastGroup?.messages[0]?.id;
+    if (lastGroupKey != null && lastGroupKey === mountTailKeyRef.current) {
+      // The tail that already existed at mount (restoring a mid-run thread)
+      // is never a fresh send.
+      pinnedKeysRef.current.add(lastGroupKey);
+    }
+    if (lastSeenThreadIdRef.current !== threadId) {
+      lastSeenThreadIdRef.current = threadId;
+      setPinGroupKey(null);
+      if (lastGroupKey) pinnedKeysRef.current.add(lastGroupKey);
+      return;
+    }
+    if (!thread.isLoading) {
+      // The run finished (or never started): drop the pin so the end spacer
+      // collapses with it.
+      setPinGroupKey(null);
+      return;
+    }
+    if (
+      lastGroup?.type === "human" &&
+      lastGroupKey?.startsWith(LOCAL_HUMAN_MESSAGE_ID_PREFIX) &&
+      !pinnedKeysRef.current.has(lastGroupKey)
+    ) {
+      pinnedKeysRef.current.add(lastGroupKey);
+      setPinGroupKey(lastGroupKey);
+    }
+  }, [groupedMessages, thread.isLoading, threadId]);
+
+  useEffect(() => {
+    const startTime = turnStartTimeRef.current;
+    if (
+      !thread.isLoading ||
+      startTime === null ||
+      activeRunStartedAt === null ||
+      activeRunStartedAt >= startTime
+    ) {
+      return;
+    }
+    turnStartTimeRef.current = activeRunStartedAt;
+    setTurnStartTime(activeRunStartedAt);
+  }, [activeRunStartedAt, thread.isLoading]);
 
   useEffect(() => {
     // Only the primary chat surface drives the shared browser panel. The
@@ -595,13 +757,14 @@ export function MessageList({
     () =>
       collectRenderedSubtasks(
         groupedMessages,
-        (groupIndex) => thread.isLoading && groupIndex === lastGroupIndex,
+        { isLoading: thread.isLoading, activeRunId, hasMoreHistory },
         t.subtasks.failed,
         t.subtasks.subtask,
       ),
     [
       groupedMessages,
-      lastGroupIndex,
+      activeRunId,
+      hasMoreHistory,
       t.subtasks.failed,
       t.subtasks.subtask,
       thread.isLoading,
@@ -748,8 +911,9 @@ export function MessageList({
       deriveHumanInputThreadState(
         messages,
         (message) => !isHiddenFromUIMessage(message),
+        activeHumanInputRequestId,
       ),
-    [messages],
+    [activeHumanInputRequestId, messages],
   );
 
   useEffect(() => {
@@ -1046,7 +1210,13 @@ export function MessageList({
           {enableRegenerateForTurn &&
             actionTarget?.id &&
             onRegenerateMessage && (
-              <Tooltip content={t.common.regenerate}>
+              <Tooltip
+                content={
+                  isSteeredRun(actionTarget)
+                    ? t.inputBox.runInputReplayUnavailable
+                    : t.common.regenerate
+                }
+              >
                 <Button
                   aria-label={t.common.regenerate}
                   size="icon-sm"
@@ -1054,6 +1224,7 @@ export function MessageList({
                   variant="ghost"
                   disabled={
                     !canRegenerate ||
+                    isSteeredRun(actionTarget) ||
                     replayActionBusy ||
                     regeneratingMessageId === actionTarget.id
                   }
@@ -1087,12 +1258,14 @@ export function MessageList({
       branchingMessageId,
       canBranch,
       canRegenerate,
+      isSteeredRun,
       onBranchTurn,
       onRegenerateMessage,
       regeneratingMessageId,
       replayActionBusy,
       t.common.branch,
       t.common.regenerate,
+      t.inputBox.runInputReplayUnavailable,
     ],
   );
 
@@ -1212,6 +1385,39 @@ export function MessageList({
       </div>
     );
   };
+  const renderComputerTakeoverCards = (groupMessages: Message[]) => {
+    const requests = extractComputerTakeoverRequests(groupMessages);
+    if (requests.length === 0) {
+      return null;
+    }
+    return requests.map((request) => {
+      const answeredResponse =
+        humanInputState.answeredResponses.get(request.request_id) ?? null;
+      const pending = pendingHumanInputRequestIds.has(request.request_id);
+      return (
+        <div className="mt-4" key={request.request_id}>
+          <ComputerTakeoverCard
+            answeredResponse={answeredResponse}
+            disabled={
+              thread.isLoading ||
+              pending ||
+              Boolean(answeredResponse) ||
+              humanInputState.latestOpenRequestId !== request.request_id ||
+              !onSubmitHumanInput
+            }
+            pending={pending}
+            request={request}
+            threadId={threadId}
+            onSubmit={
+              onSubmitHumanInput
+                ? (response) => handleSubmitHumanInput(request, response)
+                : undefined
+            }
+          />
+        </div>
+      );
+    });
+  };
   const renderTaskEventLines = (
     events: readonly ScheduledTaskEvent[] | undefined,
     className?: string,
@@ -1241,6 +1447,8 @@ export function MessageList({
             ref={virtualMessageListRef}
             groups={groupedMessages}
             isLoading={thread.isLoading}
+            pinGroupKey={pinGroupKey}
+            onPinSpacerHeightChange={setPinSpacerHeight}
             onActiveGroupChange={
               conversationOutlineEnabled ? handleActiveGroupChange : undefined
             }
@@ -1308,6 +1516,8 @@ export function MessageList({
                       const isLatestEditableHumanMessage =
                         group.type === "human" &&
                         !group.scheduledOrigin &&
+                        !msg.additional_kwargs?.run_input_id &&
+                        !isSteeredRun(msg) &&
                         Boolean(msg.id) &&
                         msg.id === latestEditableHumanMessageId &&
                         !replayActionBusy &&
@@ -1344,7 +1554,7 @@ export function MessageList({
                             !group.scheduledOrigin &&
                             msg.id &&
                             onEditAndRegenerateMessage
-                              ? async (replacementText) => {
+                              ? async (replacementText, workerReferences) => {
                                   const targetId = msg.id;
                                   if (!targetId) {
                                     return false;
@@ -1354,6 +1564,7 @@ export function MessageList({
                                     return await onEditAndRegenerateMessage(
                                       targetId,
                                       replacementText,
+                                      workerReferences,
                                     );
                                   } finally {
                                     setEditingMessageId(null);
@@ -1400,11 +1611,29 @@ export function MessageList({
                         ),
                         group.id !== undefined &&
                           branchableAssistantGroupIds.has(group.id),
-                        group.id === latestAssistantGroupId,
+                        !group.messages.some(
+                          (message) =>
+                            message.type === "ai" &&
+                            "run_id" in message &&
+                            typeof message.run_id === "string" &&
+                            waitingForInputRunIds.has(message.run_id),
+                        ) && group.id === latestAssistantGroupId,
                         sidecarSurface
                           ? undefined
                           : skillUsageByGroupIndex.get(groupIndex),
                       )}
+                    {group.type === "assistant" &&
+                    approvalRequests.length > 0 &&
+                    groupIndex === lastGroupIndex ? (
+                      <p
+                        className="text-muted-foreground flex items-center gap-1.5 text-sm"
+                        data-testid="awaiting-approval"
+                        role="status"
+                      >
+                        <ShieldCheckIcon className="size-4" />
+                        {t.humanInput.approval.waiting}
+                      </p>
+                    ) : null}
                   </div>,
                   inlineDurationRunIds,
                 );
@@ -1423,6 +1652,10 @@ export function MessageList({
                   const pending = pendingHumanInputRequestIds.has(
                     humanInputRequest.request_id,
                   );
+                  const canSubmit =
+                    onSubmitHumanInput &&
+                    humanInputState.latestOpenRequestId ===
+                      humanInputRequest.request_id;
                   return withRunDuration(
                     group,
                     groupIndex,
@@ -1436,15 +1669,13 @@ export function MessageList({
                             thread.isLoading ||
                             pending ||
                             Boolean(answeredResponse) ||
-                            humanInputState.latestOpenRequestId !==
-                              humanInputRequest.request_id ||
-                            !onSubmitHumanInput
+                            !canSubmit
                           }
                           pending={pending}
                           request={humanInputRequest}
                           threadId={threadId}
                           onSubmit={
-                            onSubmitHumanInput
+                            canSubmit
                               ? (response) =>
                                   handleSubmitHumanInput(
                                     humanInputRequest,
@@ -1484,6 +1715,23 @@ export function MessageList({
                   );
                 }
                 return withRunDuration(group, groupIndex, null);
+              } else if (group.type === "assistant:background-task") {
+                return withRunDuration(
+                  group,
+                  groupIndex,
+                  <div className="flex w-full flex-col gap-2">
+                    {group.receipts.map((receipt, index) => (
+                      <BackgroundTaskReceiptCard
+                        key={`${receipt.taskId}:${group.messages[index]?.id ?? index}`}
+                        receipt={receipt}
+                      />
+                    ))}
+                    {renderTokenUsage({
+                      messages: group.messages,
+                      turnUsageMessages,
+                    })}
+                  </div>,
+                );
               } else if (group.type === "assistant:scheduled-task") {
                 return withRunDuration(
                   group,
@@ -1500,8 +1748,10 @@ export function MessageList({
                 const files = new Set<string>();
                 for (const message of group.messages) {
                   if (hasPresentFiles(message)) {
-                    const presentFiles =
-                      extractPresentFilesFromMessage(message);
+                    const presentFiles = extractPresentFilesFromMessage(
+                      message,
+                      group.messages,
+                    );
                     for (const file of presentFiles) files.add(file);
                   }
                 }
@@ -1539,24 +1789,10 @@ export function MessageList({
                   </div>,
                 );
               } else if (group.type === "assistant:subagent") {
-                const tasks = new Set<Subtask>();
-                for (const message of group.messages) {
-                  if (message.type !== "ai") {
-                    continue;
-                  }
-                  for (const toolCall of message.tool_calls ?? []) {
-                    const task = toolCall.id
-                      ? renderedSubtasks.tasks.get(toolCall.id)
-                      : undefined;
-                    if (toolCall.name === "task" && task) {
-                      tasks.add(task);
-                    }
-                  }
-                }
-
+                const tasks = renderedSubtasks.byGroup.get(groupIndex);
                 const results: React.ReactNode[] = [];
                 const subagentDebugMessageIds: string[] = [];
-                if (tasks.size > 0) {
+                if (tasks?.size) {
                   results.push(
                     <div
                       key="subtask-count"
@@ -1566,9 +1802,8 @@ export function MessageList({
                     </div>,
                   );
                 }
-                for (const message of group.messages.filter(
-                  (message) => message.type === "ai",
-                )) {
+                const message = group.messages[0];
+                if (message?.type === "ai") {
                   if (hasReasoning(message)) {
                     results.push(
                       <MessageArtifactPathsContext.Provider
@@ -1576,6 +1811,7 @@ export function MessageList({
                         value={artifactPaths}
                       >
                         <MessageGroup
+                          sidecarSurface={sidecarSurface}
                           messages={[message]}
                           durationSeconds={
                             reasoningDurations.get(message)?.durationSeconds
@@ -1594,31 +1830,58 @@ export function MessageList({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const taskIds = message.tool_calls?.flatMap((toolCall) =>
-                    toolCall.name === "task" && toolCall.id
-                      ? [toolCall.id]
-                      : [],
-                  );
-                  for (const taskId of taskIds ?? []) {
-                    const fallbackTask = renderedSubtasks.tasks.get(taskId);
-                    if (!fallbackTask) {
+                  for (const [
+                    taskId,
+                    {
+                      task: fallbackTask,
+                      resultMessage,
+                      awaitingHistory,
+                      dispatchMessageId,
+                      executionRunId,
+                    },
+                  ] of tasks ?? []) {
+                    if (awaitingHistory) {
+                      results.push(
+                        <div
+                          key={fallbackTask.id}
+                          className="flex h-9 items-center justify-between gap-2 px-4 text-sm"
+                        >
+                          <span className="truncate">
+                            {fallbackTask.description}
+                          </span>
+                          {isHistoryLoading && (
+                            <span className="text-muted-foreground shrink-0">
+                              {t.common.loading}
+                            </span>
+                          )}
+                        </div>,
+                      );
                       continue;
                     }
                     results.push(
                       <MessageArtifactPathsContext.Provider
-                        key={"task-group-" + taskId}
+                        key={"task-group-" + fallbackTask.id}
                         value={artifactPaths}
                       >
                         <SubtaskCard
                           taskId={taskId}
                           threadId={threadId}
-                          runId={(message as { run_id?: string }).run_id}
+                          runId={executionRunId}
+                          dispatchMessageId={dispatchMessageId}
+                          allowLegacyLive={
+                            !isHistoryLoading &&
+                            renderedSubtasks.canUseLegacyLive(taskId)
+                          }
+                          allowLegacySteps={
+                            !isHistoryLoading &&
+                            renderedSubtasks.canUseLegacyHistory(
+                              executionRunId,
+                              taskId,
+                            )
+                          }
                           isLoading={groupIsLoading}
                           fallbackTask={fallbackTask}
-                          resultMessage={findSubtaskResultMessage(
-                            group,
-                            taskId,
-                          )}
+                          resultMessage={resultMessage}
                         />
                       </MessageArtifactPathsContext.Provider>,
                     );
@@ -1638,12 +1901,25 @@ export function MessageList({
                   inlineDurationRunIds,
                 );
               }
+              const awaitingApprovalForGroup =
+                approvalRequests.length > 0 && groupIndex === lastGroupIndex;
+              const hasTurnUsage =
+                tokenUsageInlineMode === "per_turn" &&
+                Boolean(turnUsageMessages?.length);
+              if (
+                !hasVisibleProcessingSteps(group.messages) &&
+                !awaitingApprovalForGroup &&
+                !hasTurnUsage
+              ) {
+                return withRunDuration(group, groupIndex, null);
+              }
               return withRunDuration(
                 group,
                 groupIndex,
                 <div className="w-full">
                   <MessageArtifactPathsContext.Provider value={artifactPaths}>
                     <MessageGroup
+                      sidecarSurface={sidecarSurface}
                       messages={group.messages}
                       durationSeconds={
                         reasoningDurations.values().next().value
@@ -1657,7 +1933,11 @@ export function MessageList({
                       )}
                       showTokenDebugSummaries={showTokenDebugSummaries}
                       toolArtifacts={thread.values?.tool_artifacts}
+                      awaitingApproval={awaitingApprovalForGroup}
                     />
+                    {/* The takeover result stays in its processing group, so
+                        its card renders after the group's steps. */}
+                    {renderComputerTakeoverCards(group.messages)}
                   </MessageArtifactPathsContext.Provider>
                   {renderTokenUsage({
                     messages: group.messages,
@@ -1669,14 +1949,67 @@ export function MessageList({
               );
             }}
           />
+          {approvalRequests.map((request) => (
+            <ToolApprovalCard
+              disabled={thread.isLoading && request.transport !== "live"}
+              key={request.request_id}
+              request={request}
+              onSubmit={onSubmitApproval}
+            />
+          ))}
+          {approvalMetadataError && approvalRequests.length === 0 ? (
+            <div
+              className="border-destructive/30 bg-destructive/5 space-y-3 rounded-lg border p-4"
+              data-testid="approval-metadata-error"
+            >
+              <p className="text-destructive text-sm" role="alert">
+                {t.humanInput.approval.loadFailed}
+              </p>
+              {onReloadApprovalMetadata ? (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                  onClick={() => void onReloadApprovalMetadata()}
+                >
+                  <RefreshCcwIcon className="size-4" />
+                  {t.humanInput.approval.reload}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {approvalMetadataLoading &&
+          !approvalMetadataError &&
+          approvalRequests.length === 0 ? (
+            <p
+              className="text-muted-foreground flex items-center gap-1.5 text-sm"
+              data-testid="approval-metadata-loading"
+              role="status"
+            >
+              <ShieldCheckIcon className="size-4" />
+              {t.humanInput.approval.loading}
+            </p>
+          ) : null}
           {renderTaskEventLines(placedTaskEvents?.tail)}
+          <ComputerSessionPanel />
           {thread.isLoading && !hasActiveAssistantText && (
             <div className="w-full">
               <RunActivity startTime={turnStartTime} />
             </div>
           )}
-          <div style={{ height: `${paddingBottom}px` }} />
+          <div
+            aria-hidden="true"
+            style={{ height: `${paddingBottom + pinSpacerHeight}px` }}
+          />
         </ConversationContent>
+        <MessageListScrollButton
+          aria-label={t.common.scrollToBottom}
+          className="z-10"
+          // The jump button is explicit user intent that originates outside
+          // the scroll element, so its input events cannot cancel a running
+          // send-pin chain; do it here.
+          onPointerDown={() => virtualMessageListRef.current?.cancelPinFollow()}
+        />
       </Conversation>
       {conversationOutlineEnabled && (
         <ConversationOutline
@@ -1696,17 +2029,19 @@ export function MessageList({
           data-sidecar-selection-toolbar
           style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
         >
-          <Button
-            className="h-8 rounded-full px-2.5 text-xs"
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={handleAddSelectionToConversation}
-            onMouseDown={(event) => event.preventDefault()}
-          >
-            <MessageCircleIcon className="size-3.5" />
-            {t.sidecar.addToConversation}
-          </Button>
+          {enableConversationQuotes && (
+            <Button
+              className="h-8 rounded-full px-2.5 text-xs"
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={handleAddSelectionToConversation}
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <MessageCircleIcon className="size-3.5" />
+              {t.sidecar.addToConversation}
+            </Button>
+          )}
           {!sidecarSurface && (
             <Button
               className="h-8 rounded-full px-2.5 text-xs"

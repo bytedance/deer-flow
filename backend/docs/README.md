@@ -12,14 +12,16 @@ This directory contains detailed documentation for the DeerFlow backend.
 | [SSO.md](SSO.md) | OIDC / SSO single sign-on |
 | [IM_CHANNEL_CONNECTIONS.md](IM_CHANNEL_CONNECTIONS.md) | IM channel user binding (`channel_connections`) |
 | [CONFIGURATION.md](CONFIGURATION.md) | Configuration options |
-| [SETUP.md](SETUP.md) | Quick setup guide |
+| [Deployment guide](../../docs/guide/deployment.md) | Installation and startup |
 
 ## Feature Documentation
 
 | Document | Description |
 |----------|-------------|
+| [GITHUB_AGENTS.md](GITHUB_AGENTS.md) | GitHub event-driven agent architecture and bindings |
+| [MCP_SERVER.md](MCP_SERVER.md) | MCP server configuration and tool discovery |
 | [STREAMING.md](STREAMING.md) | Token-level streaming design: Gateway vs DeerFlowClient paths, `stream_mode` semantics, per-id dedup |
-| [RUN_EVENT_STREAM.md](RUN_EVENT_STREAM.md) | Persisted run event stream contract: envelope, producers, consumers, and known gaps |
+| [RUN_EVENT_STREAM.md](RUN_EVENT_STREAM.md) | Persisted run event stream: contract, terminal authority, evidence ordering, and known gaps |
 | [FILE_UPLOAD.md](FILE_UPLOAD.md) | File upload functionality |
 | [PATH_EXAMPLES.md](PATH_EXAMPLES.md) | Path types and usage examples |
 | [SANDBOX_MEMORY_PROFILING.md](SANDBOX_MEMORY_PROFILING.md) | Sandbox memory baseline and runtime comparison guide |
@@ -27,15 +29,9 @@ This directory contains detailed documentation for the DeerFlow backend.
 | [plan_mode_usage.md](plan_mode_usage.md) | Plan mode with TodoList |
 | [AUTO_TITLE_GENERATION.md](AUTO_TITLE_GENERATION.md) | Automatic title generation |
 
-## Development
-
-| Document | Description |
-|----------|-------------|
-| [TODO.md](TODO.md) | Planned features and known issues |
-
 ## Getting Started
 
-1. **New to DeerFlow?** Start with [SETUP.md](SETUP.md) for quick installation
+1. **New to DeerFlow?** Start with the [deployment guide](../../docs/guide/deployment.md) for installation
 2. **Configuring the system?** See [CONFIGURATION.md](CONFIGURATION.md)
 3. **Understanding the architecture?** Read [ARCHITECTURE.md](ARCHITECTURE.md)
 4. **Building integrations?** Check [API.md](API.md) for API reference
@@ -49,14 +45,11 @@ docs/
 ├── API.md                     # API reference
 ├── AUTH_DESIGN.md             # User authentication and isolation design
 ├── CONFIGURATION.md           # Configuration guide
-├── SETUP.md                   # Setup instructions
 ├── FILE_UPLOAD.md             # File upload feature
 ├── PATH_EXAMPLES.md           # Path usage examples
 ├── summarization.md           # Summarization feature
 ├── plan_mode_usage.md         # Plan mode feature
 ├── STREAMING.md               # Token-level streaming design
 ├── RUN_EVENT_STREAM.md        # Persisted run event stream contract
-├── AUTO_TITLE_GENERATION.md   # Title generation
-├── TITLE_GENERATION_IMPLEMENTATION.md  # Title implementation details
-└── TODO.md                    # Roadmap and issues
+└── AUTO_TITLE_GENERATION.md   # Title generation
 ```

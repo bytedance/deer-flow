@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from langchain_core.messages import ToolMessage
+from markdown_it.helpers import parseLinkDestination
 
 from deerflow.agents.thread_state import ArtifactEntry
 
@@ -30,11 +31,13 @@ _HANDLE_LENGTH = 8
 # inside the mounted user-data tree).
 _SANDBOX_PATH_PREFIX = "/mnt/user-data/"
 _SANDBOX_PATH_PATTERN = re.compile(r"/mnt/user-data/\S+")
+_LINK_LABEL_TOKEN = re.compile(r"\\.|[\[\]]|" + re.escape(_SANDBOX_PATH_PREFIX))
+_LINK_TARGET_START = re.compile(r"\([ \t\r\n]*<?(?:/|https?://)", re.IGNORECASE)
 
 # Delimiters a tool result may wrap a path in. A delimited span is one value, so a
 # filename inside it keeps its spaces; the bare token scan below keeps its
 # whitespace boundary, because nothing tells it where such a name would end.
-_REF_QUOTE_DELIMITERS = {'"': '"', "'": "'", "`": "`", "“": "”", "‘": "’"}
+_REF_QUOTE_DELIMITERS = {'"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "「": "」", "『": "』"}
 _REF_LINE_BOUNDARY_PATTERN = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 _SPAN_BARE = "bare"
 _SPAN_QUOTED = "quoted"
@@ -42,8 +45,17 @@ _SPAN_UNTERMINATED = "unterminated"
 
 # Scan complete URLs before checking the path, so extensions in query strings
 # cannot truncate a reference or turn a non-file URL into a file artifact.
-_REMOTE_URL_PATTERN = re.compile(r"https?://[^\s\"'`<>]+")
-_REMOTE_FILE_EXTENSION_PATTERN = re.compile(r"\.(?:png|jpg|jpeg|gif|html|pdf|csv|json|txt|log|md|xlsx?|docx?|zip)\Z", re.IGNORECASE)
+# Require an authority for other schemes and protocol-relative URLs so a local
+# file:/// path or consecutive slashes inside a path keep their local meaning.
+_HTTP_URL_PREFIXES = ("http://", "https://")
+_REMOTE_URL_PATTERN = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9+.-])(?i:https?)://"
+    r"|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://(?=[^/?#])"
+    r"|(?<![\w:/\\])//(?=[^/?#])"
+    r")[^\s\"'`<>]+"
+)
+_REMOTE_FILE_EXTENSION_PATTERN = re.compile(r"\.(?:png|jpg|jpeg|gif|html|pdf|csv|json|txt|log|md|xlsx?|pptx?|docx?|zip)\Z", re.IGNORECASE)
 
 # Structured-content keys whose string values are treated as concrete
 # references (paths, URLs, remote task ids) rather than opaque payload.
@@ -57,8 +69,8 @@ _STRUCTURED_TASK_KEYS = frozenset({"task_id", "job_id"})
 # quotes/brackets/backticks that markdown- and JSON-formatted tool output
 # commonly wraps paths in, including CJK punctuation. `\S+` would otherwise
 # consume them into `real_ref`.
-_REF_TRAILING_NOISE_CHARS = ".,;:)]}\"'`\u3002\uff0c\uff1b\uff1a\u3001\uff09\u3011\u300b\u201d\u2019"
-_REF_CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{", "）": "（", "】": "【", "》": "《", "”": "“", "’": "‘"}
+_REF_TRAILING_NOISE_CHARS = ".,;:)]}\"'`\u3002\uff0c\uff1b\uff1a\u3001\uff09\u3011\u300b\u300d\u300f\u201d\u2019"
+_REF_CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{", "）": "（", "】": "【", "》": "《", "」": "「", "』": "『", "”": "“", "’": "‘"}
 
 # Content-block and structured-key refs are trusted only in these shapes.
 # `data:`/`blob:` URIs can carry arbitrarily large embedded payloads (MCP
@@ -82,7 +94,7 @@ def _is_referenceable_url(url: str) -> bool:
             return False
     except UnicodeError:
         return False
-    if url.startswith(("http://", "https://")):
+    if url.startswith(_HTTP_URL_PREFIXES):
         try:
             return bool(urlsplit(url).netloc) and not any(char.isspace() for char in url)
         except ValueError:
@@ -158,8 +170,8 @@ def _strip_ref_trailing_noise(raw: str) -> str:
     return raw[:end]
 
 
-def _classify_span(text: str, start: int) -> tuple[str, int | None]:
-    """How the sandbox path at ``start`` is delimited, and where a quoted span ends.
+def _classify_span(text: str, start: int, end: int | None = None) -> tuple[str, int | None]:
+    """How the reference at ``start`` is delimited, and where a quoted span ends.
 
     ``bare`` paths keep the whitespace boundary. A ``quoted`` span ends at the matching
     delimiter on the same line, which is what keeps ``"report final.pdf"`` whole;
@@ -169,8 +181,10 @@ def _classify_span(text: str, start: int) -> tuple[str, int | None]:
     opener = text[start - 1] if start else ""
     if opener not in _REF_QUOTE_DELIMITERS:
         return _SPAN_BARE, None
-    line_break = _REF_LINE_BOUNDARY_PATTERN.search(text, start)
-    line_end = line_break.start() if line_break else len(text)
+    # URLs supply their token boundary; paths may extend through quoted spaces.
+    end = len(text) if end is None else end
+    line_break = _REF_LINE_BOUNDARY_PATTERN.search(text, start, end)
+    line_end = line_break.start() if line_break else end
     # Odd backslash runs escape the wrapper; even runs leave it unescaped.
     # Exclude only the wrapper marker, without decoding backslashes in the path.
     escape_start = start - 1
@@ -200,12 +214,116 @@ def _is_referenceable_sandbox_path(raw: str) -> bool:
         return False
 
 
+def _is_markdown_destination(text: str, start: int) -> bool:
+    while start and text[start - 1] in " \t\r\n":
+        start -= 1
+    return text.endswith("](", 0, start)
+
+
+def _sandbox_link_destination(text: str, start: int, line_end: int) -> tuple[str, int] | None:
+    # markdown-it needs the opening '<' to recognize a destination with spaces.
+    if start and text[start - 1] == "<":
+        start -= 1
+    if not _is_markdown_destination(text, start):
+        return None
+    # A trailing backslash can otherwise escape the newline and consume the next path.
+    destination = parseLinkDestination(text, start, line_end)
+    # The closing '>' also delimits the path when a Markdown title follows.
+    if not destination.ok or (text[start] != "<" and not text.startswith(")", destination.pos)):
+        return None
+    return destination.str, destination.pos
+
+
+def _sandbox_link_labels(text: str) -> dict[int, int]:
+    """Map a path in a Markdown label to the start of its link target."""
+    labels: dict[int, int] = {}
+    if "](" not in text or _SANDBOX_PATH_PREFIX not in text:
+        return labels
+    # Track the last path at each bracket depth in one pass. Escaped brackets are literal.
+    paths: list[int | None] = []
+    for token in _LINK_LABEL_TOKEN.finditer(text):
+        if token[0] == "[":
+            paths.append(None)
+        elif token[0] == "]" and paths:
+            path = paths.pop()
+            if path is not None and _LINK_TARGET_START.match(text, token.end()):
+                labels[path] = token.end() + 1
+        elif token[0] == _SANDBOX_PATH_PREFIX and paths:
+            paths[-1] = token.start()
+    return labels
+
+
+def _remote_url_spans(text: str) -> list[tuple[int, int]]:
+    """Find complete URL tokens without swallowing an adjacent quoted or Markdown reference."""
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    context_cursor = 0
+    label_depth = 0
+    escaped = False
+    while (match := _REMOTE_URL_PATTERN.search(text, cursor)) is not None:
+        start, end = match.span()
+        # Track label context once, including text and earlier URLs in a label.
+        # Rescanning the prefix for each URL would make long results quadratic.
+        for char in text[context_cursor:start]:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "[":
+                label_depth += 1
+            elif char == "]":
+                label_depth = max(0, label_depth - 1)
+        context_cursor = start
+        kind, span_end = _classify_span(text, start, end + 1)
+        if kind == _SPAN_QUOTED:
+            assert span_end is not None
+            end = min(end, span_end)
+        else:
+            if _is_markdown_destination(text, start):
+                opener, closer = "(", ")"
+            elif label_depth:
+                opener, closer = "[", "]"
+            else:
+                opener = closer = ""
+            if opener:
+                # Keep Markdown labels and destinations separate, preserving
+                # balanced brackets (including IPv6 hosts) inside the URL.
+                depth = 0
+                for index in range(start, end):
+                    if text[index] == opener:
+                        depth += 1
+                    elif text[index] == closer:
+                        if depth == 0:
+                            end = index
+                            break
+                        depth -= 1
+        spans.append((start, end))
+        cursor = end
+    return spans
+
+
 def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
     """Conservatively detect file paths and remote file URLs in free text."""
     refs: list[dict[str, str]] = []
     seen: set[str] = set()
+    url_spans = _remote_url_spans(text)
+    remaining_urls = iter(url_spans)
+    url_start, url_end = next(remaining_urls, (len(text), len(text)))
+    labels = _sandbox_link_labels(text)
     cursor = 0
+    line_end = 0
     while (start := text.find(_SANDBOX_PATH_PREFIX, cursor)) != -1:
+        while url_end <= start:
+            url_start, url_end = next(remaining_urls, (len(text), len(text)))
+        if url_start <= start < url_end:
+            # A path inside a remote URL is not a separate sandbox reference,
+            # including URLs that do not qualify as file artifacts themselves.
+            cursor = url_end
+            continue
+        # Reuse the bound for every path on this line, including adjacent links.
+        if start >= line_end:
+            boundary = _REF_LINE_BOUNDARY_PATTERN.search(text, start)
+            line_end = boundary.start() if boundary else len(text)
         cursor = start + 1
         kind, span_end = _classify_span(text, start)
         if kind == _SPAN_UNTERMINATED:
@@ -216,6 +334,11 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
             assert span_end is not None
             raw = text[start:span_end]
             cursor = span_end
+        elif (destination := _sandbox_link_destination(text, start, line_end)) is not None:
+            raw, cursor = destination
+        elif (label_end := labels.get(start)) is not None and label_end <= line_end:
+            cursor = label_end
+            continue
         else:
             match = _SANDBOX_PATH_PATTERN.match(text, start)
             if match is None:
@@ -232,9 +355,9 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
                 "display": _display_name_for_ref(raw),
             }
         )
-    for match in _REMOTE_URL_PATTERN.finditer(text):
-        raw = _strip_ref_trailing_noise(match.group(0))
-        if raw in seen or not _is_referenceable_url(raw):
+    for start, end in url_spans:
+        raw = _strip_ref_trailing_noise(text[start:end])
+        if raw in seen or not raw.startswith(_HTTP_URL_PREFIXES) or not _is_referenceable_url(raw):
             continue
         if not _REMOTE_FILE_EXTENSION_PATTERN.search(urlsplit(raw).path):
             continue
@@ -447,7 +570,9 @@ def extract_artifacts_from_result(
         return entries
 
     for block in content:
-        if not isinstance(block, dict):
+        if isinstance(block, str):
+            block = {"type": "text", "text": block}
+        elif not isinstance(block, dict):
             continue
         block_type = block.get("type", "")
 
@@ -484,6 +609,9 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     handles are marked so the model prefers unused artifacts. The output is
     escaped so untrusted tool-provided values cannot forge framework context.
     """
+    # Checkpoints can contain legacy or integration-written presentation values.
+    # Omit unusable rows from this projection without rewriting stored artifacts.
+    entries = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("handle"), str) and entry["handle"] and all(isinstance(entry.get(key, ""), str) for key in ("artifact_type", "display_name", "tool_name"))]
     if not entries:
         return ""
 
@@ -499,7 +627,7 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
         return omitted_marker[: max(0, max_chars)]
     shown = 0
     for entry in reversed(entries):
-        handle = escape(entry.get("handle", ""))
+        handle = escape(entry["handle"])
         artifact_type = escape(entry.get("artifact_type", ""))
         display_name = escape(entry.get("display_name", ""))
         consumed = bool(entry.get("consumed_by"))

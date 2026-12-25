@@ -4,11 +4,33 @@ import { mkdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
+import { E2E_EXTENSION_REGISTRY_URL } from "../../playwright.config";
 import { extensionCatalog } from "../../src/core/extensions/catalog";
+import { bundledMetadata } from "../../src/core/extensions/documentation";
 
 import { mockLangGraphAPI, MOCK_THREAD_ID } from "./utils/mock-api";
+
+test.beforeEach(async ({ page }) => {
+  await page.route(E2E_EXTENSION_REGISTRY_URL, (route) => route.abort());
+});
+
+// Found by computed style, so renaming the scroller's classes cannot break it.
+function capabilityCenterScroller(page: Page) {
+  return page
+    .getByRole("heading", { name: "Capability Center" })
+    .evaluateHandle((node) => {
+      let scroller = node.parentElement;
+      while (scroller && getComputedStyle(scroller).overflowY !== "auto") {
+        scroller = scroller.parentElement;
+      }
+      if (!scroller) {
+        throw new Error("Capability Center has no scrolling ancestor");
+      }
+      return scroller;
+    });
+}
 
 let gateway: ChildProcess;
 let gatewayURL: string;
@@ -214,10 +236,14 @@ for (const source of ["default", "custom-toolbar", "custom-sidebar"]) {
     await expect(
       page.getByRole("searchbox", { name: "Search bookmarks" }),
     ).toHaveCount(0);
+    await expect(page.getByText("Enabled", { exact: true })).toBeVisible();
     await expect(
-      page.getByText("Enabled · Managed by your administrator", {
-        exact: true,
-      }),
+      page.getByText(
+        "Your administrator has enabled this extension. It is ready to use.",
+        {
+          exact: true,
+        },
+      ),
     ).toBeVisible();
     await libraryLink.click();
     await expect(page).toHaveURL(new RegExp(`${libraryURL}$`));
@@ -254,11 +280,12 @@ for (const source of ["default", "custom-toolbar", "custom-sidebar"]) {
     await page
       .getByRole("searchbox", { name: "Search bookmarks", exact: true })
       .fill("ORCHID");
-    await page.getByRole("button", { name: "Search", exact: true }).click();
+    const bookmarkSearch = page
+      .getByRole("region", { name: "Bookmarks", exact: true })
+      .getByRole("button", { name: "Search", exact: true });
+    await bookmarkSearch.click();
     await expect(page.getByText(/1 saved/)).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: "Search", exact: true }),
-    ).toBeEnabled();
+    await expect(bookmarkSearch).toBeEnabled();
     await page
       .getByRole("button", { name: "Open conversation", exact: true })
       .click();
@@ -450,197 +477,18 @@ for (const locale of ["en-US", "zh-CN"]) {
         exact: true,
       }),
     ).toBeVisible();
+    const productionCatalogCount = extensionCatalog.filter(
+      (item) => bundledMetadata(item.package).category !== "examples",
+    ).length;
+    await expect(page.getByRole("article")).toHaveCount(productionCatalogCount);
+    await page
+      .getByRole("button", {
+        name: new RegExp(zh ? "开发与演示示例" : "Developer & demo examples"),
+      })
+      .click();
     await expect(page.getByRole("article")).toHaveCount(
       extensionCatalog.length,
     );
-    const management = page.getByRole("article").filter({
-      hasText: zh ? "知识入库与处理" : "Knowledge ingestion and processing",
-    });
-    await expect(management).toHaveCount(1);
-    await expect(management).toContainText(
-      zh
-        ? "需要安装和配置，不包含管理页面。"
-        : "Requires installation and configuration; no management page is included.",
-    );
-    const lightrag = page.getByRole("article").filter({ hasText: "LightRAG" });
-    await expect(lightrag).toHaveCount(1);
-    await expect(lightrag).toContainText(
-      zh
-        ? "从 LightRAG 检索文档与实体关系，并使用统一的来源引用。"
-        : "Retrieve documents and entity relations from LightRAG with shared source citations.",
-    );
-    const weknoraTitle = zh
-      ? "WeKnora 知识检索"
-      : "WeKnora knowledge retrieval";
-    const weknora = page.getByRole("article").filter({ hasText: weknoraTitle });
-    await expect(weknora).toHaveCount(1);
-    await expect(weknora).toContainText(
-      zh
-        ? "需要管理员安装并配置访问权限。"
-        : "Requires administrator installation and access configuration.",
-    );
-    await weknora
-      .getByRole("button", {
-        name: zh ? `查看 ${weknoraTitle}` : `View ${weknoraTitle}`,
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "查看安装说明" : "Installation guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-weknora#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    const knowledgeTitle = zh ? "知识范围选择示例" : "Knowledge scope example";
-    const knowledge = page
-      .getByRole("article")
-      .filter({ hasText: knowledgeTitle });
-    await expect(knowledge).toHaveCount(1);
-    await expect(knowledge).toContainText(
-      zh
-        ? "用示例文档演示知识库和文件范围选择、检索及来源引用。"
-        : "Search sample documents within selected knowledge bases or files and inspect source citations.",
-    );
-    await knowledge
-      .getByRole("button", {
-        name: zh ? `查看 ${knowledgeTitle}` : `View ${knowledgeTitle}`,
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("heading", { name: knowledgeTitle, exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "查看安装说明" : "Installation guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-knowledge#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    const workflow = page.getByRole("article").filter({
-      hasText: zh ? "脚本工作流" : "Script workflows",
-    });
-    await expect(workflow).toHaveCount(1);
-    await expect(workflow).toContainText(
-      zh
-        ? "不支持重启回放或硬金额预算"
-        : "No restart replay or hard monetary budget",
-    );
-    await workflow
-      .getByRole("button", {
-        name: zh ? "查看 脚本工作流" : "View Script workflows",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "查看安装说明" : "Installation guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-workflows#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("button", {
-        name: zh ? "查看 会话书签" : "View Bookmarks",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await page
-      .getByRole("button", {
-        name: zh ? "查看 Agent 团队" : "View Agent teams",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("heading", {
-        name: zh ? "Agent 团队" : "Agent teams",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(
-        zh
-          ? "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。"
-          : "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
-        { exact: true },
-      ),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "查看安装说明" : "Installation guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-agent-teams#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    await page
-      .getByPlaceholder(
-        zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
-      )
-      .fill("deerflow-extension-retrieval");
-    await expect(page.getByRole("article")).toHaveCount(1);
-    await page
-      .getByRole("button", {
-        name: zh ? "查看 本地检索示例" : "View Local retrieval example",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("heading", {
-        name: zh ? "本地检索示例" : "Local retrieval example",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "查看安装说明" : "Installation guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-retrieval#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    await page
-      .getByPlaceholder(
-        zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
-      )
-      .fill("jev-screening");
-    await expect(page.getByRole("article")).toHaveCount(1);
-    await page
-      .getByRole("button", {
-        name: zh ? "查看 内容风险提示" : "View Content risk warnings",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "查看安装说明" : "Installation guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-jev-screening#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
     await page
       .getByPlaceholder(
         zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
@@ -662,6 +510,108 @@ for (const locale of ["en-US", "zh-CN"]) {
     ).toBeVisible();
   });
 }
+
+test("extension detail fits a narrow viewport with its tab in view", async ({
+  page,
+}) => {
+  mockLangGraphAPI(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(
+    "/workspace/capabilities?tab=extensions&extension=community.bookmarks",
+  );
+  await expect(
+    page.getByRole("heading", { name: "Bookmarks", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("tab", { name: "Extensions", exact: true }),
+  ).toBeInViewport({ ratio: 1 });
+  await page.getByText("Technical details", { exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Refresh extensions", exact: true }),
+  ).toBeVisible();
+  const scroller = await capabilityCenterScroller(page);
+  expect(
+    await scroller.evaluate((node) => node.scrollWidth - node.clientWidth),
+  ).toBe(0);
+  const note = page
+    .getByRole("complementary")
+    .filter({ hasText: "Usage & management" });
+  const noteBox = await note.boundingBox();
+  const textBox = await note
+    .getByText(
+      "A catalog listing alone does not confirm installation. Ask your administrator whether this extension is installed and enabled.",
+      { exact: true },
+    )
+    .boundingBox();
+  expect(textBox!.x + textBox!.width).toBeLessThanOrEqual(
+    noteBox!.x + noteBox!.width,
+  );
+});
+
+test("capability tabs realign on resize without moving the page", async ({
+  page,
+}) => {
+  mockLangGraphAPI(page);
+  await page.setViewportSize({ width: 375, height: 480 });
+  await page.goto("/workspace/capabilities?tab=extensions");
+  const extensions = page.getByRole("tab", {
+    name: "Extensions",
+    exact: true,
+  });
+  const strip = page
+    .getByRole("tablist")
+    .filter({ has: extensions })
+    .locator("..");
+  const clippedBy = async (tab: Locator) => {
+    const [tabBox, stripBox] = await Promise.all([
+      tab.boundingBox(),
+      strip.boundingBox(),
+    ]);
+    return Math.max(
+      stripBox!.x - tabBox!.x,
+      tabBox!.x + tabBox!.width - stripBox!.x - stripBox!.width,
+    );
+  };
+  await expect(extensions).toBeInViewport({ ratio: 1 });
+
+  // A manual swipe stays where the user left it.
+  await strip.evaluate((node) => {
+    node.scrollLeft = 0;
+  });
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  expect(await strip.evaluate((node) => node.scrollLeft)).toBe(0);
+  expect(await clippedBy(extensions)).toBeGreaterThan(0);
+
+  // Scrolled past the strip, a resize realigns it and leaves the page alone.
+  const scroller = await capabilityCenterScroller(page);
+  await scroller.evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+  });
+  await expect(strip).not.toBeInViewport();
+  await page.setViewportSize({ width: 320, height: 480 });
+  await expect.poll(() => clippedBy(extensions)).toBeLessThan(1);
+  await expect(strip).not.toBeInViewport();
+
+  // The same holds for a tab clipped on the other side.
+  await page.setViewportSize({ width: 375, height: 480 });
+  await page.goto("/workspace/capabilities?tab=plugins");
+  const tools = page.getByRole("tab", {
+    name: "Tools & integrations",
+    exact: true,
+  });
+  await expect(tools).toBeInViewport({ ratio: 1 });
+  await strip.evaluate((node) => {
+    node.scrollLeft = node.scrollWidth;
+  });
+  expect(await clippedBy(tools)).toBeGreaterThan(0);
+  await page.setViewportSize({ width: 320, height: 480 });
+  await expect.poll(() => clippedBy(tools)).toBeLessThan(1);
+});
 
 test("unregistered plugin pages stay unavailable", async ({ page }) => {
   mockLangGraphAPI(page);
@@ -685,27 +635,22 @@ test("catalog remains discoverable when runtime discovery fails", async ({
   await expect(
     page.getByRole("alert").filter({ hasText: "Extensions unavailable." }),
   ).toBeVisible();
+  const productionCatalogCount = extensionCatalog.filter(
+    (item) => bundledMetadata(item.package).category !== "examples",
+  ).length;
+  await expect(
+    page.getByRole("heading", { name: "Installed in this workspace" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Available catalog" }),
+  ).toBeVisible();
+  await expect(page.getByRole("article")).toHaveCount(productionCatalogCount);
+  await page.getByRole("button", { name: /Developer & demo examples/ }).click();
   await expect(page.getByRole("article")).toHaveCount(extensionCatalog.length);
-  await expect(
-    page.getByRole("article").filter({ hasText: "Catalog extension" }),
-  ).toHaveCount(extensionCatalog.length);
-  await expect(
-    page.getByRole("article").filter({ hasText: "Script workflows" }),
-  ).toHaveCount(1);
-  const knowledge = page
-    .getByRole("article")
-    .filter({ hasText: "Knowledge scope example" });
-  await expect(knowledge).toHaveCount(1);
-  await expect(knowledge).toContainText(
-    "Search sample documents within selected knowledge bases or files and inspect source citations.",
-  );
-  await knowledge
-    .getByRole("button", { name: "View Knowledge scope example", exact: true })
+  await page
+    .getByRole("button", { name: "View Bookmarks", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Knowledge scope example", exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("link", { name: "Installation guide" }),
-  ).toHaveAttribute("href", /deerflow-extension-knowledge#readme$/);
+    page.getByRole("link", { name: "Read the guide", exact: true }),
+  ).toHaveAttribute("href", /deerflow-extension-bookmarks#readme$/);
 });

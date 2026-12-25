@@ -1,6 +1,10 @@
 import { mergeSteps } from "./steps";
 import type { Subtask } from "./types";
 
+export interface SubtaskUpdateOptions {
+  stepSource?: "live" | "history";
+}
+
 export function isTerminalSubtaskStatus(status: Subtask["status"] | undefined) {
   return status === "completed" || status === "failed";
 }
@@ -22,12 +26,11 @@ export function isTerminalSubtaskStatus(status: Subtask["status"] | undefined) {
 export function computeNextSubtask(
   previous: Subtask | undefined,
   task: Partial<Subtask> & { id: string },
+  { stepSource = "live" }: SubtaskUpdateOptions = {},
 ): { next: Subtask; becameTerminal: boolean; changed: boolean } {
   const previousStatus = previous?.status;
 
-  // MessageList writes the pending task tool-call state before parsing the
-  // matching ToolMessage in the same render. Keep terminal results stable
-  // across the next render so the refresh notification does not loop.
+  // A replayed pending snapshot must not reopen a finished task.
   const next = {
     ...previous,
     ...task,
@@ -37,7 +40,22 @@ export function computeNextSubtask(
   } as Subtask;
 
   if (task.steps) {
-    next.steps = mergeSteps(previous?.steps ?? [], task.steps);
+    // A new execution or a switch from legacy to attributed history
+    // replaces the timeline, including indices absent from the new read.
+    const prior =
+      previous?.stepsRunId &&
+      task.stepsRunId &&
+      (previous.stepsRunId !== task.stepsRunId ||
+        previous.steps?.[0]?.dispatch_message_id !==
+          task.steps[0]?.dispatch_message_id)
+        ? []
+        : (previous?.steps ?? []);
+    // Persisted steps are bounded previews. A delayed backfill must not
+    // replace a complete live step that arrived while the read was pending.
+    next.steps =
+      stepSource === "history"
+        ? mergeSteps(task.steps, prior)
+        : mergeSteps(prior, task.steps);
   }
 
   // Usage events are cumulative snapshots. A delayed older frame must never
@@ -103,9 +121,8 @@ export type SubtaskNotification = "eager" | "deferred" | "none";
 /**
  * Decide how `useUpdateSubtask` should publish a computed transition.
  *
- * - `deferred`: a terminal transition. These arrive while MessageList renders
- *   (it parses the ToolMessage inline), so we must not `setTasks` mid-render;
- *   the hook flips a ref and publishes in an after-render effect instead.
+ * - `deferred`: publish terminal transitions together after MessageList
+ *   finishes applying its message-derived updates.
  * - `eager`: a live SSE update (steps / latestMessage / model / usage) that
  *   actually changed state — publish immediately from the async callback.
  * - `none`: nothing changed. Critically, a re-parsed terminal result still

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from support.symlinks import symlink_or_skip
 
@@ -16,6 +21,7 @@ from app.channels.commands import KNOWN_CHANNEL_COMMANDS
 from app.channels.dingtalk import (
     _CONVERSATION_TYPE_GROUP,
     _CONVERSATION_TYPE_P2P,
+    DINGTALK_API_BASE,
     DingTalkChannel,
     _adapt_markdown_for_dingtalk,
     _convert_markdown_table,
@@ -25,7 +31,7 @@ from app.channels.dingtalk import (
     _normalize_conversation_type,
     _parse_allowed_users,
 )
-from app.channels.message_bus import InboundMessageType, MessageBus, OutboundMessage
+from app.channels.message_bus import InboundMessageType, MessageBus, OutboundMessage, ResolvedAttachment
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager
 
@@ -258,6 +264,15 @@ class TestExtractText:
             rich_text_list=[{"text": "Part 1"}, {"text": "Part 2"}],
         )
         assert DingTalkChannel._extract_text(msg) == "Part 1 Part 2"
+
+    @pytest.mark.parametrize("value", [None, 42])
+    def test_rich_text_ignores_non_string_text_on_an_image(self, value):
+        from dingtalk_stream import ChatbotMessage
+
+        parts = [{"text": "see"}, {"downloadCode": "dc", "text": value}, {"text": "chart"}]
+        msg = ChatbotMessage.from_dict({"msgtype": "richText", "content": {"richText": parts}})
+        assert DingTalkChannel._extract_text(msg) == "see chart"
+        assert DingTalkChannel._extract_files(msg) == [{"type": "image", "download_code": "dc", "filename": "image_0.png"}]
 
     def test_unknown_type_returns_empty(self):
         msg = _make_chatbot_message(message_type="picture")
@@ -1023,22 +1038,23 @@ class TestAccessTokenValidation:
 
         _run(go())
 
-    def test_invalid_expire_in_uses_default(self):
+    @pytest.mark.parametrize("expire_in", ["invalid", float("inf"), 10**400, 0, -1, 1, 100, 299, 300, "300"])
+    def test_invalid_expire_in_uses_default(self, expire_in):
         async def go():
-            import time
             from unittest.mock import patch
 
             bus = MessageBus()
             channel = DingTalkChannel(bus, config={})
             channel._client_id = "k"
             channel._client_secret = "s"
+            call_count = 0
 
             class FakeResponse:
                 def raise_for_status(self):
                     pass
 
                 def json(self):
-                    return {"accessToken": "tok_ok", "expireIn": "invalid"}
+                    return {"accessToken": "tok_ok", "expireIn": expire_in}
 
             class FakeClient:
                 async def __aenter__(self):
@@ -1048,20 +1064,29 @@ class TestAccessTokenValidation:
                     pass
 
                 async def post(self, url, **kwargs):
+                    nonlocal call_count
+                    call_count += 1
                     return FakeResponse()
 
-            before = time.monotonic()
-            with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=FakeClient()):
+            with (
+                patch("app.channels.dingtalk.httpx.AsyncClient", return_value=FakeClient()),
+                patch("app.channels.dingtalk.time.monotonic", return_value=1000.0) as clock,
+            ):
                 token = await channel._get_access_token()
+                clock.return_value = 1005.0
+                cached_token = await channel._get_access_token()
 
             assert token == "tok_ok"
-            assert channel._token_expires_at > before
+            assert cached_token == "tok_ok"
+            assert channel._token_expires_at == 7900.0
+            assert call_count == 1
 
         _run(go())
 
 
 class TestTokenCaching:
-    def test_token_is_cached_across_calls(self):
+    @pytest.mark.parametrize(("expire_in", "expected_expiry"), [(301, 1001.0), (3600, 4300.0), (7200, 7900.0)])
+    def test_token_is_cached_across_calls(self, expire_in, expected_expiry):
         async def go():
             from unittest.mock import patch
 
@@ -1077,7 +1102,7 @@ class TestTokenCaching:
                     pass
 
                 def json(self):
-                    return {"accessToken": "tok_abc", "expireIn": 7200}
+                    return {"accessToken": "tok_abc", "expireIn": expire_in}
 
             class FakeClient:
                 async def __aenter__(self):
@@ -1091,13 +1116,22 @@ class TestTokenCaching:
                     call_count += 1
                     return FakeResponse()
 
-            with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=FakeClient()):
+            with (
+                patch("app.channels.dingtalk.httpx.AsyncClient", return_value=FakeClient()),
+                patch("app.channels.dingtalk.time.monotonic", return_value=1000.0) as clock,
+            ):
                 t1 = await channel._get_access_token()
+                clock.return_value = 1000.5
                 t2 = await channel._get_access_token()
+                assert channel._token_expires_at == expected_expiry
+                assert call_count == 1
+                clock.return_value = expected_expiry
+                t3 = await channel._get_access_token()
 
             assert t1 == "tok_abc"
             assert t2 == "tok_abc"
-            assert call_count == 1
+            assert t3 == "tok_abc"
+            assert call_count == 2
 
         _run(go())
 
@@ -1187,11 +1221,12 @@ class TestGroupMessageMarkdownFormat:
                     return FakeResponse()
 
             with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=FakeClient()):
-                await channel._send_group_message("bot", "conv1", "hello")
+                await channel._send_group_message("bot", "conv1", "Use `` `--flag` ``.")
 
             assert len(captured_json) == 1
             payload = captured_json[0]
             assert payload["msgKey"] == "sampleMarkdown"
+            assert json.loads(payload["msgParam"])["text"] == "Use **`--flag`**."
 
         _run(go())
 
@@ -1211,10 +1246,22 @@ class TestAdaptMarkdownForDingtalk:
         assert "```" not in result
         assert "> plain code" in result
 
-    def test_inline_code_to_bold(self):
-        text = "Use `pip install` to install"
-        result = _adapt_markdown_for_dingtalk(text)
-        assert result == "Use **pip install** to install"
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Use `pip install` to install", "Use **pip install** to install"),
+            ("Use ``a`b`` and `pwd`.", "Use **a`b** and **pwd**."),
+            ("Use ```a``b```.", "Use **a``b**."),
+            ("Use `` cmd ``.", "Use **cmd**."),
+            ("Use `` `--flag` ``.", "Use **`--flag`**."),
+            ("Keep `  cmd  `.", "Keep ** cmd **."),
+            ("Keep ` cmd` and `   `.", "Keep ** cmd** and **   **."),
+            ("Keep ``unfinished and use `pwd`.", "Keep ``unfinished and use **pwd**."),
+            ("Keep ``one\ntwo`` across lines.", "Keep ``one\ntwo`` across lines."),
+        ],
+    )
+    def test_inline_code_to_bold(self, text, expected):
+        assert _adapt_markdown_for_dingtalk(text) == expected
 
     def test_horizontal_rule_to_unicode(self):
         text = "Above\n---\nBelow"
@@ -1243,6 +1290,24 @@ class TestAdaptMarkdownForDingtalk:
 
 
 class TestConvertMarkdownTable:
+    @pytest.mark.parametrize("separator", ["|---|---|", "|---|---|---|---|", "|---||---|"])
+    def test_invalid_three_column_table_preserves_text(self, separator):
+        text = f"| A | B | C |\n{separator}\n| 1 | 2 | 3 |"
+        assert _adapt_markdown_for_dingtalk(text) == text
+
+    def test_table_in_fenced_code_remains_literal(self):
+        text = "```text\n| A | B |\n|---|---|\n| 1 | 2 |\n```"
+        assert _adapt_markdown_for_dingtalk(text) == "> **text**\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n"
+
+    def test_tab_padded_delimiter_cells(self):
+        text = "| Key | Value |\n|\t---\t|\t:---:\t|\n| a | b |"
+        assert _adapt_markdown_for_dingtalk(text) == "> **Key**: a\n> **Value**: b\n"
+
+    @pytest.mark.parametrize("separator", ["| : | : |", "| --- | |", "| -- -- | --- |"], ids=["missing-hyphens", "empty-cell", "internal-space"])
+    def test_invalid_delimiter_cells_preserve_text(self, separator):
+        text = f"| Key | Value |\n{separator}\n| a | b |"
+        assert _adapt_markdown_for_dingtalk(text) == text
+
     @pytest.mark.parametrize(
         ("header", "row", "expected"),
         [
@@ -1257,6 +1322,13 @@ class TestConvertMarkdownTable:
     )
     def test_cell_boundaries_preserved(self, header, row, expected):
         text = f"{header}\n|---|---|\n{row}"
+        assert _convert_markdown_table(text) == expected
+
+    @pytest.mark.parametrize("count", [1, 2, 3, 4])
+    def test_backslashes_before_pipe(self, count):
+        prefix = "path" + "\\" * count
+        text = f"| A | B |\n|---|---|\n|{prefix}|suffix|"
+        expected = f"> **A**: {prefix}|suffix\n" if count % 2 else f"> **A**: {prefix}\n> **B**: suffix\n"
         assert _convert_markdown_table(text) == expected
 
     def test_fallback_adapter_preserves_table_values(self):
@@ -1367,23 +1439,19 @@ class TestUploadMediaValidation:
 
 class TestChannelRegistration:
     def test_dingtalk_in_channel_registry(self):
-        from app.channels.service import _CHANNEL_REGISTRY
+        from app.channels.catalog import CHANNEL_DEFINITIONS
 
-        assert "dingtalk" in _CHANNEL_REGISTRY
-        assert _CHANNEL_REGISTRY["dingtalk"] == "app.channels.dingtalk:DingTalkChannel"
+        assert CHANNEL_DEFINITIONS["dingtalk"].adapter == "app.channels.dingtalk:DingTalkChannel"
 
     def test_dingtalk_in_credential_keys(self):
-        from app.channels.service import _CHANNEL_CREDENTIAL_KEYS
+        from app.channels.catalog import CHANNEL_DEFINITIONS
 
-        assert "dingtalk" in _CHANNEL_CREDENTIAL_KEYS
-        assert "client_id" in _CHANNEL_CREDENTIAL_KEYS["dingtalk"]
-        assert "client_secret" in _CHANNEL_CREDENTIAL_KEYS["dingtalk"]
+        assert [field.name for field in CHANNEL_DEFINITIONS["dingtalk"].credential_fields if field.transport_required] == ["client_id", "client_secret"]
 
     def test_dingtalk_in_channel_capabilities(self):
-        from app.channels.manager import CHANNEL_CAPABILITIES
+        from app.channels.catalog import CHANNEL_DEFINITIONS
 
-        assert "dingtalk" in CHANNEL_CAPABILITIES
-        assert CHANNEL_CAPABILITIES["dingtalk"]["supports_streaming"] is False
+        assert CHANNEL_DEFINITIONS["dingtalk"].supports_streaming is False
 
 
 # ---------------------------------------------------------------------------
@@ -1407,7 +1475,6 @@ class TestCardMode:
         channel = DingTalkChannel(bus, config={})
         assert channel._card_template_id == ""
         assert channel._card_track_ids == {}
-        assert channel._card_repliers == {}
         assert channel._incoming_messages == {}
         assert channel._dingtalk_client is None
 
@@ -1747,7 +1814,7 @@ class TestCardMode:
 
         _run(go())
 
-    def test_card_replier_cleanup_on_final(self):
+    def test_card_track_cleanup_on_final(self):
         async def go():
             bus = MessageBus()
             channel = DingTalkChannel(bus, config={"card_template_id": "tpl_123"})
@@ -1757,7 +1824,6 @@ class TestCardMode:
 
             source_key = f"{_CONVERSATION_TYPE_P2P}:user_001::msg_001"
             channel._card_track_ids[source_key] = "track_001"
-            channel._card_repliers["track_001"] = MagicMock()
 
             msg = OutboundMessage(
                 channel_name="dingtalk",
@@ -1776,7 +1842,6 @@ class TestCardMode:
             await channel.send(msg)
 
             assert source_key not in channel._card_track_ids
-            assert "track_001" not in channel._card_repliers
 
         _run(go())
 
@@ -1808,15 +1873,195 @@ class TestCardMode:
 
         _run(go())
 
-    def test_stream_update_card_raises_without_replier(self):
-        async def go():
-            bus = MessageBus()
-            channel = DingTalkChannel(bus, config={"card_template_id": "tpl_123"})
+    def test_card_calls_use_the_channel_token_not_the_sdk_fetch(self, monkeypatch):
+        """Card requests send the channel's httpx token; the SDK never fetches one.
 
-            with pytest.raises(RuntimeError, match="No AICardReplier found"):
-                await channel._stream_update_card("nonexistent_track", "content")
+        dingtalk-stream's ``get_access_token()`` posts with ``requests`` and no
+        timeout, which on the Gateway loop would block every channel.
+        """
+        pytest.importorskip("dingtalk_stream")
+        import dingtalk_stream
+        from dingtalk_stream import card_replier
+        from support.local_sockets import LocalHttpServer
+
+        async def go():
+            async with LocalHttpServer(body={"accessToken": "tok-1", "expireIn": 7200}) as api:
+                base = api.url.removesuffix("/open")
+                monkeypatch.setattr("app.channels.dingtalk.DINGTALK_API_BASE", base)
+                monkeypatch.setattr(card_replier, "DINGTALK_OPENAPI_ENDPOINT", base)
+                channel = DingTalkChannel(MessageBus(), config={"card_template_id": "tpl_123"})
+                channel._client_id, channel._client_secret = "id", "secret"
+                sdk_client = MagicMock()
+                sdk_client.credential.client_id = "id"
+                sdk_client.get_access_token.side_effect = AssertionError("the SDK must not fetch a token")
+                channel._dingtalk_client = sdk_client
+                incoming = dingtalk_stream.ChatbotMessage()
+                incoming.conversation_type = _CONVERSATION_TYPE_P2P
+                incoming.sender_staff_id = "user_001"
+
+                track = await channel._create_and_deliver_card("Working on it...", chatbot_message=incoming)
+                assert track
+
+                # An expired channel token is refreshed before the streamed update.
+                channel._token_expires_at = 0.0
+                api.body = {"accessToken": "tok-2", "expireIn": 7200}
+                await channel._stream_update_card(track, "done", is_finalize=True)
+
+            sdk_client.get_access_token.assert_not_called()
+            assert [(method, path, headers.get("x-acs-dingtalk-access-token")) for method, path, headers in api.calls] == [
+                ("POST", "/v1.0/oauth2/accessToken", None),
+                ("POST", "/v1.0/card/instances/createAndDeliver", "tok-1"),
+                ("POST", "/v1.0/oauth2/accessToken", None),
+                ("PUT", "/v1.0/card/streaming", "tok-2"),
+            ]
+            assert api.requests[0] == {"appKey": "id", "appSecret": "secret"}
+            assert api.requests[3]["outTrackId"] == track
+            assert api.requests[3]["isFinalize"] is True
 
         _run(go())
+
+    @staticmethod
+    def _card_channel(monkeypatch, base: str) -> DingTalkChannel:
+        """A card-mode channel holding a valid token, so the API sees only card calls."""
+        monkeypatch.setattr("app.channels.dingtalk.DINGTALK_API_BASE", base)
+        # The SDK too, so card calls can never reach the real DingTalk API.
+        monkeypatch.setattr("dingtalk_stream.card_replier.DINGTALK_OPENAPI_ENDPOINT", base)
+        channel = DingTalkChannel(MessageBus(), config={"card_template_id": "tpl_123"})
+        channel._client_id = "robot_001"
+        channel._cached_token = "tok"
+        channel._token_expires_at = time.monotonic() + 3600
+        channel._dingtalk_client = MagicMock()
+        return channel
+
+    @staticmethod
+    def _incoming(conversation_type: str = _CONVERSATION_TYPE_P2P):
+        dingtalk_stream = pytest.importorskip("dingtalk_stream")
+        incoming = dingtalk_stream.ChatbotMessage()
+        incoming.conversation_type = conversation_type
+        incoming.sender_staff_id = "user_001"
+        incoming.conversation_id = "cid_001"
+        incoming.message_id = "msg_001"
+        return incoming
+
+    @staticmethod
+    async def _reply_turn(channel: DingTalkChannel, incoming) -> None:
+        """Running reply, one streamed chunk and the final answer, as the manager sends them."""
+        metadata = {"conversation_type": _CONVERSATION_TYPE_P2P, "sender_staff_id": "user_001", "conversation_id": "", "message_id": "msg_001"}
+        inbound = channel._make_inbound(chat_id="user_001", user_id="user_001", text="hello", metadata=metadata)
+        channel._incoming_messages[channel._make_card_source_key(inbound)] = incoming
+        await channel._send_running_reply("user_001", inbound)
+        for text, is_final in [("Partial", False), ("Final answer.", True)]:
+            await channel.send(OutboundMessage(channel_name="dingtalk", chat_id="user_001", thread_id="t1", text=text, is_final=is_final, thread_ts="msg_001", metadata=metadata))
+
+    @pytest.mark.parametrize("conversation_type", [_CONVERSATION_TYPE_P2P, _CONVERSATION_TYPE_GROUP], ids=["p2p", "group"])
+    @pytest.mark.parametrize("hosted", [False, True], ids=["direct", "hosted"])
+    def test_card_requests_match_the_sdk_request_bodies(self, monkeypatch, conversation_type, hosted):
+        """The channel sends the bodies dingtalk-stream's ``AICardReplier`` sends."""
+        from dingtalk_stream import card_replier
+        from dingtalk_stream.chatbot import HostingContext
+        from support.local_sockets import LocalHttpServer
+
+        incoming = self._incoming(conversation_type)
+        if hosted:
+            incoming.hosting_context = HostingContext()
+            incoming.hosting_context.user_id = "host_001"
+
+        async def go():
+            async with LocalHttpServer() as api:
+                base = api.url.removesuffix("/open")
+                monkeypatch.setattr(card_replier, "DINGTALK_OPENAPI_ENDPOINT", base)
+                sdk_client = MagicMock()
+                sdk_client.credential.client_id = "robot_001"
+                sdk_client.get_access_token.return_value = "tok"
+                sdk = card_replier.AICardReplier(sdk_client, incoming)
+                sdk_track = await sdk.async_create_and_deliver_card(card_template_id="tpl_123", card_data={"content": "Working on it..."})
+                await sdk.async_streaming(card_instance_id=sdk_track, content_key="content", content_value="done", append=False, finished=True, failed=False)
+
+                channel = self._card_channel(monkeypatch, base)
+                track = await channel._create_and_deliver_card("Working on it...", chatbot_message=incoming)
+                await channel._stream_update_card(track, "done", is_finalize=True)
+
+            assert [(method, path) for method, path, _ in api.calls] == [("POST", "/v1.0/card/instances/createAndDeliver"), ("PUT", "/v1.0/card/streaming")] * 2
+            sdk_create, sdk_stream, create, stream = api.requests
+            assert create.pop("outTrackId") == track
+            assert stream.pop("outTrackId") == track
+            sdk_create.pop("outTrackId")
+            sdk_stream.pop("outTrackId")
+            assert stream.pop("guid") != sdk_stream.pop("guid")
+            assert create == sdk_create
+            assert stream == sdk_stream
+
+        _run(go())
+
+    @pytest.mark.parametrize("failure", [403, 500, "unreachable"])
+    def test_failed_card_creation_still_delivers_the_reply(self, monkeypatch, failure):
+        """dingtalk-stream returns a card ID even when the API refused the card."""
+        from support.local_sockets import LocalHttpServer
+
+        async def deliver(base: str) -> DingTalkChannel:
+            channel = self._card_channel(monkeypatch, base)
+            channel._send_text_message_to_user = AsyncMock()
+            channel._send_p2p_message = AsyncMock()
+            await self._reply_turn(channel, self._incoming())
+            return channel
+
+        async def go():
+            if failure == "unreachable":
+                async with LocalHttpServer() as closed:
+                    base = closed.url.removesuffix("/open")
+                channel = await deliver(base)
+            else:
+                async with LocalHttpServer(status=failure, body={"code": "Forbidden.AccessDenied"}) as api:
+                    channel = await deliver(api.url.removesuffix("/open"))
+                assert [(method, path) for method, path, _ in api.calls] == [("POST", "/v1.0/card/instances/createAndDeliver")]
+
+            assert channel._card_track_ids == {}
+            channel._send_text_message_to_user.assert_awaited_once_with("robot_001", "user_001", "\u23f3 Working on it...")
+            # Without a card the streamed chunk is skipped and the final answer is sent once.
+            channel._send_p2p_message.assert_awaited_once_with("robot_001", "user_001", "Final answer.")
+
+        _run(go())
+
+    def test_failed_card_stream_still_delivers_the_final_reply(self, monkeypatch):
+        """The SDK's streaming call also logs a failure and returns."""
+        from support.local_sockets import LocalHttpServer
+
+        async def go():
+            async with LocalHttpServer() as api:
+                channel = self._card_channel(monkeypatch, api.url.removesuffix("/open"))
+                channel._send_text_message_to_user = AsyncMock()
+                channel._send_p2p_message = AsyncMock()
+                original_create = channel._create_and_deliver_card
+
+                async def create_then_refuse(*args, **kwargs):
+                    track = await original_create(*args, **kwargs)
+                    api.status = 403
+                    return track
+
+                channel._create_and_deliver_card = create_then_refuse
+                await self._reply_turn(channel, self._incoming())
+
+            assert [(method, path) for method, path, _ in api.calls] == [("POST", "/v1.0/card/instances/createAndDeliver")] + [("PUT", "/v1.0/card/streaming")] * 2
+            assert channel._card_track_ids == {}
+            channel._send_text_message_to_user.assert_not_awaited()
+            channel._send_p2p_message.assert_awaited_once_with("robot_001", "user_001", "Final answer.")
+
+        _run(go())
+
+    def test_stream_update_card_raises_when_the_channel_token_fails(self, monkeypatch):
+        """A token failure surfaces, so ``send`` falls back instead of dropping the update."""
+        http_client = MagicMock(side_effect=AssertionError("no card request without a token"))
+        monkeypatch.setattr("app.channels.dingtalk.httpx.AsyncClient", http_client)
+
+        async def go():
+            channel = DingTalkChannel(MessageBus(), config={"card_template_id": "tpl_123"})
+            channel._get_access_token = AsyncMock(side_effect=ValueError("bad token response"))
+
+            with pytest.raises(ValueError, match="bad token response"):
+                await channel._stream_update_card("track_001", "content", is_finalize=True)
+
+        _run(go())
+        http_client.assert_not_called()
 
     def test_stop_clears_card_state(self):
         async def go():
@@ -1825,15 +2070,122 @@ class TestCardMode:
             channel._running = True
             channel._dingtalk_client = MagicMock()
             channel._incoming_messages["key"] = MagicMock()
-            channel._card_repliers["track"] = MagicMock()
             channel._card_track_ids["source"] = "track"
 
             await channel.stop()
 
             assert channel._dingtalk_client is None
             assert channel._incoming_messages == {}
-            assert channel._card_repliers == {}
             assert channel._card_track_ids == {}
+
+        _run(go())
+
+
+class TestStreamTaskLifecycle:
+    @pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+    def test_tracks_and_finalizes_message_tasks(self, outcome, monkeypatch, caplog):
+        async def go():
+            channel = DingTalkChannel(MessageBus(), config={})
+            channel._running = True
+            frames = [{"sequence": index} for index in range(50 if outcome == "success" else 1)]
+            received = []
+            handler_tasks = []
+            keepalive_tasks = []
+            handlers_started = asyncio.Event()
+            release_handlers = asyncio.Event()
+            handlers_finalized = asyncio.Event()
+            close_stream = asyncio.Event()
+            keepalive_started = asyncio.Event()
+            keepalive_stopped = asyncio.Event()
+            failure = RuntimeError("stream handler failed")
+            loop = asyncio.get_running_loop()
+            previous_exception_handler = loop.get_exception_handler()
+            loop_errors = []
+            loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+
+            async def background_task(frame):
+                received.append(frame)
+                handler_tasks.append(asyncio.current_task())
+                if len(received) == len(frames):
+                    handlers_started.set()
+                await release_handlers.wait()
+                if outcome == "failure":
+                    raise failure
+
+            async def keepalive(_websocket):
+                keepalive_tasks.append(asyncio.current_task())
+                keepalive_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    keepalive_stopped.set()
+
+            class WebSocket:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return None
+
+                async def __aiter__(self):
+                    for frame in frames:
+                        yield json.dumps(frame)
+                    await close_stream.wait()
+                    channel._running = False
+
+            client = SimpleNamespace(pre_start=MagicMock(), background_task=background_task, keepalive=keepalive)
+            monkeypatch.setattr(channel, "_open_stream_connection", AsyncMock(return_value={"endpoint": "wss://example.invalid/stream", "ticket": "test-ticket"}))
+            monkeypatch.setattr("websockets.connect", lambda _uri: WebSocket())
+            stream_task = asyncio.create_task(channel._serve_stream(client))
+            try:
+                await asyncio.wait_for(handlers_started.wait(), timeout=1)
+                await asyncio.wait_for(keepalive_started.wait(), timeout=1)
+                assert received == frames
+                assert channel._background_tasks == set(handler_tasks)
+                assert all(not task.done() for task in handler_tasks)
+
+                remaining = set(handler_tasks)
+
+                def finalized(task):
+                    remaining.remove(task)
+                    if not remaining:
+                        handlers_finalized.set()
+
+                # These observers run after the production done callbacks.
+                for task in handler_tasks:
+                    task.add_done_callback(finalized)
+                    if outcome == "cancelled":
+                        task.cancel()
+                release_handlers.set()
+                await asyncio.wait_for(handlers_finalized.wait(), timeout=1)
+                assert channel._background_tasks == set()
+                if outcome == "cancelled":
+                    assert all(task.cancelled() for task in handler_tasks)
+
+                close_stream.set()
+                await asyncio.wait_for(stream_task, timeout=1)
+                await asyncio.wait_for(keepalive_stopped.wait(), timeout=1)
+                assert channel._background_tasks == set()
+                client.pre_start.assert_called_once_with()
+                errors = [record for record in caplog.records if record.name == "app.channels.dingtalk" and record.levelno >= logging.ERROR]
+                if outcome == "failure":
+                    assert len(errors) == 1
+                    assert "stream message task" in errors[0].getMessage()
+                    assert errors[0].exc_info is not None
+                    assert errors[0].exc_info[1] is failure
+                else:
+                    assert errors == []
+                assert loop_errors == []
+            finally:
+                channel._running = False
+                close_stream.set()
+                release_handlers.set()
+                tasks = [stream_task, *handler_tasks, *keepalive_tasks]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                loop.set_exception_handler(previous_exception_handler)
 
         _run(go())
 
@@ -3026,3 +3378,374 @@ class TestDingTalkDownloadGuardLogging:
 
         _run(go())
         assert any("inbound file download returned no content" in r.message and "photo.png" in r.message for r in caplog.records)
+
+
+class TestSendFileDeliveryVerification:
+    """``send_file`` must verify the recipient actually received the file.
+
+    DingTalk's P2P batch-send API returns HTTP 200 with ``processQueryKey``
+    even when the single recipient was rejected (``invalidStaffIdList``) or
+    flow-controlled (``flowControlledStaffIdList``).  The old code only
+    checked ``raise_for_status`` and always returned ``True``.
+    """
+
+    _STAFF_ID = "user_001"
+    _ROBOT = "robot_001"
+
+    def _make_channel(self) -> DingTalkChannel:
+        channel = DingTalkChannel(MessageBus(), config={})
+        channel._client_id = self._ROBOT
+        channel._upload_media = AsyncMock(return_value="media_001")
+        channel._get_access_token = AsyncMock(return_value="token_001")
+        return channel
+
+    def _make_msg(self, staff_id: str = _STAFF_ID, group: bool = False) -> OutboundMessage:
+        return OutboundMessage(
+            channel_name="dingtalk",
+            chat_id=staff_id,
+            thread_id="thread_001",
+            text="",
+            metadata={"conversation_type": _CONVERSATION_TYPE_GROUP if group else _CONVERSATION_TYPE_P2P},
+        )
+
+    def _make_attachment(self, size: int = 10) -> ResolvedAttachment:
+        return ResolvedAttachment(
+            virtual_path="/mnt/file.pdf",
+            actual_path=Path("/tmp/file.pdf"),
+            filename="file.pdf",
+            mime_type="application/pdf",
+            size=size,
+            is_image=False,
+        )
+
+    def _run_send(
+        self,
+        payload,
+        status: int = 200,
+        staff_id: str = _STAFF_ID,
+        group: bool = False,
+    ) -> tuple[bool, list[dict]]:
+        """Run ``send_file`` against a fake HTTP response; return (result, captured_requests)."""
+        from unittest.mock import patch
+
+        channel = self._make_channel()
+        msg = self._make_msg(staff_id=staff_id, group=group)
+        attachment = self._make_attachment()
+        captured: list[dict] = []
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                pass
+
+            async def post(self, url, **kwargs):
+                captured.append(kwargs.get("json", {}))
+                request = httpx.Request("POST", url)
+                if isinstance(payload, json.JSONDecodeError):
+                    return httpx.Response(status, content=b"{", request=request)
+                return httpx.Response(status, json=payload, request=request)
+
+        with patch("app.channels.dingtalk.httpx.AsyncClient", return_value=FakeClient()):
+            result = _run(channel.send_file(msg, attachment))
+        return result, captured
+
+    # -- success paths -------------------------------------------------
+
+    def test_p2p_success_returns_true(self):
+        result, _ = self._run_send({"processQueryKey": "key_001"})
+        assert result is True
+
+    def test_group_success_returns_true(self):
+        result, _ = self._run_send({"processQueryKey": "key_001"}, group=True)
+        assert result is True
+
+    # -- partial delivery failures (the core bug) ---------------------
+
+    def test_p2p_invalid_recipient_returns_false(self):
+        """Target user in invalidStaffIdList -> not delivered."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "invalidStaffIdList": [self._STAFF_ID]})
+        assert result is False
+
+    def test_p2p_flow_controlled_returns_false(self):
+        """Target user in flowControlledStaffIdList -> not delivered."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "flowControlledStaffIdList": [self._STAFF_ID]})
+        assert result is False
+
+    def test_p2p_other_user_invalid_target_ok_returns_true(self):
+        """Another user in the failure list must not affect our target."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "invalidStaffIdList": ["other_user"]})
+        assert result is True
+
+    def test_p2p_both_lists_target_in_one_returns_false(self):
+        """Target in flowControlled but not invalid -> still a failure."""
+        result, _ = self._run_send(
+            {
+                "processQueryKey": "key_001",
+                "invalidStaffIdList": ["someone_else"],
+                "flowControlledStaffIdList": [self._STAFF_ID],
+            }
+        )
+        assert result is False
+
+    # -- group chat is not affected by P2P failure lists --------------
+
+    def test_group_ignores_invalid_list(self):
+        """Group endpoint has no per-user failure lists; key check only."""
+        result, _ = self._run_send(
+            {"processQueryKey": "key_001", "invalidStaffIdList": [self._STAFF_ID]},
+            group=True,
+        )
+        assert result is True
+
+    # -- missing or blank processQueryKey ------------------------------
+
+    def test_missing_process_key_returns_false(self):
+        result, _ = self._run_send({})
+        assert result is False
+
+    def test_blank_process_key_returns_false(self):
+        result, _ = self._run_send({"processQueryKey": ""})
+        assert result is False
+
+    def test_whitespace_process_key_returns_false(self):
+        result, _ = self._run_send({"processQueryKey": "  "})
+        assert result is False
+
+    def test_app_error_response_returns_false(self):
+        """DingTalk app-level error (no processQueryKey) -> not delivered."""
+        result, _ = self._run_send({"code": "sendMessage.model.notMatch"})
+        assert result is False
+
+    # -- malformed responses -------------------------------------------
+
+    def test_array_response_returns_false(self):
+        """Non-dict JSON body (array) -> conservative failure."""
+        result, _ = self._run_send(["not", "a", "dict"])
+        assert result is False
+
+    def test_bad_json_returns_false(self):
+        """Unparseable JSON body -> conservative failure."""
+        result, _ = self._run_send(json.JSONDecodeError("err", "", 0))
+        assert result is False
+
+    # -- HTTP errors ---------------------------------------------------
+
+    def test_http_400_returns_false(self):
+        result, _ = self._run_send({}, status=400)
+        assert result is False
+
+    def test_http_500_returns_false(self):
+        result, _ = self._run_send({}, status=500)
+        assert result is False
+
+    def test_null_failure_lists_return_true(self):
+        """``null`` recipient lists mean nobody was rejected, not a malformed body."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "invalidStaffIdList": None, "flowControlledStaffIdList": None})
+        assert result is True
+
+    # -- non-list failure list types (defensive) -----------------------
+
+    def test_non_list_invalid_list_returns_false(self):
+        """Malformed failure lists must not be mistaken for accepted delivery."""
+        result, _ = self._run_send({"processQueryKey": "key_001", "invalidStaffIdList": "user_001"})
+        assert result is False
+
+    # -- upload / size / cancel guardrails -----------------------------
+
+    def test_upload_media_returns_none_returns_false(self):
+        channel = self._make_channel()
+        channel._upload_media = AsyncMock(return_value=None)
+        msg = self._make_msg()
+        attachment = self._make_attachment()
+        result = _run(channel.send_file(msg, attachment))
+        assert result is False
+
+    def test_oversized_attachment_returns_false(self):
+        from app.channels.dingtalk import _MAX_UPLOAD_SIZE_BYTES
+
+        channel = self._make_channel()
+        msg = self._make_msg()
+        attachment = self._make_attachment(size=_MAX_UPLOAD_SIZE_BYTES + 1)
+        result = _run(channel.send_file(msg, attachment))
+        assert result is False
+
+    def test_cancelled_error_propagates(self):
+        """asyncio.CancelledError must not be swallowed by the except block."""
+        channel = self._make_channel()
+        channel._upload_media = AsyncMock(side_effect=asyncio.CancelledError())
+        msg = self._make_msg()
+        attachment = self._make_attachment()
+        with pytest.raises(asyncio.CancelledError):
+            _run(channel.send_file(msg, attachment))
+
+    # -- request payload verification ---------------------------------
+
+    def test_p2p_sends_target_in_user_ids(self):
+        _, captured = self._run_send({"processQueryKey": "key_001"}, staff_id="user_42")
+        assert captured[0]["userIds"] == ["user_42"]
+        assert captured[0]["robotCode"] == self._ROBOT
+        assert captured[0]["msgKey"] == "sampleFile"
+
+    def test_group_sends_conversation_id_not_user_ids(self):
+        _, captured = self._run_send({"processQueryKey": "key_001"}, staff_id="ignored", group=True)
+        assert "openConversationId" in captured[0]
+        assert "userIds" not in captured[0]
+
+
+class TestTextReplyDeliveryVerification:
+    """Markdown replies must not count a rejected send as delivered.
+
+    Same HTTP 200 contract as ``TestSendFileDeliveryVerification``: DingTalk
+    reports an invalid or flow-controlled recipient, or an app-level error,
+    in the body. ``send()`` has to raise so the shared retry policy runs.
+    """
+
+    _STAFF_ID = "user_001"
+
+    def _make_channel(self) -> DingTalkChannel:
+        channel = DingTalkChannel(MessageBus(), config={})
+        channel._client_id = "robot_001"
+        channel._get_access_token = AsyncMock(return_value="token_001")
+        channel._outbound_retry_delay = lambda attempt, exc: 0
+        return channel
+
+    @staticmethod
+    @contextmanager
+    def _mock_transport(payload) -> Iterator[list[httpx.Request]]:
+        """Serve every request with *payload* through the real ``httpx.AsyncClient``.
+
+        Only the transport is replaced, so the requests the channel builds go
+        through httpx's own encoding and can be inspected afterwards.
+        """
+        from unittest.mock import patch
+
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=payload)
+
+        real_async_client = httpx.AsyncClient
+
+        def client_over_mock_transport(**kwargs) -> httpx.AsyncClient:
+            # A proxy from the environment would route around the mock transport.
+            return real_async_client(**{**kwargs, "transport": httpx.MockTransport(respond), "trust_env": False})
+
+        with patch("app.channels.dingtalk.httpx.AsyncClient", side_effect=client_over_mock_transport):
+            yield requests
+
+    def _run_send(self, payload, *, group: bool = False, max_retries: int = 2) -> tuple[Exception | None, list[httpx.Request]]:
+        channel = self._make_channel()
+        msg = OutboundMessage(
+            channel_name="dingtalk",
+            chat_id="conv_001" if group else self._STAFF_ID,
+            thread_id="thread_001",
+            text="the final answer",
+            metadata={"conversation_type": _CONVERSATION_TYPE_GROUP if group else _CONVERSATION_TYPE_P2P},
+        )
+        error: Exception | None = None
+        with self._mock_transport(payload) as requests:
+            try:
+                _run(channel.send(msg, _max_retries=max_retries))
+            except Exception as exc:
+                error = exc
+        return error, requests
+
+    @pytest.mark.parametrize(
+        ("group", "path", "recipient"),
+        [
+            pytest.param(False, "/v1.0/robot/oToMessages/batchSend", {"userIds": [_STAFF_ID]}, id="p2p"),
+            pytest.param(True, "/v1.0/robot/groupMessages/send", {"openConversationId": "conv_001"}, id="group"),
+        ],
+    )
+    def test_reply_request_reaches_the_robot_api(self, group, path, recipient):
+        error, requests = self._run_send({"processQueryKey": "key_001"}, group=group)
+
+        assert error is None
+        [request] = requests
+        assert (request.method, str(request.url)) == ("POST", f"{DINGTALK_API_BASE}{path}")
+        assert request.headers["x-acs-dingtalk-access-token"] == "token_001"
+        body = json.loads(request.content)
+        assert json.loads(body.pop("msgParam")) == {"title": "DeerFlow", "text": "the final answer"}
+        assert body == {"msgKey": "sampleMarkdown", "robotCode": "robot_001", **recipient}
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({"processQueryKey": "key_001", "flowControlledStaffIdList": [_STAFF_ID]}, id="flow-controlled"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": [_STAFF_ID]}, id="invalid-recipient"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": _STAFF_ID}, id="malformed-list"),
+            pytest.param({"code": "Forbidden.AccessDenied", "message": "denied"}, id="no-process-key"),
+        ],
+    )
+    def test_rejected_p2p_reply_raises_and_is_retried(self, payload):
+        error, captured = self._run_send(payload)
+        assert isinstance(error, RuntimeError)
+        assert len(captured) == 2
+
+    def test_group_reply_without_process_key_raises(self):
+        error, captured = self._run_send({"code": "Forbidden.AccessDenied"}, group=True)
+        assert isinstance(error, RuntimeError)
+        assert len(captured) == 2
+
+    @pytest.mark.parametrize(
+        ("payload", "group"),
+        [
+            pytest.param({"processQueryKey": "key_001"}, False, id="p2p"),
+            pytest.param({"processQueryKey": "key_001", "flowControlledStaffIdList": ["other_user"]}, False, id="p2p-other-user-listed"),
+            pytest.param({"processQueryKey": "key_001", "invalidStaffIdList": None, "flowControlledStaffIdList": None}, False, id="p2p-null-lists"),
+            pytest.param({"processQueryKey": "key_001"}, True, id="group"),
+        ],
+    )
+    def test_accepted_reply_is_sent_once(self, payload, group):
+        error, captured = self._run_send(payload, group=group)
+        assert error is None
+        assert len(captured) == 1
+
+    def test_rejection_keeps_the_response_body_out_of_logs_and_errors(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="app.channels"):
+            error, _ = self._run_send({"code": "Forbidden.AccessDenied", "message": "secret-detail"})
+        assert error is not None
+        assert "secret-detail" not in str(error)
+        assert any("not delivered" in record.getMessage() for record in caplog.records)
+        assert "secret-detail" not in caplog.text
+
+    def test_card_fallback_raises_on_rejected_reply(self):
+        channel = self._make_channel()
+        with self._mock_transport({"processQueryKey": "key_001", "flowControlledStaffIdList": [self._STAFF_ID]}) as requests:
+            with pytest.raises(RuntimeError, match="flowControlledStaffIdList"):
+                _run(channel._send_markdown_fallback("robot_001", _CONVERSATION_TYPE_P2P, self._STAFF_ID, "", "the final answer"))
+        assert len(requests) == 1
+
+    @pytest.mark.parametrize(
+        ("group", "payload", "reason"),
+        [
+            pytest.param(False, {"processQueryKey": "key_001", "invalidStaffIdList": [_STAFF_ID]}, "invalidStaffIdList", id="p2p-invalid-recipient"),
+            pytest.param(False, {"code": "Forbidden.AccessDenied"}, "processQueryKey", id="p2p-no-process-key"),
+            pytest.param(True, {"code": "Forbidden.AccessDenied"}, "processQueryKey", id="group-no-process-key"),
+        ],
+    )
+    def test_rejected_text_reply_raises(self, group, payload, reason):
+        """The ``sampleText`` senders behind ``/connect`` notices and the running reply check the body too."""
+        channel = self._make_channel()
+        with self._mock_transport(payload) as requests:
+            with pytest.raises(RuntimeError, match=f"text not delivered: .*{reason}"):
+                if group:
+                    _run(channel._send_text_message_to_group("robot_001", "conv_001", "Connected."))
+                else:
+                    _run(channel._send_text_message_to_user("robot_001", self._STAFF_ID, "Connected."))
+        [request] = requests
+        assert json.loads(request.content)["msgKey"] == "sampleText"
+
+    @pytest.mark.parametrize("group", [False, True], ids=["p2p", "group"])
+    def test_accepted_text_reply_does_not_raise(self, group):
+        channel = self._make_channel()
+        with self._mock_transport({"processQueryKey": "key_001"}) as requests:
+            if group:
+                _run(channel._send_text_message_to_group("robot_001", "conv_001", "Connected."))
+            else:
+                _run(channel._send_text_message_to_user("robot_001", self._STAFF_ID, "Connected."))
+        [request] = requests
+        assert json.loads(json.loads(request.content)["msgParam"]) == {"content": "Connected."}

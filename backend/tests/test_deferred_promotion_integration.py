@@ -45,7 +45,8 @@ def mcp_other(x: str) -> str:
     return x
 
 
-def test_tool_search_promotes_into_next_turn():
+@pytest.mark.parametrize("query", ["select:mcp_calc", "^mcp_calc$"])
+def test_tool_search_promotes_into_next_turn(query):
     bound: list[list[str]] = []
 
     class RecordingModel(GenericFakeChatModel):
@@ -54,7 +55,7 @@ def test_tool_search_promotes_into_next_turn():
             return self
 
     setup = build_deferred_tool_setup([active_tool, tag_mcp_tool(mcp_calc), tag_mcp_tool(mcp_other)], enabled=True)
-    turn1 = AIMessage(content="", tool_calls=[{"name": "tool_search", "args": {"query": "select:mcp_calc"}, "id": "c1", "type": "tool_call"}])
+    turn1 = AIMessage(content="", tool_calls=[{"name": "tool_search", "args": {"query": query}, "id": "c1", "type": "tool_call"}])
     turn2 = AIMessage(content="done")
     model = RecordingModel(messages=iter([turn1, turn2]))
 
@@ -77,6 +78,48 @@ def test_tool_search_promotes_into_next_turn():
     assert result["promoted"] == {
         "catalog_hash": setup.catalog_hash,
         "names": ["mcp_calc"],
+        "turn_id": "user-1",
+    }
+
+
+def test_sequential_tool_searches_accumulate_promotions_within_same_turn():
+    """Verify that sequential searches retain previously promoted tools."""
+
+    bound: list[list[str]] = []
+
+    class RecordingModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            bound.append([getattr(t, "name", None) for t in tools])
+            return self
+
+    setup = build_deferred_tool_setup([active_tool, tag_mcp_tool(mcp_calc), tag_mcp_tool(mcp_other)], enabled=True)
+    turn1 = AIMessage(content="", tool_calls=[{"name": "tool_search", "args": {"query": "select:mcp_calc"}, "id": "c1", "type": "tool_call"}])
+    turn2 = AIMessage(content="", tool_calls=[{"name": "tool_search", "args": {"query": "select:mcp_other"}, "id": "c2", "type": "tool_call"}])
+    turn3 = AIMessage(content="done")
+    model = RecordingModel(messages=iter([turn1, turn2, turn3]))
+
+    graph = create_agent(
+        model=model,
+        tools=[active_tool, mcp_calc, mcp_other, setup.tool_search_tool],
+        middleware=[DeferredToolFilterMiddleware(setup.deferred_names, setup.catalog_hash)],
+        state_schema=ThreadState,
+    )
+
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="use the deferred calculator", id="user-1")]}))
+
+    assert len(bound) >= 3, f"expected >=3 model binds, got {bound}"
+    # Turn 1: both deferred MCP tools hidden.
+    assert "mcp_calc" not in bound[0] and "mcp_other" not in bound[0]
+    # Turn 2: the searched tool is promoted (visible); the un-searched one stays hidden.
+    assert "mcp_calc" in bound[1]
+    assert "mcp_other" not in bound[1]
+    # Turn 3: The second search must preserve the tool promoted by the first search.
+    assert "mcp_calc" in bound[2]
+    assert "mcp_other" in bound[2]
+    # Promotion recorded in graph state, scoped by catalog and user turn.
+    assert result["promoted"] == {
+        "catalog_hash": setup.catalog_hash,
+        "names": ["mcp_calc", "mcp_other"],
         "turn_id": "user-1",
     }
 
@@ -226,9 +269,9 @@ def test_routing_preserves_searched_tools_on_legacy_checkpoint_resume(use_async)
     resumed = invoke(None)
 
     assert "mcp_calc" not in bound[0]
-    assert {"mcp_calc", "mcp_other"} <= set(bound[1])
-    assert resumed["promoted"]["turn_id"] == "user-1"
-    assert set(resumed["promoted"]["names"]) == {"mcp_calc", "mcp_other"}
+    assert "mcp_calc" in bound[1]
+    assert "mcp_other" not in bound[1]
+    assert resumed["promoted"]["names"] == ["mcp_calc"]
     result = next(message for message in resumed["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "calc-1")
     assert result.status == "success"
     assert result.content == "1+1"

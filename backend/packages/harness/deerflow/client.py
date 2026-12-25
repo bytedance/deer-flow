@@ -26,19 +26,22 @@ import uuid
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MethodType
 from typing import Any, Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
 
-from deerflow.agents.lead_agent.agent import _authorize_model_name, build_middlewares
+from deerflow.agents.lead_agent.agent import _authorize_model_name, _resolve_model_name, build_middlewares
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, get_enabled_skills_for_config, has_bash_tool
 from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
-from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
+from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_agent_config
 from deerflow.config.app_config import get_app_config, reload_app_config
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
@@ -54,6 +57,7 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
@@ -65,7 +69,8 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
+from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -174,6 +179,41 @@ class _AIMessageAccumulator:
         return "".join(self._chunks.get(self.last_id, ()))
 
 
+@dataclass(frozen=True)
+class _CachedAgent:
+    key: tuple
+    graph: CompiledStateGraph
+    model_name: str | None
+    # A host can supply tools without reading the personal catalog. An empty
+    # tuple means discovery ran and must still detect the first addition.
+    personal_servers: tuple[str, ...] | None = None
+    deployment_revision: str | None = None
+
+    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
+        if self.personal_servers is None:
+            return True
+        if plugins == []:
+            return not self.personal_servers
+        try:
+            # Runtime names include the owner and a digest of the literal
+            # connection definition, even across equal-size, same-mtime edits.
+            from deerflow.mcp.personal_access import authorized_personal_config, requires_admin
+            from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
+            from deerflow.mcp.user_tools import resolve_mcp_selection
+            from deerflow.tools.sync import make_sync_tool_wrapper
+
+            selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
+            if deployment_catalog_revision(selection.deployment, owner, selection.deployment_names) != self.deployment_revision:
+                return False
+            config = selection.selected_personal
+            if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
+                config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
+            return self.personal_servers == tuple(config.get_enabled_mcp_servers())
+        except Exception:
+            # Let normal discovery handle an unreadable or invalid file.
+            return False
+
+
 class DeerFlowClient:
     """Embedded Python client for DeerFlow agent system.
 
@@ -273,11 +313,14 @@ class DeerFlowClient:
         self._thread_incarnations: dict[str, str] = {}
 
         # Lazy agent — created on first call, recreated when config changes.
-        self._agent = None
-        self._agent_config_key: tuple | None = None
-        self._effective_model_name: str | None = None
-        self._loaded_agent_config_key: tuple[str, str] | None = None
-        self._loaded_agent_config = None
+        self._agent_cache: _CachedAgent | None = None
+        self._loaded_agent_config: tuple[tuple[str, str], AgentConfig | None] | None = None
+
+    @property
+    def _agent(self) -> CompiledStateGraph | None:
+        """Expose the last cached graph for existing diagnostics."""
+        cached = self._agent_cache
+        return cached.graph if cached is not None else None
 
     def reset_agent(self) -> None:
         """Force the internal agent to be recreated on the next call.
@@ -286,10 +329,7 @@ class DeerFlowClient:
         installations) that should be reflected in the system prompt
         or tool set.
         """
-        self._agent = None
-        self._agent_config_key = None
-        self._effective_model_name = None
-        self._loaded_agent_config_key = None
+        self._agent_cache = None
         self._loaded_agent_config = None
 
     # ------------------------------------------------------------------
@@ -323,28 +363,28 @@ class DeerFlowClient:
             "is_plan_mode": overrides.get("plan_mode", self._plan_mode),
             "subagent_enabled": overrides.get("subagent_enabled", self._subagent_enabled),
         }
+        if "reasoning_effort" in overrides:
+            configurable["reasoning_effort"] = overrides["reasoning_effort"]
         return RunnableConfig(
             configurable=configurable,
             recursion_limit=overrides.get("recursion_limit", 100),
         )
 
-    def _ensure_agent(self, config: RunnableConfig, *, context: Mapping[str, Any] | None = None):
-        """Create (or recreate) the agent when config-dependent params change."""
+    def _ensure_agent(self, config: RunnableConfig, *, context: Mapping[str, Any] | None = None) -> tuple[CompiledStateGraph, str | None]:
+        """Return the graph and effective model for this call's configuration."""
         cfg = dict(config.get("configurable", {}) or {})
         if context is not None:
             cfg.update(context)
 
-        # Prompt and middleware assembly bind user-scoped SOUL, skills, and
-        # storage even when authorization enforcement is disabled. Keep that
-        # storage identity in the graph cache key independently of the
-        # authorization principal so one trusted embedded client can safely
-        # serve more than one caller.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
+        # Anonymous and named "default" share storage, but must never share a tool catalog.
+        owner = resolve_context_owner(context)
+        effective_user_id = owner or DEFAULT_USER_ID
         agent_config = None
         if self._agent_name is not None:
             loaded_config_key = (self._agent_name, effective_user_id)
-            if getattr(self, "_loaded_agent_config_key", None) == loaded_config_key:
-                agent_config = self._loaded_agent_config
+            loaded_config = getattr(self, "_loaded_agent_config", None)
+            if loaded_config is not None and loaded_config[0] == loaded_config_key:
+                agent_config = loaded_config[1]
             else:
                 try:
                     agent_config = load_agent_config(self._agent_name, user_id=effective_user_id)
@@ -354,12 +394,17 @@ class DeerFlowClient:
                         self._agent_name,
                         exc_info=True,
                     )
-                self._loaded_agent_config_key = loaded_config_key
-                self._loaded_agent_config = agent_config
+                self._loaded_agent_config = (loaded_config_key, agent_config)
         memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
+        tool_groups = getattr(agent_config, "tool_groups", None)
+        reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
+        from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
+
+        mcp_catalog_revision = user_scoped_stdio_catalog_revision(owner, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
         config.setdefault("metadata", {})["mcp_plugins"] = mcp_plugins
+        config["metadata"]["tool_groups"] = tool_groups
 
         authorization_identity = None
         if self._app_config.authorization.enabled:
@@ -379,6 +424,7 @@ class DeerFlowClient:
         key = (
             cfg.get("model_name"),
             cfg.get("thinking_enabled"),
+            reasoning_effort,
             cfg.get("is_plan_mode"),
             cfg.get("subagent_enabled"),
             cfg.get("max_concurrent_subagents"),
@@ -386,18 +432,30 @@ class DeerFlowClient:
             self._agent_name,
             memory_enabled,
             frozenset(mcp_plugins) if mcp_plugins is not None else None,
+            frozenset(tool_groups) if tool_groups is not None else None,
             frozenset(self._available_skills) if self._available_skills is not None else None,
             self._checkpoint_channel_mode,
             self._checkpoint_snapshot_frequency,
-            effective_user_id,
+            owner,
+            mcp_catalog_revision,
             authorization_identity,
+            is_host_bash_allowed(self._app_config),
         )
 
-        if self._agent is not None and self._agent_config_key == key:
-            return
+        # Snapshot the key and graph together; another turn may replace the
+        # cache entry without affecting the graph this turn has selected.
+        cached = self._agent_cache
+        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins):
+            return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
         model_name = cfg.get("model_name")
+        if model_name is None:
+            model_name = getattr(agent_config, "model", None)
+            if model_name is not None:
+                model_name = _resolve_model_name(model_name, app_config=self._app_config)
+        agent_model_settings = getattr(agent_config, "model_settings", None)
+        agent_model_overrides = agent_model_settings.model_dump(exclude_none=True) if agent_model_settings else None
         # Phase 3: enforce model:use authorization on the embedded/library path
         # too, mirroring the Gateway runtime path in ``_make_lead_agent`` so the
         # role-scoped model policy cannot be bypassed by constructing the agent
@@ -416,14 +474,6 @@ class DeerFlowClient:
         # is left untouched (it feeds the cache key at line 282); the filtered
         # result is a local used for assembly only.
         from deerflow.authz.skill_filter import filter_available_skills_by_authorization, resolve_skill_authorization
-
-        # One effective identity for the whole skill surface: the filter's
-        # candidate universe, the candidate pre-load's cache bucket, and the
-        # middleware's user-scoped storage must all resolve the same user, or
-        # per-user custom skills visible to the middleware would be missing
-        # from the filtered set (and vice versa). Resolved before anything
-        # consumes a user id below.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
 
         skill_authorization = resolve_skill_authorization(cfg, self._app_config)
         # Resolve the filter's candidate names through the cached catalog
@@ -466,7 +516,32 @@ class DeerFlowClient:
         )
         max_total_subagents = effective_total_subagents_per_run(cfg.get("max_total_subagents"), self._app_config)
 
-        tools = self._get_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins)
+        # Same assembly-time fallback resolution as the Gateway lead agent.
+        from deerflow.models.fallbacks import resolve_model_fallbacks
+
+        model_fallbacks = resolve_model_fallbacks(
+            model_name,
+            app_config=self._app_config,
+            context=cfg,
+            thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort,
+        )
+
+        # attach_tracing=False because ``stream()`` injects tracing
+        # callbacks at the graph invocation root so a single embedded run
+        # produces one trace with correct session_id / user_id propagation.
+        # Attaching them again on the model would emit duplicate spans.
+        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
+        tools = self._get_tools(
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=tool_groups,
+            chat_model=chat_model,
+            mcp_user_id=owner,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
         # Add framework-provided tools before authorization so Layer 1 sees
         # every capability that can become model-visible.
@@ -524,6 +599,7 @@ class DeerFlowClient:
                 authorization_provider=_authz_provider,
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
+                model_fallbacks=model_fallbacks,
             ),
             outcome=layer_one,
             context=cfg,
@@ -538,11 +614,7 @@ class DeerFlowClient:
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
 
         kwargs: dict[str, Any] = {
-            # attach_tracing=False because ``stream()`` injects tracing
-            # callbacks at the graph invocation root so a single embedded run
-            # produces one trace with correct session_id / user_id propagation.
-            # Attaching them again on the model would emit duplicate spans.
-            "model": create_chat_model(name=model_name, thinking_enabled=thinking_enabled, attach_tracing=False),
+            "model": chat_model,
             "tools": final_tools,
             "middleware": bound_middlewares,
             "system_prompt": apply_prompt_template(
@@ -570,17 +642,42 @@ class DeerFlowClient:
         if checkpointer is not None:
             kwargs["checkpointer"] = checkpointer
 
-        self._agent = create_agent(**kwargs)
-        self._agent_config_key = key
-        self._effective_model_name = model_name
+        graph = create_agent(**kwargs)
+        if mcp_discovery_status["complete"]:
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"), mcp_discovery_status.get("deployment_revision"))
+        else:
+            # A partial per-user catalog must not become sticky. Leave the
+            # graph available for this invocation, then retry discovery on the
+            # next one in case a selected server has recovered.
+            self._agent_cache = None
+            logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
+        return graph, model_name
 
-    @staticmethod
-    def _get_tools(*, model_name: str | None, subagent_enabled: bool, mcp_plugins: list[str] | None = None):
+    def _get_tools(
+        self,
+        *,
+        model_name: str | None,
+        subagent_enabled: bool,
+        chat_model: BaseChatModel,
+        mcp_plugins: list[str] | None = None,
+        groups: list[str] | None = None,
+        mcp_user_id: str | None = None,
+        mcp_discovery_status: McpDiscoveryStatus | None = None,
+    ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
-        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins)
+        return get_available_tools(
+            app_config=self._app_config,
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=groups,
+            chat_model=chat_model,
+            mcp_user_id=mcp_user_id,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
     @staticmethod
     def _serialize_tool_calls(tool_calls) -> list[dict]:
@@ -759,6 +856,13 @@ class DeerFlowClient:
             pass
         return {"goal": None}
 
+    def has_thread(self, thread_id: str) -> bool:
+        """Return whether the checkpointer has a root-namespace checkpoint for *thread_id*."""
+        validate_thread_id(thread_id)
+        checkpointer = self._get_thread_checkpointer()
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        return checkpointer.get_tuple(config) is not None
+
     def list_threads(self, limit: int = 10, *, sort_by: Literal["created_at", "updated_at"] = "created_at") -> dict:
         """List the recent N threads.
 
@@ -809,12 +913,10 @@ class DeerFlowClient:
         """Get the complete materialized checkpoint history for a thread."""
         checkpointer = self._get_thread_checkpointer()
         config = self._get_runnable_config(thread_id)
-        self._ensure_agent(config)
-        if self._agent is None:
-            raise RuntimeError("Agent was not initialized")
+        agent, _ = self._ensure_agent(config)
 
         accessor = CheckpointStateAccessor.bind(
-            self._agent,
+            agent,
             checkpointer,
             mode=self._checkpoint_channel_mode,
         )
@@ -849,7 +951,8 @@ class DeerFlowClient:
                 }
             )
 
-        checkpoints.sort(key=lambda checkpoint: checkpoint["ts"] or "")
+        # Goal writes keep their parent's timestamp but get a new, time-ordered checkpoint ID.
+        checkpoints.sort(key=lambda checkpoint: (checkpoint["ts"] or "", checkpoint["checkpoint_id"] or ""))
         return {"thread_id": thread_id, "checkpoints": checkpoints}
 
     # ------------------------------------------------------------------
@@ -870,6 +973,19 @@ class DeerFlowClient:
         A caller that opened its own scope with ``request_trace_context`` keeps
         that id; otherwise the turn gets a fresh one.
         """
+        yield from self._stream_with_trace(message, thread_id=thread_id, emit_values=True, overrides=kwargs)
+
+    # Keep the built-in implementation identifiable when the public method is replaced.
+    _default_stream = stream
+
+    def _stream_with_trace(
+        self,
+        message: str,
+        *,
+        thread_id: str | None,
+        emit_values: bool,
+        overrides: dict[str, Any],
+    ) -> Generator[StreamEvent, None, None]:
         # Resolve the id once, without mutating the caller's context.
         trace_id = get_current_trace_id() or generate_trace_id()
 
@@ -882,20 +998,22 @@ class DeerFlowClient:
         # Per-step set/reset keeps LangGraph node execution and its log
         # records inside the binding while returning control to the caller
         # with the ContextVar restored.
-        inner = self._stream_turn(message, thread_id=thread_id, **kwargs)
-        _EXHAUSTED = object()
+        # Pin even an absent caller. A host can resume this generator under
+        # another user between the model response and a delegated tool call.
+        caller = get_current_user()
+        owner = resolve_context_owner(overrides)
+        authenticated_user_id = get_authenticated_user_id()
+        inner = self._stream_turn(message, emit_values, thread_id=thread_id, **overrides)
         try:
             while True:
                 token = bind_trace_id(trace_id)
                 try:
-                    try:
+                    with bind_embedded_user(caller, owner, authenticated_user_id):
                         event = next(inner)
-                    except StopIteration:
-                        event = _EXHAUSTED
+                except StopIteration:
+                    break
                 finally:
                     reset_trace_id(token)
-                if event is _EXHAUSTED:
-                    break
                 yield event
         finally:
             # close() drives the inner generator's finally path (GeneratorExit
@@ -906,13 +1024,16 @@ class DeerFlowClient:
             # when GC closes the generator from another Context.
             token = bind_trace_id(trace_id)
             try:
-                inner.close()
+                with bind_embedded_user(caller, owner, authenticated_user_id):
+                    inner.close()
             finally:
                 reset_trace_id(token)
 
     def _stream_turn(
         self,
         message: str,
+        emit_values: bool,
+        /,
         *,
         thread_id: str | None = None,
         **kwargs,
@@ -937,15 +1058,15 @@ class DeerFlowClient:
         ``chat()`` already does this for you.
 
         Tool calls and tool results are still emitted once per logical
-        message.  ``values`` events continue to carry full state snapshots
-        after each graph node finishes. On resumed threads, historical messages
-        remain in those snapshots, but are not emitted again as per-message
-        events or counted in this turn's usage. AI text already delivered via
-        the ``messages`` stream is **not** re-synthesized from the snapshot to
-        avoid duplicate deliveries. When a later node replaces a delivered AI
-        message under the same id and appends to its text (a guard's stop
-        notice), only the appended text is emitted, as one more delta for that
-        id; new ``additional_kwargs`` arrive as a metadata-only follow-up.
+        message. When ``emit_values`` is enabled, ``values`` events carry full
+        state snapshots after each graph node finishes. On resumed threads,
+        historical messages remain in those snapshots, but are not emitted again
+        as per-message events or counted in this turn's usage. AI text already
+        delivered via the ``messages`` stream is **not** re-synthesized from the
+        snapshot to avoid duplicate deliveries. When a later node appends text
+        to an already-delivered AI message under the same id (a guard's stop
+        notice), only that text is emitted as a new delta for the same id.
+        New ``additional_kwargs`` arrive as a metadata-only follow-up.
 
         Why not reuse Gateway's ``run_agent``?
         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -981,6 +1102,7 @@ class DeerFlowClient:
 
         Args:
             message: User message text.
+            emit_values: Serialize and emit full state snapshots for stream consumers.
             thread_id: Thread ID for conversation context. Auto-generated if None.
             **kwargs: Override client defaults (model_name, thinking_enabled,
                 plan_mode, subagent_enabled, recursion_limit). Trusted embedded
@@ -1047,15 +1169,12 @@ class DeerFlowClient:
                 context[key] = kwargs[key]
 
         deerflow_trace_id = ensure_trace_id()
-        effective_user_id = context.get("user_id") or get_effective_user_id()
-        # Materialize the storage owner in runtime context in every auth mode.
-        # ContextVars normally propagate, but this explicit channel also
-        # survives worker/isolated-loop boundaries and matches the identity
-        # used by prompt assembly and the agent cache.
-        context["user_id"] = effective_user_id
-        self._ensure_agent(config, context=context)
+        # Carry the caller across worker boundaries. Anonymous storage shares a
+        # bucket with the user named "default", but their MCP catalogs differ.
+        context["user_id"] = resolve_context_owner(context)
+        effective_user_id = context["user_id"] or DEFAULT_USER_ID
+        agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}
-        effective_model_name = getattr(self, "_effective_model_name", None)
         inject_langfuse_metadata(
             config,
             thread_id=thread_id,
@@ -1138,7 +1257,7 @@ class DeerFlowClient:
             sent.update(delta)
             return delta
 
-        agent_items = self._agent.stream(
+        agent_items = agent.stream(
             state,
             config=config,
             context=context,
@@ -1298,25 +1417,24 @@ class DeerFlowClient:
                 elif isinstance(msg, ToolMessage):
                     yield self._tool_message_event(msg)
 
-            # Emit a values event for each state snapshot
-            yield StreamEvent(
-                type="values",
-                data={
-                    "title": chunk.get("title"),
-                    "summary_text": chunk.get("summary_text"),
-                    "messages": [self._serialize_message(m) for m in messages],
-                    "artifacts": chunk.get("artifacts", []),
-                },
-            )
+            if emit_values:
+                yield StreamEvent(
+                    type="values",
+                    data={
+                        "title": chunk.get("title"),
+                        "summary_text": chunk.get("summary_text"),
+                        "messages": [self._serialize_message(m) for m in messages],
+                        "artifacts": chunk.get("artifacts", []),
+                    },
+                )
 
         yield StreamEvent(type="end", data={"usage": cumulative_usage})
 
     def chat(self, message: str, *, thread_id: str | None = None, **kwargs) -> str:
         """Send a message and return the final text response.
 
-        Convenience wrapper around :meth:`stream` that accumulates delta
-        ``messages-tuple`` events per ``id`` and returns the text of the
-        **last** AI message to complete.  Intermediate AI messages (e.g.
+        Accumulates ``messages-tuple`` deltas per ``id`` and returns the text of
+        the **last** AI message to complete. Intermediate AI messages (e.g.
         planner drafts) are discarded — only the final id's accumulated
         text is returned.  Use :meth:`stream` directly if you need every
         delta as it arrives.
@@ -1330,8 +1448,15 @@ class DeerFlowClient:
             The accumulated text of the last AI message, or empty string
             if no AI text was produced.
         """
+        stream = self.stream
+        # Callable wrappers can forward method attributes, including __class__.
+        if type(stream) is MethodType and stream.__self__ is self and stream.__func__ is DeerFlowClient._default_stream:
+            events = self._stream_with_trace(message, thread_id=thread_id, emit_values=False, overrides=kwargs)
+        else:
+            events = stream(message, thread_id=thread_id, **kwargs)
+
         answer = _AIMessageAccumulator()
-        for event in self.stream(message, thread_id=thread_id, **kwargs):
+        for event in events:
             answer.observe(event)
         return answer.answer()
 
@@ -1390,6 +1515,26 @@ class DeerFlowClient:
             ]
         }
 
+    def _memory_scope_kwargs(self, manager) -> dict[str, str]:
+        """Scope a memory management call to this client's named agent.
+
+        A named client's graph stores and reads its memory in that agent's
+        bucket: ``MemoryMiddleware`` and the memory tools both pass
+        ``agent_name``. A management call that omits it targets the user's
+        default bucket instead, so a fact written through the client is never
+        injected back into the same client's conversations.
+
+        A backend that accepts ``agent_name`` but ignores it would report
+        success while editing the user's default bucket, so a named client
+        refuses the call there instead of silently touching that data. The
+        Gateway answers the same request with 501.
+        """
+        if self._agent_name is None:
+            return {}
+        if getattr(manager, "supports_agent_scoped_management", False) is not True:
+            raise NotImplementedError(f"agent-scoped memory management not supported by memory backend {type(manager).__name__}")
+        return {"agent_name": self._agent_name}
+
     def get_memory(self) -> dict:
         """Get current memory data.
 
@@ -1398,19 +1543,22 @@ class DeerFlowClient:
         """
         from deerflow.agents.memory import get_memory_manager
 
-        return get_memory_manager().get_memory(user_id=get_effective_user_id())
+        manager = get_memory_manager()
+        return manager.get_memory(user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
 
     def export_memory(self) -> dict:
         """Export current memory data for backup or transfer."""
         from deerflow.agents.memory import get_memory_manager
 
-        return get_memory_manager().get_memory(user_id=get_effective_user_id())
+        manager = get_memory_manager()
+        return manager.get_memory(user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
 
     def import_memory(self, memory_data: dict) -> dict:
         """Import and persist full memory data."""
         from deerflow.agents.memory import get_memory_manager
 
-        return get_memory_manager().import_memory(memory_data, user_id=get_effective_user_id())
+        manager = get_memory_manager()
+        return manager.import_memory(memory_data, user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
 
     def get_model(self, name: str) -> dict | None:
         """Get a specific model's configuration by name.
@@ -1517,11 +1665,65 @@ class DeerFlowClient:
         if committed_failure is not None:
             _failed_pending, failure = committed_failure
             raise RuntimeError("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server.") from failure
+
         return {"mcp_servers": {name: server.model_dump() for name, server in reloaded.mcp_servers.items()}}
 
     # ------------------------------------------------------------------
     # Public API — skills management
     # ------------------------------------------------------------------
+
+    def _invalidate_skill_caches_for_mutation(self, *, public: bool, user_id: str) -> bool:
+        """Retire this process's skill prompt caches after a skill mutation.
+
+        PUBLIC enablement lives in the shared ``extensions_config.json`` and
+        affects every user, so changing it retires the whole prompt cache.
+        CUSTOM and LEGACY enablement is per-user state, so only the caller's
+        entries go.
+
+        Returns whether the local caches were retired. A failure is logged and
+        reported as ``False`` rather than raised: the mutation is already
+        durable on disk, and the caller still publishes the shared reset. That
+        publication then carries ``local_cache_invalidated=False`` so this
+        process applies the reset on its next lookup instead of assuming it
+        already refreshed itself.
+        """
+        try:
+            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
+
+            if public:
+                clear_skills_system_prompt_cache()
+            else:
+                invalidate_user_skill_cache(user_id)
+        except Exception:
+            logger.warning("Skill state changed, but local skill cache invalidation failed", exc_info=True)
+            return False
+        return True
+
+    def _publish_skill_cache_reset(self, *, user_id: str | None, local_cache_invalidated: bool) -> None:
+        """Notify peer Gateway processes sharing this config directory.
+
+        The scope mirrors the local invalidation: ``user_id=None`` retires every
+        user's caches (PUBLIC and whole-catalog changes), a user id retires that
+        one user's custom-skill entries. Peers retire on their next skill lookup
+        once they observe the marker, bounded by its poll interval.
+
+        ``local_cache_invalidated=False`` tells the publisher to apply its own
+        publication too; that is the recovery path when the local invalidation
+        failed, and it keeps the publisher from serving a cache it believes it
+        already refreshed.
+
+        A deployment whose extensions config path does not resolve has no shared
+        directory to publish into, so the change stays process-local. A failed
+        publication is logged and swallowed: the skill state is already durable,
+        so a marker that could not be written must not turn an applied mutation
+        into an error. The stale window is bounded by the peers' next restart.
+        """
+        try:
+            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
+
+            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+        except Exception:
+            logger.warning("Skill state changed, but the shared skill cache reset could not be published", exc_info=True)
 
     def get_skill(self, name: str) -> dict | None:
         """Get a specific skill by name.
@@ -1559,7 +1761,8 @@ class DeerFlowClient:
                 is invalid (nothing is written).
             OSError: If the config file cannot be written.
         """
-        storage = get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config)
+        user_id = get_effective_user_id()
+        storage = get_or_new_user_skill_storage(user_id, app_config=self._app_config)
         skills = storage.load_skills(enabled_only=False)
         skill = next((s for s in skills if s.name == name), None)
         if skill is None:
@@ -1604,23 +1807,21 @@ class DeerFlowClient:
         # what ``routers/skills.py::update_skill`` does — without this the
         # cached enabled-state would stay stale until process restart. See
         # review feedback on PR #3889.
-        try:
-            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
-
-            skill_category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
-            if skill_category_value == SkillCategory.PUBLIC.value:
-                clear_skills_system_prompt_cache()
-            else:
-                invalidate_user_skill_cache(get_effective_user_id())
-        except Exception as exc:
-            # Don't let cache-invalidation failures mask the actual write
-            # success — log and continue. The stale-cache window is bounded
-            # by the next config reload.
-            import logging
-
-            logging.getLogger(__name__).warning("Failed to invalidate skills prompt cache after update_skill: %s", exc)
+        #
+        # The same scope then goes out to the peer Gateway processes on the
+        # shared config directory: the Gateway route publishes that reset
+        # marker, and an embedded-SDK toggle that skipped it left peers serving
+        # the previous enablement. See issue #9283.
+        category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
+        is_public = category_value == SkillCategory.PUBLIC.value
+        local_cache_invalidated = self._invalidate_skill_caches_for_mutation(public=is_public, user_id=user_id)
 
         self.reset_agent()
+
+        self._publish_skill_cache_reset(
+            user_id=None if is_public else user_id,
+            local_cache_invalidated=local_cache_invalidated,
+        )
 
         updated = next((s for s in storage.load_skills(enabled_only=False) if s.name == name), None)
         if updated is None:
@@ -1646,7 +1847,20 @@ class DeerFlowClient:
             FileNotFoundError: If the file does not exist.
             ValueError: If the file is invalid.
         """
-        return get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config).install_skill_from_archive(skill_path)
+        user_id = get_effective_user_id()
+        result = get_or_new_user_skill_storage(user_id, app_config=self._app_config).install_skill_from_archive(skill_path)
+        if not result.get("success"):
+            return result
+
+        # The archive is already installed. A local cache failure must not
+        # prevent the graph reset or the notification to other processes: an
+        # installed archive is user-scoped state, so the reset retires only this
+        # user's entries and the fail-open local result feeds the publication.
+        local_cache_invalidated = self._invalidate_skill_caches_for_mutation(public=False, user_id=user_id)
+        self.reset_agent()
+
+        self._publish_skill_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+        return result
 
     # ------------------------------------------------------------------
     # Public API — memory management
@@ -1667,12 +1881,15 @@ class DeerFlowClient:
 
         manager = get_memory_manager()
         user_id = get_effective_user_id()
+        # Resolved before the fallback below: an unsupported agent scope must
+        # not be mistaken for "no reload concept" and retried as a user-wide read.
+        scope_kwargs = self._memory_scope_kwargs(manager)
         try:
-            return manager.reload_memory(user_id=user_id)
+            return manager.reload_memory(user_id=user_id, **scope_kwargs)
         except NotImplementedError:
             pass  # no reload concept; fall back to current memory below
         try:
-            return manager.get_memory(user_id=user_id)
+            return manager.get_memory(user_id=user_id, **scope_kwargs)
         except NotImplementedError:
             raise NotImplementedError(f"reload_memory not supported by memory backend {type(manager).__name__}: implements neither reload_memory nor get_memory") from None
 
@@ -1680,14 +1897,15 @@ class DeerFlowClient:
         """Clear all persisted memory data."""
         from deerflow.agents.memory import get_memory_manager
 
-        return get_memory_manager().clear_memory(user_id=get_effective_user_id())
+        manager = get_memory_manager()
+        return manager.clear_memory(user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
 
     def create_memory_fact(self, content: str, category: str = "context", confidence: float = 0.5) -> dict:
         """Create a single fact manually."""
         from deerflow.agents.memory import get_memory_manager
 
         manager = get_memory_manager()
-        memory_data, fact_id = manager.create_fact(content=content, category=category, confidence=confidence, user_id=get_effective_user_id())
+        memory_data, fact_id = manager.create_fact(content=content, category=category, confidence=confidence, user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
         if fact_id is None:
             raise ValueError("Fact was not stored because the configured memory.max_facts capacity policy evicted it")
         return memory_data
@@ -1697,7 +1915,7 @@ class DeerFlowClient:
         from deerflow.agents.memory import get_memory_manager
 
         manager = get_memory_manager()
-        return manager.delete_fact(fact_id, user_id=get_effective_user_id())
+        return manager.delete_fact(fact_id, user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
 
     def update_memory_fact(
         self,
@@ -1716,6 +1934,7 @@ class DeerFlowClient:
             category=category,
             confidence=confidence,
             user_id=get_effective_user_id(),
+            **self._memory_scope_kwargs(manager),
         )
 
     def get_memory_config(self) -> dict:
@@ -1754,7 +1973,7 @@ class DeerFlowClient:
     def upload_files(self, thread_id: str, files: list[str | Path]) -> dict:
         """Upload local files into a thread's uploads directory.
 
-        For PDF, PPT, Excel, and Word files, they are also converted to Markdown.
+        For PDF, Excel, PowerPoint (.pptx), and Word (.docx) files, they are also converted to Markdown.
 
         The uploads directory is writable from inside the sandbox, so neither
         the upload nor its Markdown companion is ever written through an
@@ -1776,12 +1995,21 @@ class DeerFlowClient:
                 or its filename is unsafe or reserved for upload staging.
         """
         validate_thread_id(thread_id)
+        from deerflow.projects.documents import auto_convert_documents_enabled
         from deerflow.uploads.companions import invalidate_overwritten_upload, register_companion
-        from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
+        from deerflow.utils.atomic_write import cleanup_failed_atomic_write
+        from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown, is_convertible_suffix
+
+        def converts(suffix: str) -> bool:
+            # DeerFlow's own formats are converted here as before. A converter an
+            # extension registered is a third-party parser, so it runs only when the
+            # operator opted in with uploads.auto_convert_documents, as in the Gateway.
+            if suffix.lower() in CONVERTIBLE_EXTENSIONS:
+                return True
+            return is_convertible_suffix(suffix) and auto_convert_documents_enabled(self._app_config)
 
         # Validate all files upfront to avoid partial uploads.
-        resolved_files = []
-        seen_names: set[str] = set()
+        validated_files = []
         has_convertible_file = False
         for f in files:
             p = Path(f)
@@ -1789,15 +2017,16 @@ class DeerFlowClient:
                 raise FileNotFoundError(f"File not found: {f}")
             if not p.is_file():
                 raise ValueError(f"Path is not a file: {f}")
-            claim_seed = normalize_filename(p.name)
-            dest_name = claim_unique_filename(claim_seed, seen_names)
-            resolved_files.append((p, dest_name, claim_seed))
-            if not has_convertible_file and p.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+            validated_files.append((p, normalize_filename(p.name)))
+            if not has_convertible_file and converts(p.suffix):
                 has_convertible_file = True
 
         uploads_dir = ensure_uploads_dir(thread_id)
         with os.scandir(uploads_dir) as entries:
-            existing_names = {entry.name for entry in entries if entry.is_file(follow_symlinks=False)}
+            seen_names = {entry.name for entry in entries}
+        # Reserve all originals before their Markdown companions, including names from earlier requests.
+        existing_folded = {name.casefold() for name in seen_names}
+        resolved_files = [(p, claim_unique_filename(seed, seen_names), seed) for p, seed in validated_files]
         uploaded_files: list[dict] = []
         skipped_files: list[str] = []
 
@@ -1818,45 +2047,48 @@ class DeerFlowClient:
             return asyncio.run(convert_file_to_markdown(path, output_path=output_path))
 
         conversion_sources = None
+        capture_names: set[str] = set()
         try:
             for src_path, dest_name, claim_seed in resolved_files:
                 try:
                     conversion_source = None
-                    if src_path.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+                    if converts(src_path.suffix):
                         if conversion_sources is None:
-                            conversion_sources = tempfile.TemporaryDirectory(prefix="deerflow-upload-source-")
-                        conversion_source = Path(conversion_sources.name) / dest_name
-                    if dest_name in existing_names:
-                        if conversion_source is not None:
-                            dest = copy_upload_file_no_symlink(uploads_dir, dest_name, src_path, snapshot_path=conversion_source)
-                        else:
-                            dest = copy_upload_file_no_symlink(uploads_dir, dest_name, src_path)
+                            conversion_sources = tempfile.TemporaryDirectory(prefix="deerflow-upload-source-", ignore_cleanup_errors=True)
+                        conversion_source = Path(conversion_sources.name) / claim_unique_filename(claim_seed, capture_names)
+                    if claim_seed.casefold() in existing_folded:
+                        dest = copy_upload_file_no_symlink(uploads_dir, claim_seed, src_path, snapshot_path=conversion_source, reservation=(dest_name, seen_names))
                     else:
                         dest = publish_upload_copy(uploads_dir, dest_name, src_path, claim_seed=claim_seed, seen_names=seen_names, snapshot_path=conversion_source)
-                        dest_name = dest.name
                 except UnsafeUploadPathError:
                     if conversion_source is not None:
-                        conversion_source.unlink(missing_ok=True)
-                    logger.warning("Skipping upload with unsafe destination: %s", dest_name)
-                    skipped_files.append(dest_name)
+                        # Skipping one unsafe file must survive a failed discard,
+                        # or a locked temp turns the skip into a batch failure.
+                        cleanup_failed_atomic_write(conversion_source)
+                    logger.warning("Skipping upload with unsafe destination: %s", claim_seed)
+                    skipped_files.append(claim_seed)
                     continue
                 invalidate_overwritten_upload(dest)
+                # Same-name collisions land under the next free ``_N`` suffix;
+                # report the name the bytes actually landed under, never the
+                # requested one (issue #3750).
+                resolved_name = dest.name
 
                 info: dict[str, Any] = {
-                    "filename": dest_name,
+                    "filename": resolved_name,
                     "size": dest.stat().st_size,
                     "path": str(dest),
-                    "virtual_path": upload_virtual_path(dest_name),
-                    "artifact_url": upload_artifact_url(thread_id, dest_name),
+                    "virtual_path": upload_virtual_path(resolved_name),
+                    "artifact_url": upload_artifact_url(thread_id, resolved_name),
                 }
-                if dest_name != src_path.name:
+                if resolved_name != src_path.name:
                     info["original_filename"] = src_path.name
 
-                if src_path.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+                if converts(src_path.suffix):
                     # Reserve companion .md name before convert so two stems
                     # that collapse to the same .md (or a prior .md upload)
                     # cannot silently overwrite each other.
-                    provisional_md_name = Path(dest_name).with_suffix(".md").name
+                    provisional_md_name = Path(resolved_name).with_suffix(".md").name
                     unique_md_name = claim_unique_filename(provisional_md_name, seen_names)
                     try:
                         # Convert the same private capture used to publish the
@@ -1901,12 +2133,16 @@ class DeerFlowClient:
                         seen_names.discard(unique_md_name)
 
                 if conversion_source is not None:
-                    conversion_source.unlink(missing_ok=True)
+                    # The upload already succeeded; a capture we cannot discard
+                    # must not replace that result or drop the later files.
+                    cleanup_failed_atomic_write(conversion_source)
                 uploaded_files.append(info)
         finally:
             if conversion_pool is not None:
                 conversion_pool.shutdown(wait=True)
             if conversion_sources is not None:
+                # ignore_cleanup_errors keeps a locked capture from turning a
+                # decided batch outcome into a cleanup error.
                 conversion_sources.cleanup()
 
         message = f"Successfully uploaded {len(uploaded_files)} file(s)"

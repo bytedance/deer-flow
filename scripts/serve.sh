@@ -31,14 +31,6 @@ set -e
 REPO_ROOT="$(builtin cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd -P)"
 cd "$REPO_ROOT"
 
-# ── Load .env ────────────────────────────────────────────────────────────────
-
-if [ -f "$REPO_ROOT/.env" ]; then
-    set -a
-    source "$REPO_ROOT/.env"
-    set +a
-fi
-
 _pick_python() {
     local candidate
     for candidate in python3 python py; do
@@ -57,6 +49,23 @@ _pick_python() {
     done
     return 1
 }
+
+# ── Load .env ────────────────────────────────────────────────────────────────
+
+# .env is data, not a script: sourcing it turned `$$` into this shell's PID, ran
+# backticks and `$(...)`, and ran the second word of an unquoted value with a
+# space as a command. dotenv_exports.py parses it like python-dotenv, keeping the
+# launcher's `$NAME` / `${NAME:-default}` / leading `~` expansion and its
+# precedence over inherited variables, and prints shell-quoted exports.
+if [ -f "$REPO_ROOT/.env" ]; then
+    if ! DOTENV_PYTHON="$(_pick_python)"; then
+        echo "✗ Python 3 is required to read .env." >&2
+        exit 1
+    fi
+    DOTENV_EXPORTS="$("$DOTENV_PYTHON" "$REPO_ROOT/scripts/dotenv_exports.py" "$REPO_ROOT/.env")" || exit 1
+    eval "$DOTENV_EXPORTS"
+    unset DOTENV_PYTHON DOTENV_EXPORTS
+fi
 
 # ── Argument parsing ─────────────────────────────────────────────────────────
 
@@ -312,6 +321,22 @@ if [ "$ACTION" = "stop" ]; then
     exit 0
 fi
 
+# The Gateway starts in backend/. Check an explicit selector there, and use
+# that same directory for extras detection so a checkout file cannot shadow it.
+CONFIG_LOOKUP_DIR="$REPO_ROOT"
+if [ -n "$DEER_FLOW_CONFIG_PATH" ]; then
+    CONFIG_LOOKUP_DIR="$REPO_ROOT/backend"
+    if ! (cd "$CONFIG_LOOKUP_DIR" && [ -f "$DEER_FLOW_CONFIG_PATH" ]); then
+        echo "✗ No DeerFlow config file found at DEER_FLOW_CONFIG_PATH=$DEER_FLOW_CONFIG_PATH (checked from $CONFIG_LOOKUP_DIR)."
+        exit 1
+    fi
+elif [ ! -f "${DEER_FLOW_PROJECT_ROOT:-$REPO_ROOT}/config.yaml" ] && \
+     [ ! -f backend/config.yaml ] && [ ! -f config.yaml ]; then
+    echo "✗ No DeerFlow config file found."
+    echo "  Run 'make setup' (recommended) or 'make config' to generate config.yaml."
+    exit 1
+fi
+
 ALREADY_STOPPED=false
 if [ "$ACTION" = "restart" ]; then
     stop_all
@@ -388,27 +413,19 @@ if ! $ALREADY_STOPPED; then
     sleep 1
 fi
 
-# ── Config check ─────────────────────────────────────────────────────────────
-
-if ! { \
-        [ -n "$DEER_FLOW_CONFIG_PATH" ] && [ -f "$DEER_FLOW_CONFIG_PATH" ] || \
-        [ -f "$DEER_FLOW_PROJECT_ROOT/config.yaml" ] || \
-        [ -f backend/config.yaml ] || \
-        [ -f config.yaml ]; \
-    }; then
-    echo "✗ No DeerFlow config file found."
-    echo "  Run 'make setup' (recommended) or 'make config' to generate config.yaml."
-    exit 1
+CONFIG_UPGRADED=false
+# A successful early upgrade lets extras detection use the upgraded config.
+if $SKIP_INSTALL; then
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"
+    CONFIG_UPGRADED=true
+elif (cd "$REPO_ROOT/backend" && uv run --no-sync python -c "import deerflow" >/dev/null 2>&1) &&
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"; then
+    CONFIG_UPGRADED=true
+else
+    echo "[serve.sh] Deferring config upgrade until after backend dependency sync"
 fi
 
-bash "$REPO_ROOT/scripts/config-upgrade.sh"
-
 # ── Install dependencies ────────────────────────────────────────────────────
-
-# Pick a runnable Python for the extras detector. On Windows/Git Bash,
-# `python3` can resolve to the Microsoft Store alias in WindowsApps, which is
-# present on PATH but not executable from Bash.
-DETECT_PYTHON="$(_pick_python || true)"
 
 # Resolve uv extras (postgres, etc.) from UV_EXTRAS or config.yaml so that
 # `uv sync` does not wipe out optional dependencies on every restart. See
@@ -419,12 +436,26 @@ DETECT_PYTHON="$(_pick_python || true)"
 # Stderr is intentionally NOT redirected so the user sees:
 #   - whitelist warnings (e.g. "ignoring invalid UV_EXTRAS entry ';'");
 #   - detector crashes (e.g. unexpected Python error).
-# `|| true` keeps `set -e` from killing dev startup on a detector failure;
-# the result is just an empty UV_EXTRAS_FLAGS, which means "no extras".
-UV_EXTRAS_FLAGS=""
-if [ -n "$DETECT_PYTHON" ]; then
-    UV_EXTRAS_FLAGS=$("$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || { echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2; echo ""; })
-fi
+# If the detector fails, startup continues without extras.
+_detect_uv_extras() {
+    local detect_python=""
+    # Resolve the probed Python before changing directories so a relative PATH
+    # entry still points to the executable we probed at the checkout root.
+    if detect_python="$(_pick_python)" && detect_python="$(command -v "$detect_python")"; then
+        case "$detect_python" in
+            /*|[A-Za-z]:/*) ;;
+            */*) detect_python="$REPO_ROOT/$detect_python" ;;
+        esac
+        (
+            cd "$CONFIG_LOOKUP_DIR" && "$detect_python" "$REPO_ROOT/scripts/detect_uv_extras.py"
+        ) || {
+            echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2
+            echo ""
+        }
+    fi
+}
+
+UV_EXTRAS_FLAGS="$(_detect_uv_extras)"
 
 if ! $SKIP_INSTALL; then
     echo "Syncing dependencies..."
@@ -439,6 +470,21 @@ if ! $SKIP_INSTALL; then
     echo "✓ Dependencies synced"
 else
     echo "⏩ Skipping dependency install (--skip-install)"
+fi
+
+if ! $CONFIG_UPGRADED; then
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"
+    if ! $SKIP_INSTALL; then
+        POST_UPGRADE_UV_EXTRAS_FLAGS="$(_detect_uv_extras)"
+        if [ "$POST_UPGRADE_UV_EXTRAS_FLAGS" != "$UV_EXTRAS_FLAGS" ]; then
+            echo "Re-syncing backend dependencies for upgraded config extras..."
+            if [ -n "$POST_UPGRADE_UV_EXTRAS_FLAGS" ]; then
+                echo "  • uv extras: $POST_UPGRADE_UV_EXTRAS_FLAGS"
+            fi
+            (cd backend && uv sync --locked --quiet --all-packages $POST_UPGRADE_UV_EXTRAS_FLAGS) || { echo "✗ Backend dependency install failed"; exit 1; }
+            echo "✓ Backend dependencies re-synced"
+        fi
+    fi
 fi
 
 # ── Banner ───────────────────────────────────────────────────────────────────

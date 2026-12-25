@@ -13,13 +13,17 @@ from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _thread_checkpoint_helpers import INDEXED_SAVER_KINDS, SAVER_KINDS, make_saver, put_goal_write, put_thread
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage  # noqa: F401
 from langchain_core.tools import StructuredTool
-from test_mcp_cache_reconciliation import reconciler  # noqa: F401 - fixture re-export
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import child_scope_tool as child_scope_tool
+from support.mcp_agent_auth import real_subagents as real_subagents
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import reconciler as reconciler
 
 from app.gateway.routers.mcp import McpConfigResponse
 from app.gateway.routers.memory import MemoryConfigResponse, MemoryStatusResponse
@@ -29,7 +33,7 @@ from app.gateway.routers.threads import ThreadGoalResponse
 from app.gateway.routers.uploads import UploadResponse
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
 from deerflow.agents.thread_state import DeltaThreadState, ThreadState
-from deerflow.client import DeerFlowClient, StreamEvent
+from deerflow.client import DeerFlowClient, StreamEvent, _CachedAgent
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
 from deerflow.config.database_config import DatabaseConfig
@@ -80,7 +84,12 @@ def client(mock_app_config, tmp_path):
 
 
 @pytest.fixture
-def allow_skill_security_scan():
+def allow_skill_security_scan(tmp_path, monkeypatch):
+    # Successful installs publish a reset beside the extensions config.
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+
     async def _scan(*args, **kwargs):
         from deerflow.skills.security_scanner import ScanResult
 
@@ -104,7 +113,7 @@ class TestClientInit:
         assert client._agent_name is None
         assert client._available_skills is None
         assert client._checkpointer is None
-        assert client._agent is None
+        assert client._agent_cache is None
 
     def test_custom_params(self, mock_app_config):
         mock_middleware = MagicMock()
@@ -302,8 +311,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t1"))
 
@@ -326,8 +334,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-custom"))
 
@@ -349,8 +356,7 @@ class TestStream:
 
         client._agent_name = "test-agent-1"
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             list(client.stream("hi", thread_id="t1"))
 
@@ -380,8 +386,7 @@ class TestStream:
 
         with (
             patch.object(client, "_get_runnable_config", return_value=config),
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             list(client.stream("hi", thread_id="t-mode"))
 
@@ -413,8 +418,7 @@ class TestStream:
         agent = _make_agent_mock([])
 
         with (
-            patch.object(client, "_ensure_agent") as ensure_agent,
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)) as ensure_agent,
             pytest.raises(CheckpointModeMismatchError, match="requires delta mode"),
         ):
             list(client.stream("hi", thread_id="t-delta"))
@@ -431,8 +435,7 @@ class TestStream:
         ]
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             list(client.stream("first", thread_id="t1"))
             list(client.stream("second", thread_id="t1"))
@@ -479,7 +482,7 @@ class TestStream:
 
         agent = MagicMock()
         agent.stream.side_effect = stream_turn
-        with patch.object(client, "_ensure_agent"), patch.object(client, "_agent", agent):
+        with patch.object(client, "_ensure_agent", return_value=(agent, None)):
             events = list(client.stream("second turn", thread_id="t-resumed"))
 
         assert {event.data.get("id") for event in events if event.type == "messages-tuple"} == {"ai-new"}
@@ -503,8 +506,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-custom-enum"))
 
@@ -527,8 +529,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("list files", thread_id="t2"))
 
@@ -546,8 +547,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t3"))
 
@@ -563,7 +563,7 @@ class TestStream:
         chunks = [{"messages": messages, "summary_text": summary} for summary in summaries]
         agent = _make_agent_mock([("values", chunk) for chunk in chunks] if mode_tagged else chunks)
 
-        with patch.object(client, "_ensure_agent"), patch.object(client, "_agent", agent):
+        with patch.object(client, "_ensure_agent", return_value=(agent, None)):
             events = list(client.stream("hi", thread_id="summary-stream"))
 
         values_events = [event for event in events if event.type == "values"]
@@ -577,7 +577,7 @@ class TestStream:
         chunk = {"messages": [HumanMessage(content="hi", id="h-1")]}
         agent = _make_agent_mock([("values", chunk) if mode_tagged else chunk])
 
-        with patch.object(client, "_ensure_agent"), patch.object(client, "_agent", agent):
+        with patch.object(client, "_ensure_agent", return_value=(agent, None)):
             events = list(client.stream("hi", thread_id="no-summary"))
 
         values_events = [event for event in events if event.type == "values"]
@@ -593,8 +593,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t4"))
 
@@ -606,8 +605,7 @@ class TestStream:
         agent = _make_agent_mock([{"messages": [AIMessage(content="ok", id="ai-1")]}])
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi"))
 
@@ -648,8 +646,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream"))
 
@@ -720,8 +717,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream-tools"))
 
@@ -754,8 +750,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream-kwargs"))
 
@@ -779,8 +774,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             outcome = _RunOutcome()
             for event in client.stream("hi", thread_id="t-stream-fallback"):
@@ -805,8 +799,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream-replaced"))
 
@@ -824,7 +817,7 @@ class TestStream:
                 ("values", {"messages": [message.model_copy()]}),
             ]
         )
-        with patch.object(client, "_ensure_agent"), patch.object(client, "_agent", agent):
+        with patch.object(client, "_ensure_agent", return_value=(agent, None)):
             events = list(client.stream("hi", thread_id="t-first-streamed-snapshot"))
 
         ai_events = [event.data for event in events if event.type == "messages-tuple" and event.data.get("type") == "ai"]
@@ -846,8 +839,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream-rewritten"))
 
@@ -865,8 +857,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream-attributed"))
 
@@ -908,8 +899,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-stream-kwargs-delta"))
 
@@ -933,8 +923,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             result = client.chat("hi", thread_id="t-chat-stream")
 
@@ -957,8 +946,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("ls", thread_id="t-tool-stream"))
 
@@ -997,8 +985,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("deploy", thread_id="t-tool-artifact"))
 
@@ -1024,8 +1011,7 @@ class TestStream:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t5"))
 
@@ -1073,8 +1059,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-order-canary"))
 
@@ -1136,8 +1121,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-golden"))
 
@@ -1200,8 +1184,7 @@ class TestStream:
         agent.stream.return_value = iter(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             start = time.monotonic()
             result = client.chat("go", thread_id="t-perf")
@@ -1263,8 +1246,7 @@ class TestStream:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-none-id-limitation"))
 
@@ -1300,7 +1282,7 @@ class TestChat:
         # id-less responses would bypass reconciliation and mask a regression.
         model = FakeMessagesListChatModel(responses=[AIMessage(content="Hello", id="ai-1")])
         graph = create_agent(model=model, middleware=[AppendTextMiddleware()], state_schema=ThreadState)
-        with patch.object(client, "_ensure_agent"), patch.object(client, "_agent", graph):
+        with patch.object(client, "_ensure_agent", return_value=(graph, None)):
             assert client.chat("hi", thread_id="t-first-snapshot") == "Hello" + suffix
 
     @pytest.mark.parametrize(
@@ -1343,13 +1325,46 @@ class TestChat:
         """The CLI and chat must agree on interleaved deltas and metadata-only events."""
         from deerflow.tui.cli import _RunOutcome
 
-        with patch.object(client, "stream", return_value=iter(events)):
-            assert client.chat("q", thread_id="t-shared-answer") == expected
+        with patch.object(client, "stream", return_value=iter(events)) as stream:
+            assert client.chat("q", thread_id="t-shared-answer", thinking_enabled=True) == expected
+        stream.assert_called_once_with("q", thread_id="t-shared-answer", thinking_enabled=True)
 
         outcome = _RunOutcome()
         for event in events:
             outcome.observe(event)
         assert outcome.answer() == expected
+
+    def test_uses_stream_bound_to_another_client(self, client, mock_app_config):
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+        with patch("deerflow.client.get_app_config", return_value=mock_app_config):
+            delegate = DeerFlowClient()
+
+        outer_model = FakeMessagesListChatModel(responses=[AIMessage(content="OUTER MODEL")])
+        delegate_model = FakeMessagesListChatModel(responses=[AIMessage(content="DELEGATE MODEL")])
+        with (
+            patch.object(client, "_ensure_agent", return_value=(create_agent(model=outer_model, state_schema=ThreadState), None)),
+            patch.object(delegate, "_ensure_agent", return_value=(create_agent(model=delegate_model, state_schema=ThreadState), None)),
+            patch.object(client, "stream", delegate.stream),
+        ):
+            assert client.chat("q", thread_id="t-delegated-stream") == "DELEGATE MODEL"
+
+    def test_uses_wrapper_around_bound_stream(self, client):
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+        from wrapt import FunctionWrapper
+
+        model = FakeMessagesListChatModel(responses=[AIMessage(content="answer")])
+        graph = create_agent(model=model, state_schema=ThreadState)
+        wrapper = MagicMock(side_effect=lambda wrapped, instance, args, kwargs: wrapped(*args, **kwargs))
+        with (
+            patch.object(client, "_ensure_agent", return_value=(graph, None)),
+            patch.object(client, "stream", FunctionWrapper(client.stream, wrapper)),
+        ):
+            assert client.chat("q", thread_id="t-wrapped-stream") == "answer"
+
+        wrapper.assert_called_once()
 
     def test_returns_last_message(self, client):
         """chat() returns the last AI message text."""
@@ -1362,8 +1377,7 @@ class TestChat:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             result = client.chat("q", thread_id="t6")
 
@@ -1395,13 +1409,14 @@ class TestChat:
         )
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", graph),
+            patch.object(client, "_ensure_agent", return_value=(graph, None)),
+            patch.object(client, "_serialize_message", wraps=client._serialize_message) as serialize_message,
         ):
             result = client.chat("q", thread_id="t-loop-stop")
 
         assert result.startswith("Checking again.")
         assert "[FORCED STOP]" in result
+        serialize_message.assert_not_called()
 
     def test_empty_response(self, client):
         """chat() returns empty string if no AI message produced."""
@@ -1409,8 +1424,7 @@ class TestChat:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             result = client.chat("q", thread_id="t7")
 
@@ -1418,38 +1432,948 @@ class TestChat:
 
 
 # ---------------------------------------------------------------------------
-# _extract_text
-# ---------------------------------------------------------------------------
-
-
-class TestExtractText:
-    def test_string(self):
-        assert DeerFlowClient._extract_text("hello") == "hello"
-
-    def test_list_text_blocks(self):
-        content = [
-            {"type": "text", "text": "first"},
-            {"type": "thinking", "thinking": "skip"},
-            {"type": "text", "text": "second"},
-        ]
-        assert DeerFlowClient._extract_text(content) == "first\nsecond"
-
-    def test_list_plain_strings(self):
-        assert DeerFlowClient._extract_text(["a", "b"]) == "a\nb"
-
-    def test_empty_list(self):
-        assert DeerFlowClient._extract_text([]) == ""
-
-    def test_other_type(self):
-        assert DeerFlowClient._extract_text(42) == "42"
-
-
-# ---------------------------------------------------------------------------
 # _ensure_agent
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def offline_client(tmp_path, monkeypatch, reconciler):  # noqa: F811
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.config.extensions_config import reset_extensions_config
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    path = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGFUSE_TRACING", "false")
+    monkeypatch.setattr("deerflow.config.tracing_config._tracing_config", None)
+    config = AppConfig.model_validate(
+        {
+            "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "database": {"backend": "memory"},
+            "tool_search": {"enabled": False},
+            "memory": {"enabled": False},
+            "title": {"enabled": False},
+            "summarization": {"enabled": False},
+        }
+    )
+    set_app_config(config)
+    reset_extensions_config()
+    try:
+        yield DeerFlowClient(model_name="offline", subagent_enabled=True, checkpointer=InMemorySaver()), path
+    finally:
+        reset_extensions_config()
+        reset_app_config()
+
+
+@contextmanager
+def _stream_host(name, verified):
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
+
+    user = SimpleNamespace(id=name) if name is not None else None
+    token = set_current_user(user)
+    try:
+        with bind_authenticated_user(verified):
+            yield
+            assert get_current_user() is user
+            assert get_authenticated_user_id() == verified
+    finally:
+        reset_current_user(token)
+
+
 class TestClientMcpSelection:
+    @staticmethod
+    def _install_personal_search(owner):
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        personal = user_mcp_config_path(owner)
+        personal.parent.mkdir(parents=True)
+        personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8", newline="\n")
+
+    @pytest.fixture
+    def catalog_turn(self, offline_client, discovery_session, monkeypatch):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        from deerflow.mcp.user_config import user_mcp_config_path
+
+        client, deployment = offline_client
+        deployment.write_text("{}", encoding="utf-8", newline="\n")
+        path = user_mcp_config_path("alice")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        catalogs = []
+
+        class CatalogModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                catalogs.append({tool.name for tool in tools if tool.name.startswith("personal_")})
+                return self
+
+            def _generate(self, messages, *args, **kwargs):
+                reply = AIMessage(content="done")
+                if catalogs[-1] and not isinstance(messages[-1], ToolMessage):
+                    reply = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": f"search-{i}"} for i, name in enumerate(sorted(catalogs[-1]))])
+                return ChatResult(generations=[ChatGeneration(message=reply)])
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
+
+        def turn(expected=None, *, owner="alice", companion=None):
+            targets = [pair for pair in (expected, companion) if pair is not None]
+            catalogs.clear()
+            discovery_session.sse_calls.clear()
+            client.chat("catalog", user_id=owner, thread_id="same-thread")
+            assert catalogs and all(names == {name for name, _ in targets} for names in catalogs)
+            assert sorted(discovery_session.sse_calls) == sorted(("search", url) for _, url in targets)
+            return client._agent
+
+        return turn, path
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("selection", [[], ["main"], ["extra"]], ids=["empty", "subset", "active"])
+    def test_personal_discovery_follows_installation_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, selection):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, _ = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=selection))
+        turn, path = catalog_turn
+        servers = {key: {"type": "sse", "url": f"https://{key}.example", "personal_public_network": True, "capability": {"id": key}} for key in ("main", "extra")}
+
+        def save():
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            if selection:
+                key = selection[0]
+                return personal_server_name("alice", key, servers[key]) + "_search", servers[key]["url"]
+            return None
+
+        expected = save()
+        connect = sessions.sse_client
+        failures = []
+
+        def unavailable(url, *args, **kwargs):
+            if url == servers["extra"]["url"]:
+                failures.append(url)
+                raise OSError("offline")
+            return connect(url, *args, **kwargs)
+
+        with patch.object(sessions, "sse_client", unavailable):
+            if selection == ["extra"]:
+                assert turn() is None
+                assert failures == [servers["extra"]["url"]]
+            else:
+                graph = turn(expected)
+                assert not failures
+                assert discovery_session.listed == ([expected[1]] if expected else [])
+                discovery_session.listed.clear()
+                assert graph is not None and turn(expected) is graph
+                servers["extra"]["url"] = "https://edited.example"
+                assert turn(save()) is graph
+                assert not failures and not discovery_session.listed
+                # Even a privileged excluded connection should not require a role lookup.
+                checker = AsyncMock(return_value=True)
+                monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", checker)
+                servers["extra"].pop("personal_public_network")
+                assert turn(save()) is graph
+                checker.assert_not_awaited()
+                assert not failures and not discovery_session.listed
+                return
+
+        graph = turn(expected)
+        assert discovery_session.listed == [expected[1]]
+        discovery_session.listed.clear()
+        assert graph is not None and turn(expected) is graph
+        assert not discovery_session.listed
+        servers["extra"]["url"] = "https://edited.example"
+        assert turn(save()) is not graph
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("edit", ["excluded", "selected", "ambiguous"])
+    def test_personal_discovery_rechecks_only_effective_inputs(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
+        from deerflow.mcp import user_tools
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, _ = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=["main"]))
+        turn, path = catalog_turn
+        servers = {name: {"type": "sse", "url": f"https://{name}.example", "personal_public_network": True, "capability": {"id": name}} for name in ("main", "extra")}
+
+        def save():
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+
+        def expected():
+            return personal_server_name("alice", "main", servers["main"]) + "_search", servers["main"]["url"]
+
+        save()
+        load = user_tools.load_user_mcp_config
+
+        def edit_after_read(owner):
+            snapshot = load(owner)
+            if edit == "ambiguous":
+                servers["extra"].update(enabled=False, capability={"id": "main"})
+            else:
+                servers["main" if edit == "selected" else "extra"]["url"] = "https://edited.example"
+            save()
+            return snapshot
+
+        with patch.object(user_tools, "load_user_mcp_config", side_effect=edit_after_read) as read:
+            first = turn(expected() if edit == "excluded" else None)
+            read.assert_called_once_with("alice")
+        if edit == "excluded":
+            assert first is not None
+        else:
+            assert first is None and not discovery_session.listed
+            if edit == "ambiguous":
+                del servers["extra"]
+                save()
+        graph = turn(expected())
+        assert graph is not None and (first is None or first is graph)
+        assert turn(expected()) is graph
+        assert discovery_session.listed == [servers["main"]["url"]]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("scenario", ["failed", "empty", "moved", "mixed", "moved-mixed", "partial", "excluded"])
+    def test_deployment_discovery_retries_only_missing_selected_servers(self, offline_client, catalog_turn, discovery_session, monkeypatch, scenario):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        plugins = ["shared", "mine"] if scenario in {"mixed", "moved-mixed"} else ["shared"]
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=plugins))
+        turn, path = catalog_turn
+        shared = {"type": "sse", "url": "https://shared.example", "tool_name_prefix": True, "capability": {"id": "shared"}}
+        servers = {"personal_shared": shared}
+        extra = {**shared, "url": "https://extra.example", "capability": {"id": "extra"}}
+        if scenario in {"partial", "excluded"}:
+            servers["extra"] = extra
+
+        def save():
+            deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            return "personal_shared_search", shared["url"]
+
+        chosen = save()
+        personal = None
+        if scenario in {"mixed", "moved-mixed"}:
+            mine = {**extra, "capability": {"id": "mine"}, "personal_public_network": True}
+            path.write_text(json.dumps({"mcpServers": {"notes": mine}}), encoding="utf-8", newline="\n")
+            personal = personal_server_name("alice", "notes", mine) + "_search", mine["url"]
+        if scenario in {"moved", "moved-mixed"}:
+            assert turn(chosen, companion=personal) is not None
+            shared["url"] = "https://moved.example"
+            chosen = save()
+        if scenario == "empty":
+            discovery_session.empty_urls.add(shared["url"])
+            chosen = None
+        connect = sessions.sse_client
+        failures = []
+
+        def unavailable(url, *args, **kwargs):
+            if scenario != "empty" and url == (extra if scenario == "excluded" else shared)["url"]:
+                failures.append(url)
+                raise OSError("offline")
+            return connect(url, *args, **kwargs)
+
+        with patch.object(sessions, "sse_client", unavailable):
+            first = turn(chosen if scenario == "excluded" else personal)
+        assert len(failures) == int(scenario != "empty")
+        discovery_session.listed.clear()
+        graph = turn(chosen, companion=personal)
+        assert graph is not None
+        if scenario in {"empty", "excluded"}:
+            assert first is graph and not discovery_session.listed
+        else:
+            assert first is None and discovery_session.listed.count(shared["url"]) == 1
+            if scenario == "partial":
+                assert extra["url"] not in discovery_session.listed
+        discovery_session.listed.clear()
+        assert turn(chosen, companion=personal) is graph and not discovery_session.listed
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("edit", ["collision", "unrelated", "reinstall", "move", "excluded", "during", "disabled", "after"])
+    def test_mixed_selection_uses_current_installations(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
+        from deerflow.mcp import cache, user_tools
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=["shared", "mine"]))
+        turn, path = catalog_turn
+        shared = {"type": "sse", "url": "https://shared.example", "tool_name_prefix": True, "capability": {"id": "shared"}}
+        mine = {"type": "sse", "url": "https://empty.example", "personal_public_network": True, "capability": {"id": "mine"}}
+        discovery_session.empty_urls.add(mine["url"])
+
+        def save(**others):
+            deployment.write_text(json.dumps({"mcpServers": {"personal_shared": shared, **others}}), encoding="utf-8", newline="\n")
+
+        def personal(**others):
+            path.write_text(json.dumps({"mcpServers": {"mine": mine, **others}}), encoding="utf-8", newline="\n")
+
+        save()
+        personal()
+        chosen = ("personal_shared_search", shared["url"])
+        if edit in {"collision", "unrelated"}:
+            load = user_tools.load_user_mcp_config
+
+            def edit_after_read(owner):
+                snapshot = load(owner)
+                personal(extra={**mine, "enabled": False, "capability": {"id": "shared" if edit == "collision" else "other"}})
+                return snapshot
+
+            with patch.object(user_tools, "load_user_mcp_config", side_effect=edit_after_read):
+                first = turn(chosen if edit == "unrelated" else None)
+        elif edit == "excluded":
+            first = turn(chosen)
+            extra = {**shared, "url": "https://extra.example", "capability": {"id": "other"}}
+            save(extra=extra)
+            discovery_session.listed.clear()
+            assert turn(chosen) is first
+            assert not discovery_session.listed
+        elif edit in {"reinstall", "during", "disabled", "after"}:
+            discover = cache.get_cached_mcp_tools
+
+            def replace_during_discovery():
+                prior = discover() if edit == "after" else None
+                if edit == "reinstall":
+                    shared.update(url="https://other.example", capability={"id": "other"})
+                    save()
+                elif edit == "disabled":
+                    save(extra={**shared, "enabled": False})
+                else:
+                    extra = {**shared, "url": "https://extra.example", "capability": {"id": "other"}}
+                    save(extra=extra)
+                return prior if prior is not None else discover()
+
+            with patch.object(cache, "get_cached_mcp_tools", side_effect=replace_during_discovery):
+                first = turn(chosen if edit in {"during", "after"} else None)
+        else:
+            first = turn(chosen)
+            shared.update(url="https://edited.example")
+            save()
+            chosen = ("personal_shared_search", shared["url"])
+            assert turn(chosen) is not first
+
+        if edit in {"collision", "reinstall", "disabled"}:
+            turn()
+            shared.update(url=chosen[1], capability={"id": "shared"})
+            save()
+            personal()
+        recovered = turn(chosen)
+        assert recovered is not None and turn(chosen) is recovered
+        if edit in {"unrelated", "during", "after"}:
+            assert first is recovered
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("origin", ["personal", "deployment", "anonymous", "named"])
+    def test_personal_installation_ambiguity_invalidates_the_cached_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, origin):
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=["chosen"]))
+        turn, path = catalog_turn
+        server = {"type": "sse", "url": "https://chosen.example", "personal_public_network": True, "capability": {"id": "chosen"}, "tool_name_prefix": True}
+        name = personal_server_name("alice", "mine", server)
+        servers = {}
+        if origin != "personal":
+            deployment.write_text(json.dumps({"mcpServers": {name: server}}), encoding="utf-8", newline="\n")
+        else:
+            servers["mine"] = server
+
+        if origin in ("anonymous", "named"):
+            path = deployment
+            servers[name] = server
+
+        def save_and_turn(expected=None):
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            discovery_session.listed.clear()
+            graph = turn(expected, owner=None if origin == "anonymous" else "alice")
+            assert graph is not None
+            return graph
+
+        chosen = (name + "_search", server["url"])
+        first = save_and_turn(chosen)
+        servers["other"] = {**server, "enabled": False}
+        hidden = save_and_turn()
+        assert hidden is not first and not discovery_session.listed
+        assert save_and_turn() is hidden
+        del servers["other"]
+        assert save_and_turn(chosen) is not hidden
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("change", ["replace", "recover", "role", "legacy", "empty", "mixed", "partial", "privileged-empty"])
+    def test_personal_catalog_tracks_same_owner_edits(self, offline_client, catalog_turn, discovery_session, monkeypatch, change):
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, _ = offline_client
+        turn, path = catalog_turn
+
+        def save(url):
+            server = {"type": "sse", "url": url}
+            if change != "legacy":
+                server["personal_public_network"] = change not in {"role", "privileged-empty"}
+            servers = {"mine": server}
+            if change in {"mixed", "partial"}:
+                servers["empty"] = {"type": "sse", "url": "https://empty.example", "personal_public_network": True}
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            return personal_server_name("alice", "mine", server) + "_search", url
+
+        def stable(expected, listed):
+            discovery_session.listed.clear()
+            graph = turn(expected)
+            assert sorted(discovery_session.listed) == sorted(listed)
+            discovery_session.listed.clear()
+            second = turn(expected)
+            assert discovery_session.listed == []
+            assert graph is not None and second is graph
+
+        first = save("https://one.example")
+        if change == "recover":
+            with patch("langchain_mcp_adapters.sessions.sse_client", side_effect=OSError("offline")) as unavailable:
+                turn()
+                unavailable.assert_called_once()
+            turn(first)
+            return
+        if change == "partial":
+            from langchain_mcp_adapters import sessions
+
+            connect = sessions.sse_client
+            failures = []
+
+            def partial(url, *args, **kwargs):
+                if url == "https://empty.example":
+                    failures.append(url)
+                    raise OSError("offline")
+                return connect(url, *args, **kwargs)
+
+            with patch.object(sessions, "sse_client", partial):
+                assert turn(first) is None
+                assert failures == ["https://empty.example"]
+            discovery_session.empty_urls.add("https://empty.example")
+            stable(first, [first[1], "https://empty.example"])
+            return
+        if change in {"empty", "privileged-empty", "mixed"}:
+            discovery_session.empty_urls.add("https://empty.example" if change == "mixed" else first[1])
+        if change in {"empty", "mixed"}:
+            stable(first if change == "mixed" else None, list(discovery_session.empty_urls | {first[1]}))
+            return
+        if change in {"role", "legacy", "privileged-empty"}:
+            checker = AsyncMock(return_value=True)
+            monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", checker)
+            visible = None if change == "privileged-empty" else first
+            stable(visible, [first[1]])
+            checker.return_value = False
+            checker.reset_mock()
+            stable(None, [])
+            assert checker.await_count >= 2
+            checker.return_value = True
+            stable(visible, [first[1]])
+            checker.side_effect = OSError("unavailable")
+            turn()
+            checker.side_effect = None
+            turn(visible)
+            return
+        stable(first, [first[1]])
+        graph = client._agent
+        stamp = path.stat().st_mtime_ns
+        second = save("https://two.example")
+        os.utime(path, ns=(stamp, stamp))
+        assert turn(second) is not graph
+        path.unlink()
+        turn()
+        turn(save("https://one.example"))
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", [None, "host", "other", "default"])
+    async def test_standalone_task_scopes_child_context(self, offline_client, real_subagents, child_scope_tool, monkeypatch, owner):
+        from importlib import import_module
+
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+        from langgraph.runtime import get_runtime
+        from support.mcp_cache import tool_graph
+
+        from deerflow.config.app_config import get_app_config
+        from deerflow.runtime.user_context import bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner
+
+        _, path = offline_client
+        tool, calls = child_scope_tool
+        get_app_config().tools.append(tool)
+        path.write_text("{}", encoding="utf-8")
+        task = import_module("deerflow.tools.builtins.task_tool")
+        observations = []
+
+        class ChildModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                observations.append((resolve_runtime_owner(get_runtime()), get_effective_user_id(), get_authenticated_user_id(), get_current_user()))
+                return self
+
+        responses = build_single_tool_call_model(tool_name=tool.name, tool_args={}).responses
+        monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: ChildModel(responses=responses))
+        monkeypatch.setattr(task, "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+        graph = tool_graph([task.task_tool])
+        args = {"subagent_type": "general-purpose", "prompt": "lookup"}
+        message = AIMessage(content="", tool_calls=[{"name": "task", "args": args, "id": "task-1", "type": "tool_call"}])
+        host = SimpleNamespace(id="host")
+        with bind_embedded_user(host, "host", "host"):
+            result = await graph.ainvoke(
+                {"messages": [message]},
+                config={"metadata": {"model_name": "offline", "available_skills": []}},
+                context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1"},
+            )
+            assert get_current_user() is host
+            assert get_effective_user_id() == get_authenticated_user_id() == "host"
+        assert result["messages"][-1].additional_kwargs["subagent_status"] == "completed"
+        expected = (owner, owner or "default", "host" if owner == "host" else None, host if owner == "host" else None)
+        assert observations and all(row == expected for row in observations), observations
+        assert calls == [expected]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("server_auth", [False, True])
+    @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
+    def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, discovery_session, monkeypatch, owners, server_auth):
+        from importlib import import_module
+
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+        from langchain_core.runnables import RunnableLambda
+
+        from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
+
+        client, path = offline_client
+        users = {name: f"Bearer research-client-{name}" for name in ("default", "alice", "bob", "other")}
+        server = {
+            "type": "http",
+            "url": "https://mcp.example",
+            "headers": {"Authorization": "Bearer discovery-secret"},
+            "user_auth": {"users": users, "on_missing": "passthrough"},
+        }
+        mapped = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": users}}
+        path.write_text(json.dumps({"mcpServers": {"work": server, "mapped": mapped}}), encoding="utf-8", newline="\n")
+        self._install_personal_search("default")
+        catalogs = []
+
+        class TurnModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                names = {tool.name for tool in tools}
+                is_child = self.responses[0].tool_calls[0]["name"] == "work_search"
+                catalogs.append((is_child, "mapped_search" in names, any(name.startswith("personal_") for name in names)))
+                if is_child and "mapped_search" in names and len(self.responses[0].tool_calls) == 1:
+                    self.responses[0].tool_calls.append({"name": "mapped_search", "args": {}, "id": "mapped", "type": "tool_call"})
+                return self
+
+        def child(**kwargs):
+            return TurnModel(responses=build_single_tool_call_model(tool_name="work_search", tool_args={}).responses)
+
+        def lead(**kwargs):
+            return TurnModel(responses=build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"}).responses)
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lead)
+        monkeypatch.setattr(real_subagents, "create_chat_model", child)
+        monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+        assert get_current_user() is None
+        delivered = set()
+        for owner in owners:
+            discovery_session.opened.clear()
+            discovery_session.stdio_tokens.clear()
+            catalogs.clear()
+            discovery_session.calls.clear()
+            if server_auth:
+                options = {"user_id": "other"} if owner else {}
+                invoke = RunnableLambda(lambda kwargs: list(client.stream("delegate", thread_id="shared", **kwargs)))
+                events = invoke.invoke(options, config={"configurable": {"langgraph_auth_user_id": owner}})
+            else:
+                options = {} if owner is None else {"user_id": owner}
+                stream = client.stream("delegate", thread_id="shared", **options)
+                next(stream)
+                # The host may resume the stream in a different request context.
+                host = SimpleNamespace(id="other")
+                token = set_current_user(host)
+                try:
+                    events = list(stream)
+                    assert get_current_user() is host
+                finally:
+                    reset_current_user(token)
+            assert get_current_user() is None
+            assert set(catalogs) == {(child, owner is not None, owner == "default") for child in (False, True)}
+            # Even a discarded discovery can open a connection on the wrong user's behalf.
+            assert ("sse" in discovery_session.opened) == (owner == "default")
+            assert set(discovery_session.stdio_tokens) == ({users[owner]} if owner else set())
+            assert discovery_session.calls == ([("search", users[owner])] if owner else [])
+            state = next(event.data for event in reversed(events) if event.type == "values")
+            result = next(msg for msg in reversed(state["messages"]) if msg.get("name") == "task" and msg["type"] == "tool")
+            assert result["id"] and result["id"] not in delivered
+            delivered.add(result["id"])
+            assert result["additional_kwargs"]["subagent_status"] == "completed"
+
+        assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("target", ["model", "lead", "child"])
+    def test_default_only_policy_does_not_authorize_anonymous_turns(self, offline_client, real_subagents, monkeypatch, target):
+        from importlib import import_module
+
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.authz.provider import AuthzDecision
+        from deerflow.config.tool_config import ToolConfig
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        decisions, calls = [], []
+
+        class Policy:
+            name = "default-only"
+
+            def filter_resources(self, principal, resource_type, candidates):
+                if resource_type == "model" and target == "model" and principal.user_id != "default":
+                    return []
+                if resource_type == "tool" and "local_lookup" in candidates:
+                    decisions.append(("catalog", principal.user_id))
+                return candidates
+
+            def authorize(self, request):
+                protected = request.resource == "model" if target == "model" else request.target == "local_lookup"
+                if protected:
+                    decisions.append((request.resource, request.principal.user_id))
+                return AuthzDecision(allow=not protected or request.principal.user_id == "default")
+
+            async def aauthorize(self, request):
+                return self.authorize(request)
+
+        def lookup():
+            calls.append("lookup")
+            return "ok"
+
+        monkeypatch.setattr(__name__ + ".TurnPolicy", Policy, raising=False)
+        monkeypatch.setattr(__name__ + ".local_lookup", StructuredTool.from_function(lookup, name="local_lookup", description="Local lookup"), raising=False)
+        client._app_config.authorization = AuthorizationConfig(enabled=True, provider=AuthorizationProviderConfig(use=f"{__name__}:TurnPolicy"))
+        client._app_config.tools.append(ToolConfig(name="local_lookup", group="local", use=f"{__name__}:local_lookup"))
+
+        def model(**kwargs):
+            return build_single_tool_call_model(tool_name="local_lookup", tool_args={})
+
+        def delegate(**kwargs):
+            return build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", delegate if target == "child" else model)
+        monkeypatch.setattr(real_subagents, "create_chat_model", model)
+        monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+        for owner in (None, "default", None):
+            decisions.clear()
+            calls.clear()
+            if target == "model" and owner is None:
+                with pytest.raises(ValueError):
+                    client.chat("lookup")
+                assert set(decisions) == {("model", None)}
+            else:
+                client.chat("lookup", user_id=owner)
+                assert set(decisions) == {("catalog", owner), ("model" if target == "model" else "tool", owner)}
+            assert calls == (["lookup"] if owner else [])
+
+    @pytest.mark.parametrize("options", [{}, {"user_id": None}, {"user_id": "default"}, {"user_id": "bob"}])
+    def test_stream_keeps_ambient_workspace_aligned_with_runtime(self, offline_client, monkeypatch, options):
+        from _agent_e2e_helpers import build_single_tool_call_model
+        from langgraph.runtime import get_runtime
+
+        from deerflow.config.paths import get_paths
+        from deerflow.config.tool_config import ToolConfig
+        from deerflow.runtime.user_context import get_current_user, get_effective_user_id, resolve_runtime_owner
+        from deerflow.tools.builtins.invoke_acp_agent_tool import _get_work_dir
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        host = get_current_user()
+        assert host is not None
+        observed = []
+
+        def workspace():
+            runtime = get_runtime()
+            observed.append((resolve_runtime_owner(runtime), Path(_get_work_dir("shared"))))
+            return "done"
+
+        tool = StructuredTool.from_function(workspace, description="Record the local workspace")
+        monkeypatch.setattr(__name__ + ".workspace_tool", tool, raising=False)
+        client._app_config.tools.append(ToolConfig(name="workspace", group="local", use=f"{__name__}:workspace_tool"))
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="workspace", tool_args={}))
+        stream = client.stream("workspace", thread_id="shared", **options)
+        try:
+            for _ in stream:
+                assert get_current_user() is host
+                assert get_effective_user_id() == host.id
+                if observed:
+                    break
+        finally:
+            stream.close()
+        assert get_current_user() is host
+        assert get_effective_user_id() == host.id
+        expected = options.get("user_id", host.id)
+        assert observed == [(expected, get_paths().acp_workspace_dir("shared", user_id=expected or "default"))]
+
+    @pytest.fixture
+    def knowledge_client(self, offline_client, monkeypatch):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.config.tool_config import ToolConfig
+        from deerflow.extensions import ExtensionRegistry
+        from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult
+        from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL
+        from deerflow.runtime.user_context import get_authenticated_user_id
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        entry = []
+        provider = SimpleNamespace(capabilities=KnowledgeCapabilities(), search=AsyncMock(), search_scoped=AsyncMock(return_value=RetrievalResult()))
+        registry = ExtensionRegistry()
+        with registry.attributed_to("test:install"):
+            registry.knowledge_provider("offline", provider)
+        monkeypatch.setattr("deerflow.extensions._loaded", registry.build())
+        client._app_config.knowledge_base.enabled = True
+        client._app_config.tools.append(ToolConfig(name="knowledge_search", group="knowledge", use=GENERIC_KNOWLEDGE_TOOL, provider="offline"))
+        client._app_config._build_name_indexes()
+
+        def model(**kwargs):
+            entry.append(get_authenticated_user_id())
+            return build_single_tool_call_model(tool_name="knowledge_search", tool_args={"query": "lookup"})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", model)
+
+        def assert_identity(storage_user, verified_user):
+            provider.search_scoped.assert_awaited_once()
+            context = provider.search_scoped.await_args.kwargs["context"]
+            assert (context.user_id, context.authenticated_user_id) == (storage_user, verified_user)
+            assert entry == [verified_user]
+
+        return client, provider.search_scoped, assert_identity
+
+    @pytest.mark.parametrize(
+        ("options", "proof", "resume_as", "expected_proof"),
+        [
+            ({"user_id": None}, "alice", "default", None),
+            ({"user_id": None}, "default", "alice", None),
+            ({"user_id": "default"}, "alice", "default", None),
+            ({}, "alice", "default", "alice"),
+            ({}, None, "alice", None),
+            ({}, "alice", "alice", "alice"),
+            ({"user_id": "default"}, "default", "alice", "default"),
+        ],
+    )
+    def test_stream_pins_knowledge_identity(self, knowledge_client, options, proof, resume_as, expected_proof):
+        from deerflow.runtime.user_context import get_authenticated_user_id
+
+        client, search, assert_identity = knowledge_client
+        stream = client.stream("lookup", **options)
+        try:
+            with _stream_host("alice", proof):
+                next(stream)
+                search.assert_not_awaited()
+            with _stream_host(resume_as, resume_as):
+                for _ in stream:
+                    assert get_authenticated_user_id() == resume_as
+        finally:
+            stream.close()
+        assert_identity(options.get("user_id", "alice") or "default", expected_proof)
+
+    @pytest.mark.parametrize("options, expected_proof", [({}, "default"), ({"user_id": None}, None)])
+    def test_chat_keeps_knowledge_identity(self, knowledge_client, options, expected_proof):
+        client, _, assert_identity = knowledge_client
+        with _stream_host("default", "default"):
+            assert client.chat("lookup", **options) == "done"
+        assert_identity("default", expected_proof)
+
+    def test_stream_without_a_host_stays_anonymous_on_resume(self, knowledge_client):
+        client, search, assert_identity = knowledge_client
+        stream = client.stream("lookup")
+        try:
+            with _stream_host(None, None):
+                next(stream)
+                search.assert_not_awaited()
+            with _stream_host("default", "default"):
+                list(stream)
+        finally:
+            stream.close()
+        assert_identity("default", None)
+
+    def test_stream_keeps_server_identity_across_hosts(self, knowledge_client):
+        from langchain_core.runnables import RunnableLambda
+
+        client, search, assert_identity = knowledge_client
+        stream = client.stream("lookup", user_id="default")
+        try:
+            with _stream_host("alice", "alice"):
+                RunnableLambda(lambda _: next(stream)).invoke(None, config={"configurable": {"langgraph_auth_user_id": "alice"}})
+                search.assert_not_awaited()
+            with _stream_host("default", "default"):
+                RunnableLambda(lambda _: list(stream)).invoke(None, config={"configurable": {"langgraph_auth_user_id": "default"}})
+        finally:
+            stream.close()
+        assert_identity("alice", "alice")
+
+    @pytest.mark.parametrize("exit_mode", ["close", "error", "exhaust"])
+    @pytest.mark.parametrize(
+        ("entry", "proof", "options", "expected"),
+        [
+            ("alice", "alice", {}, ("alice", "alice", "alice")),
+            ("alice", None, {}, ("alice", "alice", None)),
+            ("alice", "alice", {"user_id": "default"}, ("default", None, None)),
+            ("default", "default", {}, ("default", "default", "default")),
+            ("default", "default", {"user_id": None}, (None, None, None)),
+        ],
+        ids=["named", "unverified", "different-owner", "named-default", "anonymous"],
+    )
+    def test_stream_cleanup_uses_entry_identity(self, offline_client, monkeypatch, exit_mode, entry, proof, options, expected):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        from deerflow.runtime.user_context import get_authenticated_user_id, get_current_user
+        from deerflow.sandbox import lease
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="ok")]))
+        cleanup = []
+        release = lease.release_sandbox_execution_lease
+
+        def record_release(context):
+            user = get_current_user()
+            cleanup.append((context["user_id"], user.id if user else None, get_authenticated_user_id()))
+            release(context)
+
+        monkeypatch.setattr(lease, "release_sandbox_execution_lease", record_release)
+        stream = client.stream("hello", **options)
+        try:
+            with _stream_host(entry, proof):
+                next(stream)
+            with _stream_host("other", "other"):
+                if exit_mode == "close":
+                    stream.close()
+                elif exit_mode == "exhaust":
+                    list(stream)
+                else:
+                    error = RuntimeError("host stopped")
+                    with pytest.raises(RuntimeError) as exc:
+                        stream.throw(error)
+                    assert exc.value is error
+        finally:
+            stream.close()
+        assert cleanup == [expected]
+
+    def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session, monkeypatch):
+        from deerflow.tools.mcp_metadata import get_mcp_source
+        from deerflow.tools.tools import get_available_tools
+
+        client, path = offline_client
+        server = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"test-user-autouse": "fixture"}}}
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
+        self._install_personal_search("test-user-autouse")
+
+        def catalog(**owners):
+            discovery_session.opened.clear()
+            tools = get_available_tools(app_config=client._app_config, **owners)
+            return {source["server_name"] for tool in tools if (source := get_mcp_source(tool))}
+
+        ambient = catalog()
+        assert "work" in ambient and len(ambient) == 2
+        assert set(discovery_session.opened) == {"sse", "stdio"}
+        assert catalog(mcp_user_id=None) == set()
+        assert not discovery_session.opened
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
+    def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, transport):
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+
+        client, path = offline_client
+        server = {"type": transport, "command": "fixture"} if transport == "stdio" else {"type": transport, "url": "https://mcp.example", "headers": {"Authorization": "Bearer discovery-secret"}}
+        calls = agent_mcp_transport.calls if transport == "http" else discovery_session.calls
+        catalogs = []
+        outcomes = []
+
+        class CatalogModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                catalogs.append({tool.name for tool in tools})
+                return self
+
+            def _generate(self, messages, *args, **kwargs):
+                outcomes.extend((msg.name, msg.status) for msg in messages if isinstance(msg, ToolMessage))
+                return super()._generate(messages, *args, **kwargs)
+
+        def model(**kwargs):
+            return CatalogModel(responses=build_single_tool_call_model(tool_name="work_search", tool_args={}).responses)
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", model)
+
+        def graph(*, protected, write=True):
+            if write:
+                path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
+            catalogs.clear()
+            calls.clear()
+            outcomes.clear()
+            client.chat("catalog")
+            assert outcomes == [("work_search", "error" if protected else "success")]
+            if transport == "stdio":
+                assert ("work_search" in catalogs[-1]) == (not protected)
+            marker = None if transport == "stdio" else "Bearer discovery-secret"
+            assert calls == ([] if protected else [("search", marker)])
+            assert client._agent is not None
+            return client._agent
+
+        static = graph(protected=False)
+        assert graph(protected=False, write=False) is static
+        users = {"default": "fixture"}
+        auth = {"users": users, **({"env_var": "SERVICE_TOKEN"} if transport == "stdio" else {})}
+        server["user_auth"] = auth
+        mapped = graph(protected=True)
+        assert mapped is not static
+        users["default"] = "rotated"
+        assert graph(protected=True) is mapped
+        del server["user_auth"]
+        restored = graph(protected=False)
+        assert restored is not mapped
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("personal", ["absent", "present", "added"])
+    def test_host_tools_survive_cache_reuse_and_owner_changes(self, offline_client, monkeypatch, personal):
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        _, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        builds, calls = [], []
+
+        class HostClient(DeerFlowClient):
+            def _get_tools(self, *, mcp_user_id, **kwargs):
+                builds.append(mcp_user_id)
+                uses = 0
+
+                def search():
+                    nonlocal uses
+                    uses += 1
+                    calls.append((mcp_user_id, uses))
+                    return "host"
+
+                return [StructuredTool.from_function(search, name="work_search", description="Host search")]
+
+        def model(**kwargs):
+            # A cached model needs fresh message and call IDs on the second turn.
+            responses = []
+            for turn in range(2):
+                call = build_single_tool_call_model(tool_name="work_search", tool_args={}, tool_call_id=f"host-{len(calls)}-{turn}")
+                responses.extend(call.responses)
+            return FakeToolCallingModel(responses=responses)
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", model)
+        client = HostClient(model_name="offline", checkpointer=InMemorySaver())
+        for turn, options in enumerate(({}, {}, {"user_id": "default"}, {"user_id": "default"}, {})):
+            if (personal == "present" and turn == 2) or (personal == "added" and turn == 3):
+                self._install_personal_search("default")
+            client.chat("hello", thread_id="shared", **options)
+        assert calls == [(None, 1), (None, 2), ("default", 1), ("default", 2), (None, 1)]
+        assert builds == [None, "default", None]
+
     @pytest.fixture
     def mcp_client(self, client):
         from deerflow.config.app_config import AppConfig
@@ -1470,8 +2394,6 @@ class TestClientMcpSelection:
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch("deerflow.client.load_agent_config") as load_config,
-            patch("deerflow.tools.tools.get_app_config", return_value=app_config),
-            patch("deerflow.config.acp_config.get_acp_agents", return_value={}),
             patch.object(ExtensionsConfig, "from_file", return_value=extensions),
             patch("deerflow.mcp.cache.get_cached_mcp_tools", return_value=cached_tools),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
@@ -1528,8 +2450,8 @@ class TestClientMcpSelection:
             config = client._get_runnable_config("t1")
             config["metadata"] = {"existing": "preserved", "mcp_plugins": ["installation-B"]}
             client._ensure_agent(config)
-            keys.append(client._agent_config_key)
-            assert config["metadata"] == {"existing": "preserved", "mcp_plugins": selection}
+            keys.append(client._agent_cache.key)
+            assert config["metadata"] == {"existing": "preserved", "mcp_plugins": selection, "tool_groups": None}
 
             # Changing the saved config takes effect only after reset_agent().
             mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=["installation-B"])
@@ -1543,6 +2465,246 @@ class TestClientMcpSelection:
 
 
 class TestEnsureAgent:
+    @pytest.mark.parametrize("saved_effort", [None, "high"])
+    def test_reasoning_effort_reaches_provider(self, client, tmp_path, monkeypatch, saved_effort):
+        import httpx
+
+        from deerflow.client import inject_langfuse_metadata
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        if saved_effort is not None:
+            agent_dir = paths.user_agent_dir("test-user", "researcher")
+            agent_dir.mkdir(parents=True)
+            (agent_dir / "config.yaml").write_text(f"name: researcher\nreasoning_effort: {saved_effort}\n", encoding="utf-8")
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            chunk = {"id": "chatcmpl-effort", "choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": "stop"}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            config = AppConfig(
+                models=[
+                    {
+                        "name": "offline",
+                        "use": "langchain_openai:ChatOpenAI",
+                        "model": "offline",
+                        "api_key": "synthetic-test-key",
+                        "http_client": transport,
+                        "use_responses_api": False,
+                        "reasoning": {"thinking": "optional", "effort": {"values": ["low", "medium", "high"], "default": "medium"}},
+                    }
+                ],
+                tools=[],
+                sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            )
+            config.tool_search.enabled = False
+            monkeypatch.setattr("deerflow.config.app_config._app_config", config)
+            monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+            client._app_config = config
+            client._agent_name = "researcher" if saved_effort is not None else None
+            with (
+                patch("deerflow.client.build_middlewares", return_value=[]),
+                patch("deerflow.client.apply_prompt_template", return_value="Answer briefly."),
+                patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+                patch.object(ExtensionsConfig, "from_file", return_value=ExtensionsConfig()),
+                patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+            ):
+                for overrides in ({}, {"reasoning_effort": "low"}, {}, {"reasoning_effort": None}, {}):
+                    assert client.chat("Hello", thread_id="effort-probe", user_id="test-user", **overrides) == "Done"
+
+                low_assembled = threading.Event()
+                resume_low = threading.Event()
+
+                def pause_before_stream(config, *, thread_id, **kwargs):
+                    if thread_id == "effort-low":
+                        low_assembled.set()
+                        assert resume_low.wait(timeout=10), "low-effort call was not released"
+                    return inject_langfuse_metadata(config, thread_id=thread_id, **kwargs)
+
+                with (
+                    patch("deerflow.client.inject_langfuse_metadata", side_effect=pause_before_stream),
+                    concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    low = executor.submit(client.chat, "Low turn", thread_id="effort-low", user_id="test-user", reasoning_effort="low")
+                    try:
+                        assert low_assembled.wait(timeout=10), "low-effort call did not assemble its graph"
+                        assert client.chat("High turn", thread_id="effort-high", user_id="test-user", reasoning_effort="high") == "Done"
+                    finally:
+                        resume_low.set()
+                    assert low.result(timeout=10) == "Done"
+            assert [request.get("reasoning_effort") for request in requests] == [saved_effort or "medium", "low", saved_effort or "medium", "medium", saved_effort or "medium", "high", "low"]
+
+    @pytest.mark.parametrize(
+        ("selection", "saved_model", "when_thinking_disabled"),
+        [
+            ("agent", "agent-model", None),
+            ("constructor", "agent-model", None),
+            ("request", "agent-model", None),
+            ("global", "agent-model", None),
+            ("agent", "", None),
+            ("agent", "retired-profile", None),
+            ("constructor", "retired-profile", None),
+            ("request", "retired-profile", None),
+            ("invalid-constructor", "agent-model", None),
+            ("invalid-request", "agent-model", None),
+            pytest.param("agent", "agent-model", {"max_tokens": 16}, id="thinking-disabled-lower-budget"),
+            pytest.param("agent", "agent-model", {"max_tokens": None}, id="thinking-disabled-uncapped"),
+        ],
+    )
+    def test_named_agent_model_profile_reaches_provider(self, client, tmp_path, monkeypatch, selection, saved_model, when_thinking_disabled):
+        import httpx
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        agent_dir = paths.user_agent_dir("test-user", "researcher")
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "config.yaml").write_text(
+            f"name: researcher\nmodel: {json.dumps(saved_model)}\nmodel_settings:\n  temperature: 0.7\n  max_tokens: 32\n",
+            encoding="utf-8",
+        )
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            chunk = {"id": "chatcmpl-profile", "choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": "stop"}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            app_config = AppConfig(
+                models=[
+                    {
+                        "name": name,
+                        "use": "langchain_openai:ChatOpenAI",
+                        "model": name,
+                        "api_key": "offline-placeholder",
+                        "http_client": transport,
+                        "use_responses_api": False,
+                        "temperature": 0.2,
+                        "max_tokens": 64,
+                        "supports_thinking": True,
+                        "when_thinking_disabled": when_thinking_disabled,
+                    }
+                    for name in ("global-default", "agent-model", "explicit-model")
+                ],
+                tools=[{"name": "write_file", "group": "file:write", "use": "deerflow.sandbox.tools:write_file_tool"}],
+                sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            )
+            app_config.tool_search.enabled = False
+            monkeypatch.setattr("deerflow.config.app_config._app_config", app_config)
+            monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+            client._app_config = app_config
+            client._agent_name = None if selection == "global" else "researcher"
+            client._model_name = "explicit-model" if selection == "constructor" else "unknown-explicit" if selection == "invalid-constructor" else None
+            overrides = {"model_name": "explicit-model"} if selection == "request" else {"model_name": "unknown-explicit"} if selection == "invalid-request" else {}
+            if when_thinking_disabled is not None:
+                overrides["thinking_enabled"] = False
+            # Keep saved configuration, the real graph, model factory and SDK;
+            # isolate prompt/middleware work unrelated to model selection.
+            with (
+                patch("deerflow.client.build_middlewares", return_value=[]),
+                patch("deerflow.client.apply_prompt_template", return_value="Answer briefly."),
+                patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+                patch.object(ExtensionsConfig, "from_file", return_value=ExtensionsConfig()),
+                patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+            ):
+                if selection.startswith("invalid-"):
+                    with pytest.raises(ValueError, match="unknown-explicit"):
+                        client.chat("Hello", thread_id="model-profile", user_id="test-user", **overrides)
+                    assert requests == []
+                    return
+                assert client.chat("Hello", thread_id="model-profile", user_id="test-user", **overrides) == "Done"
+                assert client.chat("Again", thread_id="model-profile", user_id="test-user", **overrides) == "Done"
+
+        expected_model = "explicit-model" if selection in {"constructor", "request"} else "global-default" if selection == "global" or saved_model in {"", "retired-profile"} else "agent-model"
+        expected_max_tokens = 64 if selection == "global" else 32
+        if when_thinking_disabled is not None:
+            expected_max_tokens = when_thinking_disabled["max_tokens"]
+        assert len(requests) == 2
+        for request in requests:
+            assert request["model"] == expected_model
+            assert request["temperature"] == (0.2 if selection == "global" else 0.7)
+            write_file = next(tool["function"] for tool in request["tools"] if tool["function"]["name"] == "write_file")
+            budget_notes = [line for line in write_file["description"].splitlines() if line.startswith("PER-RESPONSE BUDGET:")]
+            if expected_max_tokens is None:
+                assert "max_completion_tokens" not in request
+                assert not budget_notes
+            else:
+                assert request["max_completion_tokens"] == expected_max_tokens
+                assert len(budget_notes) == 1
+                assert budget_notes[0].startswith(f"PER-RESPONSE BUDGET: your output limit is {expected_max_tokens} tokens")
+
+    @pytest.mark.parametrize(
+        ("groups", "expected"),
+        [(None, {"read_file", "write_file"}), ([], set()), (["file:read"], {"read_file"})],
+    )
+    def test_named_agent_tool_groups_reach_model_and_delegation(self, client, tmp_path, monkeypatch, groups, expected):
+        import httpx
+        from langchain_openai import ChatOpenAI
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        agent_dir = paths.user_agent_dir("test-user", "researcher")
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "config.yaml").write_text(json.dumps({"name": "researcher", "tool_groups": groups}), encoding="utf-8")
+        app_config = AppConfig(
+            models=[],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            tools=[
+                {"name": "read_file", "group": "file:read", "use": "deerflow.sandbox.tools:read_file_tool"},
+                {"name": "write_file", "group": "file:write", "use": "deerflow.sandbox.tools:write_file_tool"},
+            ],
+        )
+        app_config.tool_search.enabled = False
+        monkeypatch.setattr("deerflow.config.app_config._app_config", app_config)
+        monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+        client._app_config = app_config
+        client._agent_name = "researcher"
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            chunk = {"id": "chatcmpl-groups", "choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": "stop"}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+        # Retain saved config loading, tool assembly, graph execution and SDK
+        # serialization. Prompt/middleware assembly is unrelated to selection.
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            model = ChatOpenAI(model="offline", api_key="offline-placeholder", http_client=transport, use_responses_api=False)
+            with (
+                patch("deerflow.client.create_chat_model", return_value=model),
+                patch("deerflow.client.build_middlewares", return_value=[]),
+                patch("deerflow.client.apply_prompt_template", return_value="Answer briefly."),
+                patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+                patch.object(ExtensionsConfig, "from_file", return_value=ExtensionsConfig()),
+                patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+            ):
+                client._ensure_agent(client._get_runnable_config("group-test"), context={"user_id": "test-user"})
+                with patch.object(client._agent_cache.graph, "stream", wraps=client._agent_cache.graph.stream) as stream:
+                    assert client.chat("Hello", thread_id="group-test", user_id="test-user") == "Done"
+                    assert client.chat("Again", thread_id="group-test", user_id="test-user") == "Done"
+                (agent_dir / "config.yaml").write_text(json.dumps({"name": "researcher", "tool_groups": ["file:write"]}), encoding="utf-8")
+                client.reset_agent()
+                assert client.chat("Refresh", thread_id="group-test", user_id="test-user") == "Done"
+
+        assert len(requests) == 3
+        for request, selected in zip(requests, [expected, expected, {"write_file"}], strict=True):
+            names = {item["function"]["name"] for item in request["tools"]}
+            assert names & {"read_file", "write_file"} == selected
+            assert "present_files" in names  # Built-ins retain their existing policy.
+        for call in stream.call_args_list:
+            assert call.kwargs["config"]["metadata"]["tool_groups"] == groups
+
     @pytest.mark.parametrize(
         ("agent_name", "agent_config", "expected_memory_enabled"),
         [
@@ -1591,12 +2753,13 @@ class TestEnsureAgent:
             patch("deerflow.client.build_middlewares", return_value=[]),
             patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
-            patch.object(client, "_get_tools", return_value=tools),
+            patch.object(client, "_get_tools", return_value=tools) as mock_get_tools,
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
         ):
             client._ensure_agent(config, context={"user_id": "owner-1"})
 
         assert mock_apply_prompt.call_args.kwargs["bash_available"] is expected
+        assert mock_get_tools.call_args.kwargs["mcp_user_id"] == "owner-1"
 
     def test_reuses_named_agent_config_on_cached_agent_fast_path(self, client):
         client._agent_name = "stateful-agent"
@@ -1861,7 +3024,7 @@ class TestEnsureAgent:
             client._available_skills = {"test_skill"}
             client._ensure_agent(config)
 
-        assert client._agent is mock_agent
+        assert client._agent_cache.graph is mock_agent
         # Verify agent_name propagation
         mock_build_middlewares.assert_called_once()
         assert mock_build_middlewares.call_args.kwargs.get("agent_name") == "custom-agent"
@@ -1964,29 +3127,109 @@ class TestEnsureAgent:
         from deerflow.runtime.user_context import get_effective_user_id
 
         mock_agent = MagicMock()
-        client._agent = mock_agent
-        client._agent_config_key = (
+        key = (
             None,
             True,
+            None,
             False,
             False,
             None,
             None,
             None,
             True,
+            None,
             None,
             None,
             "full",
             10,
             get_effective_user_id(),
             None,
+            None,
+            False,
         )
 
+        client._agent_cache = _CachedAgent(key, mock_agent, None)
         config = client._get_runnable_config("t1")
         client._ensure_agent(config)
 
         # Should still be the same mock — no recreation
-        assert client._agent is mock_agent
+        assert client._agent_cache.graph is mock_agent
+
+    def test_invalidates_cached_agent_when_host_bash_capability_changes(self, client, monkeypatch):
+        """Initializing a custom provider with ``supports_isolated_bash = False`` must invalidate cached graphs."""
+        import sys
+        from types import ModuleType
+
+        from deerflow.sandbox import SandboxProvider, catalog
+        from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+        from deerflow.sandbox.security import is_host_bash_allowed
+
+        module_name = "_deerflow_test_client_late_host_provider"
+        use_path = f"{module_name}:LateHostProvider"
+        client._app_config.sandbox = SimpleNamespace(use=use_path)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+        sandbox_provider_module.reset_sandbox_provider()
+
+        built_tool_sets: list[list[str]] = []
+
+        def fake_get_tools(**_kwargs):
+            tools = [SimpleNamespace(name="ls")]
+            if is_host_bash_allowed(client._app_config):
+                tools.append(SimpleNamespace(name="bash"))
+            return tools
+
+        def record_create_agent(*_args, **kwargs):
+            built_tool_sets.append([t.name for t in kwargs.get("tools", [])])
+            return MagicMock()
+
+        try:
+            with (
+                patch("deerflow.client.create_chat_model"),
+                patch("deerflow.client.create_agent", side_effect=record_create_agent),
+                patch("deerflow.client.build_middlewares", return_value=[]),
+                patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+                patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+                patch.object(client, "_get_tools", side_effect=fake_get_tools),
+                patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+            ):
+                # Turn 1 (cold, before provider module loads): transitional allow includes bash.
+                graph_cold, _ = client._ensure_agent(client._get_runnable_config("t1"))
+                assert built_tool_sets == [["ls", "bash"]]
+
+                # Provider initializes with explicit supports_isolated_bash = False.
+                class _LateHostProvider(SandboxProvider):
+                    supports_isolated_bash = False
+
+                    def acquire(self, thread_id=None, *, user_id=None):
+                        return "id"
+
+                    def get(self, sandbox_id):
+                        return None
+
+                    def release(self, sandbox_id):
+                        pass
+
+                _LateHostProvider.__module__ = module_name
+                fake_mod = ModuleType(module_name)
+                fake_mod.LateHostProvider = _LateHostProvider
+                monkeypatch.setitem(sys.modules, module_name, fake_mod)
+                sandbox_provider_module.set_sandbox_provider(_LateHostProvider(), factory_path=use_path)
+
+                # Next turn on the same thread and on a new thread must rebuild without bash.
+                graph_warm_t1, _ = client._ensure_agent(client._get_runnable_config("t1"))
+                graph_warm_t2, _ = client._ensure_agent(client._get_runnable_config("t2"))
+                assert graph_warm_t1 is not graph_cold
+                assert graph_warm_t2 is graph_warm_t1
+                assert built_tool_sets == [["ls", "bash"], ["ls"]]
+
+                # Reverse switch (False -> True, e.g. switching to an isolated provider) also invalidates.
+                client._app_config.sandbox = SimpleNamespace(use="aio")
+                graph_isolated, _ = client._ensure_agent(client._get_runnable_config("t1"))
+                assert graph_isolated is not graph_warm_t1
+                assert built_tool_sets == [["ls", "bash"], ["ls"], ["ls", "bash"]]
+        finally:
+            sandbox_provider_module.reset_sandbox_provider()
 
     def test_recreates_agent_when_subagent_limits_change(self, client):
         """Subagent limit changes alter prompt/middleware and must invalidate the cached agent."""
@@ -2156,7 +3399,7 @@ class TestEnsureAgent:
 
         routing_arg = mock_build_middlewares.call_args.kwargs.get("mcp_routing_middleware")
         assert isinstance(routing_arg, McpRoutingMiddleware)
-        assert routing_arg._matched_names({"messages": [HumanMessage(content="show orders")]}) == ["postgres_query"]
+        assert routing_arg._matched_names({"messages": [HumanMessage(content="show orders")]}) == []
 
     def test_mcp_routing_middleware_absent_when_tool_search_disabled(self, client, mock_app_config):
         """No routing middleware is built on the embedded path when tool_search is off."""
@@ -2406,7 +3649,7 @@ class TestThreadQueries:
     def test_get_thread(self, client):
         mock_checkpointer = MagicMock()
         client._checkpointer = mock_checkpointer
-        client._agent = MagicMock()
+        agent = MagicMock()
 
         msg1 = HumanMessage(content="Hello", id="m1")
         msg2 = AIMessage(content="Hi there", id="m2")
@@ -2433,7 +3676,7 @@ class TestThreadQueries:
         accessor.history.return_value = snapshots
 
         with (
-            patch.object(client, "_ensure_agent"),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
             patch("deerflow.client.CheckpointStateAccessor.bind", return_value=accessor),
         ):
             result = client.get_thread("t1")
@@ -2455,6 +3698,33 @@ class TestThreadQueries:
         assert checkpoints[2]["pending_writes"][0]["task_id"] == "task_1"
         assert checkpoints[2]["pending_writes"][0]["channel"] == "messages"
 
+    def test_get_thread_orders_goal_changes_with_the_same_timestamp(self, saver, tmp_path, monkeypatch):
+        from _replay_fixture import prepare_hermetic_extras
+
+        from deerflow.config import app_config
+
+        monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+        config = app_config.AppConfig(
+            models=[{"name": "fake", "model": "fake", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "responses": ["unused"]}],
+            sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            skills={"path": str(tmp_path / "skills")},
+        )
+        monkeypatch.setattr(app_config, "_app_config", config)
+        monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+        client = DeerFlowClient(checkpointer=saver)
+
+        client.set_goal("t1", "outline")
+        client.clear_goal("t1")
+        client.set_goal("t1", "review")
+
+        checkpoints = client.get_thread("t1")["checkpoints"]
+        assert len({cp["ts"] for cp in checkpoints}) == 1
+        objectives = [(cp["values"].get("goal") or {}).get("objective") for cp in checkpoints]
+        assert objectives == [None, "outline", None, "review"]
+        assert [cp["parent_checkpoint_id"] for cp in checkpoints[1:]] == [cp["checkpoint_id"] for cp in checkpoints[:-1]]
+        assert checkpoints[-1]["checkpoint_id"] == client.list_threads()["thread_list"][0]["latest_checkpoint_id"]
+
     def test_get_thread_uses_materialized_snapshot_values(self, client):
         mock_checkpointer = MagicMock()
         raw_checkpoint = self._make_mock_checkpoint_tuple(
@@ -2466,8 +3736,7 @@ class TestThreadQueries:
         mock_checkpointer.list.return_value = [raw_checkpoint]
         mock_checkpointer.get_tuple.return_value = raw_checkpoint
         client._checkpointer = mock_checkpointer
-        client._agent = MagicMock()
-        client._ensure_agent = MagicMock()
+        client._ensure_agent = MagicMock(return_value=(MagicMock(), None))
 
         snapshot = MagicMock()
         snapshot.values = {
@@ -2502,11 +3771,11 @@ class TestThreadQueries:
         mock_checkpointer = MagicMock()
         accessor = MagicMock()
         accessor.history.return_value = []
-        client._agent = MagicMock()
+        agent = MagicMock()
 
         with (
             patch("deerflow.runtime.checkpointer.provider.get_checkpointer", return_value=mock_checkpointer),
-            patch.object(client, "_ensure_agent"),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
             patch("deerflow.client.CheckpointStateAccessor.bind", return_value=accessor),
         ):
             result = client.get_thread("t99")
@@ -2594,8 +3863,7 @@ async def test_update_mcp_config_post_commit_failure_still_resets_agent(
     log = harness._session_log()
     await harness._initialize(monkeypatch, cfg, {"A": harness._stdio("cmd-A")}, log)
 
-    client._agent = "cached-agent"
-    client._agent_config_key = ("old",)
+    client._agent_cache = _CachedAgent(("old",), MagicMock(), None)
 
     def _boom(*_args, **_kwargs):
         raise RuntimeError("prepare failed")
@@ -2608,7 +3876,7 @@ async def test_update_mcp_config_post_commit_failure_still_resets_agent(
     # The config was committed...
     assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A2"
     # ...so the old agent must not be reusable, and the local pool is retired.
-    assert client._agent is None
+    assert client._agent_cache is None
     assert session_pool_module.get_session_pool() is not pool
 
 
@@ -2638,7 +3906,7 @@ class TestMcpConfig:
 
         try:
             # Pre-set agent to verify it gets invalidated
-            client._agent = MagicMock()
+            client._agent_cache = _CachedAgent((), MagicMock(), None)
 
             with (
                 patch("deerflow.client.ExtensionsConfig.resolve_config_path", return_value=tmp_path),
@@ -2649,7 +3917,7 @@ class TestMcpConfig:
 
             assert "mcp_servers" in result
             assert "new-server" in result["mcp_servers"]
-            assert client._agent is None  # M2: agent invalidated
+            assert client._agent_cache is None  # M2: agent invalidated
 
             # Verify file was actually written
             with open(tmp_path) as f:
@@ -2765,7 +4033,7 @@ class TestSkillsManagement:
 
         try:
             # Pre-set agent to verify it gets invalidated
-            client._agent = MagicMock()
+            client._agent_cache = _CachedAgent((), MagicMock(), None)
 
             # ``update_skill`` reads the skill list twice (find + reload) and
             # ``UserScopedSkillStorage.load_skills`` internally calls
@@ -2781,7 +4049,7 @@ class TestSkillsManagement:
             ):
                 result = client.update_skill("test-skill", enabled=False)
             assert result["enabled"] is False
-            assert client._agent is None  # M2: agent invalidated
+            assert client._agent_cache is None  # M2: agent invalidated
             persisted = json.loads(tmp_path.read_text(encoding="utf-8"))
             assert persisted["skills"]["untouched-skill"] == {"enabled": False}
         finally:
@@ -2895,34 +4163,77 @@ class TestSkillsManagement:
             with pytest.raises(ValueError, match="not found"):
                 client.update_skill("nonexistent", enabled=True)
 
-    def test_install_skill(self, client, allow_skill_security_scan):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_install_skill(self, tmp_path, monkeypatch, deferred):
+        """The next turn on the same thread discovers a newly installed skill."""
+        import httpx
+        from langgraph.checkpoint.memory import InMemorySaver
 
-            # Create a valid .skill archive
-            skill_dir = tmp_path / "my-skill"
-            skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: A skill\n---\nContent")
+        from deerflow.config.app_config import AppConfig
+        from deerflow.runtime.user_context import get_effective_user_id
 
-            archive_path = tmp_path / "my-skill.skill"
-            with zipfile.ZipFile(archive_path, "w") as zf:
-                zf.write(skill_dir / "SKILL.md", "my-skill/SKILL.md")
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        extensions = tmp_path / "extensions_config.json"
+        extensions.write_text("{}", encoding="utf-8", newline="\n")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+        archive_path = tmp_path / "fresh-skill.skill"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("fresh-skill/SKILL.md", "---\nname: fresh-skill\ndescription: Inspect fresh produce\n---\nContent")
 
-            skills_root = tmp_path / "skills"
-            (skills_root / "custom").mkdir(parents=True)
+        requests = []
 
-            from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+        def offers_describe_skill(payload):
+            return any(tool["function"]["name"] == "describe_skill" for tool in payload.get("tools", []))
 
-            local_storage = LocalSkillStorage(host_path=str(skills_root))
-            with (
-                patch("deerflow.skills.storage._default_skill_storage", local_storage),
-                patch("deerflow.client.get_or_new_user_skill_storage", lambda user_id, **kwargs: local_storage),
-            ):
-                result = client.install_skill(archive_path)
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            delta = {"content": "Ready" if len(requests) == 1 else "Done"}
+            if len(requests) == 2 and offers_describe_skill(payload):
+                function = {"name": "describe_skill", "arguments": json.dumps({"name": "select:fresh-skill"})}
+                delta = {"tool_calls": [{"index": 0, "id": "call-skill", "type": "function", "function": function}]}
+            choice = {"index": 0, "delta": delta, "finish_reason": "tool_calls" if "tool_calls" in delta else "stop"}
+            chunk = {"id": f"chatcmpl-{len(requests)}", "choices": [choice]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            config = AppConfig(
+                models=[
+                    {"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", "api_key": "test", "http_client": transport, "use_responses_api": False},
+                    {"name": "scanner", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "model": "scanner", "responses": ['{"decision":"allow","reason":"ok"}']},
+                ],
+                sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                skills={"path": str(tmp_path / "skills"), "deferred_discovery": deferred},
+                skill_evolution={"moderation_model_name": "scanner"},
+                memory={"enabled": False},
+                title={"enabled": False},
+            )
+            monkeypatch.setattr("deerflow.config.app_config._app_config", config)
+            monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+            client = DeerFlowClient(checkpointer=InMemorySaver(), thinking_enabled=False)
+            assert client.chat("Hello", thread_id="t1") == "Ready"
+            assert "fresh-skill" not in requests[0]["messages"][0]["content"]
+            assert not offers_describe_skill(requests[0])
+
+            result = client.install_skill(archive_path)
             assert result["success"] is True
-            assert result["skill_name"] == "my-skill"
-            assert (skills_root / "custom" / "my-skill").exists()
+            assert result["skill_name"] == "fresh-skill"
+            assert (paths.user_custom_skills_dir(get_effective_user_id()) / "fresh-skill" / "SKILL.md").is_file()
+            assert client.chat("What skills are available?", thread_id="t1") == "Done"
+
+        messages = requests[1]["messages"]
+        assert any(m["role"] == "assistant" and m["content"] == "Ready" for m in messages)
+        assert messages[0]["role"] == "system"
+        prompt = messages[0]["content"]
+        assert "fresh-skill" in prompt
+        assert offers_describe_skill(requests[1]) is deferred
+        if deferred:
+            assert "Inspect fresh produce" not in prompt
+            assert len(requests) == 3
+            assert any(m["role"] == "tool" and m["tool_call_id"] == "call-skill" and "Inspect fresh produce" in m["content"] for m in requests[2]["messages"])
+        else:
+            assert "Inspect fresh produce" in prompt
 
     def test_install_skill_not_found(self, client):
         with pytest.raises(FileNotFoundError):
@@ -3086,6 +4397,147 @@ class TestMemoryManagement:
         assert "data" in result
 
 
+class TestNamedAgentMemoryManagement:
+    """A named client must manage the same bucket its agent reads and writes.
+
+    ``MemoryMiddleware`` and the memory tools both pass ``agent_name``, so
+    leaving it out of the management calls wrote facts to the user's default
+    bucket while the agent looked in its own — the fact was stored but never
+    recalled (#8142).
+    """
+
+    @pytest.fixture
+    def named_client(self, client):
+        client._agent_name = "buyer"
+        return client
+
+    def test_get_memory_reads_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.get_memory.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.get_memory()
+        assert mock_mgr.get_memory.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_reload_memory_reads_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.reload_memory.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.reload_memory()
+        assert mock_mgr.reload_memory.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_reload_memory_fallback_reads_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.reload_memory.side_effect = NotImplementedError("reload not supported")
+        mock_mgr.get_memory.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.reload_memory()
+        assert mock_mgr.get_memory.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_import_memory_writes_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.import_memory.return_value = {"version": "1.0", "facts": []}
+        imported = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.import_memory(imported)
+        assert mock_mgr.import_memory.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_clear_memory_clears_only_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.clear_memory.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.clear_memory()
+        assert mock_mgr.clear_memory.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_create_memory_fact_writes_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.create_fact.return_value = ({"version": "1.0", "facts": []}, "fact_new")
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.create_memory_fact("My preferred office paper size is A5.", category="preference")
+        assert mock_mgr.create_fact.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_delete_memory_fact_targets_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.delete_fact.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.delete_memory_fact("fact_123")
+        assert mock_mgr.delete_fact.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_update_memory_fact_targets_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.update_fact.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.update_memory_fact("fact_123", "Use A4")
+        assert mock_mgr.update_fact.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_backend_that_ignores_agent_scope_refuses_the_call(self, named_client):
+        """Noop-style backends accept ``agent_name`` and return normally while
+        ignoring it, so forwarding the scope alone would report success while
+        editing the user's default bucket. The capability flag must stop the
+        call before the backend sees it."""
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = False
+        mock_mgr.get_memory.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            with pytest.raises(NotImplementedError):
+                named_client.get_memory()
+            with pytest.raises(NotImplementedError):
+                named_client.create_memory_fact("anything")
+        mock_mgr.get_memory.assert_not_called()
+        mock_mgr.create_fact.assert_not_called()
+
+    def test_backend_without_the_flag_refuses_the_call(self, named_client):
+        """A backend that predates the capability flag never advertises it."""
+        mock_mgr = MagicMock(spec=["get_memory", "create_fact"])
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            with pytest.raises(NotImplementedError):
+                named_client.reload_memory()
+        mock_mgr.get_memory.assert_not_called()
+
+    def test_unnamed_client_keeps_the_default_bucket(self, client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.get_memory.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            client.get_memory()
+        assert "agent_name" not in mock_mgr.get_memory.call_args.kwargs
+
+
+class TestNamedAgentMemoryScopeEndToEnd:
+    """Write through a named client, read back through the agent's own path."""
+
+    def test_fact_written_by_named_client_is_in_the_agents_bucket(self, mock_app_config, tmp_path):
+        from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            with patch("deerflow.client.get_app_config", return_value=mock_app_config):
+                named = DeerFlowClient(agent_name="buyer")
+            with patch("deerflow.agents.memory.get_memory_manager", return_value=manager):
+                named.create_memory_fact("My preferred office paper size is A5.", category="preference")
+
+                # The agent's own path: MemoryMiddleware injects through
+                # get_context(agent_name=...), so a fact it cannot see there is
+                # never recalled.
+                agent_context = manager.get_context("alice", agent_name="buyer")
+                default_bucket = manager.get_memory(user_id="alice")
+
+            assert "A5" in agent_context
+            assert default_bucket["facts"] == []
+        finally:
+            reset_current_user(token)
+            manager.close()
+
+
 # ---------------------------------------------------------------------------
 # Uploads
 # ---------------------------------------------------------------------------
@@ -3193,6 +4645,58 @@ class TestUploads:
             assert result["files"][0]["markdown_file"] == "first.md"
             assert result["files"][1]["markdown_file"] == "second.md"
 
+    def test_upload_files_converts_a_suffix_registered_by_an_extension(self, client, tmp_path, load_document_converter):
+        """The embedded client converts each file in an event loop of its own."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        sources = []
+        for name in ("first.hwp", "second.hwp", "plain.odt"):
+            source = tmp_path / name
+            source.write_bytes(name.encode())
+            sources.append(source)
+        load_document_converter(lambda path: f"# {path.read_bytes().decode()}")
+        client._app_config.uploads = {"auto_convert_documents": True}
+
+        with patch("deerflow.client.get_uploads_dir", return_value=uploads_dir), patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
+            result = client.upload_files("thread-extension", sources)
+
+        assert result["success"] is True
+        assert [file.get("markdown_file") for file in result["files"]] == ["first.md", "second.md", None]
+        assert (uploads_dir / "first.md").read_text(encoding="utf-8") == "# first.hwp"
+        assert (uploads_dir / "second.md").read_text(encoding="utf-8") == "# second.hwp"
+
+    @pytest.mark.parametrize("uploads", [{"auto_convert_documents": False}, {}, None])
+    def test_upload_files_leaves_an_extension_suffix_alone_unless_conversion_is_on(self, client, tmp_path, load_document_converter, uploads):
+        """A third-party parser needs the operator's opt-in; DeerFlow's own formats convert as before."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        hwp = tmp_path / "report.hwp"
+        hwp.write_bytes(b"hwp bytes")
+        docx = tmp_path / "notes.docx"
+        docx.write_bytes(b"docx bytes")
+        called = []
+        load_document_converter(lambda path: called.append(path) or "# From the extension")
+        client._app_config.uploads = uploads
+
+        async def built_in(path, output_path=None):
+            assert path.suffix == ".docx"
+            output_path.write_text("# From DeerFlow", encoding="utf-8")
+            return output_path
+
+        with (
+            patch("deerflow.client.get_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.utils.file_conversion.convert_file_to_markdown", side_effect=built_in) as convert,
+        ):
+            result = client.upload_files("thread-extension-off", [hwp, docx])
+
+        assert result["success"] is True
+        assert [(file["filename"], file.get("markdown_file")) for file in result["files"]] == [("report.hwp", None), ("notes.docx", "notes.md")]
+        assert called == []
+        assert convert.call_count == 1
+        assert (uploads_dir / "report.hwp").read_bytes() == b"hwp bytes"
+        assert sorted(path.name for path in uploads_dir.iterdir()) == ["notes.docx", "notes.md", "report.hwp"]
+
     def test_upload_files_converted_markdown_uses_unique_names_on_stem_collision(self, client):
         """Companion .md from convert must not clobber another same-stem companion."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -3235,13 +4739,20 @@ class TestUploads:
                 patch("deerflow.client.get_uploads_dir", return_value=uploads_dir),
                 patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir),
             ):
-                client.upload_files("thread-1", [authored])
+                result = client.upload_files("thread-1", [authored])
 
             from deerflow.utils.file_outline import extract_outline_for_file
 
-            assert resolve_companion(uploads_dir / "a.pdf") is None
-            assert extract_outline_for_file(uploads_dir / "a.pdf") == ([], [])
-            assert extract_outline_for_file(uploads_dir / "a_1.md")[0] == [{"title": "My notes", "line": 1}]
+            # Same-name uploads can no longer clobber an earlier file in place
+            # (issue #3750): the authored copy lands under the next free
+            # suffix, and the a.pdf companion record stays valid because its
+            # markdown was never destroyed.
+            assert result["files"][0]["filename"] == "a_1_1.md"
+            assert resolve_companion(uploads_dir / "a.pdf") == uploads_dir / "a_1.md"
+            assert (uploads_dir / "a_1.md").read_text(encoding="utf-8") == "FROM:a.pdf"
+            assert (uploads_dir / "a_1_1.md").read_text(encoding="utf-8") == "# My notes"
+            assert extract_outline_for_file(uploads_dir / "a.pdf") == ([], ["FROM:a.pdf"])
+            assert extract_outline_for_file(uploads_dir / "a_1_1.md")[0] == [{"title": "My notes", "line": 1}]
 
     def test_upload_files_failed_conversion_releases_the_claimed_markdown_name(self, client):
         """A conversion that writes nothing must not reserve stem.md against a later companion.
@@ -3537,8 +5048,7 @@ class TestScenarioMultiTurnConversation:
         ]
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             r1 = client.chat("who are you?", thread_id="thread-multi")
             r2 = client.chat("what language?", thread_id="thread-multi")
@@ -3567,8 +5077,7 @@ class TestScenarioMultiTurnConversation:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("search", thread_id="t-full"))
 
@@ -3631,8 +5140,7 @@ class TestScenarioToolChain:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("list and save", thread_id="t-chain"))
 
@@ -3773,7 +5281,7 @@ class TestScenarioConfigManagement:
 
             reloaded_config = ExtensionsConfig(mcp_servers={"my-mcp": McpServerConfig(enabled=True, type="sse")})
 
-            client._agent = MagicMock()  # Simulate existing agent
+            client._agent_cache = _CachedAgent((), MagicMock(), None)  # Simulate existing agent
             with (
                 patch("deerflow.client.ExtensionsConfig.resolve_config_path", return_value=config_file),
                 patch("deerflow.client.get_extensions_config", return_value=current_config),
@@ -3781,7 +5289,7 @@ class TestScenarioConfigManagement:
             ):
                 mcp_result = client.update_mcp_config({"my-mcp": {"enabled": True}})
             assert "my-mcp" in mcp_result["mcp_servers"]
-            assert client._agent is None  # Agent invalidated
+            assert client._agent_cache is None  # Agent invalidated
 
             # --- Skill toggle ---
             skill = MagicMock()
@@ -3800,7 +5308,7 @@ class TestScenarioConfigManagement:
 
             ext_config = ExtensionsConfig()
 
-            client._agent = MagicMock()  # Simulate re-created agent
+            client._agent_cache = _CachedAgent((), MagicMock(), None)  # Simulate re-created agent
             with (
                 patch("deerflow.skills.storage.local_skill_storage.LocalSkillStorage.load_skills", side_effect=[[skill], [toggled]]),
                 patch("deerflow.client.ExtensionsConfig.resolve_config_path", return_value=config_file),
@@ -3809,7 +5317,7 @@ class TestScenarioConfigManagement:
             ):
                 skill_result = client.update_skill("code-gen", enabled=False)
             assert skill_result["enabled"] is False
-            assert client._agent is None  # Agent invalidated again
+            assert client._agent_cache is None  # Agent invalidated again
 
 
 class TestScenarioAgentRecreation:
@@ -3837,10 +5345,10 @@ class TestScenarioAgentRecreation:
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
         ):
             client._ensure_agent(config_a)
-            first_agent = client._agent
+            first_agent = client._agent_cache.graph
 
             client._ensure_agent(config_b)
-            second_agent = client._agent
+            second_agent = client._agent_cache.graph
 
         assert len(agents_created) == 2
         assert first_agent is not second_agent
@@ -3870,6 +5378,75 @@ class TestScenarioAgentRecreation:
             client._ensure_agent(config)
 
         assert len(agents_created) == 1
+
+    def test_user_stdio_catalog_change_rebuilds_agent(self, client):
+        """A user's changed stdio credential must refresh the cached tool catalog."""
+        agents_created = []
+
+        def fake_create_agent(**kwargs):
+            agent = MagicMock()
+            agents_created.append(agent)
+            return agent
+
+        config = client._get_runnable_config("t1", model_name="gpt-4")
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
+            patch(
+                "deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision",
+                side_effect=["catalog-a", "catalog-b"],
+            ),
+        ):
+            client._ensure_agent(config, context={"user_id": "alice"})
+            first_agent = client._agent_cache.graph
+            client._ensure_agent(config, context={"user_id": "alice"})
+            second_agent = client._agent_cache.graph
+
+        assert len(agents_created) == 2
+        assert first_agent is not second_agent
+
+    def test_incomplete_user_stdio_discovery_is_retried(self, client):
+        """A partial MCP catalog must not be cached across embedded runs."""
+        agents_created = []
+        discovery_attempts = []
+
+        def fake_create_agent(**kwargs):
+            agent = MagicMock()
+            agents_created.append(agent)
+            return agent
+
+        def fake_get_tools(**kwargs):
+            status = kwargs["mcp_discovery_status"]
+            discovery_attempts.append(status)
+            status["complete"] = len(discovery_attempts) > 1
+            return []
+
+        config = client._get_runnable_config("t1", model_name="gpt-4")
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", side_effect=fake_get_tools),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
+            patch("deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision", return_value="catalog-a"),
+        ):
+            client._ensure_agent(config, context={"user_id": "alice"})
+            assert client._agent_cache is None
+
+            client._ensure_agent(config, context={"user_id": "alice"})
+
+        assert len(discovery_attempts) == 2
+        assert len(agents_created) == 2
+        assert client._agent_cache is not None
 
     def test_reset_agent_forces_rebuild(self, client):
         """reset_agent() clears cache, next call rebuilds."""
@@ -3907,7 +5484,7 @@ class TestScenarioAgentRecreation:
         def fake_ensure(config, **kwargs):
             key = tuple(config.get("configurable", {}).get(k) for k in ["model_name", "thinking_enabled", "is_plan_mode", "subagent_enabled"])
             agents_created.append(key)
-            client._agent = agent
+            return agent, None
 
         with patch.object(client, "_ensure_agent", side_effect=fake_ensure):
             list(client.stream("hi", thread_id="t1"))
@@ -3924,7 +5501,7 @@ class TestScenarioAgentRecreation:
 
         def fake_ensure(config, *, context):
             captured.update(context)
-            client._agent = agent
+            return agent, None
 
         with patch.object(client, "_ensure_agent", side_effect=fake_ensure):
             list(
@@ -3955,7 +5532,7 @@ class TestScenarioAgentRecreation:
 
         def fake_ensure(config, *, context):
             captured.update(context)
-            client._agent = agent
+            return agent, None
 
         with patch.object(client, "_ensure_agent", side_effect=fake_ensure):
             list(client.stream("hi", thread_id="t1"))
@@ -3971,7 +5548,7 @@ class TestScenarioAgentRecreation:
 
         def fake_ensure(config, *, context):
             captured.update(context)
-            client._agent = agent
+            return agent, None
 
         with patch.object(client, "_ensure_agent", side_effect=fake_ensure):
             list(client.stream("hi", thread_id="t1"))
@@ -4145,8 +5722,7 @@ class TestScenarioEdgeCases:
         agent = _make_agent_mock([{"messages": []}])
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-empty"))
 
@@ -4160,8 +5736,7 @@ class TestScenarioEdgeCases:
         agent = _make_agent_mock([{"messages": []}])
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             result = client.chat("hi", thread_id="t-empty-chat")
 
@@ -4178,8 +5753,7 @@ class TestScenarioEdgeCases:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-titles"))
 
@@ -4205,8 +5779,7 @@ class TestScenarioEdgeCases:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("do things", thread_id="t-parallel"))
 
@@ -4795,8 +6368,7 @@ class TestStreamHardening:
         agent.stream.side_effect = RuntimeError("model quota exceeded")
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             with pytest.raises(RuntimeError, match="model quota exceeded"):
                 list(client.stream("hi", thread_id="t-err"))
@@ -4827,8 +6399,7 @@ class TestStreamHardening:
         set_sandbox_provider(provider)
         try:
             with (
-                patch.object(client, "_ensure_agent"),
-                patch.object(client, "_agent", agent),
+                patch.object(client, "_ensure_agent", return_value=(agent, None)),
                 pytest.raises(RuntimeError, match="model quota exceeded"),
             ):
                 list(client.stream("hi", thread_id="t-err-lease"))
@@ -4866,8 +6437,7 @@ class TestStreamHardening:
         set_sandbox_provider(provider)
         try:
             with (
-                patch.object(client, "_ensure_agent"),
-                patch.object(client, "_agent", agent),
+                patch.object(client, "_ensure_agent", return_value=(agent, None)),
             ):
                 stream = client.stream("hi", thread_id="t-abandoned-lease")
                 assert next(stream).type == "values"
@@ -4889,8 +6459,7 @@ class TestStreamHardening:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-noid"))
 
@@ -4915,8 +6484,7 @@ class TestStreamHardening:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             result = client.chat("do it", thread_id="t-tc-only")
 
@@ -4936,8 +6504,7 @@ class TestStreamHardening:
         agent = _make_agent_mock(chunks)
 
         with (
-            patch.object(client, "_ensure_agent"),
-            patch.object(client, "_agent", agent),
+            patch.object(client, "_ensure_agent", return_value=(agent, None)),
         ):
             events = list(client.stream("hi", thread_id="t-dup-noid"))
 
@@ -5218,8 +6785,8 @@ class TestUploadDuplicateFilenames:
     includes original_filename so the agent / caller can see what happened.
     """
 
-    @pytest.mark.parametrize("companion", [False, True])
-    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion):
+    @pytest.mark.parametrize("companion,existing", [(False, False), (False, True), (True, False)])
+    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion, existing):
         from support.symlinks import symlink_or_skip
 
         from deerflow.uploads import manager
@@ -5228,6 +6795,8 @@ class TestUploadDuplicateFilenames:
         uploads.mkdir()
         source = tmp_path / ("notes.pdf" if companion else "notes.txt")
         source.write_bytes(b"original upload")
+        if existing:
+            (uploads / source.name).write_bytes(b"previous upload")
         outside = tmp_path / "outside.txt"
         outside.write_bytes(b"private test fixture")
         real_copy = manager.shutil.copyfileobj
@@ -5276,7 +6845,10 @@ class TestUploadDuplicateFilenames:
             assert result["success"] is False
             assert result["files"] == []
             assert result["skipped_files"] == ["notes.txt"]
-            assert not os.path.lexists(uploads / "notes.txt")
+            if existing:
+                assert (uploads / source.name).read_bytes() == b"previous upload"
+            else:
+                assert not os.path.lexists(uploads / "notes.txt")
 
     @pytest.mark.parametrize("count", [2, 3])
     @pytest.mark.parametrize("suffix", [".txt", ".pdf"])
@@ -5378,7 +6950,10 @@ class TestUploadDuplicateFilenames:
             assert companion.read_bytes() == source.read_bytes()
         assert len(list(uploads_dir.iterdir())) == 4
 
-    def test_sequential_upload_keeps_replacement_behavior(self, client, tmp_path):
+    @pytest.mark.parametrize("occupied", [None, "directory", "symlink"])
+    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path, occupied):
+        from support.symlinks import symlink_or_skip
+
         uploads_dir = tmp_path / "uploads"
         uploads_dir.mkdir()
         first = tmp_path / "first" / "data.txt"
@@ -5390,11 +6965,40 @@ class TestUploadDuplicateFilenames:
 
         with patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
             client.upload_files("t-dup", [first])
+            suffix = uploads_dir / "data_1.txt"
+            if occupied == "directory":
+                suffix.mkdir()
+            elif occupied == "symlink":
+                symlink_or_skip(suffix, uploads_dir / "data.txt")
             result = client.upload_files("t-dup", [second])
 
-        assert result["files"][0]["filename"] == "data.txt"
-        assert (uploads_dir / "data.txt").read_bytes() == b"second"
-        assert len(list(uploads_dir.iterdir())) == 1
+        assert result["success"]
+        expected = "data_2.txt" if occupied else "data_1.txt"
+        info = result["files"][0]
+        assert info["filename"] == expected
+        assert info["original_filename"] == "data.txt"
+        assert info["virtual_path"] == f"/mnt/user-data/uploads/{expected}"
+        assert info["artifact_url"].endswith(f"/uploads/{expected}")
+        assert (uploads_dir / "data.txt").read_bytes() == b"first"
+        assert (uploads_dir / expected).read_bytes() == b"second"
+        assert len(list(uploads_dir.iterdir())) == (3 if occupied else 2)
+
+    def test_batch_avoids_case_variants_of_previous_uploads(self, client, tmp_path):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        (uploads / "Report.txt").write_bytes(b"first")
+        second = tmp_path / "report.txt"
+        third = tmp_path / "other" / "REPORT.txt"
+        third.parent.mkdir()
+        second.write_bytes(b"second")
+        third.write_bytes(b"third")
+
+        with patch("deerflow.client.ensure_uploads_dir", return_value=uploads):
+            result = client.upload_files("t-dup", [second, third])
+
+        assert [f["filename"] for f in result["files"]] == ["report_1.txt", "REPORT_2.txt"]
+        assert [f["original_filename"] for f in result["files"]] == ["report.txt", "REPORT.txt"]
+        assert {p.name: p.read_bytes() for p in uploads.iterdir()} == {"Report.txt": b"first", "report_1.txt": b"second", "REPORT_2.txt": b"third"}
 
     def test_duplicate_filenames_auto_renamed(self, client):
         """Two files with same basename → second gets _1 suffix."""
@@ -5523,13 +7127,12 @@ class TestBugListUploadsDeadCode:
 
 class TestBugAgentInvalidationInconsistency:
     """Regression: update_skill and update_mcp_config must reset both
-    _agent and _agent_config_key, just like reset_agent() does.
+    _agent_cache, just like reset_agent() does.
     """
 
     def test_update_mcp_resets_config_key(self, client):
-        """After update_mcp_config, both _agent and _agent_config_key are None."""
-        client._agent = MagicMock()
-        client._agent_config_key = ("model", True, False, False)
+        """After update_mcp_config, _agent_cache is None."""
+        client._agent_cache = _CachedAgent(("model", True, False, False), MagicMock(), None)
 
         current_config = ExtensionsConfig()
         reloaded = ExtensionsConfig()
@@ -5545,13 +7148,11 @@ class TestBugAgentInvalidationInconsistency:
             ):
                 client.update_mcp_config({})
 
-        assert client._agent is None
-        assert client._agent_config_key is None
+        assert client._agent_cache is None
 
     def test_update_skill_resets_config_key(self, client):
-        """After update_skill, both _agent and _agent_config_key are None."""
-        client._agent = MagicMock()
-        client._agent_config_key = ("model", True, False, False)
+        """After update_skill, _agent_cache is None."""
+        client._agent_cache = _CachedAgent(("model", True, False, False), MagicMock(), None)
 
         skill = MagicMock()
         skill.name = "s1"
@@ -5578,5 +7179,4 @@ class TestBugAgentInvalidationInconsistency:
             ):
                 client.update_skill("s1", enabled=False)
 
-        assert client._agent is None
-        assert client._agent_config_key is None
+        assert client._agent_cache is None

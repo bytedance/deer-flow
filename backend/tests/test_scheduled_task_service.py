@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -29,6 +30,9 @@ class DummyTaskRepo:
         self.reconciled_stuck_once = kwargs
         return 0
 
+    async def retry_pending_startup_once_tasks(self, **_kwargs):
+        return 0
+
     async def claim_dispatch_lease(self, task_id, **_kwargs):
         return next((dict(row) for row in self.rows if row["id"] == task_id), None)
 
@@ -47,6 +51,9 @@ class DummyTaskRepo:
 
     async def update_after_launch(self, *args, **kwargs):
         self.updated = (args, kwargs)
+
+    async def reconcile_terminal_runs(self, **_kwargs):
+        return 0
 
     async def complete_run(self, task_id, **kwargs):
         self.completions.append((task_id, kwargs))
@@ -132,10 +139,43 @@ class DummyRunRepo:
         self.stale_marked = error
         return 0
 
+    async def retry_pending_startup_recovery(self, **_kwargs):
+        return 0
+
     async def reconcile_active_runs(self, **kwargs):
         self.reconcile_count += 1
         self.reconciled = kwargs
         return 0
+
+
+class GenerationRunRepo(DummyRunRepo):
+    """Return a claim generation so service tests can pin the fence plumbing."""
+
+    async def claim_queued_run(self, run_record_id, **kwargs):
+        claimed = await super().claim_queued_run(run_record_id, **kwargs)
+        if claimed is not None:
+            claimed["attempt_count"] = 7
+        return claimed
+
+
+class LostClaimRunRepo(GenerationRunRepo):
+    """Simulate a newer claim generation winning during requeue."""
+
+    async def requeue_claimed_run(self, run_record_id, **kwargs):
+        self.updated.append((run_record_id, {"status": "queued", **kwargs}))
+        return False
+
+
+class LegacyRunRepo(DummyRunRepo):
+    """A custom repository whose writes predate the optional generation fence."""
+
+    async def requeue_claimed_run(self, run_record_id, *, lease_owner, error=None):
+        self.updated.append((run_record_id, {"status": "queued", "lease_owner": lease_owner, "error": error}))
+        return True
+
+    async def fail_launching_run(self, run_record_id, *, task_id, lease_owner, error, now):
+        self.updated.append((run_record_id, {"status": "failed", "task_id": task_id, "lease_owner": lease_owner, "error": error, "now": now}))
+        return True
 
 
 @pytest.mark.asyncio
@@ -432,6 +472,123 @@ async def test_busy_thread_http_conflict_is_kept_in_queue():
 
 
 @pytest.mark.asyncio
+async def test_overlap_requeue_is_fenced_by_the_claim_generation():
+    async def fake_launch(**_kwargs):
+        raise ConflictError("Thread thread-1 already has an active run")
+
+    task_repo = DummyTaskRepo(
+        [
+            {
+                "id": "task-generation-requeue",
+                "user_id": "user-1",
+                "thread_id": "thread-1",
+                "context_mode": "reuse_thread",
+                "assistant_id": "lead_agent",
+                "prompt": "Summarize thread",
+                "schedule_type": "cron",
+                "schedule_spec": {"cron": "0 9 * * *"},
+                "timezone": "UTC",
+                "status": "enabled",
+                "overlap_policy": "enqueue",
+            }
+        ]
+    )
+    run_repo = GenerationRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+
+    result = await service.dispatch_task(task_repo.rows[0], now=datetime.now(UTC), trigger="scheduled")
+
+    assert result["outcome"] == "queued"
+    assert run_repo.updated[-1][1]["status"] == "queued"
+    assert run_repo.updated[-1][1]["expected_attempt_count"] == 7
+
+
+@pytest.mark.asyncio
+async def test_overlap_requeue_logs_when_a_newer_claim_owns_the_row(caplog):
+    async def fake_launch(**_kwargs):
+        raise ConflictError("Thread thread-1 already has an active run")
+
+    task_repo = DummyTaskRepo(
+        [
+            {
+                "id": "task-generation-lost-requeue",
+                "user_id": "user-1",
+                "thread_id": "thread-1",
+                "context_mode": "reuse_thread",
+                "assistant_id": "lead_agent",
+                "prompt": "Summarize thread",
+                "schedule_type": "cron",
+                "schedule_spec": {"cron": "0 9 * * *"},
+                "timezone": "UTC",
+                "status": "enabled",
+                "overlap_policy": "enqueue",
+            }
+        ]
+    )
+    run_repo = LostClaimRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await service.dispatch_task(task_repo.rows[0], now=datetime.now(UTC), trigger="manual")
+
+    assert result["outcome"] == "queued"
+    assert "lost its launch claim before requeue bookkeeping" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_pre_launch_failure_is_fenced_by_the_claim_generation():
+    async def fake_launch(**_kwargs):
+        raise RuntimeError("runtime refused to start the run")
+
+    task_repo = DummyTaskRepo(
+        [
+            {
+                "id": "task-generation-failure",
+                "user_id": "user-1",
+                "thread_id": "thread-1",
+                "context_mode": "reuse_thread",
+                "assistant_id": "lead_agent",
+                "prompt": "Summarize thread",
+                "schedule_type": "cron",
+                "schedule_spec": {"cron": "0 9 * * *"},
+                "timezone": "UTC",
+                "status": "enabled",
+                "overlap_policy": "enqueue",
+            }
+        ]
+    )
+    run_repo = GenerationRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+
+    result = await service.dispatch_task(task_repo.rows[0], now=datetime.now(UTC), trigger="scheduled")
+
+    assert result["outcome"] == "failed"
+    assert run_repo.updated[-1][1]["status"] == "failed"
+    assert run_repo.updated[-1][1]["expected_attempt_count"] == 7
+
+
+@pytest.mark.asyncio
 async def test_dispatch_task_records_failure_for_legacy_invalid_thread_id():
     """Rows persisted before the thread-id contract was centralized may store
     IDs that fail the canonical pattern (dots, >64 chars). Dispatch must record
@@ -535,6 +692,147 @@ async def test_run_once_continues_batch_after_invalid_thread_id():
 
     assert len(launched) == 1
     assert launched[0]["thread_id"] == "thread-ok"
+
+
+@pytest.mark.asyncio
+async def test_run_once_continues_after_queued_run_drain_error(monkeypatch, caplog):
+    """A poison queued row must not block the rest of the drain or due claims."""
+    now = datetime.now(UTC)
+    launched = []
+
+    async def fake_launch(**kwargs):
+        launched.append(kwargs)
+        return {"run_id": f"run-{len(launched)}", "thread_id": kwargs["thread_id"]}
+
+    poison_task = {
+        "id": "task-poison-drain",
+        "user_id": "user-1",
+        "thread_id": "thread-poison-drain",
+        "context_mode": "reuse_thread",
+        "assistant_id": "lead_agent",
+        "prompt": "Summarize thread",
+        "schedule_type": "cron",
+        "schedule_spec": {"cron": "0 9 * * *"},
+        "timezone": "UTC",
+        "status": "enabled",
+    }
+    healthy_task = {
+        "id": "task-healthy-drain",
+        "user_id": "user-1",
+        "thread_id": "thread-healthy-drain",
+        "context_mode": "reuse_thread",
+        "assistant_id": "lead_agent",
+        "prompt": "Summarize thread",
+        "schedule_type": "cron",
+        "schedule_spec": {"cron": "0 9 * * *"},
+        "timezone": "UTC",
+        "status": "enabled",
+    }
+    due_task = {
+        **healthy_task,
+        "id": "task-due-after-drain",
+        "thread_id": "thread-due-after-drain",
+    }
+
+    class DrainRunRepo(DummyRunRepo):
+        async def list_queued_runs(self, *, limit, **_kwargs):
+            return [
+                {"id": "run-poison-drain", "task_id": poison_task["id"], "thread_id": poison_task["thread_id"], "trigger": "manual", "scheduled_for": now},
+                {"id": "run-healthy-drain", "task_id": healthy_task["id"], "thread_id": healthy_task["thread_id"], "trigger": "manual", "scheduled_for": now},
+            ][:limit]
+
+    class DrainTaskRepo(DummyTaskRepo):
+        async def release_queued_admission_lease(self, task_id):
+            if task_id == poison_task["id"]:
+                raise RuntimeError("queue admission lease release failed")
+            return False
+
+    task_repo = DrainTaskRepo([poison_task, healthy_task])
+    run_repo = DrainRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+
+    async def claim_due_tasks(**_kwargs):
+        return [due_task]
+
+    monkeypatch.setattr(task_repo, "claim_due_tasks", claim_due_tasks)
+
+    await service.run_once(now=now)
+
+    assert [item["thread_id"] for item in launched] == ["thread-healthy-drain", "thread-due-after-drain"]
+    assert "Failed to drain scheduled occurrence run-poison-drain" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_run_once_continues_after_queue_expiry_error(monkeypatch, caplog):
+    """A timeout-sweep failure must not skip draining or due-task admission."""
+    launched = []
+
+    async def fake_launch(**kwargs):
+        launched.append(kwargs)
+        return {"run_id": "run-ok", "thread_id": kwargs["thread_id"]}
+
+    healthy_task = {
+        "id": "task-healthy-expiry",
+        "user_id": "user-1",
+        "thread_id": "thread-healthy-expiry",
+        "context_mode": "reuse_thread",
+        "assistant_id": "lead_agent",
+        "prompt": "Summarize thread",
+        "schedule_type": "cron",
+        "schedule_spec": {"cron": "0 9 * * *"},
+        "timezone": "UTC",
+        "status": "enabled",
+    }
+    queued_task = {
+        **healthy_task,
+        "id": "task-healthy-drain",
+        "thread_id": "thread-healthy-drain",
+    }
+
+    class DrainRunRepo(DummyRunRepo):
+        async def list_queued_runs(self, *, limit, **_kwargs):
+            return [
+                {
+                    "id": "run-healthy-drain",
+                    "task_id": queued_task["id"],
+                    "thread_id": queued_task["thread_id"],
+                    "trigger": "manual",
+                    "scheduled_for": datetime.now(UTC),
+                }
+            ][:limit]
+
+    task_repo = DummyTaskRepo([queued_task, healthy_task])
+    run_repo = DrainRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+
+    async def broken_expiry(**_kwargs):
+        raise RuntimeError("queue expiry pass failed")
+
+    monkeypatch.setattr(run_repo, "expire_queued_runs", broken_expiry)
+
+    async def claim_due_tasks(**_kwargs):
+        return [healthy_task]
+
+    monkeypatch.setattr(task_repo, "claim_due_tasks", claim_due_tasks)
+
+    await service.run_once(now=datetime.now(UTC))
+
+    assert [item["thread_id"] for item in launched] == ["thread-healthy-drain", "thread-healthy-expiry"]
+    assert "Failed to expire queued scheduled runs" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -902,6 +1200,7 @@ class _StatefulRunRepo:
             "task_id": kwargs["task_id"],
             "thread_id": kwargs["thread_id"],
             "trigger": kwargs["trigger"],
+            "scheduled_for": kwargs["scheduled_for"],
             "status": kwargs["status"],
             "run_id": None,
         }
@@ -1856,6 +2155,119 @@ async def test_launch_passes_user_language_origin_and_run_thread_title(trigger):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("launch_error", "expected_outcome"),
+    [
+        (ConflictError("Thread busy"), "queued"),
+        (RuntimeError("launch failed"), "failed"),
+    ],
+)
+async def test_legacy_repo_does_not_receive_a_generation_kwarg(launch_error, expected_outcome):
+    async def fake_launch(**_kwargs):
+        raise launch_error
+
+    task_repo = DummyTaskRepo([_provenance_task()])
+    run_repo = LegacyRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+
+    result = await service.dispatch_task(
+        task_repo.rows[0],
+        now=datetime(2026, 10, 7, 1, 0, tzinfo=UTC),
+        trigger="manual",
+    )
+
+    assert result["outcome"] == expected_outcome
+    assert run_repo.updated
+    assert "expected_attempt_count" not in run_repo.updated[0][1]
+
+
+@pytest.mark.asyncio
+async def test_manual_launch_origin_is_stable_across_retries():
+    task_repo = DummyTaskRepo([_provenance_task()])
+    run_repo = DummyRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=lambda **_kwargs: None,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+    )
+    admitted = datetime(2026, 10, 7, 1, 0, tzinfo=UTC)
+    queued = {
+        "id": "task-run-prov",
+        "task_id": "task-prov",
+        "thread_id": "thread-prov",
+        "trigger": "manual",
+        "scheduled_for": admitted,
+    }
+
+    first, _ = await service._launch_provenance(task_repo.rows[0], queued, now=admitted + timedelta(hours=1))
+    second, _ = await service._launch_provenance(task_repo.rows[0], queued, now=admitted + timedelta(hours=2))
+
+    assert first["scheduled_for"] == admitted.isoformat()
+    assert first == second
+
+
+@pytest.mark.asyncio
+async def test_manual_trial_retry_reuses_the_admitted_origin():
+    launches: list[dict] = []
+
+    async def fake_launch(**kwargs):
+        launches.append(kwargs)
+        if len(launches) == 1:
+            raise ConflictError("Thread busy")
+        return {"run_id": "run-retried", "thread_id": kwargs["thread_id"]}
+
+    class DrainableRunRepo(_StatefulRunRepo):
+        async def list_queued_runs(self, *, limit: int, **_kwargs) -> list[dict]:
+            return [dict(row) for row in self.rows.values() if row["status"] == "queued"][:limit]
+
+    task_repo = DummyTaskRepo([_provenance_task()])
+    run_repo = DrainableRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=fake_launch,
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_runs=3,
+        own_stop_available=True,
+    )
+    attempted: list[dict] = []
+    original_attempt = service._attempt_queued_run
+
+    async def capture_attempt(task, queued, *, now, **kwargs):
+        attempted.append(dict(queued))
+        return await original_attempt(task, queued, now=now, **kwargs)
+
+    service._attempt_queued_run = capture_attempt
+    admitted = datetime(2026, 10, 7, 1, 0, tzinfo=UTC)
+
+    first = await service.dispatch_task(task_repo.rows[0], now=admitted, trigger="manual")
+    assert first["outcome"] == "queued"
+
+    # The immediate launch was busy, so the occurrence was requeued with the
+    # admitted scheduled_for. Draining it at a later clock must reproduce the
+    # first request's origin rather than embedding the retry time.
+    await service._drain_queue(now=admitted + timedelta(hours=2))
+
+    assert len(launches) == 2, launches
+    assert attempted[0]["scheduled_for"] == admitted
+    assert attempted[1]["scheduled_for"] == admitted
+    assert launches[0]["origin"]["scheduled_for"] == admitted.isoformat()
+    assert launches[1]["origin"]["scheduled_for"] == admitted.isoformat()
+    assert launches[0]["origin"] == launches[1]["origin"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("updates", "trigger", "expected"),
     [
         ({"schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}, "scheduled", "检查发布清单 · #4"),
@@ -1903,3 +2315,169 @@ async def test_reuse_thread_launch_has_no_title_and_survives_a_missing_run_numbe
     assert launch["title"] is None
     assert launch["origin"]["run_number"] is None
     assert (launch["origin"]["stop_condition"], launch["origin"]["standing_notes"]) == (None, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multi_instance", [False, True], ids=["single-instance", "multi-instance"])
+async def test_stop_during_start_recovery_fences_poller_startup(monkeypatch, multi_instance):
+    task_repo = DummyTaskRepo([])
+    run_repo = DummyRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=lambda **_kwargs: None,
+        poll_interval_seconds=60,
+        lease_seconds=300,
+        max_concurrent_runs=4,
+        multi_instance=multi_instance,
+        own_stop_available=False,
+    )
+
+    entered_recovery = asyncio.Event()
+    release_recovery = asyncio.Event()
+    recovery_gated = False
+
+    if multi_instance:
+        orig = run_repo.reconcile_active_runs
+
+        async def gated_recovery(*args, **kwargs):
+            nonlocal recovery_gated
+            recovery_gated = True
+            entered_recovery.set()
+            await release_recovery.wait()
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(run_repo, "reconcile_active_runs", gated_recovery)
+    else:
+        orig = run_repo.mark_stale_active_runs
+
+        async def gated_recovery(*args, **kwargs):
+            nonlocal recovery_gated
+            recovery_gated = True
+            entered_recovery.set()
+            await release_recovery.wait()
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(run_repo, "mark_stale_active_runs", gated_recovery)
+
+    start_task: asyncio.Task | None = None
+    try:
+        start_task = asyncio.create_task(service.start())
+        await asyncio.wait_for(entered_recovery.wait(), timeout=5.0)
+        assert recovery_gated is True
+
+        await service.stop()
+        release_recovery.set()
+        await asyncio.wait_for(start_task, timeout=5.0)
+
+        assert not service.is_running
+        assert service._task is None
+        assert service._stop.is_set()
+
+        # A subsequent start() after stop() completed must still work cleanly.
+        await service.start()
+        assert service.is_running
+        assert service._task is not None
+    finally:
+        release_recovery.set()
+        if start_task is not None and not start_task.done():
+            await asyncio.wait_for(start_task, timeout=5.0)
+        await service.stop()
+    assert not service.is_running
+    assert service._task is None
+
+
+@pytest.mark.asyncio
+async def test_timed_out_stop_bounds_restart_wait_and_allows_restart_after_unwind():
+    task_row = {
+        "id": "task-hang",
+        "user_id": "user-1",
+        "thread_id": None,
+        "context_mode": "fresh_thread_per_run",
+        "assistant_id": "lead_agent",
+        "title": "task-hang",
+        "prompt": "do the thing",
+        "schedule_type": "cron",
+        "schedule_spec": {"cron": "*/5 * * * *"},
+        "timezone": "UTC",
+        "status": "enabled",
+        "next_run_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
+    }
+    task_repo = DummyTaskRepo([task_row])
+    run_repo = DummyRunRepo()
+
+    entered_launch = asyncio.Event()
+    unwind_entered = asyncio.Event()
+    release_launch = asyncio.Event()
+    release_unwind = asyncio.Event()
+    launch_blocked = False
+    launched: list[dict] = []
+
+    async def blocking_launch(**kwargs):
+        nonlocal launch_blocked
+        launched.append(kwargs)
+        launch_blocked = True
+        entered_launch.set()
+        try:
+            await release_launch.wait()
+        except asyncio.CancelledError:
+            unwind_entered.set()
+            # Keep the cancelled poller unwinding under an explicit test gate
+            # rather than a wall-clock sleep.
+            while not release_unwind.is_set():
+                try:
+                    await asyncio.shield(release_unwind.wait())
+                except asyncio.CancelledError:
+                    continue
+            raise
+        return {"run_id": f"run-{len(launched)}", "thread_id": kwargs["thread_id"]}
+
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=blocking_launch,
+        poll_interval_seconds=60,
+        lease_seconds=300,
+        max_concurrent_runs=4,
+        own_stop_available=False,
+    )
+    service._poller_drain_timeout_seconds = 0.05
+
+    old_poller: asyncio.Task | None = None
+    await service.start()
+    try:
+        await asyncio.wait_for(entered_launch.wait(), timeout=5.0)
+        assert launch_blocked is True
+        old_poller = service._task
+        assert old_poller is not None
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service.stop(), timeout=0.02)
+
+        await asyncio.wait_for(unwind_entered.wait(), timeout=5.0)
+
+        # While the previous poller is still unwinding, start() must bound its
+        # wait and refuse to spawn a second poller rather than hang forever.
+        with pytest.raises(RuntimeError, match="still stopping"):
+            await asyncio.wait_for(service.start(), timeout=2.0)
+        assert service._task is old_poller
+
+        # Once the old poller finishes unwinding, _on_poller_done clears _task
+        # and a subsequent start() succeeds cleanly.
+        release_unwind.set()
+        await asyncio.wait_for(asyncio.wait({old_poller}), timeout=5.0)
+        assert old_poller.done()
+        assert service._task is None
+        assert not service.is_running
+
+        await service.start()
+        assert service.is_running
+        assert service._task is not None
+        assert service._task is not old_poller
+    finally:
+        release_launch.set()
+        release_unwind.set()
+        if old_poller is not None and not old_poller.done():
+            await asyncio.wait_for(asyncio.wait({old_poller}), timeout=5.0)
+        await service.stop()

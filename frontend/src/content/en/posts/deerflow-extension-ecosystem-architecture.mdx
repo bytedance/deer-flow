@@ -1,0 +1,176 @@
+---
+title: "DeerFlow Extension Spotlight 01: From Examples to an Independent Ecosystem"
+description: "How DeerFlow evolved from in-repository extension examples to independent packages, a public Extension API, PyPI releases, and compatibility-based Registry admission."
+date: 2026-12-24
+tags:
+  - Extensions
+  - Architecture
+  - Open Source
+authors:
+  - name: Zheng Feng
+    url: https://github.com/zhfeng
+---
+
+## DeerFlow Extension Spotlight 01: From Examples to an Independent Ecosystem
+
+As more people start using an agent harness, the first question is how to add a new capability. As more developers join, the question changes: how can different maintainers develop, release, and maintain those capabilities independently, while keeping them reliable on the same host?
+
+DeerFlow's extension ecosystem has evolved around that second question. We want agents to search more data sources and handle more file formats, but we also want the community to build new runtime behaviors, tools, and interfaces without forking DeerFlow or changing its host code.
+
+This article traces our journey from examples in the main repository to independent projects, PyPI releases, the Registry, and compatibility testing. It also examines the engineering challenges in the next phase.
+
+## 1. Why does an agent harness need an extension architecture?
+
+DeerFlow is an open-source SuperAgent harness for long-running tasks. Built on LangGraph, it brings together models, context, memory, subagents, tools, sandboxes, and interaction channels. A typical task can involve several rounds of model calls, tool execution, context compaction, and delegated subtasks before delivering a document, code, or another artifact.
+
+Different users need different capabilities. Some want to connect an internal knowledge base; others need to process specialized document formats, record complete agent trajectories, or improve task reliability through planning and independent review. Putting all of these features into the core repository would make the host responsible for an ever-growing set of third-party dependencies, configuration, testing, and release maintenance.
+
+Not every requirement warrants a complete extension. DeerFlow already provides several integration mechanisms:
+
+| Requirement | Suitable mechanism |
+| --- | --- |
+| Teach the agent a domain-specific procedure or workflow | Skill |
+| Give the model a new external interface or callable tool | MCP or custom tool |
+| Add host-level runtime behavior, state, event handling, HTTP routes, or UI | Independent extension or plugin |
+
+For example, a weather-query MCP server does not need to participate in the agent lifecycle. Governance of tool calls, recording evidence for messages, and providing an interactive trajectory viewer, on the other hand, require deeper integration with the host. Choosing the lightest mechanism that meets the requirement reduces development effort and unnecessary security and maintenance costs.
+
+See the [DeerFlow Extensions documentation](https://deerflow.tech/en/docs/harness/extensions).
+
+## 2. The architectural foundation: the host owns the runtime, extensions contribute through contracts
+
+In August 2026, [upstream PR #4636](https://github.com/bytedance/deer-flow/pull/4636) introduced the extension middleware foundation: the host exposes an Extension API, and independent Python packages register contributions through an installation entry point. Over time, the available extension points have expanded to include lifecycle events, model calls, context compaction, services, routes, and full-stack plugins.
+
+The central idea is to separate the public contract from the host implementation. `deerflow-extension-api` is a separately versioned contract package with zero runtime dependencies. Extension authors depend on public interfaces rather than the internal `deerflow.*` or `app.*` implementation. The host implements those contracts, assembles agents, enforces policy, and manages lifecycle. Extensions that use LangChain, FastAPI, or a third-party SDK declare those dependencies themselves.
+
+An extension is an ordinary Python package. Its `pyproject.toml` declares the supported API version range and a `deerflow.extensions` entry point. After an operator installs it, the host reads the `plugins:` list in `config.yaml`, loads enabled extensions at startup, and calls their `install(registry, config)` entry points. Extensions use the registry supplied by the host to register middleware, lifecycle observers, services, routes, and other supported capabilities.
+
+```mermaid
+flowchart TB
+  U["User / Web Workspace / API / IM"] --> G["Gateway / DeerFlow Harness"]
+  G --> R["Agent runtime: models, memory, subagents, Sandbox"]
+  G --> L["Extension Loader / runtime registry"]
+  A["deerflow-extension-api public contract"] --> L
+  E["Independent extension Python package"] --> A
+  E -->|"install registers contributions"| L
+  L --> C["Middleware / lifecycle / service / router / UI"]
+  C --> R
+  M["Marketplace / Registry metadata"] -.->|"discovery, version, compatibility"| O["Operator: installation and configuration"]
+  O -->|"restart after installing"| G
+```
+
+For a full-stack plugin, a single Python package can also contain browser assets, backend actions, and model-facing tools. The [Bookmarks reference extension](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-bookmarks), retained in the main repository, is one example: users can save content from a conversation menu, view and manage bookmarks on a page, and let the agent search them through a model tool. These features do not require a DeerFlow frontend rebuild specifically for the plugin.
+
+An important security boundary is that **the sandbox used by an agent does not imply that extension code itself is sandboxed.** Extensions generally execute in the Gateway process, and their installation and import are operator-authorized code execution. The Marketplace helps users discover and select packages; it is not a security sandbox that makes arbitrary third-party code trustworthy. Review the source, version, dependencies, and external services before installing, and restart the Gateway or rebuild the deployment image as appropriate after configuration changes.
+
+See the [extension documentation](https://deerflow.tech/en/docs/harness/extensions) and [full-stack plugins](https://deerflow.tech/en/docs/harness/extensions/plugins) for the loading, entry-point, and trust models.
+
+## 3. From examples in the main repository to independent projects: a real migration
+
+As the number of extensions grew, each already had its own Python package structure, but their source code, issues, pull requests, documentation, and publishing responsibilities were still concentrated in the main repository's examples directory. A third-party integration update could consume core CI and review capacity, and extension release schedules could become coupled to the host development cycle.
+
+On November 4, 2026, the community started the migration discussion in [Discussion #7880](https://github.com/bytedance/deer-flow/discussions/7880). There were 15 extension examples at that point. We proposed gradually moving product-oriented extensions into the [deer-flow GitHub organization](https://github.com/deer-flow), preserving their package names and turning them into projects with independently managed issues, PRs, CI, and versions.
+
+One particularly important suggestion came from Totoro-qaq: do not remove every reference extension from the main repository. Otherwise, a change to the core contract might not be detected until an external project runs its CI. Keep a small number of reference extensions as **CI canaries**, while allowing the product-oriented extensions to evolve independently.
+
+On December 10, [the first batch of 17 extensions completed their source migration and had been published through PyPI Trusted Publishing](https://github.com/bytedance/deer-flow/discussions/7880#discussioncomment-20278064). Migration was more than copying a directory: we moved extension-specific tests alongside the source, verified integration with a real host in the independent repositories, and preserved the existing licenses and project identities.
+
+On December 23, the main-repository cleanup landed on main through [#9338](https://github.com/bytedance/deer-flow/pull/9338), [#9652](https://github.com/bytedance/deer-flow/pull/9652), and [#9655](https://github.com/bytedance/deer-flow/pull/9655). We removed duplicate code and extension-specific tests for the 17 migrated packages, kept the example and bookmarks reference extensions, and retained tests for host guarantees in the core suite: for example, tool visibility and redaction in model inputs, artifact admission and lease checks, and historical-run replay.
+
+This separates extension-specific product behavior from the guarantees the host must uphold. Core CI can detect contract regressions early instead of transferring all responsibility for quality assurance to extension authors.
+
+As of December 24, 2026, the Registry source contains 25 extension entries. Beyond the migrated projects, contributors have added AnySearch, OpenDocKit, Notebook Preview, Trajectory Viewer, Boost, and independently maintained KurrentDB. The number 25 describes registered extensions, not packages that are all known to support the same formal DeerFlow release.
+
+## 4. From a public contract to optional capabilities: keeping the extension interface small
+
+An API that grows with its ecosystem can easily run into a problem: each new kind of functionality leads to a new group of host interfaces. If every extension must know about every capability, the public registry becomes harder to stabilize, and compatibility between older hosts and newer extensions becomes more difficult to manage.
+
+The discussion in [#9188](https://github.com/bytedance/deer-flow/issues/9188) addresses the size and evolution of the public registry. The already merged [#9374](https://github.com/bytedance/deer-flow/pull/9374) introduced opt-in capability lookup and TestRegistry: an extension can ask the host for a specific typed registration interface without expanding the baseline ExtensionRegistry by default.
+
+OpenDocKit is a concrete example. [#9465](https://github.com/bytedance/deer-flow/pull/9465) added a host-side document conversion capability. The extension author only needs to obtain DocumentConverterRegistry to convert additional uploaded formats that DeerFlow does not handle itself into Markdown, such as legacy Word and PowerPoint documents, Hangul, OpenDocument, and mail. The core does not need to know about the third-party OpenDocKit package.
+
+The following registration example is adapted from [its actual entry point](https://github.com/deer-flow/deerflow-extension-opendockit/blob/main/deerflow_extension_opendockit/__init__.py), with configuration and concurrency implementation details omitted:
+
+```python
+@extension(api="0.2.16", name="opendockit")
+def install(registry, config):
+    settings = Settings.from_config(config)
+    converters = require_capability(registry, DocumentConverterRegistry)
+    converters.document_converter(
+        "opendockit", settings.suffixes, Converter(settings)
+    )
+```
+
+With `require_capability`, the extension can explicitly declare that it cannot be installed successfully without the capability. For an enhancement that is genuinely optional, `lookup_capability` lets it adopt an explicit fallback when the handle is unavailable. A host that offers the capability may still reject a registration because a suffix is already registered or another conflict exists; rejection is different from unavailability. Note that importing the corresponding Protocol type still requires an API version that defines it. Optional capability lookup does not eliminate minimum API version requirements.
+
+The benefit is that each independent extension can depend on the specific public capabilities it actually needs. For longer-term API evolution, the community is discussing a stable baseline, narrowly scoped optional capabilities for new extension points, and independent SDKs and conformance tests for more substantial provider contracts. This work is still being discussed and implemented incrementally.
+
+## 5. An open contribution process: automate repetitive work, keep key decisions with people
+
+Independent projects do not mean that every contributor must build an entire DevOps system on their own. For new extension hosting requests, we use declarative repository management and shared CI templates in [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+
+Contributors can start with an [extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) explaining the problem, existing code, preferred hosting model, license, and willingness to maintain the project. Independently hosted extensions are equally welcome: authors do not have to move into the deer-flow organization to participate in the ecosystem.
+
+For projects seeking organization hosting, the provisioning workflow starts once maintainers review the proposal:
+
+```mermaid
+flowchart TD
+  I["Upstream extension proposal"] --> D["Community review: scope, hosting, license, maintainer"]
+  D --> H{"Host under deer-flow?"}
+  H -->|"Yes"| P["DevOps provisioning draft PR"]
+  P --> V["Author and maintainer review / merge"]
+  V --> T["Terraform Apply: repository, team, access"]
+  T --> S["Seed fixed source import or Starter PR"]
+  H -->|"Independent hosting"| E["Author prepares independent repository, tests, and release"]
+  S --> C["Extension CI, review, merge"]
+  E --> C
+  C --> R["Version tag / GitHub Actions / PyPI publishing"]
+  R --> A["Registry admission PR / published-wheel verification"]
+  A --> M["Review / merge / Marketplace update"]
+```
+
+This is not an unattended publishing machine. Repository configuration, licensing, maintainer access, source import, and Registry admission require appropriate verification and human decisions. For organization-hosted extension repositories using PyPI Trusted Publishing, GitHub Actions can authenticate to upload the package matching the version tag without maintaining a long-lived PyPI API token in every extension repository.
+
+This approach reduces the repetitive work of setting up CI and publishing infrastructure for new contributors, while preserving consistent engineering conventions as independent projects evolve. See [Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing) for the contribution and release steps.
+
+## 6. The Registry: a package being published is not the same as it being installable on a particular host
+
+PyPI addresses package distribution. The Registry addresses discovery, compatibility evidence, and recommendations. The fact that a package has been published does not mean its features have been verified on every DeerFlow host.
+
+The [DeerFlow Marketplace](https://deer-flow.github.io/deer-flow-registry/) presents each extension's purpose, source, documentation, package name, maintainers, and compatibility information. Each Registry entry is maintained in a separate JSON file. Verified-host records connect an **exact extension version** to a host version and the relevant CI evidence. Results should not be conflated across different package versions or host versions.
+
+For example, formal release v2.2.0 uses Extension API 0.2.9, while the upstream development version as of December 24 uses 0.2.16. OpenDocKit 0.1.0 requires the latter and is not a package verified for v2.2.0. Its [Registry record](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/opendockit.json) contains verification for a 2.3.0-dev snapshot only. In contrast, the [Registry record for Boost 0.1.0](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/boost.json) contains passing evidence for both v2.2.0 and a 2.3.0-dev snapshot. A development-build result applies only to the exact upstream commit tested by that CI job, not all future snapshots.
+
+For a local v2.2.0 deployment, Report Sections 0.1.1 is an example with registered evidence for that formal host version. An operator can first verify the [support and CI record](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/report-sections.json), then install the pinned package from the root of the DeerFlow checkout:
+
+```bash
+make extension-install SOURCE="deerflow-extension-report-sections==0.1.1"
+make extension-list
+```
+
+Once the trusted source has been confirmed, the extension manager updates host dependencies and the lockfile, and writes the plugins configuration. The host loads the extension after a restart. This is why the newest version on PyPI should not automatically become the recommended version for the current deployment. For the complete operator workflow, see [Find and Use Extensions](https://deerflow.tech/en/docs/harness/extensions/marketplace).
+
+## 7. What's next: independent evolution without compromising the installation experience
+
+With the initial migration complete, our focus is shifting from whether repositories can be independent to whether versions can be released independently and reliably. We already have extension-repository build and compatibility CI, the host canaries, Registry verification of published packages, and daily [compatibility status](https://deer-flow.github.io/deer-flow-registry/compat-status.json). The next step is to clarify the role of each layer, avoiding redundant checks or recommending an untested version to users.
+
+[Discussion #9713](https://github.com/bytedance/deer-flow/discussions/9713) is exploring a more rigorous release-admission process, alongside two draft PRs: [DevOps #59](https://github.com/deer-flow/deer-flow-devops/pull/59) and [Registry #26](https://github.com/deer-flow/deer-flow-registry/pull/26). We want to balance the following layers of verification:
+
+- **Development CI:** Each extension can evolve its functionality, dependencies, and tests independently, while continuing to track upstream main and detect host regressions early.
+- **Version-change PRs:** When the version in pyproject.toml changes, build and check the candidate wheel against the declared host versions before tagging. Finding a problem only after the tag has been created is too late.
+- **Post-release admission:** Independently verify the actual wheel uploaded to PyPI in a Registry PR, retaining per-version evidence. The goal is to recommend only registered, verified versions through the Marketplace, rather than allowing an unregistered release to replace an older one automatically.
+- **Ongoing monitoring:** Regularly verify supported published versions against new host versions. Dev-only extensions and those supporting formal releases need different mandatory test targets.
+
+The community has already provided concrete feedback. OpenDocKit points out that installing an extension can change dependency versions in the host lockfile, even when pip check reports no new conflicts; those changes should be recorded. Boost and Kleene suggest reducing manual registration round trips while preserving the evidence between release and admission. Kleene further points out that if a new extension version supports only a development snapshot, monitoring of the older version that still supports a formal host release should not stop. These are real engineering problems, and addressing them is one of the most valuable aspects of the discussion.
+
+Another direction is the [#9270 Sandbox Provider SDK proposal](https://github.com/bytedance/deer-flow/issues/9270). The community is gradually unifying Sandbox Provider configuration and shared primitives, and discussing a lightweight, independently installable SDK and conformance tests. This would let external providers such as PC Place and Render run offline unit tests without checking out the full host, while retaining real-host compatibility testing in their respective repositories. Neither the independent SDK nor the full new admission policy is complete yet; we will move forward incrementally based on maintainers' practical feedback.
+
+## 8. Building the DeerFlow extension ecosystem together
+
+Moving source code does not automatically create a successful ecosystem. The important part is giving different maintainers their own development space, clear public contracts, a trustworthy release workflow, and reproducible compatibility evidence. Users should be able to find valuable capabilities while understanding which versions they work with and what permissions and configuration they require.
+
+In the upcoming Extension Spotlight series, we want to invite extension authors to tell their own stories: why they built an extension, how they integrated it with DeerFlow, the problems it can solve in real tasks, and the lessons worth sharing. With practitioners' firsthand experiences, we can improve the host interfaces, tooling, and ecosystem together.
+
+If you want to try an extension, start with the [DeerFlow Marketplace](https://deer-flow.github.io/deer-flow-registry/). If you are developing a new capability, read the [extension development documentation](https://deerflow.tech/en/docs/harness/extensions) or submit your idea through the [extension proposal template](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml). You are also welcome to join the [blog series call for contributions, Discussion #9719](https://github.com/bytedance/deer-flow/discussions/9719), and share a topic you would like to write about.
+
+Thank you to every contributor who has helped with the extension architecture, repository migration, CI, testing, documentation, and ongoing independent maintenance.

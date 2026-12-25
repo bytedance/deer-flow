@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import threading
 from contextlib import asynccontextmanager
@@ -23,7 +24,6 @@ from deerflow.config.paths import Paths
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.projects import ProjectRepository
 from deerflow.persistence.thread_meta import (
-    PROJECT_FILTER_UNSET,
     THREAD_PINNED_METADATA_KEY,
     THREAD_PROJECT_METADATA_KEY,
     InvalidMetadataFilterError,
@@ -31,11 +31,13 @@ from deerflow.persistence.thread_meta import (
     ThreadOwnershipConflictError,
 )
 from deerflow.persistence.thread_meta.memory import THREADS_NS, MemoryThreadMetaStore
-from deerflow.runtime import ConflictError, ThreadOperationKind
-from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime import ConflictError, RunManager, ThreadOperationKind
+from deerflow.runtime.checkpoint_mode import CheckpointModeMismatchError, CheckpointModeReconfigurationError
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, CheckpointStateRead
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
 from deerflow.runtime.goal import build_goal_outcome, build_goal_state, write_thread_goal
 from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.uploads.companions import companion_names, register_companion, resolve_companion
 from deerflow.utils.file_outline import extract_outline_for_file
 
@@ -67,12 +69,13 @@ class _PermissiveThreadMetaStore(MemoryThreadMetaStore):
     async def create(self, thread_id, *, assistant_id=None, user_id=None, display_name=None, metadata=None, project_id=None):  # type: ignore[override]
         return await super().create(thread_id, assistant_id=assistant_id, user_id=None, display_name=display_name, metadata=metadata, project_id=project_id)
 
-    async def search(self, *, metadata=None, status=None, limit=100, offset=0, user_id=None, archived=None, project_id=PROJECT_FILTER_UNSET):  # type: ignore[override]
-        return await super().search(metadata=metadata, status=status, limit=limit, offset=offset, user_id=None, archived=archived, project_id=project_id)
+    async def search(self, **kwargs):
+        return await super().search(**{**kwargs, "user_id": None})
 
 
-class _ThreadTestRunManager:
+class _ThreadTestRunManager(RunManager):
     def __init__(self):
+        super().__init__()
         self.reservations: list[tuple[str, dict]] = []
 
     async def list_by_thread(self, _thread_id: str, *, user_id=None, limit: int = 100) -> list:
@@ -81,7 +84,8 @@ class _ThreadTestRunManager:
     @asynccontextmanager
     async def reserve_thread_operation(self, _thread_id: str, **_kwargs):
         self.reservations.append((_thread_id, _kwargs))
-        yield
+        async with super().reserve_thread_operation(_thread_id, **_kwargs) as reservation:
+            yield reservation
 
 
 def _build_thread_app() -> tuple[FastAPI, InMemoryStore, InMemorySaver]:
@@ -135,15 +139,76 @@ def test_compact_rejects_run_owned_by_another_worker(monkeypatch) -> None:
         active = await owner.create_or_reject("thread-compact-race")
         await owner.set_status(active.run_id, RunStatus.running)
 
-    asyncio.run(_seed_active_run())
-
     with TestClient(app) as client:
         created = client.post("/api/threads", json={"thread_id": "thread-compact-race"})
         assert created.status_code == 200, created.text
+        client.portal.call(_seed_active_run)
         response = client.post("/api/threads/thread-compact-race/compact", json={"force": True})
 
     assert response.status_code == 409
     assert response.json()["detail"] == "Thread has a run in flight. Compact after the run finishes."
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "payload"),
+    [
+        ("put", "/goal", {"objective": "ship safely"}),
+        ("delete", "/goal", None),
+        ("post", "/state", {"values": {"title": "must not write"}}),
+    ],
+)
+def test_pending_approval_guard_uses_effective_checkpoint_access(monkeypatch, method, suffix, payload) -> None:
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = f"approval-accessor-{method}-{suffix.strip('/')}"
+    accessor = SimpleNamespace()
+    read_config = {"configurable": {"thread_id": thread_id}}
+    guard = AsyncMock(side_effect=HTTPException(status_code=409, detail="approval_pending"))
+    builder = AsyncMock(return_value=(accessor, read_config))
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", builder)
+
+    with (
+        patch("app.gateway.hitl_approval.reject_new_run_when_approval_pending", guard),
+        TestClient(app) as client,
+    ):
+        assert client.post("/api/threads", json={"thread_id": thread_id}).status_code == 200
+        response = client.request(method.upper(), f"/api/threads/{thread_id}{suffix}", json=payload)
+
+    assert response.status_code == 409, response.text
+    if suffix == "/state":
+        assert guard.await_args.kwargs == {}
+        builder.assert_not_awaited()
+    else:
+        assert guard.await_args.kwargs["accessor"] is accessor
+        assert guard.await_args.kwargs["read_config"] is read_config
+
+
+def test_compact_pending_approval_guard_uses_raw_checkpoint_signal(monkeypatch) -> None:
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = "approval-accessor-compact"
+    accessor = SimpleNamespace()
+    read_config = {"configurable": {"thread_id": thread_id}}
+    guard = AsyncMock(side_effect=HTTPException(status_code=409, detail="approval_pending"))
+    monkeypatch.setattr(threads, "build_checkpoint_state_mutation_accessor", lambda *_args, **_kwargs: (accessor, read_config))
+
+    with (
+        patch("app.gateway.hitl_approval.reject_new_run_when_approval_pending", guard),
+        TestClient(app) as client,
+    ):
+        assert client.post("/api/threads", json={"thread_id": thread_id}).status_code == 200
+        response = client.post(f"/api/threads/{thread_id}/compact", json={"force": True})
+
+    assert response.status_code == 409, response.text
+    assert guard.await_args.kwargs == {}
+
+
+@pytest.mark.anyio
+async def test_hitl_helpers_degrade_when_app_state_is_absent() -> None:
+    from app.gateway.hitl_approval import find_pending_interrupts, has_waiting_for_input_run, mark_approval_answered
+
+    request = SimpleNamespace()
+    assert await has_waiting_for_input_run(request, "thread-1") is False
+    assert await find_pending_interrupts(request, "thread-1") == {}
+    await mark_approval_answered(request, "thread-1")
 
 
 def test_update_state_rejects_run_owned_by_another_worker(monkeypatch) -> None:
@@ -170,11 +235,10 @@ def test_update_state_rejects_run_owned_by_another_worker(monkeypatch) -> None:
         active = await owner.create_or_reject("thread-state-race")
         await owner.set_status(active.run_id, RunStatus.running)
 
-    asyncio.run(_seed_active_run())
-
     with TestClient(app) as client:
         created = client.post("/api/threads", json={"thread_id": "thread-state-race"})
         assert created.status_code == 200, created.text
+        client.portal.call(_seed_active_run)
         response = client.post(
             "/api/threads/thread-state-race/state",
             json={"values": {"title": "must not write"}},
@@ -241,6 +305,16 @@ class _RawStateAccessor:
         checkpoint_tuple = await self.checkpointer.aget_tuple(config)
         return self._snapshot(checkpoint_tuple, config)
 
+    async def aget_with_pending_writes(self, config):
+        checkpoint_tuple = await self.checkpointer.aget_tuple(config)
+        if checkpoint_tuple is None:
+            return CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+        snapshot = self._snapshot(checkpoint_tuple, config)
+        helper = CheckpointStateAccessor(graph=None, checkpointer=self.checkpointer, mode="full")
+        writes, writes_known, statuses = helper._read_pending_task_statuses(checkpoint_tuple, snapshot)
+        configurable = checkpoint_tuple.config.get("configurable", {})
+        return CheckpointStateRead(snapshot, configurable.get("checkpoint_id"), writes, writes_known, False, False, "normal", statuses)
+
     async def aget_metadata(self, config):
         checkpoint_tuple = await self.checkpointer.aget_tuple(config)
         return dict(getattr(checkpoint_tuple, "metadata", {}) or {})
@@ -283,6 +357,29 @@ class _RawStateAccessor:
         return await self.checkpointer.aput(write_config, checkpoint, metadata, new_versions)
 
 
+class _RecordingSandboxProvider:
+    """Stands in for the configured provider in thread deletion."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, str | None]] = []
+        self.on_call = None
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        self.calls.append((thread_id, user_id))
+        if self.on_call is not None:
+            self.on_call()
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture(autouse=True)
+def sandbox_provider(monkeypatch):
+    provider = _RecordingSandboxProvider()
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: provider)
+    return provider
+
+
 @pytest.fixture(autouse=True)
 def _patch_checkpoint_state_builder(monkeypatch):
     def _builder(request, *, thread_id, assistant_id=None, checkpoint_id=None):
@@ -314,11 +411,27 @@ def _patch_checkpoint_state_builder(monkeypatch):
 
 
 class _FakeStateAccessor:
-    def __init__(self, snapshot: SimpleNamespace):
+    def __init__(self, snapshot: SimpleNamespace, *, pending_writes=(), task_statuses=None, pending_writes_known=True):
         self.snapshot = snapshot
+        self.pending_writes = tuple(pending_writes)
+        self.task_statuses = task_statuses or {}
+        self.pending_writes_known = pending_writes_known
 
     async def aget(self, config):
         return self.snapshot
+
+    async def aget_with_pending_writes(self, config):
+        configurable = self.snapshot.config.get("configurable", {})
+        return CheckpointStateRead(
+            self.snapshot,
+            configurable.get("checkpoint_id"),
+            self.pending_writes,
+            self.pending_writes_known,
+            getattr(self.snapshot, "tasks_known", True),
+            True,
+            "normal",
+            self.task_statuses,
+        )
 
     async def ahistory(self, config, *, limit=None):
         return [self.snapshot][:limit]
@@ -438,6 +551,81 @@ def test_delete_thread_route_cleans_thread_directory(tmp_path):
     assert not thread_dir.exists()
 
 
+def _delete_thread_route_setup(tmp_path):
+    paths = Paths(tmp_path)
+    owner = User(email="thread-owner@example.com", password_hash="x")
+    user_id = str(owner.id)
+    work_dir = paths.sandbox_work_dir("thread-route", user_id=user_id)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "notes.txt").write_text("hello", encoding="utf-8")
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+    return paths, user_id, app
+
+
+def test_delete_thread_route_does_not_start_a_provider_without_retained_storage(tmp_path, monkeypatch):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    start_provider = MagicMock(side_effect=FileNotFoundError("No sandbox config on disk"))
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: None)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", start_provider)
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths), TestClient(app) as client:
+        response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == 200, response.text
+    assert not paths.thread_dir("thread-route", user_id=user_id).exists()
+    start_provider.assert_not_called()
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider, monkeypatch, cold_start):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    thread_dir = paths.thread_dir("thread-route", user_id=user_id)
+    local_data_at_call: list[bool] = []
+    sandbox_provider.on_call = lambda: local_data_at_call.append(thread_dir.exists())
+    if cold_start:
+        from deerflow.config.app_config import AppConfig, peek_current_app_config
+
+        config = AppConfig.model_validate({"sandbox": {"use": "deerflow.community.opensandbox:OpenSandboxProvider", "thread_workspace": {"size": "2Gi"}}})
+        app.state.thread_workspace_config = config
+
+        def initialize_provider():
+            assert peek_current_app_config() is config
+            return sandbox_provider
+
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: None)
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", initialize_provider)
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == 200
+    assert sandbox_provider.calls == [("thread-route", user_id)]
+    assert local_data_at_call == [True]
+    assert not thread_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (RuntimeError("remote unreachable"), 500),
+        (SandboxCapacityExceededError(), 503),
+    ],
+)
+def test_delete_thread_route_keeps_the_thread_when_sandbox_files_remain(tmp_path, sandbox_provider, error, status):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    sandbox_provider.error = error
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == status
+    # Nothing was deleted, so the user can retry.
+    assert (paths.sandbox_work_dir("thread-route", user_id=user_id) / "notes.txt").read_text(encoding="utf-8") == "hello"
+
+
 def test_delete_thread_route_closes_browser_session(tmp_path):
     """Deleting a thread tears down its live browser session so a later caller
     who reuses the id cannot inherit the retained page/cookies."""
@@ -460,6 +648,51 @@ def test_delete_thread_route_closes_browser_session(tmp_path):
 
     assert response.status_code == 200
     manager.close_session.assert_awaited_once_with("thread-browser")
+
+
+def test_delete_thread_route_closes_computer_sessions(tmp_path):
+    """Deleting a thread tears down its process-local Computer Use sessions across all incarnations."""
+    paths = Paths(tmp_path)
+    owner = User(email="computer-owner@example.com", password_hash="x")
+
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+
+    manager = SimpleNamespace(close_thread=AsyncMock(return_value=1))
+    with (
+        patch("app.gateway.routers.threads.get_paths", return_value=paths),
+        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
+    ):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-computer")
+
+    assert response.status_code == 200
+    manager.close_thread.assert_awaited_once_with(
+        user_id=str(owner.id),
+        thread_id="thread-computer",
+    )
+
+
+def test_delete_thread_route_isolates_failing_computer_cleanup(tmp_path):
+    """A failing Computer Use teardown stays best-effort and never turns thread deletion into 500."""
+    paths = Paths(tmp_path)
+
+    app = make_authed_test_app()
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+
+    manager = SimpleNamespace(close_thread=AsyncMock(side_effect=RuntimeError("simulated computer teardown failure")))
+    with (
+        patch("app.gateway.routers.threads.get_paths", return_value=paths),
+        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
+    ):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-computer-fail")
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "message": "Deleted local thread data for thread-computer-fail"}
+    manager.close_thread.assert_awaited_once()
 
 
 def test_delete_thread_route_closes_mcp_sessions(tmp_path):
@@ -523,6 +756,102 @@ def _persistence_cleanup_app(tmp_path, *, run_store, event_store, feedback_repo)
     app.state.feedback_repo = feedback_repo
     app.include_router(threads.router)
     return app
+
+
+def test_delete_thread_evicts_this_workers_in_memory_run_registry(tmp_path):
+    """Deleting a thread must drop the runs this worker still holds in memory.
+
+    ``RunStore.delete_by_thread`` removes the durable rows, but ``RunManager``
+    keeps its own process-local copies and answers ``get()`` / ``list_by_thread()``
+    from them before consulting the store. Without an eviction the deleted
+    thread's runs — including ``kwargs`` with the user's prompt — stay readable
+    through ``GET /api/threads/{id}/runs`` until the Gateway restarts, while the
+    thread itself already answers 404.
+    """
+    from deerflow.runtime import RunManager, RunStatus
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    paths = Paths(tmp_path)
+    run_store = MemoryRunStore()
+    run_manager = RunManager(store=run_store)
+
+    async def _seed() -> str:
+        record = await run_manager.create_or_reject("thread-runs-gone")
+        await run_manager.set_status(record.run_id, RunStatus.success)
+        return record.run_id
+
+    run_id = asyncio.run(_seed())
+    assert asyncio.run(run_manager.get(run_id)) is not None
+
+    event_store = MagicMock()
+    event_store.delete_by_thread = AsyncMock(return_value=1)
+    feedback_repo = MagicMock()
+    feedback_repo.delete_by_thread = AsyncMock(return_value=0)
+
+    app = make_authed_test_app()
+    app.state.run_manager = run_manager
+    app.state.run_store = run_store
+    app.state.run_event_store = event_store
+    app.state.feedback_repo = feedback_repo
+    app.include_router(threads.router)
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-runs-gone")
+
+    assert response.status_code == 200, response.text
+    # The durable row is gone, so the in-memory copy is the only remaining
+    # answer — and it must be gone too.
+    assert asyncio.run(run_store.list_by_thread("thread-runs-gone", user_id=None)) == []
+    assert asyncio.run(run_manager.get(run_id)) is None
+    assert asyncio.run(run_manager.list_by_thread("thread-runs-gone", user_id=None)) == []
+    assert "thread-runs-gone" not in run_manager._runs_by_thread
+
+
+def test_deleted_thread_runs_are_no_longer_readable_over_http(tmp_path):
+    """The reported sequence: delete 200 → runs list ``[]`` → single run 404."""
+    from deerflow.runtime import RunManager, RunStatus
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    paths = Paths(tmp_path)
+    run_store = MemoryRunStore()
+    run_manager = RunManager(store=run_store)
+
+    async def _seed() -> str:
+        record = await run_manager.create_or_reject("thread-http-gone", kwargs={"input": {"messages": [{"role": "user", "content": "probe-marker-1"}]}})
+        await run_manager.set_status(record.run_id, RunStatus.success)
+        return record.run_id
+
+    run_id = asyncio.run(_seed())
+
+    event_store = MagicMock()
+    event_store.delete_by_thread = AsyncMock(return_value=1)
+    feedback_repo = MagicMock()
+    feedback_repo.delete_by_thread = AsyncMock(return_value=0)
+
+    app = make_authed_test_app()
+    app.state.run_manager = run_manager
+    app.state.run_store = run_store
+    app.state.run_event_store = event_store
+    app.state.feedback_repo = feedback_repo
+    app.include_router(threads.router)
+    app.include_router(thread_runs.router)
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            before = client.get("/api/threads/thread-http-gone/runs")
+            assert before.status_code == 200, before.text
+            assert [row["run_id"] for row in before.json()] == [run_id]
+
+            deleted = client.delete("/api/threads/thread-http-gone")
+            assert deleted.status_code == 200, deleted.text
+
+            listing = client.get("/api/threads/thread-http-gone/runs")
+            single = client.get(f"/api/threads/thread-http-gone/runs/{run_id}")
+
+    assert listing.status_code == 200, listing.text
+    assert listing.json() == []
+    assert single.status_code == 404, single.text
 
 
 def test_delete_thread_route_cleans_persisted_records(tmp_path):
@@ -1060,7 +1389,7 @@ def test_insert_race_recovery_claims_unscoped_row_for_trusted_owner() -> None:
             user=SimpleNamespace(id="default", system_role=INTERNAL_SYSTEM_ROLE),
             auth_source=AUTH_SOURCE_INTERNAL,
         ),
-        app=SimpleNamespace(state=SimpleNamespace(checkpointer=checkpointer, thread_store=thread_store)),
+        app=SimpleNamespace(state=SimpleNamespace(checkpointer=checkpointer, thread_store=thread_store, run_manager=_ThreadTestRunManager())),
     )
 
     async def _scenario():
@@ -1126,11 +1455,26 @@ def test_fast_path_trusted_claim_does_not_take_over_owned_row() -> None:
     assert final_record["user_id"] == "owner-a"
 
 
-def test_insert_race_concurrent_trusted_claims_have_one_winner() -> None:
+def test_insert_race_concurrent_trusted_claims_have_one_winner(monkeypatch) -> None:
     from sqlalchemy.exc import IntegrityError
 
     from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL
     from app.gateway.internal_auth import INTERNAL_OWNER_USER_ID_HEADER_NAME, INTERNAL_SYSTEM_ROLE
+    from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
+
+    # These INSERTs represent separate Gateways: they share SQL rows but have
+    # distinct process-local lifecycle locks. Same-Gateway serialization is
+    # covered with the real stores in test_thread_create_idempotency.py.
+    worker_locks = [AsyncKeyedLockTable[str](), AsyncKeyedLockTable[str]()]
+    lock_calls = 0
+
+    def worker_thread_lock(thread_id):
+        nonlocal lock_calls
+        lock_calls += 1
+        assert lock_calls <= len(worker_locks), f"expected two simulated Gateway lock acquisitions, got {lock_calls}"
+        return worker_locks[lock_calls - 1].hold(thread_id)
+
+    monkeypatch.setattr(threads, "goal_thread_lock", worker_thread_lock)
 
     class _ConcurrentInsertRaceStore(MemoryThreadMetaStore):
         def __init__(self):
@@ -1159,7 +1503,7 @@ def test_insert_race_concurrent_trusted_claims_have_one_winner() -> None:
         return SimpleNamespace(
             headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: owner},
             state=SimpleNamespace(user=SimpleNamespace(id="default", system_role=INTERNAL_SYSTEM_ROLE), auth_source=AUTH_SOURCE_INTERNAL),
-            app=SimpleNamespace(state=SimpleNamespace(checkpointer=checkpointer, thread_store=thread_store)),
+            app=SimpleNamespace(state=SimpleNamespace(checkpointer=checkpointer, thread_store=thread_store, run_manager=_ThreadTestRunManager())),
         )
 
     async def _scenario():
@@ -1183,7 +1527,13 @@ def test_insert_race_concurrent_trusted_claims_have_one_winner() -> None:
     assert winners == [final_record["user_id"]]
     assert final_record["user_id"] in owners
     assert len(failures) == 1
-    assert failures[0].status_code == 500
+    # The losing request now hits the unscoped duplicate-key recovery path and
+    # resolves the surviving (legacy, owner-less) row as a 404 ownership
+    # conflict rather than a 500, while the single-winner assertions above and
+    # the non-disclosing detail below are preserved.
+    assert failures[0].status_code == 404
+    assert failures[0].detail == "Thread not found"
+    assert all(not table._entries_by_loop for table in worker_locks)
 
 
 def test_create_thread_maps_memory_owner_conflict_to_404() -> None:
@@ -1220,6 +1570,42 @@ def test_create_thread_does_not_swallow_non_integrity_errors() -> None:
 
     with TestClient(app) as client:
         response = client.post("/api/threads", json={"thread_id": "broken-thread", "metadata": {}})
+
+    assert response.status_code == 500, response.text
+
+
+def test_create_thread_keeps_real_integrity_failure_as_500() -> None:
+    """A duplicate-key ``IntegrityError`` with no surviving row stays a 500.
+
+    The recovery path rescues the idempotency race only when a row now exists;
+    an ``IntegrityError`` that coincides with no readable row — a genuine
+    constraint violation unrelated to the caller-chosen id — must still surface
+    as a 500 rather than being collapsed into the ownership-conflict 404. This
+    pins the fall-through branch that the unscoped duplicate-key read would
+    otherwise silently convert into a 404.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    app, store, _checkpointer = _build_thread_app()
+
+    class _IntegrityFailureNoSurvivingRowStore(_PermissiveThreadMetaStore):
+        async def create(self, thread_id, *, assistant_id=None, user_id=None, display_name=None, metadata=None, project_id=None):  # type: ignore[override]
+            raise IntegrityError(
+                "INSERT INTO threads_meta",
+                {},
+                Exception("UNIQUE constraint failed: threads_meta.thread_id"),
+            )
+
+        async def get(self, thread_id, *, user_id=None):  # type: ignore[override]
+            # No row survives the failed insert, so the unscoped duplicate-key
+            # read returns nothing and the route must not treat this as a
+            # cross-owner conflict.
+            return None
+
+    app.state.thread_store = _IntegrityFailureNoSurvivingRowStore(store)
+
+    with TestClient(app) as client:
+        response = client.post("/api/threads", json={"thread_id": "integrity-no-row", "metadata": {}})
 
     assert response.status_code == 500, response.text
 
@@ -1268,8 +1654,49 @@ def test_goal_status_and_clear_round_trip() -> None:
     assert "goal" not in state_response.json()["values"]
 
 
+@pytest.mark.parametrize("method", ["put", "delete"])
+@pytest.mark.parametrize("failure_source", ["accessor", "approval_guard"])
+@pytest.mark.parametrize(
+    ("error_type", "expected_status"),
+    [
+        (CheckpointModeMismatchError, 409),
+        (CheckpointModeReconfigurationError, 503),
+    ],
+)
+def test_goal_mutations_map_checkpoint_mode_errors(monkeypatch, method, failure_source, error_type, expected_status) -> None:
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = f"goal-mode-{method}-{failure_source}-{expected_status}"
+    read_config = {"configurable": {"thread_id": thread_id}}
+    error = error_type("checkpoint mode unavailable")
+    builder = AsyncMock(
+        side_effect=error if failure_source == "accessor" else None,
+        return_value=(SimpleNamespace(), read_config),
+    )
+    guard = AsyncMock(side_effect=error if failure_source == "approval_guard" else None)
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", builder)
+
+    with (
+        patch("app.gateway.hitl_approval.reject_new_run_when_approval_pending", guard),
+        TestClient(app) as client,
+    ):
+        response = client.request(
+            method.upper(),
+            f"/api/threads/{thread_id}/goal",
+            json={"objective": "Ship safely"} if method == "put" else None,
+        )
+
+    assert response.status_code == expected_status, response.text
+    expected_detail = f"Thread {thread_id}: {error}" if expected_status == 409 else str(error)
+    assert response.json()["detail"] == expected_detail
+    if failure_source == "accessor":
+        guard.assert_not_awaited()
+
+
 def test_goal_mutations_reject_run_owned_by_another_worker() -> None:
     """PUT and DELETE goal writes share the durable thread-operation boundary."""
+    import httpx
+
+    from app.channels.manager import ChannelManager
     from deerflow.runtime import RunManager, RunStatus
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
@@ -1302,6 +1729,14 @@ def test_goal_mutations_reject_run_owned_by_another_worker() -> None:
 
     assert put_response.status_code == 409, put_response.text
     assert delete_response.status_code == 409, delete_response.text
+    assert put_response.json()["detail"] == "Thread has a run in flight. Set the goal after the run finishes."
+    assert delete_response.json()["detail"] == "Thread has a run in flight. Clear the goal after the run finishes."
+    # The real Gateway errors must remain recognizable by the IM busy reply.
+    for response in (put_response, delete_response):
+        with pytest.raises(httpx.HTTPStatusError) as rejected:
+            response.raise_for_status()
+        assert ChannelManager._is_goal_in_flight_error(rejected.value), response.request.method
+
     assert goal_response.status_code == 200, goal_response.text
     assert goal_response.json()["goal"]["objective"] == "Original goal"
 
@@ -1325,7 +1760,7 @@ def test_internal_owner_header_assigns_thread_to_owner() -> None:
             user=SimpleNamespace(id="default", system_role=INTERNAL_SYSTEM_ROLE),
             auth_source=AUTH_SOURCE_INTERNAL,
         ),
-        app=SimpleNamespace(state=SimpleNamespace(checkpointer=checkpointer, thread_store=thread_store)),
+        app=SimpleNamespace(state=SimpleNamespace(checkpointer=checkpointer, thread_store=thread_store, run_manager=_ThreadTestRunManager())),
     )
 
     async def _scenario():
@@ -1477,9 +1912,15 @@ def test_latest_thread_readers_use_materialized_snapshot_values() -> None:
     assert [call.kwargs["thread_id"] for call in thread_accessor.await_args_list] == [thread_id, thread_id]
 
 
-def test_get_thread_status_uses_raw_pending_writes_for_materialized_checkpoint() -> None:
+@pytest.mark.parametrize("kind", ["error", "interrupt"])
+def test_get_thread_preserves_selected_head_outcome_when_legacy_second_read_disappears(kind: str) -> None:
+    """Retention must not erase the outcome attached to the materialized head."""
+
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
     app, store, _checkpointer = _build_thread_app()
-    thread_id = "thread-1"
+    thread_id = f"thread-vanished-{kind}"
 
     async def _seed() -> None:
         await store.aput(
@@ -1495,19 +1936,26 @@ def test_get_thread_status_uses_raw_pending_writes_for_materialized_checkpoint()
         )
 
     asyncio.run(_seed())
-    requested_configs = []
-
-    class _AdvancingCheckpointer:
-        async def aget_tuple(self, config):
-            requested_configs.append(config)
-            checkpoint_id = config.get("configurable", {}).get("checkpoint_id")
-            return SimpleNamespace(
-                pending_writes=[] if checkpoint_id == "ckpt-2" else [("task-old", "__error__", "stale")],
-            )
-
-    app.state.checkpointer = _AdvancingCheckpointer()
     snapshot = _materialized_snapshot()
-    accessor = _FakeStateAccessor(snapshot)
+    snapshot.metadata = {"source": "loop", "step": 2}
+    if kind == "error":
+        pending_writes = [("task-old", "__error__", "failed")]
+        task_statuses = {}
+    else:
+        pending = Interrupt(id="interrupt-old", value={"kind": "hitl_approval"})
+        pending_writes = [("task-old", "__interrupt__", pending)]
+        task_statuses = {"task-old": TaskStatus(interrupts=(pending,))}
+    accessor = _FakeStateAccessor(snapshot, pending_writes=pending_writes, task_statuses=task_statuses)
+
+    class _VanishedCheckpointer:
+        reads = 0
+
+        async def aget_tuple(self, config):
+            self.reads += 1
+            return None
+
+    checkpointer = _VanishedCheckpointer()
+    app.state.checkpointer = checkpointer
 
     with (
         patch(
@@ -1519,8 +1967,293 @@ def test_get_thread_status_uses_raw_pending_writes_for_materialized_checkpoint()
         response = client.get(f"/api/threads/{thread_id}")
 
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "idle"
-    assert requested_configs == [snapshot.config]
+    body = response.json()
+    assert body["status"] == ("error" if kind == "error" else "interrupted")
+    assert checkpointer.reads == 0
+    if kind == "interrupt":
+        assert body["interrupts"]["task-old"][0]["id"] == "interrupt-old"
+    else:
+        assert body["interrupts"] == {}
+
+
+@pytest.mark.parametrize("scenario", ["output", "error", "mixed-resume"])
+def test_get_thread_does_not_expose_unknown_confidence_raw_interrupts(scenario: str) -> None:
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = f"thread-unknown-{scenario}"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "running",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    stale = Interrupt(id="stale-interrupt", value={"kind": "hitl_approval"})
+    if scenario == "mixed-resume":
+        task_statuses = {
+            "matched": TaskStatus(interrupts=(stale,)),
+            "unmatched": TaskStatus(),
+        }
+        pending_writes = [("matched", "__resume__", "yes"), ("matched", "__interrupt__", stale)]
+    else:
+        task_statuses = {
+            "finished": TaskStatus(
+                output=(("no_writes", None),) if scenario == "output" else (),
+                error=RuntimeError("failed") if scenario == "error" else None,
+                interrupts=(stale,),
+            )
+        }
+        pending_writes = [("finished", "__interrupt__", stale), ("finished", "__error__" if scenario == "error" else "no_writes", "failed" if scenario == "error" else None)]
+    snapshot = _materialized_snapshot()
+    snapshot.metadata = {"source": "loop", "step": 2}
+    accessor = _FakeStateAccessor(snapshot, pending_writes=pending_writes, task_statuses=task_statuses, pending_writes_known=False)
+
+    class _SameHeadHistory:
+        reads = 0
+
+        async def alist(self, config, *, limit):
+            self.reads += 1
+            yield SimpleNamespace(pending_writes=pending_writes)
+
+    history = _SameHeadHistory()
+    accessor.checkpointer = history
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("error" if scenario == "error" else "running")
+    assert body["interrupts"] == {}
+    assert history.reads == 0
+
+
+def test_get_thread_prioritizes_confirmed_raw_pause_over_unknown_snapshot_tasks() -> None:
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-raw-confirmed-pause"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "idle",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    pending = Interrupt(id="confirmed-pause", value={"kind": "hitl_approval"})
+    snapshot = _materialized_snapshot()
+    snapshot.tasks_known = False
+    snapshot.metadata = {"source": "loop", "step": 2}
+    accessor = _FakeStateAccessor(snapshot, task_statuses={"paused": TaskStatus(interrupts=(pending,))})
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "interrupted"
+    assert body["interrupts"]["paused"][0]["id"] == "confirmed-pause"
+
+
+def test_get_thread_recovers_interrupts_only_from_selected_ancestry() -> None:
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-selected-ancestry"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "idle",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    parent_interrupt = Interrupt(id="parent-interrupt", value={"kind": "hitl_approval"})
+    newer_interrupt = Interrupt(id="newer-interrupt", value={"kind": "hitl_approval"})
+
+    class _LineageSaver:
+        latest_reads = 0
+
+        async def aget_tuple(self, config):
+            configurable = config["configurable"]
+            assert configurable["thread_id"] == thread_id
+            assert configurable["checkpoint_ns"] == ""
+            checkpoint_id = configurable["checkpoint_id"]
+            if checkpoint_id == "ckpt-1":
+                return SimpleNamespace(pending_writes=[], parent_config={"configurable": {"checkpoint_id": "ckpt-0"}})
+            if checkpoint_id == "ckpt-0":
+                return SimpleNamespace(pending_writes=[("parent-task", "__interrupt__", parent_interrupt)], parent_config=None)
+            raise AssertionError(f"Unexpected checkpoint selector: {checkpoint_id}")
+
+        async def alist(self, config, *, limit):
+            self.latest_reads += 1
+            yield SimpleNamespace(pending_writes=[("newer-task", "__interrupt__", newer_interrupt)], parent_config=None)
+
+    checkpointer = _LineageSaver()
+    snapshot = _materialized_snapshot()
+    snapshot.metadata = {"source": "update", "step": 3}
+    accessor = _FakeStateAccessor(snapshot)
+    accessor.checkpointer = checkpointer
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "idle"
+    assert [message["id"] for message in body["values"]["messages"]] == ["h1", "a1"]
+    assert body["interrupts"]["parent-task"][0]["id"] == "parent-interrupt"
+    assert "newer-task" not in body["interrupts"]
+    assert checkpointer.latest_reads == 0
+
+
+def test_get_thread_does_not_resurrect_interrupt_after_selected_resume_and_error() -> None:
+    from langgraph.pregel._task_status import TaskStatus
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-resume-then-error"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "idle",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    old_interrupt = Interrupt(id="answered-interrupt", value={"kind": "hitl_approval"})
+
+    class _LineageSaver:
+        reads = 0
+
+        async def aget_tuple(self, config):
+            self.reads += 1
+            return SimpleNamespace(pending_writes=[("old-task", "__interrupt__", old_interrupt)], parent_config=None)
+
+    checkpointer = _LineageSaver()
+    snapshot = _materialized_snapshot()
+    snapshot.metadata = {"source": "update", "step": 3}
+    accessor = _FakeStateAccessor(
+        snapshot,
+        pending_writes=[("task", "__resume__", "yes"), ("task", "__error__", RuntimeError("failed"))],
+        task_statuses={"task": TaskStatus(error=RuntimeError("failed"))},
+    )
+    accessor.checkpointer = checkpointer
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "error"
+    assert body["interrupts"] == {}
+    assert checkpointer.reads == 0
+
+
+def test_get_thread_empty_read_does_not_mix_in_a_newer_checkpoint() -> None:
+    from langgraph.types import Interrupt
+
+    app, store, _checkpointer = _build_thread_app()
+    thread_id = "thread-empty-race"
+
+    async def _seed() -> None:
+        await store.aput(
+            THREADS_NS,
+            thread_id,
+            {
+                "thread_id": thread_id,
+                "status": "running",
+                "created_at": "2026-07-18T00:00:00+00:00",
+                "updated_at": "2026-07-18T00:00:00+00:00",
+                "metadata": {},
+            },
+        )
+
+    asyncio.run(_seed())
+    empty_read = CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+    newer_interrupt = Interrupt(id="newer-interrupt", value={"kind": "hitl_approval"})
+    newer_snapshot = SimpleNamespace(
+        tasks=(SimpleNamespace(id="newer-task", interrupts=(newer_interrupt,)),),
+        metadata={"source": "loop"},
+        config={"configurable": {"thread_id": thread_id, "checkpoint_id": "newer-checkpoint"}},
+    )
+    accessor = SimpleNamespace(
+        aget=AsyncMock(return_value=newer_snapshot),
+        aget_with_pending_writes=AsyncMock(return_value=empty_read),
+    )
+
+    with (
+        patch(
+            "app.gateway.routers.threads.abuild_checkpoint_state_accessor",
+            new=AsyncMock(return_value=(accessor, {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/api/threads/{thread_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "running"
+    assert body["values"] == {}
+    assert body["interrupts"] == {}
+    accessor.aget.assert_not_awaited()
 
 
 @pytest.mark.parametrize("stored_status", ["running", "error"])
@@ -1817,6 +2550,141 @@ def test_get_thread_history_returns_iso_for_legacy_checkpoint_metadata() -> None
     assert entries, "expected at least one history entry"
     for entry in entries:
         assert _ISO_TIMESTAMP_RE.match(entry["created_at"]), entry
+
+
+def test_get_thread_state_projects_pending_interrupt_tasks(monkeypatch) -> None:
+    from langgraph.types import Interrupt
+
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = "state-head-interrupt"
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = SimpleNamespace(
+        values={},
+        config={"configurable": {**config["configurable"], "checkpoint_id": "checkpoint-head"}},
+        parent_config=None,
+        metadata={"created_at": "2026-10-26T01:02:03+00:00"},
+        next=("approval",),
+        tasks=(SimpleNamespace(id="task-head", name="approval"),),
+        created_at="2026-10-26T01:02:03+00:00",
+    )
+    accessor = SimpleNamespace(aget=AsyncMock(return_value=snapshot))
+    interrupt = Interrupt(value={"kind": "hitl_approval"}, id="interrupt-head")
+    fallback_interrupt = Interrupt(value={"kind": "hitl_approval", "request_id": "approval-store-only"}, id="approval-store-only")
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, config)))
+    find_pending = AsyncMock(return_value={"task-head": [interrupt], "paused-run": [fallback_interrupt]})
+    monkeypatch.setattr(threads, "find_pending_interrupts", find_pending)
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/threads/{thread_id}/state")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["tasks"] == [
+        {
+            "id": "task-head",
+            "name": "approval",
+            "interrupts": [{"value": {"kind": "hitl_approval"}, "id": "interrupt-head"}],
+        },
+        {
+            "id": "paused-run",
+            "name": "",
+            "interrupts": [{"value": {"kind": "hitl_approval", "request_id": "approval-store-only"}, "id": "approval-store-only"}],
+        },
+    ]
+    assert find_pending.await_args.kwargs["snapshot"] is snapshot
+
+
+def test_get_thread_state_serializes_run_store_fallback_interrupt(monkeypatch) -> None:
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = "state-run-store-interrupt"
+    payload = {"kind": "hitl_approval", "request_id": "approval-store-only"}
+    run_store = MemoryRunStore()
+    asyncio.run(
+        run_store.put(
+            "paused-run",
+            thread_id=thread_id,
+            status="waiting_for_input",
+            metadata={"hitl_approval": payload},
+        )
+    )
+    app.state.run_store = run_store
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = SimpleNamespace(
+        values={},
+        config={"configurable": {**config["configurable"], "checkpoint_id": "checkpoint-head"}},
+        parent_config=None,
+        metadata={},
+        next=(),
+        tasks=(),
+        created_at=None,
+    )
+    accessor = SimpleNamespace(aget=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, config)))
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/threads/{thread_id}/state")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["tasks"] == [
+        {
+            "id": "paused-run",
+            "name": "",
+            "interrupts": [{"value": payload, "id": "approval-store-only"}],
+        }
+    ]
+
+
+def test_get_thread_history_projects_head_interrupt_tasks_and_created_at(monkeypatch) -> None:
+    from langgraph.types import Interrupt
+
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = "history-head-interrupt"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    def snapshot(checkpoint_id, created_at, task_id):
+        return SimpleNamespace(
+            values={},
+            config={"configurable": {**config["configurable"], "checkpoint_id": checkpoint_id}},
+            parent_config=None,
+            metadata={"created_at": created_at},
+            next=(),
+            tasks=(SimpleNamespace(id=task_id, name="approval"),),
+            created_at=created_at,
+        )
+
+    snapshots = [
+        snapshot("checkpoint-head", "2026-10-26T01:02:03+00:00", "task-head"),
+        snapshot("checkpoint-old", "2026-10-25T01:02:03+00:00", "task-old"),
+    ]
+    accessor = SimpleNamespace(ahistory=AsyncMock(return_value=snapshots))
+    interrupt = Interrupt(value={"kind": "hitl_approval"}, id="interrupt-head")
+    fallback_interrupt = Interrupt(value={"kind": "hitl_approval", "request_id": "approval-store-only"}, id="approval-store-only")
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, config)))
+    find_pending = AsyncMock(return_value={"task-head": [interrupt], "paused-run": [fallback_interrupt]})
+    monkeypatch.setattr(threads, "find_pending_interrupts", find_pending)
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 2})
+
+    assert response.status_code == 200, response.text
+    head, older = response.json()
+    assert head["created_at"] == "2026-10-26T01:02:03+00:00"
+    assert older["created_at"] == "2026-10-25T01:02:03+00:00"
+    assert head["tasks"] == [
+        {
+            "id": "task-head",
+            "name": "approval",
+            "interrupts": [{"value": {"kind": "hitl_approval"}, "id": "interrupt-head"}],
+        },
+        {
+            "id": "paused-run",
+            "name": "",
+            "interrupts": [{"value": {"kind": "hitl_approval", "request_id": "approval-store-only"}, "id": "approval-store-only"}],
+        },
+    ]
+    assert older["tasks"] == [{"id": "task-old", "name": "approval"}]
+    assert find_pending.await_args.kwargs["snapshot"] is snapshots[0]
 
 
 def test_get_thread_history_associates_tool_messages_from_checkpoint_turn() -> None:
@@ -2603,15 +3471,16 @@ def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> N
         created_at="2026-06-01T00:00:00+00:00",
         updated_at="2026-06-01T00:00:09+00:00",
     )
-    get_calls: list[str] = []
+    get_calls: list[set[str]] = []
 
     async def list_by_thread(_: str, *, user_id=None, limit: int = 100) -> list[SimpleNamespace]:
         assert limit == 100
         return [boundary_run]
 
-    async def get(run_id: str, *, user_id=None) -> SimpleNamespace | None:
-        get_calls.append(run_id)
-        return exact_run if run_id == exact_run.run_id else None
+    async def get_many_by_thread(thread: str, run_ids: set[str], *, user_id=None) -> dict[str, SimpleNamespace]:
+        assert thread == thread_id
+        get_calls.append(run_ids)
+        return {exact_run.run_id: exact_run}
 
     async def find_latest_ai_message_run_ids(_: str, message_ids: set[str], *, user_id=None) -> dict[str, str]:
         assert message_ids == {"ai-1"}
@@ -2619,7 +3488,7 @@ def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> N
 
     app.state.run_manager = SimpleNamespace(
         list_by_thread=list_by_thread,
-        get=get,
+        get_many_by_thread=get_many_by_thread,
         reserve_thread_operation=app.state.run_manager.reserve_thread_operation,
     )
     app.state.run_event_store = SimpleNamespace(find_latest_ai_message_run_ids=find_latest_ai_message_run_ids)
@@ -2631,7 +3500,7 @@ def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> N
     history_messages = response.json()[0]["values"]["messages"]
     assert history_messages[1]["run_id"] == exact_run.run_id
     assert history_messages[1]["additional_kwargs"]["turn_duration"] == 9
-    assert get_calls == [exact_run.run_id, exact_run.run_id]
+    assert get_calls == [{exact_run.run_id}, {exact_run.run_id}]
 
 
 def test_get_thread_history_injects_turn_duration_once_per_run() -> None:
@@ -2687,10 +3556,22 @@ def test_get_thread_history_injects_turn_duration_once_per_run() -> None:
     assert replayed[4]["additional_kwargs"]["turn_duration"] == 9
 
 
+def test_stamp_turn_duration_recovers_from_non_mapping_additional_kwargs(caplog) -> None:
+    from app.gateway.routers.thread_runs import stamp_turn_duration_on_last_ai
+
+    messages = [{"seq": 7, "run_id": "run-1", "type": "ai", "additional_kwargs": "legacy"}]
+    with caplog.at_level("WARNING", logger="app.gateway.routers.thread_runs"):
+        stamp_turn_duration_on_last_ai(messages, {"run-1": 4}, thread_id="thread-1")
+
+    assert messages[0]["additional_kwargs"] == {"turn_duration": 4}
+    assert any("thread thread-1" in record.message and "row seq 7" in record.message for record in caplog.records)
+
+
 # ── branch threads from completed assistant turns ─────────────────────────────
 
 
-def test_branch_thread_can_prepare_regenerate_without_branch_run_events() -> None:
+@pytest.mark.parametrize("source_checkpoint_count", [3, 473], ids=["short-turn", "long-turn"])
+def test_branch_thread_can_prepare_regenerate_without_branch_run_events(source_checkpoint_count: int) -> None:
     app, _store, checkpointer = _build_thread_app()
     app.include_router(thread_runs.router)
     source_thread_id = "source-regenerate"
@@ -2709,32 +3590,26 @@ def test_branch_thread_can_prepare_regenerate_without_branch_run_events() -> Non
     human = HumanMessage(id="human-1", content="Question", additional_kwargs={"run_id": source_run_id})
     ai = AIMessage(id="ai-1", content="Answer")
 
+    async def seed_turn(parent_config: dict) -> None:
+        for step in range(1, source_checkpoint_count):
+            messages = [human, ai] if step == source_checkpoint_count - 1 else [human]
+            parent_config = await _write_checkpoint(
+                checkpointer,
+                source_thread_id,
+                str(uuid6()),
+                messages,
+                step=step,
+                metadata={"created_at": "2026-07-05T00:00:00+00:00"},
+                parent_config=parent_config,
+            )
+
     with TestClient(app) as client:
         created = client.post("/api/threads", json={"thread_id": source_thread_id, "metadata": {}})
         assert created.status_code == 200, created.text
 
         initial = asyncio.run(checkpointer.aget_tuple({"configurable": {"thread_id": source_thread_id, "checkpoint_ns": ""}}))
         assert initial is not None
-        after_human = asyncio.run(
-            _write_checkpoint(
-                checkpointer,
-                source_thread_id,
-                str(uuid6()),
-                [human],
-                step=1,
-                parent_config=initial.config,
-            )
-        )
-        asyncio.run(
-            _write_checkpoint(
-                checkpointer,
-                source_thread_id,
-                str(uuid6()),
-                [human, ai],
-                step=2,
-                parent_config=after_human,
-            )
-        )
+        asyncio.run(seed_turn(initial.config))
 
         branch_response = client.post(
             f"/api/threads/{source_thread_id}/branches",
@@ -2768,6 +3643,24 @@ def test_branch_thread_can_prepare_regenerate_without_branch_run_events() -> Non
     )
     assert branch_base is not None
     assert branch_base.checkpoint.get("channel_values", {}).get("messages", []) == []
+
+
+def test_branch_replay_deadline_returns_504_and_logs_exception(monkeypatch, caplog) -> None:
+    from app.gateway import checkpoint_lineage
+
+    app, _store, _checkpointer = _build_thread_app()
+    thread_id = "source-replay-deadline"
+    monkeypatch.setattr(checkpoint_lineage, "_REPLAY_LINEAGE_LOOKUP_TIMEOUT_SECONDS", 0)
+
+    with TestClient(app) as client:
+        created = client.post("/api/threads", json={"thread_id": thread_id})
+        assert created.status_code == 200, created.text
+        _seed_branchable_thread(app, thread_id)
+        response = client.post(f"/api/threads/{thread_id}/branches", json={"message_id": "ai-1"})
+
+    assert response.status_code == 504, response.text
+    assert response.json()["detail"] == "Timed out resolving the checkpoint before the target user message"
+    assert any(thread_id in record.message and record.exc_info for record in caplog.records)
 
 
 def test_branch_thread_from_older_assistant_turn_creates_truncated_thread() -> None:
@@ -3755,6 +4648,45 @@ def _create_extension_thread(client, checkpointer, custom_factory, mode, thread_
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize(
+    ("latest_todos", "expected_todos"),
+    [
+        ([{"content": "Verify the result", "status": "completed"}], [{"content": "Verify the result", "status": "completed"}]),
+        ([], []),
+        (None, None),
+        ([None, {"content": {"invalid": True}}, {"content": "Keep this task", "status": "pending"}], [{"content": "Keep this task", "status": "pending"}]),
+    ],
+)
+def test_history_head_preserves_current_todos(monkeypatch, mode, latest_todos, expected_todos) -> None:
+    app, _store, checkpointer = _build_thread_app()
+    custom_factory = _wire_extension_agent(monkeypatch, app, checkpointer, mode)
+    thread_id = f"todo-head-{mode}"
+
+    async def write_todos():
+        accessor = CheckpointStateAccessor.bind(custom_factory(), checkpointer, mode=mode)
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        await accessor.aupdate(config, {"todos": [{"content": "Older task", "status": "pending"}]}, as_node="model")
+        await accessor.aupdate(config, {"todos": latest_todos}, as_node="model")
+
+    with TestClient(app) as client:
+        _create_extension_thread(client, checkpointer, custom_factory, mode, thread_id)
+        if latest_todos is not None:
+            asyncio.run(write_todos())
+        head_response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 1})
+        history_response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 10})
+
+    assert head_response.status_code == history_response.status_code == 200
+    history = history_response.json()
+    assert head_response.json() == history[:1]
+    if expected_todos is None:
+        assert "todos" not in history[0]["values"]
+    else:
+        assert history[0]["values"]["todos"] == expected_todos
+    assert len(history) > 1
+    assert all("todos" not in entry["values"] for entry in history[1:])
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
 def test_history_head_carries_goal_state_without_messages(monkeypatch, mode) -> None:
     """useStream rebuilds thread values from the head, so a goal set on /chats/new
     and a met-goal record must be there even before any message exists."""
@@ -4394,6 +5326,65 @@ def test_update_thread_state_real_mutation_graph_finishes_without_scheduling(mon
     assert body["values"]["artifacts"] == ["artifact-1"]
     assert body["values"]["title"] == "Renamed"
     assert body["next"] == []
+
+
+def _use_real_mutation_graph(monkeypatch) -> None:
+    real_mutation_builder = gateway_services.build_checkpoint_state_mutation_accessor
+
+    async def mutation_boundary(request, *, thread_id, as_node, checkpoint_id=None):
+        return real_mutation_builder(request, thread_id=thread_id, as_node=as_node, checkpoint_id=checkpoint_id)
+
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_mutation_accessor", mutation_boundary)
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize("as_node", ["__start__", "__end__", "__interrupt__", "a:b", "a|b"])
+def test_update_thread_state_rejects_an_as_node_langgraph_cannot_compile(monkeypatch, mode, as_node) -> None:
+    """A node name the mutation graph cannot register is the client's input error, not a 500."""
+    import asyncio
+
+    app, _store, checkpointer = _build_thread_app()
+    app.state.checkpoint_channel_mode = mode
+    _use_real_mutation_graph(monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        created = client.post("/api/threads", json={"thread_id": "state-bad-node", "metadata": {}})
+        assert created.status_code == 200, created.text
+        response = client.post("/api/threads/state-bad-node/state", json={"values": {"title": "Renamed"}, "as_node": as_node})
+        state = client.get("/api/threads/state-bad-node/state")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "as_node"]
+    assert state.status_code == 200, state.text
+    assert state.json()["values"].get("title") != "Renamed"
+
+    async def _count() -> int:
+        return len([item async for item in checkpointer.alist({"configurable": {"thread_id": "state-bad-node"}})])
+
+    assert asyncio.run(_count()) == 1
+
+
+@pytest.mark.parametrize(("as_node", "expected_writer"), [("custom_editor", "custom_editor"), ("", "manual_state_update"), (None, "manual_state_update")])
+def test_update_thread_state_keeps_accepting_compilable_as_node_values(monkeypatch, as_node, expected_writer) -> None:
+    app, _store, _checkpointer = _build_thread_app()
+    _use_real_mutation_graph(monkeypatch)
+    recorded: list[str] = []
+    real_boundary = threads.build_thread_checkpoint_state_mutation_accessor
+
+    async def recording_boundary(request, *, thread_id, as_node, checkpoint_id=None):
+        recorded.append(as_node)
+        return await real_boundary(request, thread_id=thread_id, as_node=as_node, checkpoint_id=checkpoint_id)
+
+    monkeypatch.setattr(threads, "build_thread_checkpoint_state_mutation_accessor", recording_boundary)
+
+    with TestClient(app) as client:
+        created = client.post("/api/threads", json={"thread_id": "state-good-node", "metadata": {}})
+        assert created.status_code == 200, created.text
+        response = client.post("/api/threads/state-good-node/state", json={"values": {"title": "Renamed"}, "as_node": as_node})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["values"]["title"] == "Renamed"
+    assert recorded == [expected_writer]
 
 
 def test_update_thread_state_forks_from_checkpoint_object(monkeypatch) -> None:
@@ -5077,6 +6068,35 @@ def test_move_thread_does_not_bump_updated_at(tmp_path):
         assert after == before
 
 
+def test_move_thread_deleted_after_the_move_is_404(tmp_path):
+    """A DELETE that lands between the move and its re-read is a 404, not a 500.
+
+    The move takes no thread lock, so a concurrent DELETE can remove the row
+    after ``set_project`` commits and before the route reads the record back.
+    """
+    app = _build_project_threads_app(tmp_path)
+    project = _create_project(app)
+    store = app.state.thread_store
+    set_project = store.set_project
+    moves: list[bool] = []
+
+    async def set_project_then_concurrent_delete(thread_id, project_id, **kwargs):
+        moved = await set_project(thread_id, project_id, **kwargs)
+        moves.append(moved)
+        await store.delete(thread_id)
+        return moved
+
+    store.set_project = set_project_then_concurrent_delete
+    with TestClient(app) as client:
+        thread_id = client.post("/api/threads", json={}).json()["thread_id"]
+
+        response = client.post(f"/api/threads/{thread_id}/move", json={"project_id": project["id"]})
+
+        assert moves == [True]
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "Thread or project not found"
+
+
 def _seed_branchable_thread(app: FastAPI, thread_id: str) -> None:
     """Write a three-turn conversation so a middle AI turn can be branched."""
     human_1 = HumanMessage(id="human-1", content="First question")
@@ -5112,6 +6132,152 @@ def _seed_branchable_thread(app: FastAPI, thread_id: str) -> None:
     initial = asyncio.run(app.state.checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}))
     assert initial is not None
     asyncio.run(_seed(initial.config))
+
+
+@pytest.mark.parametrize("failure", ["metadata", "head", "cleanup", "commit_ack"])
+def test_branch_write_failure_keeps_checkpoints_owned(tmp_path, monkeypatch, failure):
+    app = _build_project_threads_app(tmp_path)
+    store, saver = app.state.thread_store, app.state.checkpointer
+    source = "source-branch-failure"
+    branch_ids = set()
+    writes = []
+    injected = []
+    create, put = store.create, saver.aput
+
+    async def create_row(thread_id, **kwargs):
+        branch_ids.add(thread_id)
+        if failure == "metadata":
+            injected.append("metadata")
+            raise RuntimeError("metadata insert failed")
+        record = await create(thread_id, **kwargs)
+        if failure == "commit_ack":
+            injected.append("commit_ack")
+            raise RuntimeError("lost metadata commit acknowledgement")
+        return record
+
+    async def put_checkpoint(config, *args, **kwargs):
+        branch_ids.add(config["configurable"]["thread_id"])
+        if writes and failure in ("head", "cleanup"):
+            injected.append("head")
+            raise RuntimeError("branch head write failed")
+        result = await put(config, *args, **kwargs)
+        writes.append(result)
+        return result
+
+    async def fail_cleanup(thread_id):
+        assert thread_id in branch_ids
+        injected.append("cleanup")
+        raise RuntimeError("checkpoint store unavailable on delete")
+
+    with TestClient(app) as client:
+        assert client.post("/api/threads", json={"thread_id": source}).status_code == 200
+        _seed_branchable_thread(app, source)
+        config = {"configurable": {"thread_id": source}}
+        original_head = asyncio.run(saver.aget_tuple(config))
+        with monkeypatch.context() as faults:
+            faults.setattr(store, "create", create_row)
+            faults.setattr(saver, "aput", put_checkpoint)
+            if failure == "cleanup":
+                faults.setattr(saver, "adelete_thread", fail_cleanup)
+            response = client.post(f"/api/threads/{source}/branches", json={"message_id": "ai-1"})
+        (child,) = branch_ids
+        assert child != source
+        row = asyncio.run(store.get(child, user_id=None))
+        head = asyncio.run(saver.aget_tuple({"configurable": {"thread_id": child}}))
+        assert asyncio.run(saver.aget_tuple(config)).config == original_head.config
+        if failure == "commit_ack":
+            assert injected == ["commit_ack"]
+            assert response.status_code == 200, response.text
+            assert response.json()["thread_id"] == child
+            assert row is not None and head is not None
+        else:
+            assert response.status_code == 500, response.text
+            if failure == "cleanup":
+                assert injected == ["head", "cleanup"]
+                assert row is not None and head is not None
+                assert client.delete(f"/api/threads/{child}").status_code == 200
+            else:
+                assert injected == [failure]
+                assert len(writes) == (0 if failure == "metadata" else 1)
+            assert asyncio.run(store.get(child, user_id=None)) is None
+            assert asyncio.run(saver.aget_tuple({"configurable": {"thread_id": child}})) is None
+            retry = client.post(f"/api/threads/{source}/branches", json={"message_id": "ai-1"})
+            assert retry.status_code == 200, retry.text
+            assert retry.json()["thread_id"] != child
+
+
+@pytest.mark.parametrize(
+    ("takeover_at", "expected_writes", "remaining_checkpoints"),
+    [
+        ("owner", ["owner"], 0),
+        ("replay_base", ["owner", "replay_base"], 1),
+        ("head", ["owner", "replay_base", "head"], 1),
+        ("checkpoint_cleanup", ["owner", "replay_base", "head", "checkpoint_cleanup"], 0),
+    ],
+)
+def test_branch_stops_writing_after_child_takeover(tmp_path, monkeypatch, takeover_at, expected_writes, remaining_checkpoints):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.persistence.run.model import RunRow
+    from deerflow.persistence.run.sql import RunRepository
+
+    app = _build_project_threads_app(tmp_path)
+    sessions = get_session_factory()
+    runs = RunRepository(sessions)
+    owner = RunManager(store=runs, worker_id="branch-worker", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+    peer = RunManager(store=runs, worker_id="peer")
+    app.state.run_manager = owner
+    store, saver = app.state.thread_store, app.state.checkpointer
+    create, put, delete_checkpoints = store.create, saver.aput, saver.adelete_thread
+    writes = []
+    takeovers = []
+
+    async def at_write(stage, thread_id):
+        writes.append(stage)
+        if stage == takeover_at:
+            async with sessions.begin() as session:
+                await session.execute(update(RunRow).where(RunRow.thread_id == thread_id).values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC)))
+            successor = await peer.create_or_reject(thread_id, multitask_strategy="interrupt", user_id="user-a")
+            if stage in ("owner", "head"):
+                # Deliver cancellation inside the write. In the other cases the
+                # next write must notice the takeover before the next heartbeat.
+                await owner._renew_leases()
+            takeovers.append(successor)
+
+    async def create_row(thread_id, **kwargs):
+        record = await create(thread_id, **kwargs)
+        await at_write("owner", thread_id)
+        return record
+
+    async def put_checkpoint(config, *args, **kwargs):
+        stage = "head" if "replay_base" in writes else "replay_base"
+        await at_write(stage, config["configurable"]["thread_id"])
+        if stage == "head" and takeover_at in ("head", "checkpoint_cleanup"):
+            raise RuntimeError("branch head write failed")
+        return await put(config, *args, **kwargs)
+
+    async def remove_checkpoints(thread_id):
+        await delete_checkpoints(thread_id)
+        await at_write("checkpoint_cleanup", thread_id)
+
+    with TestClient(app) as client:
+        assert client.post("/api/threads", json={"thread_id": "source"}).status_code == 200
+        _seed_branchable_thread(app, "source")
+        monkeypatch.setattr(threads, "build_checkpoint_state_mutation_accessor", gateway_services.build_checkpoint_state_mutation_accessor)
+        monkeypatch.setattr(store, "create", create_row)
+        monkeypatch.setattr(saver, "aput", put_checkpoint)
+        monkeypatch.setattr(saver, "adelete_thread", remove_checkpoints)
+        response = client.post("/api/threads/source/branches", json={"message_id": "ai-1"})
+
+    (successor,) = takeovers
+    assert writes == expected_writes
+    assert asyncio.run(store.get(successor.thread_id, user_id="user-a")) is not None
+    assert len(list(saver.list({"configurable": {"thread_id": successor.thread_id}}))) == remaining_checkpoints
+    assert asyncio.run(runs.get(successor.run_id, user_id="user-a"))["status"] == "pending"
+    assert response.status_code == 409, response.text
 
 
 def test_branch_inherits_source_project_membership(tmp_path):
@@ -5265,6 +6431,58 @@ def test_create_thread_marks_a_host_origin_from_request_state() -> None:
     assert response.json()["metadata"] == {"title": "t", DEERFLOW_ORIGIN_KEY: {"kind": "extension", "namespace": "community.teams"}}
 
 
+@pytest.mark.parametrize(
+    "forged",
+    [
+        {"parents": "x"},
+        {"step": "zero"},
+        {"source": "loop", "writes": {"runtime_run_duration": {"run-1": 1.0}}},
+        {"counters_since_delta_snapshot": "x"},
+        {CHECKPOINT_AGENT_NAME_METADATA_KEY: "forged-agent"},
+    ],
+    ids=["parents", "step", "source-writes", "delta-counters", "agent-binding"],
+)
+def test_create_thread_keeps_server_checkpoint_metadata(monkeypatch, forged) -> None:
+    """Client metadata cannot supply the keys the server reads back from the root checkpoint.
+
+    A bad ``parents`` breaks every history read, a bad ``step`` or delta
+    counter breaks every later turn and state update, and a forged agent
+    binding is copied into the next state rewrite as if the server wrote it.
+    """
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+
+    app, _store, checkpointer = _build_thread_app()
+    app.state.run_event_store = MemoryRunEventStore()
+    graph_factory = _wire_extension_agent(monkeypatch, app, checkpointer, "full")
+    config = {"configurable": {"thread_id": "forged-meta", "checkpoint_ns": ""}}
+
+    with TestClient(app) as client:
+        created = client.post("/api/threads", json={"thread_id": "forged-meta", "metadata": {**forged, "title": "mine"}})
+        assert created.status_code == 200, created.text
+
+        root = asyncio.run(checkpointer.aget_tuple(config)).metadata
+        assert {key: root[key] for key in ("step", "source", "writes", "parents")} == {"step": -1, "source": "input", "writes": None, "parents": {}}
+        assert "counters_since_delta_snapshot" not in root
+        assert CHECKPOINT_AGENT_NAME_METADATA_KEY not in root
+        assert root["title"] == "mine"
+        for response in (client.get("/api/threads/forged-meta"), client.get("/api/threads/forged-meta/state"), client.post("/api/threads/forged-meta/history", json={})):
+            assert response.status_code == 200, response.text
+
+        updated = client.post("/api/threads/forged-meta/state", json={"values": {"title": "renamed"}})
+        assert updated.status_code == 200, updated.text
+        assert CHECKPOINT_AGENT_NAME_METADATA_KEY not in asyncio.run(checkpointer.aget_tuple(config)).metadata
+
+    graph = graph_factory()
+    graph.checkpointer = checkpointer
+    asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="hi")]}, config))
+
+    with TestClient(app) as client:
+        history = client.post("/api/threads/forged-meta/history", json={})
+        assert history.status_code == 200, history.text
+        assert history.json()[-1]["metadata"]["step"] == -1
+        assert all(isinstance(entry["metadata"]["step"], int) for entry in history.json())
+
+
 def _unread_app(tmp_path, *, owner_check_passes: bool = True):
     from uuid import UUID
 
@@ -5295,10 +6513,12 @@ def _unread_app(tmp_path, *, owner_check_passes: bool = True):
     return app, store, RunRepository(sf), str(user.id), engine
 
 
-def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
+def test_search_items_carry_unread_until_the_thread_is_read(tmp_path, monkeypatch) -> None:
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
 
     app, store, runs, user_id, engine = _unread_app(tmp_path)
+    app.state.run_store = runs
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=False))
 
     async def _seed():
         for thread_id, metadata in (("sched-thread", {DEERFLOW_ORIGIN_KEY: {"kind": "schedule"}}), ("chat-thread", {})):
@@ -5308,16 +6528,78 @@ def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
 
     asyncio.run(_seed())
     try:
-        with TestClient(app) as client:
+        with TestClient(app) as client, patch.object(runs, "latest_statuses", wraps=runs.latest_statuses) as lookup:
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is True
             assert items["chat-thread"]["unread"] is False
+            assert items["chat-thread"]["execution_status"] is None
+            assert items["chat-thread"]["execution_created_at"] is None
+            opened = client.get("/api/threads/chat-thread")
+            assert opened.status_code == 200, opened.text
+            assert opened.json()["execution_status"] is None
+            assert opened.json()["execution_run_id"] is None
+            lookup.assert_not_awaited()
 
             read = client.post("/api/threads/sched-thread/read")
             assert read.status_code == 200, read.text
             assert read.json() == {"unread": False, "read_version": 1}
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is False
+    finally:
+        asyncio.run(engine.dispose())
+
+
+@pytest.mark.parametrize("storage", ["sqlite", "memory"])
+def test_search_projects_latest_owned_execution_status(tmp_path, monkeypatch, storage):
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=True))
+    app, thread_store, runs, user_id, engine = _unread_app(tmp_path)
+    runs = MemoryRunStore() if storage == "memory" else runs
+    app.state.run_store = runs
+    statuses = {"pending": "queued", "running": "running", "error": "failed", "timeout": "failed", "interrupted": "stopped", "success": "completed", "waiting_for_input": "waiting"}
+
+    async def seed():
+        for tid in [*statuses, "question", "answered", "empty", "private", "capped"]:
+            await thread_store.aput(THREADS_NS, tid, {"thread_id": tid, "status": "idle", "metadata": {}})
+        for raw in statuses:
+            await runs.put(f"run-{raw}", thread_id=raw, user_id=user_id, status=raw)
+        await runs.put("asked", thread_id="question", user_id=user_id, status="success", metadata={"deerflow_pending_input_run": "asked"})
+        await runs.put("answer", thread_id="answered", user_id=user_id, status="success", metadata={"deerflow_pending_input_run": "stale"}, created_at="2026-10-06T01:02:03+00:00")
+        await runs.put("cap", thread_id="capped", user_id=user_id, status="success", stop_reason="token_capped")
+        # A later internal operation or foreign run must never become the badge.
+        await runs.put("op", thread_id="success", user_id=user_id, status="error", operation_kind="checkpoint_write")
+        await runs.put("foreign", thread_id="private", user_id="other", status="running")
+        await runs.put("foreign-2", thread_id="success", user_id="other", status="error")
+
+    try:
+        asyncio.run(seed())
+        with TestClient(app) as client:
+            result = client.post("/api/threads/search", json={})
+            assert result.status_code == 200, result.text
+            assert {row["thread_id"]: row.get("execution_status") for row in result.json()} == {
+                **statuses,
+                "empty": None,
+                "private": None,
+                "question": "waiting",
+                "answered": "completed",
+                "capped": "stopped",
+            }
+            # A new run deterministically supersedes the question on this thread.
+            asyncio.run(runs.put("new-turn", thread_id="question", user_id=user_id, status="running"))
+            items = {row["thread_id"]: row for row in client.post("/api/threads/search", json={}).json()}
+            assert items["question"]["execution_status"] == "running"
+            # Comparison with schedule configuration uses the admitted run,
+            # not a thread update, a foreign run, or an internal write.
+            assert items["answered"].get("execution_created_at") == "2026-10-06T01:02:03Z"
+            assert items["empty"]["execution_created_at"] is None
+            assert items["private"]["execution_created_at"] is None
+            for thread_id in ("answered", "private"):
+                opened = client.get(f"/api/threads/{thread_id}")
+                assert opened.status_code == 200, opened.text
+                for field in ("execution_status", "execution_created_at"):
+                    assert opened.json()[field] == items[thread_id][field]
+                assert opened.json()["execution_run_id"] == ("answer" if thread_id == "answered" else None)
     finally:
         asyncio.run(engine.dispose())
 
@@ -5363,3 +6645,51 @@ def test_delete_thread_route_removes_read_markers(tmp_path) -> None:
         assert asyncio.run(_count()) is None
     finally:
         asyncio.run(engine.dispose())
+
+
+@pytest.mark.parametrize("delete_supported", [True, False], ids=["delete-raises", "delete-unsupported"])
+def test_delete_thread_route_keeps_owner_row_when_checkpoint_delete_fails(tmp_path, monkeypatch, caplog, delete_supported) -> None:
+    """A failed checkpoint delete must not leave a checkpoint-only thread behind.
+
+    Read routes treat a thread without a ``threads_meta`` row as an untracked
+    legacy thread open to every user, so dropping the row while the checkpoints
+    survive would publish the deleted conversation. The delete fails instead,
+    keeps the owner's row, and succeeds when the owner retries.
+    """
+    app = _build_project_threads_app(tmp_path)
+    owner, other = {"x-test-user": "user-a"}, {"x-test-user": "user-b"}
+    checkpointer = app.state.checkpointer
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=Paths(tmp_path)), TestClient(app) as client:
+        thread_id = client.post("/api/threads", json={}, headers=owner).json()["thread_id"]
+        anyio.run(lambda: _write_checkpoint(checkpointer, thread_id, str(uuid6()), [HumanMessage(id="human-1", content="private question")], step=1))
+
+        with monkeypatch.context() as failed_checkpoint:
+            if delete_supported:
+                failed_checkpoint.setattr(checkpointer, "adelete_thread", AsyncMock(side_effect=RuntimeError("database is locked: /secret/checkpoints.db")))
+            else:
+                read_only_checkpointer = SimpleNamespace(aget_tuple=checkpointer.aget_tuple, alist=checkpointer.alist)
+                failed_checkpoint.setattr(app.state, "checkpointer", read_only_checkpointer)
+                readable = client.get(f"/api/threads/{thread_id}", headers=owner)
+                assert readable.status_code == 200, readable.text
+                assert readable.json()["values"]["messages"][0]["id"] == "human-1"
+            with caplog.at_level(logging.ERROR, logger=threads.logger.name):
+                failed = client.delete(f"/api/threads/{thread_id}", headers=owner)
+
+            assert failed.status_code == 500
+            assert failed.json() == {"detail": "Failed to delete thread checkpoints."}
+            assert any(record.levelno >= logging.ERROR and "Failed to delete checkpoints" in record.getMessage() for record in caplog.records)
+            assert anyio.run(lambda: app.state.thread_store.check_access(thread_id, "user-a", require_existing=True))
+            for read in (
+                lambda: client.get(f"/api/threads/{thread_id}", headers=other),
+                lambda: client.get(f"/api/threads/{thread_id}/state", headers=other),
+                lambda: client.post(f"/api/threads/{thread_id}/history", json={}, headers=other),
+                lambda: client.get(f"/api/threads/{thread_id}/goal", headers=other),
+            ):
+                assert read().status_code == 404
+
+        retried = client.delete(f"/api/threads/{thread_id}", headers=owner)
+
+        assert retried.status_code == 200, retried.text
+        assert anyio.run(lambda: checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})) is None
+        assert client.get(f"/api/threads/{thread_id}", headers=other).status_code == 404

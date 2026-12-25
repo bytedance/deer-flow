@@ -4,8 +4,10 @@ import csv
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,14 +32,19 @@ def cached_source(analysis, tmp_path):
     source = tmp_path / "input.csv"
     source.write_text("id\n1\n", encoding="utf-8")
     temp_root = tmp_path / "temp"
-    analysis["get_cache_db_path"].__globals__["CACHE_DIR"] = str(
-        temp_root / ".data-analysis-cache"
-    )
-    key = analysis["compute_files_hash"]([str(source)])
-    table_map = {}
-    with duckdb.connect(analysis["get_cache_db_path"](key)) as con:
-        analysis["_load_csv"](con, str(source), table_map)
-    analysis["save_table_map"](key, table_map)
+    scope = analysis["main"].__globals__
+    scope["CACHE_DIR"] = str(temp_root / ".data-analysis-cache")
+
+    def load_csv(con, files):
+        table_map = {}
+        for path in files:
+            analysis["_load_csv"](con, path, table_map)
+        return table_map
+
+    # Seed through real generation publication, bypassing only spatial setup.
+    scope["load_files"] = load_csv
+    with analysis["open_analysis_cache"]([str(source)]):
+        pass
     return source, temp_root
 
 
@@ -51,7 +58,9 @@ def opened_connections(analysis, monkeypatch):
         return con
 
     monkeypatch.setitem(
-        analysis["main"].__globals__, "duckdb", SimpleNamespace(connect=connect)
+        analysis["main"].__globals__,
+        "duckdb",
+        SimpleNamespace(connect=connect, Error=duckdb.Error),
     )
     yield connections
     for con in connections:
@@ -126,6 +135,273 @@ def test_json_export_preserves_unique_and_case_distinct_keys(analysis, tmp_path)
     assert json.loads(output.read_text(encoding="utf-8")) == [
         {"id": 1, "ID": 2, "数量": 3}
     ]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "'NaN'::DOUBLE",
+        "'Infinity'::DOUBLE",
+        "'-Infinity'::DOUBLE",
+        "[1.0, 'NaN'::DOUBLE]",
+        "{'nested': 'Infinity'::DOUBLE}",
+        "MAP {'NaN'::DOUBLE: 1}",
+        "MAP {'-Infinity'::DOUBLE: 1}",
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_nonfinite_values_before_writing(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="Out of range float values"):
+            analysis["action_query"](
+                con, f"SELECT {expression} AS value", {}, str(output)
+            )
+
+    if existing:
+        assert output.read_bytes() == original
+    else:
+        assert not output.exists()
+
+
+def test_json_export_keeps_finite_numbers_nulls_and_nonfinite_text(analysis, tmp_path):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](
+            con,
+            "SELECT 1.25::DOUBLE AS amount, NULL AS missing, "
+            "['NaN', 'Infinity'] AS labels",
+            {},
+            str(output),
+        )
+    assert json.loads(output.read_text(encoding="utf-8")) == [
+        {"amount": 1.25, "missing": None, "labels": ["NaN", "Infinity"]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("3 * 1.1", 3.3),
+        ("SUM(2) * 1.0", 2.0),
+        ("19.99::DECIMAL(10, 2)", 19.99),
+        ("-0.5", -0.5),
+        ("[1.25, 2.5]", [1.25, 2.5]),
+        ("{'price': 5.50::DECIMAL(10, 2)}", {"price": 5.5}),
+        ("5.0", 5.0),
+        ("5::DECIMAL(38, 0)", 5.0),
+        ("-9223372036854775808::DECIMAL(38, 0)", -9223372036854775808),
+        ("9223372036854775808.00::DECIMAL(38, 2)", 9223372036854775808),
+    ],
+)
+def test_json_export_writes_decimals_as_numbers(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS value", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    # Re-encoding also tells 5 from 5.0 and ints from floats, which == does not.
+    assert json.dumps(exported) == json.dumps([{"value": expected}])
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        # Top-level values set the form that nested values must follow.
+        ("TIMESTAMP '2024-01-02 03:04:05'", "2024-01-02T03:04:05"),
+        ("'\\xDE\\xAD'::BLOB", "dead"),
+        ("[TIMESTAMP '2024-01-02 03:04:05']", ["2024-01-02T03:04:05"]),
+        ("{'at': TIMESTAMP '2024-01-02 03:04:05'}", {"at": "2024-01-02T03:04:05"}),
+        (
+            "[{'at': [TIMESTAMP '2024-01-02 03:04:05']}]",
+            [{"at": ["2024-01-02T03:04:05"]}],
+        ),
+        ("['\\xDE\\xAD'::BLOB]", ["dead"]),
+        ("[DATE '2024-01-02', NULL]", ["2024-01-02", None]),
+        ("[TIME '10:11:12']", ["10:11:12"]),
+        ("MAP {'k': TIMESTAMP '2024-01-02 03:04:05'}", {"k": "2024-01-02T03:04:05"}),
+        # JSON object keys are text, whatever type the MAP key has.
+        ("MAP {1: 'one'}", {"1": "one"}),
+        ("MAP {DATE '2024-01-02': 1}", {"2024-01-02": 1}),
+        ("MAP {TIMESTAMP '2024-01-02 03:04:05': 1}", {"2024-01-02T03:04:05": 1}),
+        ("MAP {1.50::DECIMAL(3, 2): 'x'}", {"1.50": "x"}),
+        ("MAP {'\\xDE\\xAD'::BLOB: 1}", {"dead": 1}),
+        ("MAP {'k': 2.50::DECIMAL(10, 2)}", {"k": 2.5}),
+    ],
+)
+def test_json_export_converts_nested_values_like_top_level_values(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS value", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert json.dumps(exported) == json.dumps([{"value": expected}])
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "12345678901234567890.0123456789::DECIMAL(38, 10)",
+        "[0.12345678901234567891::DECIMAL(38, 20)]",
+        "9007199254740993::DECIMAL(38, 0)",
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_inexact_decimals_before_writing(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="exact JSON number.*DOUBLE.*VARCHAR"):
+            analysis["action_query"](
+                con, f"SELECT {expression} AS value", {}, str(output)
+            )
+
+    if existing:
+        assert output.read_bytes() == original
+    else:
+        assert not output.exists()
+
+
+def _union_map(first, second, members):
+    union = f"UNION({members})"
+    return f"MAP([{first}::{union}, {second}::{union}], [17, 23])"
+
+
+_DATE_VARCHAR = _union_map("DATE '2024-01-02'", "'2024-01-02'", "d DATE, s VARCHAR")
+_NS = "TIMESTAMP_NS '2024-01-01 00:00:00.00000000"
+_TIMETZ_MAP = "MAP([TIMETZ '12:00:00+01', TIMETZ '11:00:00+00'], [17, 23])"
+# DuckDB keeps both entries of each MAP; fetchall() merges or hides the pair.
+_LOSSY_MAPS = [
+    _union_map("1.50::DECIMAL(8, 2)", "1.5::DOUBLE", "d DECIMAL(8, 2), f DOUBLE"),
+    _union_map("1", "1.0::DOUBLE", "i INTEGER, f DOUBLE"),
+    _union_map("1", "true", "i INTEGER, b BOOLEAN"),
+    _union_map("1", "1.0::DECIMAL(3, 1)", "i INTEGER, d DECIMAL(3, 1)"),
+    _union_map("1::BIGINT", "1::HUGEINT", "b BIGINT, h HUGEINT"),
+    _union_map("'2024-01-02'", "DATE '2024-01-02'", "s VARCHAR, d DATE"),
+    _union_map("1", "'1'", "i INTEGER, s VARCHAR"),
+    f"MAP([{_NS}1', {_NS}2'], [17, 23])",
+    _TIMETZ_MAP,
+    _DATE_VARCHAR,
+    f"[{_DATE_VARCHAR}]",
+    f"MAP {{'k': {_DATE_VARCHAR}}}",
+]
+
+
+@pytest.mark.parametrize("expression", _LOSSY_MAPS)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_maps_whose_keys_python_can_merge(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError) as error:
+            analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
+
+    assert str(error.value).startswith(
+        "JSON export requires MAP keys that Python keeps apart; column 'm' has keys"
+    )
+    assert 'map_entries("m")' in str(error.value) and "VARCHAR" in str(error.value)
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
+@pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
+def test_json_export_rejects_distinct_keys_with_the_same_json_text(
+    analysis, tmp_path, pair
+):
+    with pytest.raises(ValueError, match="distinct as JSON text; column 'm' has dup"):
+        analysis["_export_results"](
+            ["m"], [(dict.fromkeys(pair, 1),)], str(tmp_path / "result.json")
+        )
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("MAP {'k': 1::UNION(i INTEGER, s VARCHAR)}", {"k": 1}),
+        (
+            f"map_entries({_TIMETZ_MAP})",
+            [{"key": "12:00:00+01:00", "value": 17}, {"key": "11:00:00+00:00", "value": 23}],
+        ),
+        (
+            f"map_entries({_LOSSY_MAPS[0]})",
+            [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
+        ),
+    ],
+)
+def test_json_export_keeps_maps_whose_entries_stay_distinct(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert json.dumps(exported) == json.dumps([{"m": expected}])
+
+
+@pytest.mark.parametrize(
+    "sql, error",
+    [
+        ("SELECT 1.0 / 0.0 AS ratio FROM input", "Out of range float values"),
+        (
+            "SELECT id * 1.00000000000000000001 AS ratio FROM input",
+            "DECIMAL value 1.00000000000000000001 cannot be exported",
+        ),
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_cli_rejects_lossy_json_without_overwriting(
+    cached_source, tmp_path, sql, error, existing
+):
+    source, temp_root = cached_source
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--files",
+            str(source),
+            "--action",
+            "query",
+            "--sql",
+            sql,
+            "--output-file",
+            str(output),
+        ],
+        env={**os.environ, "TMPDIR": str(temp_root)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert completed.returncode == 1
+    assert f"Error: {error}" in completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "Results exported" not in completed.stdout
+    if existing:
+        assert output.read_bytes() == original
+    else:
+        assert not output.exists()
 
 
 @pytest.mark.parametrize("extension", ["csv", "md"])
@@ -266,17 +542,19 @@ def test_empty_cache_is_closed_before_removal(
     monkeypatch.setitem(namespace, "load_files", lambda con, files: {})
     removed = []
 
-    def remove_closed_database(path):
+    rmtree = shutil.rmtree
+
+    def remove_closed_generation(path):
         assert len(opened_connections) == 1
         with pytest.raises(duckdb.ConnectionException, match="closed"):
             opened_connections[0].execute("SELECT 1")
         removed.append(path)
-        os.remove(path)
+        rmtree(path)
 
     monkeypatch.setitem(
         namespace,
-        "os",
-        SimpleNamespace(**{**vars(os), "remove": remove_closed_database}),
+        "shutil",
+        SimpleNamespace(rmtree=remove_closed_generation),
     )
     monkeypatch.setattr(
         sys,

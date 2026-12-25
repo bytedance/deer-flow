@@ -112,17 +112,38 @@ async def run_migrations_online() -> None:
     if connectable.url.drivername.startswith("sqlite"):
         from sqlalchemy import event
 
-        @event.listens_for(connectable.sync_engine, "connect")
-        def _alembic_sqlite_busy_timeout(dbapi_conn, _record):  # noqa: ARG001
-            cursor = dbapi_conn.cursor()
-            try:
-                cursor.execute("PRAGMA busy_timeout=30000;")
-            finally:
-                cursor.close()
+        from deerflow.persistence.sqlite_durability import apply_sqlite_synchronous
 
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+        sqlite_synchronous = config.get_main_option("deerflow_sqlite_synchronous")
+
+        @event.listens_for(connectable.sync_engine, "connect")
+        def _configure_alembic_sqlite(dbapi_conn, _record):  # noqa: ARG001
+            try:
+                cursor = dbapi_conn.cursor()
+                try:
+                    cursor.execute("PRAGMA busy_timeout=30000;")
+                finally:
+                    cursor.close()
+                apply_sqlite_synchronous(dbapi_conn, sqlite_synchronous)
+            except BaseException:
+                # The pool drops a connection whose listener raised without closing it.
+                dbapi_conn.close()
+                raise
+
+    try:
+        async with connectable.connect() as connection:
+            if config.attributes.get("sqlite_reserve_migration_writer"):
+                # Read the revision, apply DDL and stamp on the same reserved writer.
+                # A competing Gateway will then see the committed revision when it acquires the lock.
+                async with connection.begin():
+                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                    await connection.run_sync(do_run_migrations)
+            else:
+                await connection.run_sync(do_run_migrations)
+    finally:
+        # A refused strict-policy downgrade must not retain an idle client
+        # after the migration worker's event loop exits.
+        await connectable.dispose()
 
 
 if context.is_offline_mode():

@@ -74,7 +74,7 @@ async def test_memory_event_store_defensively_rechecks_message_category():
         content={"type": "ai", "content": "visible"},
         metadata={"caller": "lead_agent"},
     )
-    mutated = await store.put(
+    await store.put(
         thread_id="t1",
         run_id="r1",
         event_type="llm.ai.response",
@@ -82,10 +82,9 @@ async def test_memory_event_store_defensively_rechecks_message_category():
         content={"type": "ai", "content": "no longer a message"},
         metadata={"caller": "lead_agent"},
     )
-    # Memory projections intentionally share their row dictionaries. Recheck
-    # category at read time so an accidental mutation cannot violate the same
-    # contract that the DB and JSONL stores enforce explicitly.
-    mutated["category"] = "trace"
+    # Receipts are detached snapshots now. Corrupt the private shared row
+    # deliberately so this test still exercises the defensive category recheck.
+    store._messages_by_run["t1"]["r1"][1]["category"] = "trace"
 
     assert await store.get_last_visible_ai_seq_by_run("t1", {"r1"}) == {"r1": expected["seq"]}
 
@@ -432,10 +431,67 @@ async def test_run_manager_computes_edit_replay_visibility_by_latest_attempt():
         metadata={"replay_kind": "edit", "regenerate_from_run_id": "source-retry-success"},
     )
     newer_success_after_failure.status = RunStatus.success
+    paused = await manager.create(
+        "t1",
+        metadata={"replay_kind": "edit", "regenerate_from_run_id": "source-paused"},
+    )
+    paused.status = RunStatus.waiting_for_input
 
     visibility = await manager.list_edit_replay_visibility("t1", user_id=None)
 
     assert visibility == EditReplayVisibility(
-        hidden_source_run_ids={"source-running", "source-success", "source-retry-success"},
+        hidden_source_run_ids={"source-running", "source-success", "source-retry-success", "source-paused"},
         hidden_attempt_run_ids={failed.run_id, newer_failed.run_id, older_failed_then_success.run_id},
     )
+
+
+@pytest.mark.anyio
+async def test_history_durations_batch_only_runs_outside_recent_page(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import event
+
+    from app.gateway.routers.threads import _load_run_durations
+    from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.run.model import RunRow
+
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'history.db'}", sqlite_dir=str(tmp_path))
+    try:
+        factory = get_session_factory()
+        async with factory.begin() as session:
+            for i in range(204):
+                created = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=i)
+                session.add(
+                    RunRow(
+                        run_id=str(i),
+                        thread_id="other" if i == 0 else "thread",
+                        user_id="bob" if i == 1 else "alice",
+                        status="success",
+                        created_at=created,
+                        updated_at=created + timedelta(seconds=i % 30 + 1),
+                    )
+                )
+
+        queries = []
+
+        @event.listens_for(get_engine().sync_engine, "before_cursor_execute")
+        def record_query(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                queries.append(statement)
+
+        async def load(ids):
+            queries.clear()
+            return await _load_run_durations(run_manager=RunManager(store=RunRepository(factory)), thread_id="thread", user_id="alice", run_ids=ids)
+
+        assert await load(set()) == {}
+        assert not queries
+        assert await load({"203"}) == {"203": 24}
+        assert len(queries) == 1
+        assert await load({"2", "3", "203", "missing"}) == {"2": 3, "3": 4, "203": 24}
+        assert len(queries) == 2
+        assert await load({"0", "1"}) == {}
+        assert await load({f"missing-{i}" for i in range(501)}) == {}
+        assert len(queries) == 3
+    finally:
+        await close_engine()

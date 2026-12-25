@@ -1,7 +1,7 @@
 import asyncio
 import logging
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import ExitStack, asynccontextmanager, suppress
 from typing import Any
 
 from deerflow_extension_api import (
@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, warn_if_auth_disabled_enabled
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.browser_capability import ensure_browser_runtime_available
+from app.gateway.computer_capability import warn_if_computer_use_unavailable, warn_raw_cua_driver_mcp
 from app.gateway.config import get_gateway_config
 from app.gateway.csrf_middleware import CORS_EXPOSED_HEADERS, CSRFMiddleware, get_configured_cors_origins
 from app.gateway.deps import langgraph_runtime, multi_process_deployment
@@ -30,7 +31,9 @@ from app.gateway.routers import (
     capabilities,
     channel_connections,
     channels,
+    computer,
     console,
+    coordination,
     features,
     feedback,
     github_webhooks,
@@ -39,7 +42,9 @@ from app.gateway.routers import (
     integrations,
     knowledge,
     mcp,
+    mcp_agent_auth,
     mcp_tasks,
+    mcp_user_oauth,
     memory,
     models,
     personal_mcp,
@@ -49,6 +54,8 @@ from app.gateway.routers import (
     projects,
     runs,
     scheduled_tasks,
+    search,
+    shares,
     skill_mutations,
     skills,
     subagent_batches,
@@ -60,10 +67,12 @@ from app.gateway.routers import (
     trash,
     uploads,
     user_preferences,
+    voice_input,
 )
 from app.gateway.trace_middleware import TraceMiddleware
 from deerflow.config import app_config as deerflow_app_config
 from deerflow.logging_config import DEFAULT_LOG_DATE_FORMAT, DEFAULT_LOG_FORMAT, configure_logging
+from deerflow.sandbox.sandbox_provider import get_sandbox_provider, hold_sandbox_shutdown_ownership
 from deerflow.tracing.monocle import setup_monocle_tracing_if_enabled
 from deerflow.uploads.manager import cleanup_stale_upload_staging_files
 from deerflow.utils.file_io import await_drained
@@ -289,6 +298,25 @@ async def _warm_memory_retrieval(manager) -> None:
         logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
 
 
+async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]] | None, retrieval_warm_finished: bool) -> None:
+    if drain_runs is not None:
+        try:
+            await drain_runs()
+        except Exception:
+            logger.exception("Failed to drain in-flight runs before memory shutdown")
+
+    # Keep observations active for finalizing runs, but not for detached
+    # system-model callbacks triggered by the memory flush.
+    try:
+        from deerflow.extensions.notify import suspend_extension_system_observations
+
+        suspend_extension_system_observations()
+    except Exception:
+        logger.debug("Failed to suspend extension system observations (non-fatal)", exc_info=True)
+
+    await _shutdown_memory_backend(retrieval_warm_finished=retrieval_warm_finished)
+
+
 async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
     """Resolve, drain, and close memory within the caller's cancellation shield.
 
@@ -308,7 +336,7 @@ async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
                 logger.info("Memory queue flush completed within %.1fs", flush_timeout)
             else:
                 logger.warning(
-                    "Memory queue flush did not finish within %.1fs; remaining updates may be lost",
+                    "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
                     flush_timeout,
                 )
     except Exception:
@@ -355,6 +383,24 @@ async def _run_startup_trash_sweep(app: FastAPI, startup_config) -> None:
             )
     except Exception:
         logger.warning("Trash retention sweep skipped", exc_info=True)
+
+
+async def _run_startup_queued_upload_sweep(app: FastAPI) -> None:
+    try:
+        from app.gateway.run_input_cleanup import cleanup_abandoned_queued_uploads
+        from deerflow.config.paths import get_paths
+
+        store = getattr(app.state, "run_store", None)
+        if store is not None:
+            removed = await cleanup_abandoned_queued_uploads(store, get_paths())
+            if removed:
+                logger.info("Removed %d abandoned queued upload stage(s)", removed)
+    except Exception:
+        logger.warning("Queued upload stage cleanup skipped", exc_info=True)
+
+
+async def _run_startup_storage_sweeps(app: FastAPI, startup_config) -> None:
+    await asyncio.gather(_run_startup_trash_sweep(app, startup_config), _run_startup_queued_upload_sweep(app))
 
 
 async def _shutdown_startup_trash_sweep(app: FastAPI) -> None:
@@ -491,7 +537,7 @@ async def _start_scheduled_task_notification_delivery(app: FastAPI, startup_conf
     silent backlog, so the enqueue side is detached when delivery cannot start.
     """
     scheduled_task_service = getattr(app.state, "scheduled_task_service", None)
-    if scheduled_task_service is None or notification_repo is None:
+    if notification_repo is None:
         return
 
     from app.channels.service import get_channel_service
@@ -499,7 +545,8 @@ async def _start_scheduled_task_notification_delivery(app: FastAPI, startup_conf
     channel_service = get_channel_service()
     if channel_service is None:
         logger.warning("channel_connections.enabled but no channel service is running; disabling scheduled-task IM notification enqueue to avoid a write-only outbox")
-        scheduled_task_service.detach_notification_outbox()
+        if scheduled_task_service is not None:
+            scheduled_task_service.detach_notification_outbox()
         return
 
     try:
@@ -556,6 +603,7 @@ async def _start_scheduled_task_notification_delivery(app: FastAPI, startup_conf
             return True
 
         prefs_repo = ImNotificationPreferencesRepository(get_session_factory())
+        coordination = getattr(app.state, "coordination_workers", None)
         worker = NotificationDeliveryWorker(
             delivery_repo=notification_repo,
             resolve_channel=channel_service.get_channel,
@@ -571,39 +619,68 @@ async def _start_scheduled_task_notification_delivery(app: FastAPI, startup_conf
             resolve_notification_preferences=prefs_repo.get,
             resolve_notification_event_preferences=prefs_repo.get_event_preferences,
             resolve_human_input_pending=resolve_human_input_pending,
+            read_coordination_artifact=coordination.repo.read_artifact if coordination is not None else None,
             poll_interval_seconds=startup_config.scheduler.poll_interval_seconds,
             # Language of notices whose owner has no UI language preference.
             default_locale=startup_config.channel_connections.notification_locale,
         )
         await worker.start()
     except Exception:
-        scheduled_task_service.detach_notification_outbox()
+        if scheduled_task_service is not None:
+            scheduled_task_service.detach_notification_outbox()
         raise
     app.state.notification_delivery_worker = worker
 
 
-@asynccontextmanager
-async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[None, None]:
-    """Close MCP transports and initialized sandboxes after runtime shutdown."""
+async def _close_computer_sessions() -> None:
     try:
-        async with langgraph_runtime(app, startup_config):
-            yield
+        from deerflow.computer import get_computer_session_manager
+
+        closed = await get_computer_session_manager().close_all()
+        if closed:
+            logger.info("Closed %d computer session(s)", closed)
+    except Exception:
+        logger.exception("Failed to close computer sessions")
+
+
+@asynccontextmanager
+async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[Callable[[], Awaitable[None]] | None, None]:
+    """Close MCP transports and initialized sandboxes after runtime shutdown."""
+    signal_handlers = ExitStack()
+    try:
+        ownership = getattr(getattr(startup_config, "sandbox", None), "ownership", None)
+        if ownership is not None and ownership.redis_mode == "cluster":
+            # Discover Redis slots before async request handlers can cold-start the provider.
+            provider = await await_drained(asyncio.to_thread(get_sandbox_provider))
+            signal_handlers.enter_context(provider.gateway_signal_handlers())
+        async with langgraph_runtime(app, startup_config) as drain_runs:
+            yield drain_runs
     finally:
         try:
-            # RunManager drains active graph tasks when langgraph_runtime exits.
+            # RunManager drains active graph tasks by the time langgraph_runtime exits.
             # Those tasks can still acquire new MCP sessions during earlier
             # shutdown hooks, so closing the pool inside the runtime leaves fresh
             # owner tasks and transports alive after the only close pass.
             try:
                 from deerflow.mcp.session_pool import get_session_pool
 
+                async def _close_mcp_sessions() -> None:
+                    try:
+                        await get_session_pool().close_all()
+                    except Exception:
+                        logger.error("Failed to close MCP sessions", exc_info=True)
+
                 await asyncio.wait_for(
-                    get_session_pool().close_all(),
+                    asyncio.gather(
+                        _close_mcp_sessions(),
+                        _close_computer_sessions(),
+                        return_exceptions=True,
+                    ),
                     timeout=_SHUTDOWN_HOOK_TIMEOUT_SECONDS,
                 )
             except TimeoutError:
                 logger.warning(
-                    "MCP session pool shutdown exceeded %.1fs; proceeding with worker exit.",
+                    "MCP and computer session shutdown exceeded %.1fs; proceeding with worker exit.",
                     _SHUTDOWN_HOOK_TIMEOUT_SECONDS,
                 )
             except Exception:
@@ -618,12 +695,24 @@ async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfi
                 await await_drained(asyncio.to_thread(shutdown_sandbox_provider))
             except Exception:
                 logger.exception("Failed to shut down sandbox provider")
+            finally:
+                signal_handlers.close()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler."""
+    # Claim sandbox shutdown before any startup step can build a provider: a
+    # provider built on the event-loop thread would otherwise install SIGTERM/
+    # SIGINT handlers that destroy every sandbox before uvicorn starts the run
+    # drain. `_runtime_with_mcp_pool_shutdown` closes the provider afterwards.
+    with hold_sandbox_shutdown_ownership():
+        async with _gateway_lifespan(app):
+            yield
 
+
+@asynccontextmanager
+async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Load config and check necessary environment variables at startup.
     # `startup_config` is a local snapshot used only for one-shot bootstrap
     # work (logging level, langgraph_runtime engines, channels). Request-time
@@ -648,6 +737,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         ensure_browser_runtime_available(startup_config)
         logger.info("Configuration loaded successfully")
         warn_if_auth_disabled_enabled()
+        hitl_approval = getattr(startup_config, "hitl_approval", None)
+        if getattr(hitl_approval, "enabled", False) is not True:
+            logger.warning("hitl_approval is not enabled. Tool calls can execute without runtime human review. Set hitl_approval.enabled to true in config.yaml to enable tool approvals. See docs/guide/skills-and-tools.md.")
+        warn_if_computer_use_unavailable(startup_config)
+        extensions = getattr(startup_config, "extensions", None)
+        if extensions is not None:
+            warn_raw_cua_driver_mcp(extensions.get_enabled_mcp_servers(), source="config")
     except Exception as e:
         error_msg = f"Failed to load configuration during gateway startup: {e}"
         logger.exception(error_msg)
@@ -730,22 +826,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.gateway.mcp_oauth_tokens import mcp_oauth_token_persistence
     from app.gateway.personal_mcp_access import personal_mcp_authority
 
-    async with personal_mcp_authority(), mcp_oauth_token_persistence(startup_config), _runtime_with_mcp_pool_shutdown(app, startup_config):
+    async with (
+        personal_mcp_authority(),
+        mcp_oauth_token_persistence(startup_config),
+        _runtime_with_mcp_pool_shutdown(app, startup_config) as drain_runs,
+    ):
         logger.info("LangGraph runtime initialised")
 
         # Check admin bootstrap state and migrate orphan threads after admin exists.
         # Must run AFTER langgraph_runtime so app.state.store is available for thread migration
         await _ensure_admin_user(app)
 
-        # Phase-2 trash tier (§8.3): one retention sweep at startup, beside
-        # the lazy trigger on the trash listing — no daemon, no scheduler.
-        # Runs after langgraph_runtime so app.state.project_document_repo is
-        # available. The per-user reconciliation walks every row and file, so
-        # it is scheduled as a background task: gateway readiness never waits
-        # on it, a failure is logged by the task itself, and shutdown gives the
-        # in-flight sweep a bounded graceful budget before cancelling it; any
-        # already-started file worker drains before the runtime is torn down.
-        app.state.startup_trash_sweep_task = asyncio.create_task(_run_startup_trash_sweep(app, startup_config))
+        # Run both storage sweeps after their repositories are ready, without
+        # delaying gateway readiness. Shutdown drains in-flight writes before
+        # tearing the runtime down.
+        app.state.startup_trash_sweep_task = asyncio.create_task(_run_startup_storage_sweeps(app, startup_config))
 
         # Best-effort per-document summary generation.
         # Workers start only when projects.summaries_enabled is true; the
@@ -823,9 +918,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             # ChannelManager's follow-up-drain watcher (issue #4121 Slice 2)
             # uses to reach the same StreamBridge every other run consumer
             # goes through `get_stream_bridge(request)` for.
+            coordination = getattr(app.state, "coordination_workers", None)
             channel_service = await start_channel_service(
                 startup_config,
                 get_stream_bridge=lambda: getattr(app.state, "stream_bridge", None),
+                dispatch_coordination_task=coordination.dispatch_bound_channel if coordination is not None and scheduled_notification_repo is not None else None,
                 credentials_cipher=credentials_cipher,
                 # channels.leader_lease: auto follows the same multi-process
                 # signal the startup gate used; the lease owner is this
@@ -912,11 +1009,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         if subagent_batches_config.enabled and batch_repo is None:
             raise RuntimeError("subagent_batches.enabled requires database.backend sqlite or postgres")
         if batch_repo is not None:
+            from app.subagent_batches.continuation import BatchContinuations
+            from app.subagent_batches.identity import resolve_batch_principal
+
+            continuations = BatchContinuations(app)
+            app.state.batch_continuations = continuations
             batch_service = SubagentBatchService(
                 repository=batch_repo,
                 config=subagent_batches_config,
                 runtime_config=subagent_runtime_config,
                 extensions=getattr(app.state, "extensions", None),
+                prepare_continuation=continuations.prepare,
+                dispatch_continuation=continuations.dispatch,
+                cancel_continuation=continuations.cancel,
+                resolve_principal=lambda batch: resolve_batch_principal(batch, load_user=app.state.agent_runs_host.load_user),
             )
             app.state.subagent_batch_service = batch_service
             if subagent_batches_config.enabled:
@@ -924,7 +1030,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 set_subagent_batch_submitter(batch_service)
                 app.state.subagent_batches_available = True
 
-        yield
+        from deerflow.coordination_runtime import set_coordination_task_runtime
+
+        workers = getattr(app.state, "coordination_workers", None)
+        try:
+            if workers is not None:
+                workers.start_recovery()
+                set_coordination_task_runtime(workers)
+            yield
+        finally:
+            if workers is not None:
+                set_coordination_task_runtime(None)
+                await workers.close()
 
         await _shutdown_startup_trash_sweep(app)
         try:
@@ -1012,13 +1129,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             logger.exception("Failed to close browser sessions")
 
-        # Drain the memory backend's pending-update buffer before the worker
-        # exits (best-effort, bounded). IM channels and the scheduler are
-        # already stopped above, so no new IM/scheduler updates arrive during
-        # the drain; the LangGraph runtime / in-flight HTTP requests can still
-        # complete memory enqueues in a narrow window, but anything added after
-        # the drain copies the buffer only resets the debounce Timer
-        # (best-effort, same as today).
+        # Let finalizing runs enqueue memory before the backend snapshots its
+        # queue. Updates from runs that outlive the five-second drain limit
+        # remain best-effort.
         #
         # No host-level pending/processing guard: ``shutdown_flush``
         # short-circuits on a truly idle buffer (returns True immediately), so
@@ -1029,7 +1142,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         #
         # K8s caveat: ``shutdown_flush_timeout_seconds`` must fit inside the
         # pod's ``terminationGracePeriodSeconds`` (channel stop + browser
-        # session close + the brief retrieval-warm wait + config/backend
+        # session close + retrieval-warm wait + run drain + config/backend
         # resolution + this drain + backend close + buffer),
         # set on the gateway Helm deployment -- or K8s SIGKILLs the drain
         # mid-flight and the loss this is fixing is silently re-introduced.
@@ -1051,23 +1164,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 retrieval_warm_finished = False
                 logger.warning("Memory retrieval index rebuild is still running; leaving its connection open during shutdown")
 
-        try:
-            # Memory shutdown runs on worker threads and can trigger detached
-            # system-model callbacks. Stop accepting those callbacks before
-            # flushing, while keeping the registered loop alive for awaited
-            # task hooks until langgraph_runtime drains runs and subagents.
-            from deerflow.extensions.notify import suspend_extension_system_observations
-
-            suspend_extension_system_observations()
-        except Exception:
-            logger.debug("Failed to suspend extension system observations (non-fatal)", exc_info=True)
-
-        # ``asyncio.to_thread`` cancellation only detaches the awaiter; the
-        # worker keeps running. Treat resolve + flush + close as one owned
-        # shutdown operation so lifespan cancellation cannot close the backend
-        # underneath an in-flight flush or return while either worker is live.
+        # Cancelling a to_thread awaiter leaves the worker running. Shield the
+        # entire sequence so teardown cannot race a run, flush, or close.
         await await_drained(
-            _shutdown_memory_backend(
+            _shutdown_runs_and_memory(
+                drain_runs=drain_runs,
                 retrieval_warm_finished=retrieval_warm_finished,
             )
         )
@@ -1331,11 +1432,15 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # MCP API is mounted at /api/mcp
     app.include_router(capabilities.router)
+    # Runtime MCP agent credential grants (admin) at /api/mcp/agent-auth
+    app.include_router(mcp_agent_auth.router)
     app.include_router(mcp.router)
     app.include_router(personal_mcp.router)
+    app.include_router(mcp_user_oauth.router)
 
     # Durable MCP tasks are scoped to their owning thread.
     app.include_router(mcp_tasks.router)
+    app.include_router(coordination.router)
     app.include_router(subagent_batches.router)
 
     # Memory API is mounted at /api/memory
@@ -1357,11 +1462,16 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Browser API is mounted at /api/threads/{thread_id}/browser
     app.include_router(browser.router)
 
+    # Computer Use API is mounted at /api/threads/{thread_id}/computer
+    app.include_router(computer.router)
+
     # Uploads API is mounted at /api/threads/{thread_id}/uploads
     app.include_router(uploads.router)
 
     # Thread cleanup API is mounted at /api/threads/{thread_id}
+    app.include_router(search.router)
     app.include_router(threads.router)
+    app.include_router(shares.router)
 
     # Per-user activity feed (own prefix, so /api/threads/{thread_id} never captures it)
     app.include_router(thread_activity.router)
@@ -1388,6 +1498,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Input polishing API is mounted at /api/input-polish
     app.include_router(input_polish.router)
+    app.include_router(voice_input.router)
 
     # User-facing IM channel connection API is mounted at /api/channels
     app.include_router(channel_connections.router)

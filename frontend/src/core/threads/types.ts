@@ -1,8 +1,12 @@
-import type { Message, Thread } from "@langchain/langgraph-sdk";
+import type { Message, Run, Thread } from "@langchain/langgraph-sdk";
 
 import type { ReasoningEffortValue } from "@/core/models/reasoning";
 
 import type { Todo } from "../todos";
+
+/** Gateway status outside the SDK's closed RunStatus union. */
+export type AppRunStatus = Run["status"] | "waiting_for_input";
+export type AppRun = Omit<Run, "status"> & { status: AppRunStatus };
 
 export interface GoalState {
   objective: string;
@@ -71,6 +75,7 @@ export interface AgentThreadState extends Record<string, unknown> {
   todos?: Todo[];
   goal?: GoalState | null;
   goal_outcome?: ThreadGoalOutcome | null;
+  applied_run_inputs?: { run_id: string; ids: string[] } | null;
   tool_artifacts?: ArtifactEntry[];
 }
 
@@ -87,11 +92,26 @@ export interface AgentThreadContext extends Record<string, unknown> {
   is_plan_mode: boolean;
   subagent_enabled: boolean;
   reasoning_effort?: ReasoningEffortValue;
+  tool_approval_mode?: "ask" | "auto" | "full";
   agent_name?: string;
   client?: AgentClientContext;
 }
 
+export type ThreadExecutionStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "waiting"
+  | "stopped";
+
 export interface AgentThread extends Thread<AgentThreadState> {
+  /** Missing or null when no owned run is known. */
+  execution_status?: ThreadExecutionStatus | null;
+  /** Latest owned run admission, used to distinguish newer chat turns from scheduler events. */
+  execution_created_at?: string | null;
+  /** Thread detail only: identifies the run in the rendered message feed. */
+  execution_run_id?: string | null;
   context?: AgentThreadContext;
   /**
    * Thread search only: a server-originated run of the viewer (schedule, IM,
@@ -112,10 +132,29 @@ export interface RunMessage {
   created_at: string;
 }
 
+export interface ThreadContextUsageBreakdown {
+  total_tokens: number;
+  percentage: number | null;
+  remaining_tokens: number | null;
+  system_prompt_tokens: number;
+  builtin_tools_tokens: number;
+  mcp_tools_tokens: number;
+  skill_body_tokens: number;
+  memory_tokens: number;
+  task_state_tokens: number;
+  other_injection_tokens: number;
+  conversation_tokens: number;
+  tool_result_tokens: number;
+  model_name: string | null;
+  context_window: number | null;
+  captured_at: string | null;
+}
+
 export interface ThreadContextUsage {
   token_count: number;
   max_context_tokens: number | null;
   percentage: number | null;
+  breakdown?: ThreadContextUsageBreakdown | null;
 }
 
 export interface ThreadTokenUsageResponse {

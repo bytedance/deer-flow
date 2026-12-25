@@ -190,16 +190,6 @@ _PERMANENT_CLOSE_PREFIXES = (_AUTH_REQUIRED_CLOSE_PREFIX, "restricted:", "blocke
 # guessing wrong in that direction.
 _PERMANENT_CLOSE_MARKERS = ("revoke", "not a member", "not a channel member", "no longer a member", "access denied", "unauthorized", "forbidden", "archiv", "not found", "does not exist")
 
-# Wording mirrors every sibling adapter's `/connect` reply style (discord.py's
-# `_send_connection_reply`, slack.py's `_post_connection_reply`, and the same
-# templates in wecom.py / feishu.py / dingtalk.py / wechat.py), substituting
-# "Buzz" for the platform name.
-_CONNECT_REPLY_TEXT = {
-    "success": "Buzz connected to DeerFlow.",
-    "invalid": "Buzz connection code is invalid or expired.",
-    "error": "Buzz connection could not be completed from this message.",
-}
-
 
 def _chunk_text(text: str, limit: int = EDIT_MAX_BYTES) -> list[str]:
     """Split *text* into chunks whose UTF-8 ENCODED byte length never exceeds *limit*.
@@ -1409,8 +1399,8 @@ class BuzzChannel(Channel):
             return text.strip()  # ambiguous multi-mention prefix: don't guess which one is ours
         return rest.strip() or stripped
 
-    async def _bind_connection(self, code: str, author: str, channel_id: str) -> None:
-        """Consume a ``/connect <code>`` bind code for *author* (a Nostr pubkey hex).
+    async def _bind_connection(self, code: str, author: str, channel_id: str, event_id: str) -> None:
+        """Confirm a ``/connect <code>`` binding for a verified Nostr author.
 
         Always fully handles the request — valid code, invalid/expired/already-used
         code, or a connection-repo error — so the caller (``_handle_chat_event``) can
@@ -1428,32 +1418,35 @@ class BuzzChannel(Channel):
         """
         if self._connection_repo is None:
             return  # unreachable in practice: _pending_connect_code already requires this
+        # A committed confirmation identifies the owner for the localized reply.
+        owner_user_id: str | None = None
         try:
-            state = await self._connection_repo.consume_oauth_state(provider="buzz", state=code)
-            if state is None:
+            confirmation = await self._connection_repo.confirm_binding(
+                provider="buzz",
+                state=code,
+                external_account_id=author,
+                workspace_id=self._workspace_id,
+                platform_event_id=event_id,
+                metadata={"pubkey": author},
+            )
+            if confirmation is None:
                 logger.info("[buzz] /connect code invalid, expired, or already used (pubkey=%s)", author)
-                outcome = "invalid"
+                outcome = "invalid_code"
             else:
-                await self._connection_repo.upsert_connection(
-                    owner_user_id=state["owner_user_id"],
-                    provider="buzz",
-                    external_account_id=author,
-                    workspace_id=self._workspace_id,
-                    metadata={"pubkey": author},
-                    status="connected",
-                )
-                logger.info("[buzz] connected pubkey=%s to owner_user_id=%s", author, state["owner_user_id"])
-                outcome = "success"
+                owner_user_id = confirmation.owner_user_id
+                outcome = "already_processed" if confirmation.replayed else "connected"
+                if not confirmation.replayed:
+                    logger.info("[buzz] connected pubkey=%s to owner_user_id=%s", author, owner_user_id)
         except Exception:
             # A repo/DB error binding the code must not propagate: handle_relay_frame's
             # outer guard would also catch it, but catching here keeps the log specific
             # to the bind failure instead of a generic "malformed relay event ignored".
             logger.exception("[buzz] failed to bind /connect code for pubkey=%s", author)
-            outcome = "error"
+            outcome = "incomplete"
 
         # Bind success/failure is already fully decided and logged above; sending
         # the reply is a separate, best-effort concern from here on.
-        await self._reply_to_connect(channel_id, author, _CONNECT_REPLY_TEXT[outcome])
+        await self._reply_to_connect(channel_id, author, await self._connect_reply_text(outcome, owner_user_id=owner_user_id))
 
     async def _reply_to_connect(self, channel_id: str, author: str, text: str) -> None:
         """Best-effort confirmation/error reply for a ``/connect`` attempt.
@@ -1572,7 +1565,7 @@ class BuzzChannel(Channel):
         # bound-identity check to catch that.
         code = self._pending_connect_code(text)
         if code is not None:
-            await self._bind_connection(code, author, channel_id)
+            await self._bind_connection(code, author, channel_id, event_id)
             # A bind attempt (valid or not) is fully processed, so it may advance the
             # cursor: leaving it behind would replay this /connect on every reconnect
             # and answer each replay with a spurious "code invalid or expired" reply.
