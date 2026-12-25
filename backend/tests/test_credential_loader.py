@@ -749,3 +749,90 @@ def test_load_codex_cli_credential_returns_none_when_every_layout_is_unusable(tm
     monkeypatch.setenv("CODEX_AUTH_PATH", str(auth_path))
 
     assert load_codex_cli_credential() is None
+
+
+@pytest.mark.parametrize("unusable_account_id", ["", "   ", "\t\n", 12345, {"id": "x"}, ["acct"]])
+def test_load_codex_cli_credential_falls_through_unusable_top_level_account_id(tmp_path, monkeypatch, unusable_account_id):
+    auth_path = tmp_path / "auth.json"
+    auth_path.write_text(
+        json.dumps(
+            {
+                "account_id": unusable_account_id,
+                "tokens": {"access_token": "codex-access-token", "account_id": "  acct-nested\n"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_AUTH_PATH", str(auth_path))
+
+    cred = load_codex_cli_credential()
+
+    assert cred is not None
+    assert cred.access_token == "codex-access-token"
+    assert cred.account_id == "acct-nested"
+
+
+@pytest.mark.parametrize("blank_account_id", ["   ", "\t\n"])
+def test_load_codex_cli_credential_treats_blank_account_id_as_empty(tmp_path, monkeypatch, blank_account_id):
+    auth_path = tmp_path / "auth.json"
+    auth_path.write_text(
+        json.dumps({"access_token": "codex-access-token", "account_id": blank_account_id}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_AUTH_PATH", str(auth_path))
+
+    cred = load_codex_cli_credential()
+
+    assert cred is not None
+    assert cred.account_id == ""
+
+
+@pytest.mark.parametrize("bad_expires_at", [False, True, float("nan"), float("inf"), float("-inf")])
+def test_load_claude_code_credential_rejects_boolean_and_non_finite_expires_at(tmp_path, monkeypatch, bad_expires_at):
+    _clear_claude_code_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    cred_path = tmp_path / "claude-credentials.json"
+    cred_path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-test",
+                    "refreshToken": "sk-ant-ort01-test",
+                    "expiresAt": bad_expires_at,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CODE_CREDENTIALS_PATH", str(cred_path))
+
+    assert load_claude_code_credential() is None
+
+
+def test_load_claude_code_credential_handles_oversized_integer_expires_at(tmp_path, monkeypatch):
+    _clear_claude_code_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    oversized_expires_at = 10**309
+    cred_path = tmp_path / "claude-credentials.json"
+    cred_path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-huge-int",
+                    "refreshToken": "sk-ant-ort01-huge-int",
+                    "expiresAt": oversized_expires_at,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CODE_CREDENTIALS_PATH", str(cred_path))
+
+    cred = load_claude_code_credential()
+
+    assert cred is not None
+    assert cred.access_token == "sk-ant-oat01-huge-int"
+    assert cred.expires_at == oversized_expires_at
+    assert cred.is_expired is False

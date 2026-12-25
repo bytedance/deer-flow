@@ -525,6 +525,8 @@ class TestGuardrailMiddleware:
         assert changes["fail_closed"] is False
 
 
+# Tests for omitted attribution need a genuinely anonymous host.
+@pytest.mark.no_auto_user
 class TestGuardrailRequestAttribution:
     """Tests for GuardrailRequest runtime attribution fields."""
 

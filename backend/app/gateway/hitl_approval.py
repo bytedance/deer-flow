@@ -26,6 +26,7 @@ class ApprovalRequestIds(dict):
 
 
 if TYPE_CHECKING:
+    from deerflow.runtime.checkpoint_state import CheckpointStateRead
     from deerflow.runtime.runs.manager import ApprovalAnswerHandle
 
 
@@ -62,9 +63,40 @@ async def has_any_pending_interrupt(accessor: Any, read_config: dict[str, Any]) 
     return False
 
 
-async def _pending_interrupts_from_checkpoint_history(checkpointer: Any, read_config: dict[str, Any]) -> dict[str, list[Any]]:
+async def _selected_checkpoint_ancestry(checkpointer: Any, read_config: dict[str, Any], *, start_config: dict[str, Any] | None = None):
+    """Yield one pinned lineage, newest first, without consulting latest head."""
+
+    visited: set[tuple[Any, Any, Any]] = set()
+    base_configurable = read_config.get("configurable", {})
+    current = start_config if start_config is not None else read_config
+    for _ in range(20):
+        if not isinstance(current, Mapping):
+            return
+        current_configurable = current.get("configurable", {}) if isinstance(current, Mapping) else {}
+        configurable = {
+            **base_configurable,
+            **(current_configurable if isinstance(current_configurable, Mapping) else {}),
+        }
+        current = {**current, "configurable": configurable}
+        checkpoint_id = configurable.get("checkpoint_id")
+        if not isinstance(checkpoint_id, str) or not checkpoint_id:
+            return
+        identity = (configurable.get("thread_id"), configurable.get("checkpoint_ns", ""), checkpoint_id)
+        if identity in visited:
+            return
+        visited.add(identity)
+        checkpoint = await checkpointer.aget_tuple(current)
+        if checkpoint is None:
+            return
+        yield checkpoint
+        current = getattr(checkpoint, "parent_config", None)
+
+
+async def _pending_interrupts_from_checkpoint_history(checkpointer: Any, read_config: dict[str, Any], *, start_config: dict[str, Any] | None = None) -> dict[str, list[Any]]:
     """Read pending interrupts without materializing a graph state snapshot."""
-    async for checkpoint in recent_checkpoint_history(checkpointer, read_config):
+
+    history = _selected_checkpoint_ancestry(checkpointer, read_config, start_config=start_config) if start_config is not None else recent_checkpoint_history(checkpointer, read_config)
+    async for checkpoint in history:
         writes = list(getattr(checkpoint, "pending_writes", ()) or ())
         if any(len(write) >= 2 and write[1] == "__resume__" for write in writes):
             return {}
@@ -115,13 +147,14 @@ async def mark_approval_answered(request: Any, thread_id: str, *, expected_reque
     return await run_manager.mark_approval_answered(thread_id, expected_request_ids=expected_request_ids)
 
 
-async def _interrupt_from_checkpoint_history(accessor: Any, read_config: dict[str, Any], payload: dict[str, Any]) -> tuple[str, Any] | None:
+async def _interrupt_from_checkpoint_history(accessor: Any, read_config: dict[str, Any], payload: dict[str, Any], *, start_config: dict[str, Any] | None = None) -> tuple[str, Any] | None:
     """Recover the original LangGraph task identity after the head has moved."""
     if accessor is None:
         return None
     if getattr(accessor, "checkpointer", None) is None:
         return None
-    async for checkpoint in recent_checkpoint_history(accessor.checkpointer, read_config):
+    history = _selected_checkpoint_ancestry(accessor.checkpointer, read_config, start_config=start_config) if start_config is not None else recent_checkpoint_history(accessor.checkpointer, read_config)
+    async for checkpoint in history:
         writes = list(getattr(checkpoint, "pending_writes", ()) or ())
         if any(len(write) >= 2 and write[1] == "__resume__" for write in writes):
             return None
@@ -142,6 +175,7 @@ async def find_pending_interrupts(
     accessor: Any = None,
     read_config: dict[str, Any] | None = None,
     snapshot: Any = None,
+    state_read: CheckpointStateRead | None = None,
 ) -> dict[str, list[Any]]:
     """Find pending interrupts from an existing snapshot or raw checkpoints.
 
@@ -154,12 +188,23 @@ async def find_pending_interrupts(
     from app.gateway.checkpoint_lineage import task_interrupts_by_id
     from app.gateway.deps import get_checkpointer, get_run_store
 
-    if snapshot is None and accessor is not None and read_config is not None:
+    if state_read is not None:
+        snapshot = state_read.snapshot
+    if state_read is None and snapshot is None and accessor is not None and read_config is not None:
         snapshot = await accessor.aget(read_config)
     if snapshot is not None:
         grouped = task_interrupts_by_id(snapshot)
         if grouped:
             return grouped
+    if state_read is not None and state_read.pending_writes_known:
+        grouped = {task_id: list(status.pending_interrupts) for task_id, status in state_read.task_statuses.items() if getattr(status, "pending_interrupts", ())}
+        if grouped:
+            return grouped
+
+    if state_read is not None and any(isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__resume__" for write in state_read.pending_writes):
+        # The selected checkpoint already consumed its pause. Do not resurrect
+        # that question from an ancestor or a durable-run reconstruction.
+        return {}
 
     try:
         run_store = get_run_store(request)
@@ -174,6 +219,7 @@ async def find_pending_interrupts(
     # checkpoint-only compositions have no snapshot: retain recovery for both.
     if (
         snapshot is not None
+        and (state_read is None or state_read.pending_writes_known)
         and (getattr(snapshot, "metadata", None) or {}).get("source") == "loop"
         and (getattr(snapshot, "config", None) or {}).get("configurable", {}).get("checkpoint_id")
         and not (read_config or {}).get("configurable", {}).get("checkpoint_id")
@@ -181,8 +227,11 @@ async def find_pending_interrupts(
     ):
         return {}
 
-    checkpointer = getattr(accessor, "checkpointer", None)
-    if checkpointer is None:
+    empty_read = state_read is not None and state_read.head_classification == "empty"
+    selected_parent = getattr(snapshot, "parent_config", None) if state_read is not None else None
+    allow_checkpoint_history = not empty_read and (state_read is None or state_read.pending_writes_known) and (state_read is None or isinstance(selected_parent, dict))
+    checkpointer = getattr(accessor, "checkpointer", None) if allow_checkpoint_history else None
+    if checkpointer is None and allow_checkpoint_history:
         try:
             checkpointer = get_checkpointer(request)
         except (HTTPException, AttributeError) as exc:
@@ -192,6 +241,7 @@ async def find_pending_interrupts(
         grouped = await _pending_interrupts_from_checkpoint_history(
             checkpointer,
             read_config or {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
+            start_config=selected_parent,
         )
         if grouped:
             return grouped
@@ -201,7 +251,7 @@ async def find_pending_interrupts(
             continue
         payload = (run.get("metadata") or {}).get("hitl_approval")
         if payload:
-            recovered = await _interrupt_from_checkpoint_history(accessor, read_config, payload) if read_config is not None else None
+            recovered = await _interrupt_from_checkpoint_history(accessor, read_config, payload, start_config=selected_parent) if read_config is not None and allow_checkpoint_history else None
             if recovered is not None:
                 task_id, pending_interrupt = recovered
                 return {task_id: [pending_interrupt]}

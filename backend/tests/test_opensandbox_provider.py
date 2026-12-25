@@ -224,6 +224,7 @@ class _FakeRemote:
         self.command_error: Exception | None = None
         self.file_error: Exception | None = None
         self.renew_error: Exception | None = None
+        self.destroy_error: Exception | None = None
         self.renew_calls: list[timedelta] = []
         self.destroy_calls = 0
         self.file_data: dict[str, bytes] = {}
@@ -240,6 +241,8 @@ class _FakeRemote:
 
     def destroy(self) -> None:
         self.destroy_calls += 1
+        if self.destroy_error is not None:
+            raise self.destroy_error
 
 
 class _FakeSandboxClass:
@@ -1140,6 +1143,137 @@ def test_thread_deletion_without_workspace_starts_no_sandbox(opensandbox_server)
     provider.delete_thread_storage("thread-1", user_id="user-1")
 
     assert opensandbox_server.server.requests == []
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_thread_deletion_without_workspace_destroys_live_sandbox(monkeypatch: pytest.MonkeyPatch, released: bool) -> None:
+    provider, sdk = _install(monkeypatch)
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+        if released:
+            provider.release(sandbox_id)
+
+        provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert len(sdk.create_calls) == 1
+        assert sdk.remotes[0].destroy_calls == 1
+        assert provider._sandboxes == {} and provider._warm_pool == {} and provider._thread_sandboxes == {}
+        assert provider._reserved_creates == set() and provider._retiring == {}
+    finally:
+        provider.shutdown()
+
+
+def test_abandoned_thread_deletion_without_workspace_preserves_live_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, sdk = _install(monkeypatch)
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+
+        with provider.prepare_thread_storage_deletion("thread-1", user_id="user-1"):
+            pass
+
+        assert sdk.remotes[0].destroy_calls == 0
+        assert sandbox_id in provider._sandboxes
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("not_found", [False, True])
+def test_thread_deletion_without_workspace_retries_failed_remote_termination(monkeypatch: pytest.MonkeyPatch, released: bool, not_found: bool) -> None:
+    provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0})
+    destroy_error = RuntimeError("server unavailable")
+    manager_error = _TerminalApiError("gone", 404) if not_found else RuntimeError("manager unavailable")
+
+    class _FakeManager:
+        instances: list[_FakeManager] = []
+        fail_kill = True
+
+        @classmethod
+        def create(cls, config: _FakeConnectionConfig) -> _FakeManager:
+            manager = cls()
+            cls.instances.append(manager)
+            return manager
+
+        def __init__(self) -> None:
+            self.kill_calls: list[str] = []
+            self.closed = False
+
+        def kill_sandbox(self, remote_id: str) -> None:
+            self.kill_calls.append(remote_id)
+            if self.fail_kill:
+                raise manager_error
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._import_manager", lambda: (_FakeManager, object))
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+        sandbox = provider._sandboxes[sandbox_id]
+        remote = sdk.remotes[0]
+        remote.destroy_error = destroy_error
+        if released:
+            provider.release(sandbox_id)
+
+        with pytest.raises(RuntimeError, match="server unavailable") as caught:
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert caught.value is destroy_error
+        assert sandbox.is_closed is True
+        assert remote.destroy_calls == 1
+        assert provider._sandboxes == {} and provider._warm_pool == {} and provider._thread_sandboxes == {}
+        assert len(provider._retiring) == 1 and len(provider._pending_deletions[sandbox_id]) == 1
+        with pytest.raises(SandboxCapacityExceededError):
+            provider.acquire("thread-2", user_id="user-1")
+
+        if not_found:
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+            assert provider._retiring == {} and provider._pending_deletions == {}
+            assert len(_FakeManager.instances) == 1
+            assert _FakeManager.instances[0].kill_calls == [remote.id]
+            assert _FakeManager.instances[0].closed is True
+            assert provider.acquire("thread-2", user_id="user-1") in provider._sandboxes
+            return
+
+        with pytest.raises(RuntimeError, match="manager unavailable"):
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert len(_FakeManager.instances) == 1
+        assert _FakeManager.instances[0].kill_calls == [remote.id]
+        assert _FakeManager.instances[0].closed is True
+        assert len(provider._retiring) == 1 and len(provider._pending_deletions[sandbox_id]) == 1
+        with pytest.raises(SandboxCapacityExceededError):
+            provider.acquire("thread-2", user_id="user-1")
+
+        _FakeManager.fail_kill = False
+        provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert len(_FakeManager.instances) == 2
+        assert _FakeManager.instances[1].kill_calls == [remote.id]
+        assert _FakeManager.instances[1].closed is True
+        assert provider._retiring == {} and provider._pending_deletions == {}
+        assert provider.acquire("thread-2", user_id="user-1") in provider._sandboxes
+    finally:
+        provider.shutdown()
+
+
+def test_expired_retiring_remote_drops_its_pending_deletion(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 1})
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+        sdk.remotes[0].destroy_error = RuntimeError("server unavailable")
+        with pytest.raises(RuntimeError, match="server unavailable"):
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        retiring_key = next(iter(provider._retiring))
+        provider._retiring[retiring_key] = time.monotonic() - 1
+        provider.acquire("thread-2", user_id="user-1")
+
+        assert provider._pending_deletions == {}
+        assert provider._retiring == {}
+        assert sandbox_id not in provider._sandboxes
+    finally:
+        provider.shutdown()
 
 
 @pytest.mark.parametrize("filename", ["", ".", "..", "a/b"])

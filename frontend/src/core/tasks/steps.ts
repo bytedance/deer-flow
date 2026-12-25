@@ -16,6 +16,7 @@ export interface SubtaskStepToolCall {
 }
 
 export interface SubtaskStep {
+  dispatch_message_id?: string;
   message_index: number;
   kind: "ai" | "tool";
   text: string;
@@ -107,11 +108,18 @@ export function stepsForDisplay(
   return visible;
 }
 
+type StepIdentity = { task_id?: string; dispatch_message_id?: string };
+
 type RunEvent = {
   event_type?: string;
   content?: unknown;
-  metadata?: { task_id?: string } & Record<string, unknown>;
+  metadata?: StepIdentity & Record<string, unknown>;
 };
+
+export interface StepScope {
+  dispatchMessageId?: string;
+  allowLegacy?: boolean;
+}
 
 /**
  * Map persisted run events (from `GET /{rid}/events`) into the subtask's steps,
@@ -122,20 +130,41 @@ type RunEvent = {
 export function eventsToSteps(
   events: RunEvent[],
   taskId: string,
+  { dispatchMessageId, allowLegacy = !dispatchMessageId }: StepScope = {},
 ): SubtaskStep[] {
   const steps: SubtaskStep[] = [];
+  const legacy: SubtaskStep[] = [];
+  let hasDispatch = false;
   for (const event of events) {
     if (event.event_type !== "subagent.step") {
       continue;
     }
-    const content = event.content as
-      | (SubtaskStep & { task_id?: string })
-      | undefined;
+    const content = event.content as (SubtaskStep & StepIdentity) | undefined;
     const eventTaskId = content?.task_id ?? event.metadata?.task_id;
-    if (!content || eventTaskId !== taskId) {
+    if (
+      !content ||
+      eventTaskId !== taskId ||
+      (event.metadata?.task_id !== undefined &&
+        event.metadata.task_id !== taskId)
+    ) {
       continue;
     }
-    steps.push({
+    // An older Gateway may ignore the dispatch filter. Never merge different
+    // dispatches (or an untagged tail) just because their indices overlap.
+    const id =
+      content.dispatch_message_id ?? event.metadata?.dispatch_message_id;
+    if (id !== undefined) {
+      hasDispatch = true;
+      if (
+        id !== dispatchMessageId ||
+        (event.metadata?.dispatch_message_id !== undefined &&
+          event.metadata.dispatch_message_id !== id)
+      )
+        continue;
+    } else if (!allowLegacy) continue;
+    const target = id === undefined ? legacy : steps;
+    target.push({
+      ...(id === undefined ? {} : { dispatch_message_id: id }),
       message_index: content.message_index,
       kind: content.kind,
       text: content.text ?? "",
@@ -144,7 +173,9 @@ export function eventsToSteps(
       tool_name: content.tool_name,
     });
   }
-  return steps.sort((a, b) => a.message_index - b.message_index);
+  return (hasDispatch ? steps : legacy).sort(
+    (a, b) => a.message_index - b.message_index,
+  );
 }
 
 /**

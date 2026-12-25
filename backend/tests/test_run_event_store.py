@@ -1354,9 +1354,10 @@ class TestMakeRunEventStore:
     """Tests for the make_run_event_store factory function."""
 
     @pytest.mark.anyio
-    async def test_memory_backend_default(self):
+    async def test_no_config_without_database_uses_memory(self, monkeypatch):
         from deerflow.runtime.events.store import make_run_event_store
 
+        monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: None)
         store = make_run_event_store(None)
         assert type(store).__name__ == "MemoryRunEventStore"
 
@@ -1372,21 +1373,25 @@ class TestMakeRunEventStore:
         assert type(store).__name__ == "MemoryRunEventStore"
 
     @pytest.mark.anyio
-    async def test_db_backend_with_engine(self, tmp_path):
-        from unittest.mock import MagicMock
-
+    async def test_default_chat_history_survives_sqlite_restart(self, tmp_path):
+        from deerflow.config.run_events_config import RunEventsConfig
         from deerflow.persistence.engine import close_engine, init_engine
         from deerflow.runtime.events.store import make_run_event_store
 
         url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
+        try:
+            store = make_run_event_store(RunEventsConfig())
+            await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", content="hello")
+        finally:
+            await close_engine()
 
-        config = MagicMock()
-        config.backend = "db"
-        config.max_trace_content = 10240
-        store = make_run_event_store(config)
-        assert type(store).__name__ == "DbRunEventStore"
-        await close_engine()
+        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
+        try:
+            messages = await make_run_event_store().list_messages("t1")
+            assert [message["content"] for message in messages] == ["hello"]
+        finally:
+            await close_engine()
 
     @pytest.mark.anyio
     async def test_db_backend_no_engine_falls_back(self):

@@ -147,3 +147,98 @@ async def test_store_backed_wait_reads_the_durable_stop_reason():
     refreshed = await thread_runs._refresh_store_backed_run(SimpleNamespace(_store=store), record)
 
     assert thread_runs.serialize_wait_run_status(refreshed)["__error__"] == {"error": "GraphRecursionError", "message": _STEP_LIMIT_ERROR}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_error", [None, "", "   "], ids=["none", "empty", "blank"])
+async def test_wait_step_limit_without_stored_message_returns_step_limit_error(wait_client, stored_error):
+    state = wait_client
+    state.record.status = RunStatus.error
+    state.record.stop_reason = "recursion_capped"
+    state.record.error = stored_error
+
+    response = await state.client.runs.wait("thread-1", "lead_agent", input={"messages": []}, raise_error=False)
+    assert response["status"] == "error"
+    assert isinstance(response["error"], str) and "step limit" in response["error"]
+    assert response["__error__"] == {"error": "GraphRecursionError", "message": response["error"]}
+    with pytest.raises(Exception, match="step limit"):
+        await state.client.runs.wait("thread-1", "lead_agent", input={"messages": []})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_error", [None, "", "   "], ids=["none", "empty", "blank"])
+async def test_wait_generic_failure_without_stored_message_returns_nonempty_error(wait_client, stored_error):
+    state = wait_client
+    state.record.status = RunStatus.error
+    state.record.stop_reason = None
+    state.record.error = stored_error
+
+    response = await state.client.runs.wait("thread-1", "lead_agent", input={"messages": []}, raise_error=False)
+    assert response["status"] == "error"
+    assert response["error"] == "Run failed."
+    assert response["__error__"] == {"error": "RunError", "message": "Run failed."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "expected"),
+    [("recursion_capped", services.STEP_LIMIT_FALLBACK_MESSAGE), (None, services.RUN_FAILED_FALLBACK_MESSAGE)],
+    ids=["step-limit", "generic"],
+)
+async def test_wait_and_polling_share_fallback_messages(wait_client, stop_reason, expected):
+    state = wait_client
+    state.record.status = RunStatus.error
+    state.record.stop_reason = stop_reason
+    state.record.error = None
+
+    payload = thread_runs.serialize_wait_run_status(state.record)
+
+    assert payload["error"] == expected
+    assert thread_runs._public_run_error(state.record) == expected
+
+
+@pytest.mark.asyncio
+async def test_store_backed_wait_without_stored_step_limit_message_returns_step_limit_error():
+    record = RunRecord(run_id="run-1", thread_id="thread-1", assistant_id=None, status=RunStatus.running, on_disconnect=DisconnectMode.continue_, store_only=True)
+    store = SimpleNamespace(get=AsyncMock(return_value={"status": "error", "error": None, "stop_reason": "recursion_capped"}))
+
+    refreshed = await thread_runs._refresh_store_backed_run(SimpleNamespace(_store=store), record)
+    payload = thread_runs.serialize_wait_run_status(refreshed)
+
+    assert isinstance(payload["error"], str) and "step limit" in payload["error"]
+    assert payload["__error__"] == {"error": "GraphRecursionError", "message": payload["error"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_error", "stop_reason"),
+    [(None, "recursion_capped"), ("", None)],
+    ids=["legacy-step-limit", "empty-generic-error"],
+)
+async def test_stateless_wait_early_return_serializes_error_consistently(monkeypatch, stored_error, stop_reason):
+    from app.gateway.routers import runs
+
+    record = SimpleNamespace(
+        run_id="stateless-run-1",
+        thread_id="thread-1",
+        task=object(),
+        store_only=False,
+        status=RunStatus.error,
+        error=stored_error,
+        stop_reason=stop_reason,
+    )
+    app = make_authed_test_app()
+    app.include_router(runs.router)
+    app.state.stream_bridge = SimpleNamespace(supports_cross_process=True)
+    app.state.run_manager = SimpleNamespace()
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", AsyncMock(return_value=SimpleNamespace(record=record, created=True)))
+    monkeypatch.setattr(runs, "wait_for_run_completion", AsyncMock(return_value=False))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/runs/wait", json={"assistant_id": "lead_agent", "input": {"messages": []}})
+    response.raise_for_status()
+    payload = response.json()
+
+    assert payload["status"] == "error"
+    assert isinstance(payload["error"], str) and payload["error"].strip()
+    assert payload["__error__"]["message"] == payload["error"]
