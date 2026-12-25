@@ -501,6 +501,13 @@ slot before cancellation propagates. The cleanup waits for the capacity lock
 without its own deadline. Cancellation during timeout cleanup takes precedence
 over the queue timeout.
 
+Embedded hosts should isolate thread history and storage for unrelated callers.
+Batch controls and result readers use the storage owner and thread. An anonymous
+caller and a user named `default` share that storage bucket, but workers preserve
+the execution identity separately for tool selection, retries and file checks.
+Automatic follow-up and account verification require a named caller. See
+[batch ownership and recovery](../../backend/docs/BATCH_CONTINUATION.md#authority-cancellation-and-recovery).
+
 While durable batch tools are available, a later owner turn can explicitly inspect selected results with `read_batch_result(batch_id, position=0, offset=0, max_chars=4000)`. The reader is restricted to the current user and thread, including in explicitly bound SDK graphs. It returns one window of a JSON document containing the stored report, execution/error state and separate acceptance criteria/verdict, without starting or waiting for work. Concatenate `content` windows before parsing: pass `next_offset` and the returned `revision` as `expected_revision` until `next_offset` is null. A changed item returns `restart_required`; discard prior windows and start at zero. Use `next_position` for a selected next item within `batch_status.total_items`. The maximum window is 8,192 characters; metadata shares the window budget, and JSON response framing adds overhead. `result_truncated` means storage already capped the report; continuation cannot recover discarded content. A succeeded item is not an accepted task, and unchecked criteria remain UNVERIFIED. No automatic result ingestion, waiting loop or UI change is added.
 
 The complete escaped response also fits within 10,000 characters and the bound host's positive `tool_output` externalization/fallback limits, so normal budgeting preserves continuation JSON. Smaller limits can shorten a window; `budget_too_small` means the operator must raise the budget instead of retrying a zero-length page. Limits too small even for that error envelope cannot provide a usable structured response. Explicit SDK graphs with a custom output-budget middleware should supply the same `AppConfig` through `SubagentRuntime`; default graphs use default reader limits.
