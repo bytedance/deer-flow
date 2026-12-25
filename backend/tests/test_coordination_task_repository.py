@@ -31,7 +31,8 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0069_batch_recovery"
+HEAD = "0070_batch_dependency_state"
+BATCH_RECOVERY_REVISION = "0069_batch_recovery"
 COORDINATION_REVISION = "0068_coordination_parent_thread"
 
 
@@ -396,7 +397,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == COORDINATION_REVISION
+    assert script.get_revision(HEAD).down_revision == BATCH_RECOVERY_REVISION
+    assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_REVISION
     assert script.get_revision(COORDINATION_REVISION).down_revision == provider_backoff_revision
     assert script.get_revision(provider_backoff_revision).down_revision == task_list_index_revision
     assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision

@@ -47,11 +47,12 @@ nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
 Stop batch workers during the metadata upgrade and upgrade all workers before
 enabling this policy. Downgrade is refused while conservative work or unknown
 outcomes remain outstanding, before changing the schema or version stamp.
-Once those guards pass, the standard Alembic `downgrade -1` returns to
+Once those guards pass, downgrading from `0070_batch_dependency_state` by one step
+removes only the dependency marker. A second `downgrade -1` returns to
 `0068_coordination_parent_thread`, removing only recovery columns while preserving
 upstream tables, reports, item retry generations and provider backoff, and the
 coordination parent-thread metadata and indexes. Startup can safely upgrade that
-single revision again.
+revision again.
 
 There is no guarantee of exactly-once external effects: the regression
 establishes that this crash recovery path does not repeat the write.
@@ -73,7 +74,9 @@ Retryable attempts keep dependents waiting; exhausted failures, cancellation or
 terminal capped results fail unstarted descendants. Independent items continue.
 When the Gateway records a final failure or a capped partial result, it fails
 unstarted descendants in the same transaction. Retrying a failed prerequisite
-alone leaves its descendants failed. Retry each blocked item you want to run.
+alone leaves its descendants failed. Retry individual items or, once every
+prerequisite succeeds without a stop reason, [resume ready dependents](#resume-ready-dependents)
+one level at a time.
 
 Both kinds of pause record dependency failures immediately. The reason for
 the pause determines when a requested follow-up can proceed.
@@ -92,10 +95,35 @@ B pending. If you retry A before resuming, B can run as soon as A succeeds.
 To keep B from starting automatically, resume the batch while A is still
 failed. Resuming can also start independent work. Wait until a worker marks B
 as failed, then retry A. Retry B separately when you want it to run.
+Items created before migration `0069` lack the marker required for bulk recovery.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
 reports are not copied into every dependent's context.
+
+### Resume ready dependents
+
+After a prerequisite succeeds, the thread owner with write permission can
+release its ready direct dependents in one request. Use the prerequisite's
+item ID from the batch item list. No request body is needed.
+
+```http
+POST /api/threads/{thread_id}/subagent-batches/{batch_id}/items/{item_id}/resume-dependents
+```
+
+For example, B and D need A and C, and E needs B and D. If A failed and C
+succeeded, retry A first. Once A succeeds, posting on A returns
+`{"resumed": 2}` and puts B and D back into pending. The same transaction
+reopens a completed batch. The scheduler applies the usual worker limits.
+Repeating the request with no newly eligible items returns `{"resumed": 0}`.
+After B and D succeed, post on either one to release E.
+
+Only items recorded as dependency failures before their first lease qualify.
+Every prerequisite must have succeeded without a stop reason. Existing reports
+remain available. An item that ran and failed still requires individual review
+and an explicit retry. The action rejects paused or cancelled batches, batches
+with a continuation, and missing or unsuccessful prerequisites with HTTP 409.
+A missing batch or a batch outside the owner's thread is unavailable.
 
 ## Requested follow-up
 
@@ -186,6 +214,11 @@ Completed item results remain available. The Web panel discovers follow-up Runs
 through existing observers; refresh never launches work. Chat Stop remains available.
 
 ## Upgrade and verification
+
+Migration `0070_batch_dependency_state` follows `0069_batch_recovery` and adds a nullable eligibility marker.
+Upgrade all workers before using the action. Older rows have no marker and
+remain eligible only for the existing individual retry when failed. Downgrading
+drops the marker. Reapplying the migration cannot restore it.
 
 Migration `0052_batch_continuation` adds dependency edges and nullable follow-up data,
 status and Run ID. Existing rows need no backfill. Upgrade all batch workers before

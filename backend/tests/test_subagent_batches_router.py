@@ -12,7 +12,7 @@ import pytest_asyncio
 from _router_auth_helpers import make_authed_test_app
 from fastapi import HTTPException
 from sqlalchemy import event, update
-from support.subagent_batches import RetrySession, create_batch, fail_first_item, item_state
+from support.subagent_batches import RetrySession, create_batch, fail_first_item, finalize_item, item_state
 from support.subagent_batches import batch_repository as batch_repository
 
 from app.gateway.app import create_app
@@ -313,6 +313,53 @@ async def retry_api(batch_repository, tmp_path, monkeypatch):
             yield state
     finally:
         await state.service.stop()
+
+
+@pytest.mark.asyncio
+async def test_resume_ready_dependents_through_owner_route(retry_api):
+    repo = retry_api.repo
+    await repo.create_batch(
+        batch_id="batch-1",
+        user_id="user-1",
+        thread_id="thread-1",
+        run_id="run",
+        tool_call_id="call",
+        submission_key="run:call",
+        title="Fan-out",
+        subagent_type="general-purpose",
+        max_live_items=2,
+        max_running_items=1,
+        max_attempts=1,
+        execution_spec={},
+        items=[{"key": "a", "prompt": "Read"}, *[{"key": str(i), "prompt": "Use A", "depends_on": ["a"]} for i in range(100)]],
+    )
+    now = datetime.now(UTC)
+    source = (await fail_first_item(repo, now))["id"]
+
+    async def claim():
+        return await repo.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=60, limit=10)
+
+    assert await claim() == []
+    url = f"/api/threads/thread-1/subagent-batches/batch-1/items/{source}"
+    endpoint = f"{url}/resume-dependents"
+    assert (await retry_api.client.post(endpoint)).status_code == 409
+    assert (await retry_api.client.post(f"{url}/retry")).status_code == 200
+    (retry,) = await claim()
+    assert retry["id"] == source
+    assert await finalize_item(repo, source, owner="worker", succeeded=True)
+    before = await item_state(repo._sf, source)
+    assert await repo.resume_dependents("batch-1", source, thread_id="thread-1", user_id="other") is None
+    assert await repo.resume_dependents("batch-1", source, thread_id="other", user_id="user-1") is None
+    assert (await retry_api.client.post(endpoint.replace("batch-1", "missing"))).status_code == 404
+    assert (await retry_api.client.post(endpoint.replace(source, "missing"))).status_code == 409
+    assert (await retry_api.client.post(endpoint)).json() == {"resumed": 100}
+    assert (await retry_api.client.post(endpoint)).json() == {"resumed": 0}
+    assert await item_state(repo._sf, source) == before
+    (child,) = await claim()
+    assert child["attempt"] == 1
+    assert await finalize_item(repo, child["id"], owner="worker", error="A prerequisite did not complete successfully")
+    assert (await retry_api.client.post(endpoint)).json() == {"resumed": 0}
+    assert (await item_state(repo._sf, child["id"]))["status"] == "failed"
 
 
 @pytest.mark.asyncio
