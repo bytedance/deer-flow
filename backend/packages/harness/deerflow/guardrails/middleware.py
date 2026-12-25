@@ -16,6 +16,7 @@ from deerflow.authz.outcome import AuthorizationOutcome, put_authorization_outco
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason, GuardrailRequest
 from deerflow.runtime.events.catalog import MIDDLEWARE_GUARDRAIL_TAG
+from deerflow.runtime.user_context import resolve_runtime_owner
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             thread_id=context.get("thread_id"),
             is_subagent=bool(context.get("is_subagent")),
             timestamp=datetime.now(UTC).isoformat(),
-            user_id=context.get("user_id"),
+            user_id=resolve_runtime_owner(getattr(request, "runtime", None)),
             user_role=context.get("user_role"),
             oauth_provider=context.get("oauth_provider"),
             oauth_id=context.get("oauth_id"),

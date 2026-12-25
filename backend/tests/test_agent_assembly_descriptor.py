@@ -342,6 +342,26 @@ class TestLeadAgentAssembly:
         assert assembly.descriptor is None
         assert assembly.effective_model
 
+    def test_harness_guard_config_changes_assembled_lead_descriptor(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.harness_guard_config import HarnessGuardConfig
+        from deerflow.extensions import bind_agent_build_extensions
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        observer_extensions = self._extensions_with_an_agent_assembly_observer()
+
+        with bind_agent_build_extensions(observer_extensions):
+            baseline = assemble_lead_agent({"configurable": {"thread_id": "t-guard-base"}})
+
+        app_config.harness_guard = HarnessGuardConfig(write_verify_syntax=True, max_repeated_error_signatures=4)
+        with bind_agent_build_extensions(observer_extensions):
+            updated = assemble_lead_agent({"configurable": {"thread_id": "t-guard-updated"}})
+
+        guard_descriptor = next(mw for mw in updated.descriptor.middlewares if mw.name == "HarnessGuardMiddleware")
+        assert "probed" not in guard_descriptor.policy_parameters
+        assert guard_descriptor.policy_parameters == {"config": app_config.harness_guard.model_dump(mode="python")}
+        assert baseline.descriptor.fingerprint != updated.descriptor.fingerprint
+
 
 class TestFactoryConsumersUnwrapTheGraph:
     """A missed unwrap fails at request time, not at import time."""

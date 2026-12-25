@@ -139,6 +139,25 @@ the wait cannot satisfy this turn.
 
 ## Authority, cancellation and recovery
 
+In an embedded host, an anonymous batch shares the `default` storage bucket
+with the named `default` user. Workers preserve the submitting caller across
+retries and restarts. Anonymous items can use shared tools and remain
+anonymous for file checks. They skip personal tools and user-mapped stdio
+servers. A graph that calls `run_once` keeps its own identity. Its Agent Server
+identity and request authentication stay outside the claimed items and
+follow-ups, even when the polling graph and the batch have the same owner.
+Child tools use the batch's storage bucket even when the polling host
+has a different user or embedded workspace. Named items retain the
+worker's existing personal tool catalog selection. Follow-up callbacks
+start without the poller's current user or embedded storage binding.
+Use the batch's explicit owner for repository access.
+
+Automatic follow-up and workers configured with `resolve_principal` require
+a named caller. Such workers cannot run an anonymous item as `default`.
+Batches saved before the anonymous marker was introduced keep their stored
+owner. Drain pending work and upgrade all workers together before accepting
+anonymous batches.
+
 Each Gateway batch item rechecks its owner before tool discovery and again after
 acquiring native execution capacity. This applies to the first attempt and to
 recovery after a restart. Missing, disabled or reset accounts cannot start work.

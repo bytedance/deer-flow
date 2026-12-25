@@ -376,7 +376,13 @@ async def test_create_losing_lease_preserves_peer_checkpoint(thread_store, pause
                 if post in done:
                     early = await post
                     pytest.fail(f"POST /api/threads returned HTTP {early.status_code} before the {pause_at} pause")
-                assert pause_waiter in done, f"Timed out waiting for the {pause_at} pause ({active_run_id=})"
+                if pause_waiter not in done:
+                    timeout_message = f"Timed out waiting for the {pause_at} pause ({active_run_id=})"
+                    # Cancelling a blocked SQLite write can strand connection teardown.
+                    # Let a late POST finish before the unconditional cleanup below.
+                    resume.set()
+                    await asyncio.wait({post}, timeout=1)
+                    pytest.fail(timeout_message)
                 [operation] = await runs.list_inflight()
                 assert operation["run_id"] == active_run_id
                 assert operation["thread_id"] == thread_id
