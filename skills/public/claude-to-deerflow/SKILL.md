@@ -40,16 +40,19 @@ DEERFLOW_LANGGRAPH_URL="${DEERFLOW_LANGGRAPH_URL:-$DEERFLOW_URL/api/langgraph}"
 ### Authentication
 
 DeerFlow requires login by default, so API calls without a credential fail
-with 401, or 403 "CSRF token missing" for POST requests. When
-`DEERFLOW_TOKEN` is set, add `-H "Authorization: Bearer $DEERFLOW_TOKEN"` to
-every curl call below except the health check; the helper scripts do this
-automatically. Create the token while logged in with
-`POST /api/v1/auth/pats` and the scopes `threads:read`, `threads:write`,
-`runs:create` and `runs:read` (see "Personal Access Tokens" in
-`backend/docs/API.md`). A token works for thread and run operations (sending
-messages, listing threads, history) and, with the `agents:read` scope, for
-listing agents. Models, skills, memory and upload routes do not
-accept tokens; they need a browser session or a local instance started with
+with 401, or 403 "CSRF token missing" for POST requests. Create a personal
+access token while logged in with `POST /api/v1/auth/pats` and the scopes
+`threads:read`, `threads:write`, `runs:create` and `runs:read` (see
+"Personal Access Tokens" in `backend/docs/API.md`), and set
+`DEERFLOW_TOKEN` to it.
+
+Add `-H "Authorization: Bearer $DEERFLOW_TOKEN"` only to the thread and run
+calls (sections 2, 3, 11 and 12) and, on deployments where the operator has
+enabled `agents_api.enabled`, to List Agents with the `agents:read` scope.
+The helper scripts do this automatically. Do not send the token to the
+models, skills, memory or upload routes: the Gateway checks a Bearer
+credential before the session cookie and rejects tokens there with 403.
+Those routes need a browser session or a local instance started with
 `DEER_FLOW_AUTH_DISABLED=1`.
 
 ## Available Operations
@@ -158,7 +161,8 @@ curl -s -X PUT "$DEERFLOW_GATEWAY_URL/api/skills/<skill_name>" \
 curl -s "$DEERFLOW_GATEWAY_URL/api/agents"
 ```
 
-Returns: `{"agents": [{"name": "...", ...}, ...]}`
+Returns: `{"agents": [{"name": "...", ...}, ...]}`. Returns 403 unless the
+operator has enabled `agents_api.enabled` (off in `config.example.yaml`).
 
 ### 8. Get Memory
 
@@ -186,7 +190,9 @@ curl -s "$DEERFLOW_GATEWAY_URL/api/threads/<thread_id>/uploads/list"
 ### 11. Get Thread History
 
 ```bash
-curl -s "$DEERFLOW_LANGGRAPH_URL/threads/<thread_id>/history"
+curl -s -X POST "$DEERFLOW_LANGGRAPH_URL/threads/<thread_id>/history" \
+  -H "Content-Type: application/json" \
+  -d '{}'
 ```
 
 ### 12. List Threads

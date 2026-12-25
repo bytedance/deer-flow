@@ -1,8 +1,9 @@
 """Offline regressions for the claude-to-deerflow helper scripts.
 
 A fake ``curl`` on PATH stands in for the Gateway. Like the real one, it
-rejects API calls that carry no credential (403 CSRF for POST, 401 for GET)
-and answers calls that carry the expected Bearer token.
+rejects API calls that carry no credential (403 CSRF for POST, 401 for GET),
+checks a Bearer token before any session and refuses it on routes outside
+the PAT policy, and only serves thread history to POST with a JSON body.
 """
 
 import json
@@ -18,38 +19,74 @@ TOKEN = "dfp_test-token"
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The scripts and the curl double require Bash")
 
 FAKE_CURL = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 
 args = sys.argv[1:]
 url = next(a for a in args if a.startswith("http"))
+path = re.sub(r"^https?://[^/]+", "", url)
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 headers = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-H"]
 auth = next((h for h in headers if h.lower().startswith("authorization:")), None)
+data = args[args.index("-d") + 1] if "-d" in args else None
 with open(os.environ["CURL_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"method": method, "url": url, "auth": auth}) + "\n")
+    log.write(json.dumps({"method": method, "path": path, "auth": auth, "data": data, "headers": headers}) + "\n")
 
-if url.endswith("/health"):
-    print("200" if "-w" in args else '{"status":"healthy"}', end="")
-elif auth is None:
-    if method == "POST":
-        print('{"detail":"CSRF token missing. Include X-CSRF-Token header."}', end="")
-    else:
-        print('{"detail":{"code":"not_authenticated","message":"Authentication required"}}', end="")
-elif auth != "Authorization: Bearer " + os.environ["EXPECTED_TOKEN"]:
-    print('{"detail":"Invalid token"}', end="")
-elif url.endswith("/runs/stream"):
-    data = {"messages": [{"type": "human", "content": "hi"}, {"type": "ai", "content": "answer from deerflow"}]}
-    print("event: values\ndata: " + json.dumps(data) + "\n")
-elif url.endswith("/threads/search"):
-    print('[{"thread_id": "thread-1", "updated_at": "now", "values": {"title": "Hi"}}]')
-elif url.endswith("/threads"):
-    print('{"thread_id": "thread-1"}', end="")
+PAT_ROUTES = [
+    ("POST", r"/api/langgraph/threads"),
+    ("POST", r"/api/langgraph/threads/search"),
+    ("POST", r"/api/langgraph/threads/[^/]+/history"),
+    ("POST", r"/api/langgraph/threads/[^/]+/runs/stream"),
+    ("GET", r"/api/agents"),
+]
+
+
+def respond():
+    if path == "/health":
+        return 200, '{"status":"healthy"}'
+    if auth is not None:
+        if auth != "Authorization: Bearer " + os.environ["EXPECTED_TOKEN"]:
+            return 401, '{"detail":"Invalid token"}'
+        if not any(method == m and re.fullmatch(p, path) for m, p in PAT_ROUTES):
+            return 403, '{"detail":"PAT credentials are not permitted on this route"}'
+    elif not os.environ.get("SESSION"):
+        if method == "POST":
+            return 403, '{"detail":"CSRF token missing. Include X-CSRF-Token header."}'
+        return 401, '{"detail":{"code":"not_authenticated","message":"Authentication required"}}'
+    if path.endswith("/history"):
+        if method != "POST":
+            return 405, '{"detail":"Method Not Allowed"}'
+        if data is None or "Content-Type: application/json" not in headers:
+            return 422, '{"detail":"Field required"}'
+        state = {"values": {"messages": [{"type": "ai", "content": "history answer"}]}}
+        return 200, json.dumps([state])
+    if path.endswith("/runs/stream"):
+        values = {"messages": [{"type": "human", "content": "hi"}, {"type": "ai", "content": "answer from deerflow"}]}
+        return 200, "event: values\ndata: " + json.dumps(values) + "\n"
+    if path.endswith("/threads/search"):
+        return 200, '[{"thread_id": "thread-1", "updated_at": "now", "values": {"title": "Hi"}}]'
+    if path.endswith("/threads"):
+        return 200, '{"thread_id": "thread-1"}'
+    return 200, json.dumps({path.rsplit("/", 1)[-1]: []})
+
+
+status, body = respond()
+if "-o" in args:
+    with open(args[args.index("-o") + 1], "w", encoding="utf-8") as out:
+        out.write(body)
 else:
-    print("{}", end="")
+    sys.stdout.write(body)
+if "-w" in args:
+    sys.stdout.write(str(status))
 """
 
 
-def _run(tmp_path: Path, script: str, *args: str, token: str | None = None) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+def _run(
+    tmp_path: Path,
+    script: str,
+    *args: str,
+    token: str | None = None,
+    session: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     curl = bin_dir / "curl"
@@ -65,6 +102,9 @@ def _run(tmp_path: Path, script: str, *args: str, token: str | None = None) -> t
     )
     if token is not None:
         env["DEERFLOW_TOKEN"] = token
+    if session:
+        # Stands in for a valid session cookie or DEER_FLOW_AUTH_DISABLED=1.
+        env["SESSION"] = "1"
     result = subprocess.run(
         ["bash", str(SCRIPTS / script), *args],
         check=False,
@@ -82,17 +122,54 @@ def test_chat_sends_the_token_on_every_api_call(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert "answer from deerflow" in result.stdout
-    api_calls = [c for c in calls if not c["url"].endswith("/health")]
-    assert [c["url"].rsplit("/", 1)[-1] for c in api_calls] == ["threads", "stream"]
+    api_calls = [c for c in calls if c["path"] != "/health"]
+    assert [c["path"].rsplit("/", 1)[-1] for c in api_calls] == ["threads", "stream"]
     assert all(c["auth"] == f"Authorization: Bearer {TOKEN}" for c in api_calls)
 
 
-def test_status_sends_the_token(tmp_path: Path) -> None:
-    result, calls = _run(tmp_path, "status.sh", "threads", token=TOKEN)
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (("threads",), "thread-1"),
+        (("agents",), "agents"),
+        (("thread", "thread-1"), "history answer"),
+    ],
+)
+def test_status_sends_the_token_on_pat_routes(tmp_path: Path, args: tuple[str, ...], expected: str) -> None:
+    result, calls = _run(tmp_path, "status.sh", *args, token=TOKEN)
 
     assert result.returncode == 0, result.stderr
-    assert "thread-1" in result.stdout
+    assert expected in result.stdout
     assert [c["auth"] for c in calls] == [f"Authorization: Bearer {TOKEN}"]
+
+
+@pytest.mark.parametrize("command", ["models", "skills", "memory"])
+def test_status_keeps_the_token_off_session_only_routes(tmp_path: Path, command: str) -> None:
+    result, calls = _run(tmp_path, "status.sh", command, token=TOKEN, session=True)
+
+    assert result.returncode == 0, result.stderr
+    assert f'"{command}"' in result.stdout
+    assert [c["auth"] for c in calls] == [None]
+
+
+def test_status_thread_posts_a_history_request(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, "status.sh", "thread", "thread-1", token=TOKEN)
+
+    assert result.returncode == 0, result.stderr
+    assert "[ai] history answer" in result.stdout
+    [call] = calls
+    assert call["method"] == "POST"
+    assert call["path"] == "/api/langgraph/threads/thread-1/history"
+    assert json.loads(call["data"]) == {}
+    assert "Content-Type: application/json" in call["headers"]
+
+
+def test_status_fails_on_an_http_error(tmp_path: Path) -> None:
+    result, _ = _run(tmp_path, "status.sh", "models")
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "HTTP 401" in result.stderr
 
 
 def test_chat_without_token_sends_no_header_and_names_the_variable(tmp_path: Path) -> None:
