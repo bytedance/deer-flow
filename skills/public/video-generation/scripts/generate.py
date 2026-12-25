@@ -9,6 +9,9 @@ import requests
 
 MINIMAX_DEFAULT_HOST = "https://api.minimaxi.com"
 GEMINI_API_HOST = "generativelanguage.googleapis.com"
+GEMINI_VIDEO_MODEL = "gemini-omni-1.2-flash"
+GEMINI_SUPPORTED_RATIOS = frozenset({"16:9", "9:16"})
+GEMINI_TERMINAL_FAILURE_STATUSES = frozenset({"failed", "cancelled", "incomplete", "budget_exceeded", "requires_action", "requires_continuation"})
 BYTEPLUS_AGENTPLAN_DEFAULT_BASE_URL = "https://ark.ap-southeast.bytepluses.com/api/plan/v3"
 BYTEPLUS_AGENTPLAN_DEFAULT_VIDEO_MODEL = "dreamina-seedance-2.5"
 BYTEPLUS_AGENTPLAN_CONSOLE_URL = (
@@ -170,40 +173,38 @@ def _poll_video_task(host: str, auth: str, task_id: str, max_attempts: int = 120
     raise Exception(f"MiniMax video task {task_id} timed out after {max_attempts} polls")
 
 
-def _poll_gemini_operation(api_key: str, operation_name: str, max_attempts: int = 240, interval: int = 3) -> str:
-    """Wait for a Veo long-running operation and return the generated video URI.
+def _poll_gemini_interaction(api_key: str, interaction_id: str, max_attempts: int = 240, interval: int = 3) -> dict:
+    """Wait for a background interaction and return its video part (``data`` or ``uri``).
 
-    Bounded like ``_poll_video_task`` so a stuck or rejected operation fails with a
+    Bounded like ``_poll_video_task`` so a stuck or rejected interaction fails with a
     diagnosis instead of polling forever. The default budget (12 minutes) leaves
     room for queueing, which routinely outlasts a short generation.
     """
     for _ in range(max_attempts):
         response = requests.get(
-            f"https://{GEMINI_API_HOST}/v1beta/{operation_name}",
+            f"https://{GEMINI_API_HOST}/v1beta/interactions/{quote(interaction_id, safe='')}",
             headers={"x-goog-api-key": api_key},
             timeout=30,
             allow_redirects=False,
         )
         _require_success(response)
         payload = response.json()
-        if not payload.get("done", False):
+        status = payload.get("status")
+        if status in GEMINI_TERMINAL_FAILURE_STATUSES:
+            errors = "; ".join(f"{error.get('code')} {error.get('message')}" for error in payload.get("errors") or [])
+            raise Exception(f"Gemini video interaction {interaction_id} failed ({status}): {errors or 'unknown error'}")
+        if status != "completed":
             time.sleep(interval)
             continue
-        error = payload.get("error") or {}
-        if error:
-            raise Exception(f"Gemini video operation {operation_name} failed: {error.get('code')} {error.get('message')}")
-        video_response = (payload.get("response") or {}).get("generateVideoResponse") or {}
-        samples = video_response.get("generatedSamples") or []
-        if not samples:
-            # A filtered prompt finishes successfully without any sample.
-            reasons = "; ".join(video_response.get("raiMediaFilteredReasons") or [])
-            detail = f": {reasons}" if reasons else ""
-            raise Exception(f"Gemini video operation {operation_name} returned no generated sample{detail}")
-        uri = (samples[0].get("video") or {}).get("uri")
-        if not uri:
-            raise Exception(f"Gemini video operation {operation_name} returned a sample without a video URI")
-        return uri
-    raise Exception(f"Gemini video operation {operation_name} timed out after {max_attempts} polls")
+        parts = [part for step in payload.get("steps") or [] if step.get("type") == "model_output" for part in step.get("content") or []]
+        for part in parts:
+            if part.get("type") == "video" and (part.get("data") or part.get("uri")):
+                return part
+        # The model can answer with words instead of a video, for example to refuse.
+        reply = " ".join(part["text"] for part in parts if part.get("text"))
+        detail = f": {reply}" if reply else ""
+        raise Exception(f"Gemini video interaction {interaction_id} returned no video{detail}")
+    raise Exception(f"Gemini video interaction {interaction_id} timed out after {max_attempts} polls")
 
 
 def _retrieve_file_url(host: str, auth: str, file_id: str) -> str:
@@ -454,32 +455,40 @@ def download(url: str, output_file: str) -> None:
 
 
 def _generate_video_gemini(prompt: str, reference_images: list[str], output_file: str, aspect_ratio: str = "16:9") -> str:
-    reference_payload = []
-    request_json = {
-        "instances": [{"prompt": prompt}],
-        "parameters": {"aspectRatio": aspect_ratio},
-    }
+    if aspect_ratio not in GEMINI_SUPPORTED_RATIOS:
+        supported = ", ".join(sorted(GEMINI_SUPPORTED_RATIOS))
+        raise ValueError(f"Unsupported aspect ratio {aspect_ratio!r} for Gemini. Supported values: {supported}")
+    request_input = []
     for reference_image in reference_images:
         with open(reference_image, "rb") as f:
             image_b64 = base64.b64encode(f.read()).decode("utf-8")
-        reference_payload.append({"image": {"mimeType": _guess_mime(reference_image), "bytesBase64Encoded": image_b64}, "referenceType": "asset"})
-    if reference_payload:
-        request_json["instances"][0]["referenceImages"] = reference_payload
+        request_input.append({"type": "image", "mime_type": _guess_mime(reference_image), "data": image_b64})
+    request_input.append({"type": "text", "text": prompt})
+    request_json = {
+        "model": GEMINI_VIDEO_MODEL,
+        "input": request_input,
+        "background": True,
+        "response_format": {"type": "video", "aspect_ratio": aspect_ratio},
+    }
     gemini_api_key = os.getenv("GEMINI_API_KEY")
     if not gemini_api_key:
         raise ValueError("GEMINI_API_KEY is not set")
     response = requests.post(
-        f"https://{GEMINI_API_HOST}/v1beta/models/veo-3.1-generate-preview:predictLongRunning",
+        f"https://{GEMINI_API_HOST}/v1beta/interactions",
         headers={"x-goog-api-key": gemini_api_key, "Content-Type": "application/json"},
         json=request_json,
         timeout=60,
         allow_redirects=False,
     )
     _require_success(response)
-    data = response.json()
-    operation_name = data["name"]
-    download_url = _poll_gemini_operation(gemini_api_key, operation_name)
-    download(download_url, output_file)
+    video = _poll_gemini_interaction(gemini_api_key, response.json()["id"])
+    if video.get("data"):
+        content = base64.b64decode(video["data"])
+        _ensure_output_dir(output_file)
+        with open(output_file, "wb") as f:
+            f.write(content)
+    else:
+        download(video["uri"], output_file)
     return f"The video has been generated successfully to {output_file}"
 
 

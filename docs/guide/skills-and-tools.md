@@ -229,6 +229,12 @@ exact extra hostnames listed in `BYTEPLUS_AGENTPLAN_VIDEO_DOWNLOAD_HOSTS`.
 Seedance 2.5 video generation requires BytePlus Agent Plan Large, Max, or
 Enterprise Shared Package; HTTP 403 tier rejections surface an upgrade hint.
 
+For Gemini, the [video-generation skill](../../skills/public/video-generation/SKILL.md)
+orders `16:9` or `9:16` clips from `gemini-omni-1.2-flash`, 10 seconds long by
+default, with up to six reference images. Google stores each job, prompt and
+images included, for 55 days on the paid tier; a shorter time can be set in
+Google AI Studio.
+
 For MiniMax, the [video-generation skill](../../skills/public/video-generation/SKILL.md)
 accepts `MINIMAX_VIDEO_RESOLUTION` and `MINIMAX_VIDEO_DURATION` (integer seconds).
 Unset overrides use the provider defaults. Invalid duration strings fail before

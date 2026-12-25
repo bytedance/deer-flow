@@ -170,7 +170,7 @@ Use this track for multi-scene 15–30s commercial ads, product launch trailers,
 | --- | --- | --- | --- | --- |
 | **BytePlus Agent Plan** (`dreamina-seedance-2.5` / `2.5-flash`) | `4`–`30`s (e.g. `5`–`10`s per beat); adapter sends exact `BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` | `BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION`: `480p` draft (`dreamina-seedance-2.5-flash`) → `720p`/`1080p` final (`dreamina-seedance-2.5`) | Sent via `--aspect-ratio` (`9:16`, `16:9`, `1:1`, `4:3`, `3:4`, `21:9`, `adaptive`) | Multi-image (`role: "reference_image"`); declare `@Image 1..N` in `REFERENCE MAP` and pass `--image-count <N> --duration <clip_seconds>` |
 | **MiniMax** (default `MiniMax-Hailuo-2.3`) | Exact `MINIMAX_VIDEO_DURATION=<clip_seconds>` paired with a supported resolution: **`768P` at `6`s or `10`s**, or **`1080P` at `6`s** (do not plan 5s clips or `1080P` at 10s on Hailuo 2.3; other `MINIMAX_VIDEO_MODEL` tiers follow their own allowed pairs) | `MINIMAX_VIDEO_RESOLUTION`: draft at `768P` (`6`s or `10`s), final at `1080P` (`6`s only; no `480p` draft mode) | Ignored by adapter (`--aspect-ratio` is not sent; first-frame framing guides orientation) | At most **1** image (`first_frame_image`; extra `--reference-images` entries are ignored); declare only `@Image 1` in `REFERENCE MAP` and pass `--image-count 1` (or `0` for text-only) + `--duration <clip_seconds>` |
-| **Gemini** (`veo-3.1-generate-preview`) | **Not sent by adapter** (current request sends only `aspectRatio`, prompt, and `referenceImages`; clips render at the model's default duration) | **Not sent by adapter** (no draft/final resolution override) | Sent via `--aspect-ratio` (keep identical across all clips) | Multi-image (`referenceImages` assets); declare `@Image 1..N` in `REFERENCE MAP` and pass `--image-count <N> --duration -1` (checks structure, references, and contiguous timecodes without assuming an API-enforced clip duration) |
+| **Gemini** (`gemini-omni-1.2-flash`) | **Not sent by adapter** (current request sends only `aspect_ratio`, prompt, and images; clips render at the model's default duration, 10 seconds) | **Not sent by adapter** (no draft/final resolution override) | Sent via `--aspect-ratio` (`9:16` or `16:9`; keep identical across all clips) | Multi-image (up to 6 `image` inputs); declare `@Image 1..N` in `REFERENCE MAP` and pass `--image-count <N> --duration -1` (checks structure, references, and contiguous timecodes without assuming an API-enforced clip duration) |
 
 2. **Create consistent reference keyframes (optional but strongly recommended)**: load the `image-generation` skill to generate 2–4 matching keyframe/product reference images (with BytePlus Agent Plan, the same `BYTEPLUS_AGENTPLAN_API_KEY` powers Seedream 5.0 Pro / 5.5 image generation).
 3. **Validate & generate clips in parallel** (via parallel sub-agents in batches of <= 3 or sequential runs):
@@ -216,7 +216,7 @@ MINIMAX_VIDEO_DURATION=6 \
     --reference-images /mnt/user-data/outputs/scene_01_ref.jpg \
     --output-file /mnt/user-data/outputs/scene_01_hook.mp4
 
-# Gemini Veo per-clip preflight and render (adapter sends only aspectRatio + referenceImages; no duration/resolution param)
+# Gemini Omni per-clip preflight and render (adapter sends only aspect_ratio + images; no duration/resolution param)
 python /mnt/skills/public/video-generation/scripts/preflight.py \
   --prompt-file /mnt/user-data/workspace/scene_01_hook_gemini.txt \
   --image-count 2 \

@@ -460,7 +460,7 @@ def test_template_track_b_carries_preflight_duration_and_image_count_to_provider
     assert "first_frame_image" in track_b
     assert "--image-count 1" in track_b
     assert "Gemini" in track_b
-    assert "aspectRatio" in track_b
+    assert "aspect_ratio" in track_b
     assert "--duration -1" in track_b
     assert "5–10s each" not in track_b
 
