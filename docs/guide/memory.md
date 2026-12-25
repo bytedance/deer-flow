@@ -75,19 +75,22 @@ memory:
       api_key: $DEEPSEEK_API_KEY
 ```
 
-The restart-free recovery below applies to the default host model only. A
-Gateway that started without a usable one needs no restart: adding the first
-model in Settings > Models resumes extraction on a later memory operation, and
-so does repairing an entry that does not build — for example a missing provider
-package or an invalid `use`. Each model set carries its own 60-second cooldown,
-which starts when a failed attempt finishes: that set is not retried before the
-window expires, even after the catalog switches to another failing set and back,
-while a lookup already building when the failure is recorded can still make its
-own attempt. Once a client is installed, the Gateway keeps it for its lifetime,
-so editing that entry or rotating its credential still needs a Gateway restart.
-An explicit `model` is never replaced by the host fallback: if it fails to build,
-extraction stays off until the mapping is fixed and the Gateway restarted. Until
-a model is available, extraction writes nothing and each attempt logs
+If the Gateway starts without a usable host model, add one in Settings >
+Models or repair the broken entry. The next memory operation can resume
+extraction. DeerMem checks the current process catalog before building and
+installing the client, even when a running conversation holds an older snapshot.
+
+A failed build, including the first attempt at startup, starts a 60-second
+cooldown for that model set. A different set can be tried immediately. Switching
+back to the failed set preserves its deadline. An unreadable catalog also
+triggers a 60-second wait before memory retries the read. An empty catalog
+does not start a cooldown.
+
+An explicit `memory.backend_config.host_llm: null` disables host injection.
+If you add a dedicated `memory.backend_config.model` while extraction has no
+client, extraction stays off until you restart the Gateway to load that model.
+Once installed, a client stays in use until restart, including after edits or
+credential rotation. Without a client, extraction writes nothing and logs
 `no LLM is configured`.
 
 Gateway shutdown drains memory updates before closing the backend, even when

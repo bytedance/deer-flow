@@ -393,10 +393,9 @@ def test_deermem_refresh_llm_reaches_the_update_queue(tmp_path, monkeypatch) -> 
     the queued updater that actually calls it. A refresh must reach both, or the
     first extraction after a model change still raises "no LLM is configured"."""
     import deerflow.config.runtime_paths as runtime_paths
-    from deerflow.agents.memory import manager as manager_module
 
     monkeypatch.setattr(runtime_paths, "runtime_home", lambda: tmp_path)
-    monkeypatch.setattr(manager_module, "_host_default_llm", lambda: None)
+    _patch_model_set(monkeypatch, ())
     set_memory_config(MemoryConfig(manager_class="deermem"))
     manager = get_memory_manager()
     assert manager._llm is None
@@ -414,10 +413,9 @@ def test_deermem_refresh_llm_ignores_none(tmp_path, monkeypatch) -> None:
     legitimately means "both sides off", a missing extraction model would turn a
     failed rebuild into silently disabled memory."""
     import deerflow.config.runtime_paths as runtime_paths
-    from deerflow.agents.memory import manager as manager_module
 
     monkeypatch.setattr(runtime_paths, "runtime_home", lambda: tmp_path)
-    monkeypatch.setattr(manager_module, "_host_default_llm", lambda: None)
+    _patch_model_set(monkeypatch, ())
     set_memory_config(MemoryConfig(manager_class="deermem"))
     manager = get_memory_manager()
 
@@ -435,10 +433,9 @@ def test_deermem_refresh_llm_keeps_an_explicitly_configured_model(tmp_path, monk
     from types import SimpleNamespace
 
     import deerflow.config.runtime_paths as runtime_paths
-    from deerflow.agents.memory import manager as manager_module
 
     monkeypatch.setattr(runtime_paths, "runtime_home", lambda: tmp_path)
-    monkeypatch.setattr(manager_module, "_host_default_llm", lambda: None)
+    _patch_model_set(monkeypatch, ())
     set_memory_config(MemoryConfig(manager_class="deermem"))
     manager = get_memory_manager()
 
@@ -468,21 +465,21 @@ def test_model_set_signature_tracks_names_and_credentials(monkeypatch) -> None:
     def _config(*models):
         return SimpleNamespace(models=list(models))
 
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: _config())
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: _config())
     empty = manager_module._read_model_set()[1]
     assert empty == ()
 
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: _config(_model("deepseek-chat", "sk-one")))
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: _config(_model("deepseek-chat", "sk-one")))
     configured = manager_module._read_model_set()[1]
     assert configured != empty
     assert len(configured) == 1
 
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: _config(_model("deepseek-chat", "sk-two")))
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: _config(_model("deepseek-chat", "sk-two")))
     rotated = manager_module._read_model_set()[1]
     assert rotated != configured
     assert "sk-one" not in "".join(rotated), "the raw credential must never enter the signature"
 
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: _config(_model("other-model", "sk-two")))
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: _config(_model("other-model", "sk-two")))
     assert manager_module._read_model_set()[1] != rotated
 
 
@@ -498,7 +495,7 @@ def test_model_set_signature_tracks_an_endpoint_edit(monkeypatch) -> None:
 
     def _signature(base_url: str) -> tuple[str, ...] | None:
         model = ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", base_url=base_url, api_key="sk")
-        monkeypatch.setattr("deerflow.config.get_app_config", lambda: SimpleNamespace(models=[model]))
+        monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: SimpleNamespace(models=[model]))
         return manager_module._read_model_set()[1]
 
     first = _signature("https://one.example/v1")
@@ -513,7 +510,7 @@ def test_the_model_set_read_is_none_when_the_config_cannot_be_read(monkeypatch) 
     taking memory down with it."""
     from deerflow.agents.memory import manager as manager_module
 
-    def _unreadable():
+    def _unreadable(**kwargs):
         raise ValueError("cannot decrypt the managed model catalog")
 
     monkeypatch.setattr("deerflow.config.get_app_config", _unreadable)
@@ -854,7 +851,7 @@ def test_the_client_is_built_from_the_snapshot_that_was_digested(monkeypatch) ->
     from deerflow.config.model_config import ModelConfig
 
     snapshot = SimpleNamespace(models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: snapshot)
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: snapshot)
     set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
 
     handed: list = []
@@ -905,7 +902,7 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch) -> Non
 
     readable = {"value": False}
 
-    def _config():
+    def _config(**kwargs):
         if not readable["value"]:
             raise ValueError("cannot decrypt the managed model catalog")
         return SimpleNamespace(models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
@@ -1085,44 +1082,191 @@ def test_unreadable_revalidation_delays_the_next_build(monkeypatch, model_clock)
     assert manager._refreshed == [build.return_value]
 
 
-def test_deermem_extracts_after_first_host_model_is_added(tmp_path, monkeypatch) -> None:
+@pytest.fixture
+def memory_catalog(tmp_path, monkeypatch, isolated_extensions_config):
+    """Exercise YAML reload and the real Settings catalog in an isolated home."""
+    import json
+
+    from deerflow.config.app_config import reload_app_config, reset_app_config
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(path))
+
+    def write(*, models=(), **backend_config):
+        data = {"sandbox": {"use": "test"}, "models": list(models), "memory": {"backend_config": backend_config}}
+        path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+
+    write()
+    try:
+        reload_app_config(str(path))
+        yield write
+    finally:
+        reset_app_config()
+
+
+@pytest.fixture
+def extraction_requests(monkeypatch):
     import json
 
     import httpx
-    from langchain_core.messages import AIMessage, HumanMessage
 
-    from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
-    from deerflow.config.model_config import ModelConfig
-
-    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     requests = []
     fact = {"content": "User prefers dark mode", "category": "preference", "confidence": 0.9, "scope": "user", "durability": "durable", "authority": "descriptive"}
 
     def respond(transport, request):
-        requests.append(json.loads(request.content))
+        requests.append((request.url.host, json.loads(request.content)["model"]))
         update = {"user": {}, "history": {}, "newFacts": [fact], "factsToRemove": []}
         message = {"role": "assistant", "content": json.dumps(update)}
         choice = {"index": 0, "message": message, "finish_reason": "stop"}
         return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini", "choices": [choice]})
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
-    config = AppConfig(sandbox={"use": "test"}, models=[])
-    push_current_app_config(config)
-    try:
-        set_memory_config(MemoryConfig(manager_class="deermem"))
-        manager = get_memory_manager()
-        assert isinstance(manager, DeerMem)
-        assert manager._llm is None
-    finally:
-        pop_current_app_config()
+    return requests
 
-    model = ModelConfig(name="first", use="langchain_openai:ChatOpenAI", model="gpt-4o-mini", api_key="test", base_url="https://vendor.invalid/v1")
-    push_current_app_config(AppConfig(sandbox={"use": "test"}, models=[model]))
-    try:
+
+def _queue_extraction(manager):
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    manager.add("recovery", [HumanMessage(content="Remember that I always prefer dark mode."), AIMessage(content="I will remember that.")])
+    assert manager.shutdown_flush(5.0)
+
+
+def _save_general_model():
+    from deerflow.config.managed_models import ManagedModel, ManagedModelStore
+
+    model = ManagedModel(name="general", model="gpt-4o-mini", api_key="test", base_url="https://general.invalid/v1")
+    return ManagedModelStore().save(model, expected_revision=None)
+
+
+def test_deermem_extracts_after_first_host_model_is_added(memory_catalog, extraction_requests) -> None:
+    manager = get_memory_manager()
+    assert isinstance(manager, DeerMem)
+    assert manager._llm is None
+    _save_general_model()
+    assert get_memory_manager() is manager
+    _queue_extraction(manager)
+    assert extraction_requests == [("general.invalid", "gpt-4o-mini")]
+    assert "User prefers dark mode" in [item["content"] for item in manager.get_memory()["facts"]]
+
+
+@pytest.mark.parametrize("during_build", [False, True])
+def test_dedicated_model_blocks_general_fallback_on_reload(memory_catalog, extraction_requests, during_build) -> None:
+    from deerflow.models import create_chat_model
+
+    manager = get_memory_manager()
+    _save_general_model()
+    dedicated = {"provider": "openai", "model": "memory-only", "api_key": "test", "base_url": "https://memory.invalid/v1"}
+
+    def build(*args, **kwargs):
+        client = create_chat_model(*args, **kwargs)
+        if during_build:
+            memory_catalog(model=dedicated)
+        return client
+
+    if not during_build:
+        memory_catalog(model=dedicated)
+    with patch("deerflow.models.create_chat_model", side_effect=build) as calls:
         assert get_memory_manager() is manager
-        manager.add("recovery", [HumanMessage(content="Remember that I always prefer dark mode."), AIMessage(content="I will remember that.")])
-        assert manager.shutdown_flush(5.0)
-        assert requests and requests[0]["model"] == "gpt-4o-mini"
-        assert fact["content"] in [item["content"] for item in manager.get_memory()["facts"]]
+        assert calls.call_count == int(during_build)
+    assert get_memory_config().backend_config["model"] == dedicated
+    _queue_extraction(manager)
+    assert extraction_requests == []
+    assert manager._llm is manager._updater._llm is None
+
+
+def test_explicit_null_host_llm_survives_repeated_lookups(memory_catalog, extraction_requests) -> None:
+    _save_general_model()
+    memory_catalog(host_llm=None)
+    manager = get_memory_manager()
+    assert manager._llm is manager._updater._llm is None
+    assert get_memory_manager() is manager
+    _queue_extraction(manager)
+    assert extraction_requests == []
+    assert manager._llm is manager._updater._llm is None
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+@pytest.mark.parametrize("during_build", [False, True])
+def test_runtime_snapshot_cannot_restore_disabled_model(memory_catalog, extraction_requests, cold_start, during_build) -> None:
+    from deerflow.config.app_config import get_app_config, pop_current_app_config, push_current_app_config
+    from deerflow.config.managed_models import ManagedModelStore
+    from deerflow.models import create_chat_model
+
+    if not cold_start:
+        get_memory_manager()
+    saved = _save_general_model()
+    snapshot = get_app_config()
+    assert snapshot.models[0].name == saved.name
+
+    def disable():
+        ManagedModelStore().save(saved.model_copy(update={"enabled": False}), expected_revision=saved.revision)
+
+    def build(*args, **kwargs):
+        client = create_chat_model(*args, **kwargs)
+        if during_build:
+            disable()
+        return client
+
+    if not during_build:
+        disable()
+    push_current_app_config(snapshot)
+    try:
+        with patch("deerflow.models.create_chat_model", side_effect=build) as calls:
+            manager = get_memory_manager()
+            assert calls.call_count == int(during_build)
     finally:
         pop_current_app_config()
+    assert not get_app_config().models
+    _queue_extraction(manager)
+    assert extraction_requests == []
+    assert manager._llm is manager._updater._llm is None
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_judge_refresh_respects_unreadable_catalog_cooldown(memory_catalog, model_clock, monkeypatch, cold_start) -> None:
+    from deerflow.config.managed_models import ManagedModelStore
+
+    if not cold_start:
+        get_memory_manager()
+    _save_general_model()
+    store = ManagedModelStore()
+    original = store.path.read_bytes()
+    store.path.write_bytes(b"unreadable")
+    reads = []
+    real_list = ManagedModelStore.list
+
+    def count_reads(self):
+        reads.append(self.path)
+        return real_list(self)
+
+    monkeypatch.setattr(ManagedModelStore, "list", count_reads)
+    manager = get_memory_manager()
+    for _ in range(2):
+        assert get_memory_manager() is manager
+    assert reads == [store.path]
+    store.path.write_bytes(original)
+    model_clock.return_value += 60
+    assert get_memory_manager() is manager
+    assert manager._llm is not None
+
+
+def test_initial_build_failure_starts_cooldown(memory_catalog, model_clock) -> None:
+    from deerflow.models import create_chat_model
+
+    model = {"name": "broken", "model": "gpt-4o-mini", "use": "missing_provider:ChatModel", "api_key": "test", "base_url": "https://general.invalid/v1"}
+    memory_catalog(models=[model])
+    with patch("deerflow.models.create_chat_model", wraps=create_chat_model) as builds:
+        manager = get_memory_manager()
+        assert manager._llm is None
+        assert get_memory_manager() is manager
+        model_clock.return_value += 59
+        assert get_memory_manager() is manager
+        assert builds.call_count == 1
+        model_clock.return_value += 1
+        assert get_memory_manager() is manager
+        assert builds.call_count == 2
+        memory_catalog(models=[{**model, "use": "langchain_openai:ChatOpenAI"}])
+        assert get_memory_manager() is manager
+        assert builds.call_count == 3
+        assert manager._llm is not None

@@ -180,12 +180,10 @@ class DeerMem(MemoryManager):
         for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
             if key not in config_dict and key in host_hooks:
                 config_dict[key] = host_hooks[key]
-        if "host_llm" not in config_dict:
-            model_cfg = config_dict.get("model")
-            if not (isinstance(model_cfg, dict) and model_cfg.get("model")):
-                host_llm_factory = host_hooks.get("host_llm_factory")
-                if host_llm_factory is not None:
-                    config_dict["host_llm"] = host_llm_factory()
+        if cls.accepts_host_model(config_dict):
+            host_llm_factory = host_hooks.get("host_llm_factory")
+            if host_llm_factory is not None:
+                config_dict["host_llm"] = host_llm_factory()
         # callbacks is a base MemoryManager field (not DeerMemConfig); pass through.
         # config_dict carries the host hooks merged above so model_post_init can
         # parse them into DeerMemConfig (self._config, PrivateAttr). After wiring,
@@ -207,6 +205,12 @@ class DeerMem(MemoryManager):
         """
         self._config.judge = judge
 
+    @staticmethod
+    def accepts_host_model(backend_config: dict[str, Any]) -> bool:
+        """An explicit host_llm (even None) or dedicated model owns extraction."""
+        model = backend_config.get("model")
+        return "host_llm" not in backend_config and (model is None or (isinstance(model, dict) and not model.get("model")))
+
     def needs_host_model(self) -> bool:
         """Whether extraction still has no model to call.
 
@@ -215,7 +219,7 @@ class DeerMem(MemoryManager):
         zero-config install, and the case where the configured model failed to
         build. A cheap field check: the manager calls it on the memory path.
         """
-        return not self._config.model.model and self._llm is None
+        return self._llm is None and not self._config.model.model and self.accepts_host_model(self.backend_config)
 
     def refresh_llm(self, llm: Any) -> None:
         """Replace the host-provided extraction model after a model-config reload.
@@ -232,7 +236,7 @@ class DeerMem(MemoryManager):
         ``__init__`` reads it) kept in step for observability and tests; the
         runtime sources are ``_llm`` and the updater's.
         """
-        if llm is None or self._config.model.model:
+        if llm is None or self._config.model.model or not self.accepts_host_model(self.backend_config):
             return
         self._config.host_llm = llm
         self._llm = llm
