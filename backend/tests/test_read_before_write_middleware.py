@@ -1131,6 +1131,58 @@ class TestBlockedPayloadElision:
         assert "str_replace" in args["new_str"]
         assert args["path"] == self.PATH
 
+    @pytest.mark.parametrize(
+        "placeholder_kind",
+        ["read-before-write", "tool-output-budget"],
+    )
+    def test_placeholder_refused_str_replace_marks_block_without_reading_file(self, placeholder_kind):
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512, tool_name="str_replace") if placeholder_kind == "read-before-write" else WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512)
+        reader = MagicMock(side_effect=AssertionError("file must not be read"))
+        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
+
+        _ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": "alpha", "new_str": placeholder})
+
+        reader.assert_not_called()
+        assert "str_replace new_str" in blocked.content
+        assert "placeholder" in blocked.content
+        assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "str_replace"}
+        assert blocked.additional_kwargs[TOOL_META_KEY] == {
+            "status": "error",
+            "error_type": None,
+            "recoverable_by_model": True,
+            "recommended_next_action": "try_alternative",
+            "source": "tool_return",
+        }
+
+    def test_placeholder_refused_str_replace_elides_oversized_old_str(self):
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        reader = MagicMock(side_effect=AssertionError("file must not be read"))
+        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
+        old_str = "a" * 32000
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
+        ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": old_str, "new_str": placeholder})
+        request = self._model_request([HumanMessage(content="go"), ai, blocked])
+        handler = MagicMock(return_value=AIMessage(content="ok"))
+
+        mw.wrap_model_call(request, handler)
+
+        reader.assert_not_called()
+        args = self._captured(handler).messages[1].tool_calls[0]["args"]
+        assert args["old_str"].startswith("[payload elided: 32000 chars")
+        assert old_str not in args["old_str"]
+        assert args["new_str"] == placeholder
+        assert args["path"] == self.PATH
+        # Stored history stays intact while the model-bound request carries the placeholder.
+        assert request.messages[1] is ai
+        assert request.state["messages"][1] is ai
+        assert ai.tool_calls[0]["args"]["old_str"] == old_str
+
     def test_payload_below_min_chars_stays_visible(self):
         mw = self._middleware()
         ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "short " * 20})

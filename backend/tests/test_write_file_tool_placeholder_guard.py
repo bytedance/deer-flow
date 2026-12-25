@@ -31,6 +31,7 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.sandbox import tools as tools_module
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.tools import str_replace_tool, write_file_tool
@@ -384,7 +385,11 @@ async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, n
     assert (message.name, message.tool_call_id) == ("str_replace", call_id)
     assert "str_replace new_str" in message.content
     assert "placeholder" in message.content
-    assert WRITE_BLOCK_KEY not in message.additional_kwargs
+    if use_gate:
+        assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": args["path"], "tool": "str_replace"}
+        assert message.additional_kwargs[TOOL_META_KEY]["recoverable_by_model"] is True
+    else:
+        assert WRITE_BLOCK_KEY not in message.additional_kwargs
 
 
 def test_str_replace_still_applies_a_real_edit() -> None:

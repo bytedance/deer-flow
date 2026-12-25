@@ -381,7 +381,9 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         if tool_name == "str_replace":
             new_str = tool_call["args"].get("new_str")
             if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument="str_replace new_str")) is not None:
-                return ToolMessage(content=error, tool_call_id=str(tool_call.get("id", "")), name=tool_name, status="error")
+                # Stamp WRITE_BLOCK_KEY via _blocked_result so oversized arguments (e.g. old_str)
+                # on this refused call are still elided from later model requests.
+                return self._blocked_result(tool_call, path, error)
         try:
             current = self._content_reader(request.runtime, path)
         except FileNotFoundError:
