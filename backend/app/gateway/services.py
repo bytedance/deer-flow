@@ -1294,6 +1294,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "__run_loop_detection_recorder",
             "__run_tool_promotion_recorder",
             "__run_tool_progress_recorder",
+            "__run_guardrail_recorder",
             "__run_input_control",
             "__tool_approval_runtime",
             "langgraph_auth_user",

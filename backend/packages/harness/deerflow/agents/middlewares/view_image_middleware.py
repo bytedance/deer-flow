@@ -13,7 +13,9 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 
-from deerflow.agents.thread_state import ThreadState
+from deerflow.agents.middlewares.message_utils import genuine_user_turn_id, is_genuine_user_message
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+from deerflow.agents.thread_state import ThreadState, ViewedImageData
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, thread_directory_name, thread_id_from_directory
 from deerflow.runtime.user_context import runtime_authorization_context
 from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
@@ -448,11 +450,57 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
         return content_blocks
 
-    def _should_inject_image_message(self, messages: list[AnyMessage]) -> bool:
+    @staticmethod
+    def _turn_has_successful_image_read(messages: list[AnyMessage], viewed_images: Mapping[str, ViewedImageData] | None = None) -> bool:
+        """Use persisted turn evidence, then examine retained legacy tool results."""
+        turn_id = genuine_user_turn_id(messages)
+        if turn_id is not None and viewed_images:
+            if any(image.get("viewed_turn_id") == turn_id for image in viewed_images.values()):
+                return True
+            # If all reads have a turn marker, their persisted metadata is
+            # authoritative even when a failure has LangChain's default status.
+            if all(image.get("viewed_turn_id") for image in viewed_images.values()):
+                return False
+
+        # Older checkpoints have no turn marker. Their real tool results can
+        # still establish success, but a default ToolMessage.status (or a
+        # generic normalizer's inferred success) is not positive read evidence.
+        from deerflow.tools.builtins.view_image_tool import VIEW_IMAGE_SUCCESS_TEXT
+
+        results: dict[str, ToolMessage] = {}
+        for msg in reversed(messages):
+            if is_genuine_user_message(msg):
+                break
+            if isinstance(msg, ToolMessage):
+                results.setdefault(msg.tool_call_id, msg)
+            elif isinstance(msg, AIMessage):
+                for call in msg.tool_calls:
+                    if call["name"] != "view_image":
+                        continue
+                    result = results.get(call.get("id") or "")
+                    if result is None or result.status == "error" or result.content != VIEW_IMAGE_SUCCESS_TEXT:
+                        continue
+                    # Use existing normalized status or normalize a copy of a
+                    # legacy unstamped result, without mutating graph history.
+                    meta = normalize_tool_message(result.model_copy()).additional_kwargs.get(TOOL_META_KEY)
+                    if isinstance(meta, dict) and meta.get("status") == "success":
+                        return True
+                results.clear()
+        return False
+
+    def _should_inject_image_message(
+        self,
+        messages: list[AnyMessage],
+        viewed_images: Mapping[str, ViewedImageData] | None = None,
+        *,
+        turn_messages: list[AnyMessage] | None = None,
+    ) -> bool:
         """Determine if we should append an image details message.
 
         Args:
             messages: Messages about to be sent to the model
+            viewed_images: Persisted metadata of previously read images
+            turn_messages: Canonical graph history, before request-only projections
 
         Returns:
             True if we should append the message
@@ -473,12 +521,18 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         if not self._all_tools_completed(messages, last_assistant_msg):
             return False
 
+        assistant_idx = messages.index(last_assistant_msg)
+
+        # Keep the normal bounded image context after a later failed batch, but
+        # only if an image read succeeded in this user turn (#9756).
+        if not self._turn_has_successful_image_read(turn_messages if turn_messages is not None else messages, viewed_images):
+            return False
+
         # Skip when image details are already present. ``_inject`` has stripped
         # this middleware's own messages by now, so what remains are unmarked
         # ones from checkpoints written before the marker existed -- those cannot
         # be told apart from user-authored text with certainty, so they are left
         # in place and simply not duplicated.
-        assistant_idx = messages.index(last_assistant_msg)
         for msg in messages[assistant_idx + 1 :]:
             if isinstance(msg, HumanMessage):
                 content_str = str(msg.content)
@@ -649,8 +703,12 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
     def _image_injection_plan(self, request: ModelRequest) -> tuple[list[AnyMessage], bool, bool]:
         """Share message cleanup and read eligibility across sync/async paths."""
         messages = [message for message in request.messages if not self._is_image_context_message(message)]
-        should_inject = self._should_inject_image_message(messages)
-        needs_authorization = should_inject and bool((request.state or {}).get("viewed_images"))
+        state = request.state or {}
+        viewed_images = state.get("viewed_images")
+        # Match the same checkpoint history from which the tool recorded its
+        # turn. Request-only projections can replace/drop human messages.
+        should_inject = self._should_inject_image_message(messages, viewed_images, turn_messages=state.get("messages"))
+        needs_authorization = should_inject and bool(viewed_images)
         return messages, should_inject, needs_authorization
 
     def _inject(self, request: ModelRequest, *, authorization_checked: bool = False) -> ModelRequest:

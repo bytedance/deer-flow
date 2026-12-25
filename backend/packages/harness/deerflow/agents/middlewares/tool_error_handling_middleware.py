@@ -695,6 +695,7 @@ def build_subagent_runtime_middlewares(
     extensions=None,
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
+    max_turns: int | None = None,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by subagent runtime before subagent-only middlewares.
 
@@ -954,6 +955,15 @@ def build_subagent_runtime_middlewares(
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
 
     middlewares.append(SubagentDateContextMiddleware())
+
+    # Spend the last of ``max_turns`` on the report. After every middleware that
+    # adds to the message list, so the notice ends the request, and after the
+    # guards above, whose stop reasons take precedence. Before ContextBudget and
+    # extension observers, which must see the request as it is sent.
+    if max_turns is not None:
+        from deerflow.subagents.final_turn import FinalTurnMiddleware
+
+        middlewares.append(FinalTurnMiddleware(max_turns))
 
     # SystemMessageCoalescingMiddleware (#4040, #4781) — DurableContextMiddleware
     # above can insert ``SystemMessage(authority_contract)``, and the date-only
