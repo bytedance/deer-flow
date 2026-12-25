@@ -15,6 +15,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import regex
 from deerflow_extension_api import ContentKind, read_provenance
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
@@ -83,12 +84,8 @@ def records(messages, cap: int = 16000) -> list[dict]:
     return result
 
 
-# Han characters can occur inside indexed bigrams beyond the basic block:
-# compatibility ideographs, supplementary ideographs and 〇 (U+3007).
-_SINGLE_HAN_CHAR = re.compile(
-    r"[\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
-    r"\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U000323af]"
-)
+# Use the Unicode script property to cover Han characters outside ideograph blocks.
+_SINGLE_HAN_CHAR = regex.compile(r"\p{Script=Han}")
 
 
 def _token_spans(folded: str):

@@ -1300,64 +1300,106 @@ def test_single_cjk_keyword_matches_after_compaction(scoped, query, archived):
     assert query in row["excerpt"]
 
 
-@pytest.mark.parametrize("query", ["𠮷", "〇"])
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("𠮷野家 二〇二六年预算", "𠮷"),
+        ("𠮷野家 二〇二六年预算", "〇"),
+        ("人々", "々"),
+        ("金額〡元", "〡"),
+        ("﨑山", "﨑"),
+    ],
+)
 @pytest.mark.parametrize("archived", [False, True])
-def test_single_han_outside_basic_range_matches_after_compaction(scoped, query, archived):
-    # Supplementary ideographs and 〇 only occur inside the indexed bigrams,
-    # so an exact token lookup misses them after archival.
-    message = HumanMessage(content="𠮷野家 二〇二六年预算", id="han-outside-basic")
+@pytest.mark.parametrize("latest_first", [False, True])
+def test_single_han_outside_basic_range_matches_after_compaction(scoped, text, query, archived, latest_first):
+    message = HumanMessage(content=text, id="han-outside-basic")
     state = {"messages": [message]}
     if archived:
+        # Capture uses the existing archive format and tokenizer; lookup must
+        # not migrate or rewrite the stored archive to find these characters.
         state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
-    result = archive.lookup(state, scoped, query=query, excerpts=True)
+        path, _ = archive.scope(scoped)
+        original = path.read_bytes()
+    result = archive.lookup(state, scoped, query=query, excerpts=True, latest_first=latest_first)
+    assert result["status"] == "available"
     assert len(result["results"]) == 1
     row = result["results"][0]
     assert row["message_id"] == "han-outside-basic"
     assert row["excerpt_match"] is True
     assert query in row["excerpt"]
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
+    if archived:
+        assert path.read_bytes() == original
 
 
-def test_single_cjk_archived_lookup_respects_batches_role_and_order(scoped):
+@pytest.mark.parametrize(("query", "prefix"), [("预", "预算"), ("々", "人々"), ("〡", "金額〡元")])
+def test_single_cjk_archived_lookup_respects_batches_role_and_order(scoped, query, prefix):
     config = TaskContinuityConfig(enabled=True, max_batches=10)
-    orphan = HumanMessage(content="预算未引用", id="orphan")
+    orphan = HumanMessage(content=f"{prefix}未引用", id="orphan")
     archive.capture({}, scoped, [orphan], config)
-    old = HumanMessage(content="预算", id="old")
-    assistant = AIMessage(content="预算回复", id="assistant")
+    old = HumanMessage(content=prefix, id="old")
+    assistant = AIMessage(content=f"{prefix}回复", id="assistant")
     other = HumanMessage(content="计划", id="other")
     history = archive.capture({}, scoped, [old, assistant, other], config)
-    new = HumanMessage(content="预算大幅提高", id="new")
+    new = HumanMessage(content=f"{prefix}大幅提高", id="new")
     history = archive.capture({"task_history": history}, scoped, [new], config)
     state = {"task_history": history}
-    latest = archive.lookup(state, scoped, query="预", role="human", excerpts=True, latest_first=True)
+    latest = archive.lookup(state, scoped, query=query, role="human", excerpts=True, latest_first=True)
     assert latest["status"] == "available"
     assert [row["message_id"] for row in latest["results"]] == ["new", "old"]
-    assert all(row["excerpt_match"] and "预" in row["excerpt"] for row in latest["results"])
-    relevance = archive.lookup(state, scoped, query="预", role="human")
+    assert all(row["excerpt_match"] and query in row["excerpt"] for row in latest["results"])
+    relevance = archive.lookup(state, scoped, query=query, role="human")
     assert [row["message_id"] for row in relevance["results"]] == ["old", "new"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True])
-async def test_history_search_single_cjk_after_compaction(role_runtime, async_mode):
+@pytest.mark.parametrize("order", ["relevance", "latest"])
+@pytest.mark.parametrize("query", ["十", "々", "〡"])
+async def test_history_search_single_cjk_after_compaction(role_runtime, async_mode, order, query):
     import json
 
-    message = HumanMessage(content="预算为十万元", id="cjk-tool")
-    history = archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))
-    role_runtime.state = {"task_history": history}
-    args = {"runtime": role_runtime, "query": "十", "role": "user", "order": "latest"}
+    message = HumanMessage(content="预算为十万元 人々 金額〡元", id="cjk-tool")
+    graph = create_agent(model=StaticModel(), middleware=[compacting(TaskContinuityConfig(enabled=True))], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": role_runtime.context["thread_id"]}}
+    initial = {"messages": [message, *conversation()[1:]]}
+    state = await graph.ainvoke(initial, config=config, context=role_runtime.context) if async_mode else graph.invoke(initial, config=config, context=role_runtime.context)
+    assert state["task_history"]["batches"]
+    assert all(m.id != "cjk-tool" for m in state["messages"])
+    role_runtime.state = state
+    args = {"runtime": role_runtime, "query": query, "role": "user", "order": order}
     output = await history_search.ainvoke(args) if async_mode else history_search.invoke(args)
     result = json.loads(output)
     assert result["status"] == "available"
     assert [row["message_id"] for row in result["results"]] == ["cjk-tool"]
     row = result["results"][0]
     assert row["excerpt_match"] is True
-    assert "十" in row["excerpt"]
+    assert query in row["excerpt"]
 
 
-def test_single_latin_query_keeps_exact_archived_token_matching(scoped):
-    message = HumanMessage(content="budget 预算", id="latin")
+def test_non_han_queries_keep_exact_archived_token_matching(scoped):
+    message = HumanMessage(content="budget 预算 カタカナ 한글 123", id="non-han")
     history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
     state = {"task_history": history}
-    assert archive.lookup(state, scoped, query="u")["results"] == []
-    assert [row["message_id"] for row in archive.lookup(state, scoped, query="budget")["results"]] == ["latin"]
-    assert [row["message_id"] for row in archive.lookup(state, scoped, query="预算")["results"]] == ["latin"]
+    # Latin, kana, Hangul and digits are not Han-script single-character queries.
+    for query in ["u", "タ", "글", "2"]:
+        assert archive.lookup({"messages": [message]}, scoped, query=query)["results"]
+        assert archive.lookup(state, scoped, query=query)["results"] == []
+    for query in ["budget", "预算", "カタカナ", "한글", "123"]:
+        assert [row["message_id"] for row in archive.lookup(state, scoped, query=query)["results"]] == ["non-han"]
+
+
+def test_single_han_archived_excerpt_offsets_after_casefold_expansion(scoped):
+    text = ("Straße " * 180) + "人々" + (" suffix" * 150)
+    message = HumanMessage(content=text, id="han-excerpt")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    result = archive.lookup({"task_history": history}, scoped, query="々", excerpts=True)
+    assert result["status"] == "available"
+    row = result["results"][0]
+    assert row["message_id"] == "han-excerpt"
+    assert row["excerpt_match"] is True
+    assert "々" in row["excerpt"]
+    assert 0 < row["excerpt_start"] < row["excerpt_end"] <= len(text)
+    assert row["excerpt_end"] - row["excerpt_start"] <= 600
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
