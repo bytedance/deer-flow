@@ -43,8 +43,8 @@ DeerFlow requires login by default, so API calls without a credential fail
 with 401, or 403 "CSRF token missing" for POST requests. Create a personal
 access token while logged in with `POST /api/v1/auth/pats` and the scopes
 `threads:read`, `threads:write`, `runs:create` and `runs:read` (see
-"Personal Access Tokens" in `backend/docs/API.md`), and
-`export DEERFLOW_TOKEN=dfp_...` before starting Claude Code.
+"Personal Access Tokens" in `backend/docs/API.md`), set `DEERFLOW_TOKEN`
+to it, and `export DEERFLOW_TOKEN` before starting Claude Code.
 
 Send the token only on the thread and run calls (sections 2, 3, 11 and 12)
 and, on deployments where the operator has enabled `agents_api.enabled`, on
