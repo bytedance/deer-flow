@@ -5,9 +5,43 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
+from typing import NamedTuple
 from uuid import uuid4
 
 from deerflow.approvals.store import ApprovalConflict
+
+
+class RecordedDecision(NamedTuple):
+    """What recording a decision settled, and what the caller needs to know.
+
+    ``decision`` is the decision that is in effect afterwards. It is the one
+    the store holds, so it is authoritative when the write that was attempted
+    lost a race against another writer.
+
+    ``prior_authorization`` reports that an earlier authorization may already
+    have taken effect, which happens when a checkpoint replays an approval
+    that was answered before the tool result was saved.
+    """
+
+    decision: str | None
+    prior_authorization: bool
+
+
+def _settled_decision(row):
+    """The decision an approval row records, or None when it records none.
+
+    A consumed row carries the decision it settled with. A decided row still
+    has no decision of its own; its decision is the option the human picked.
+    """
+    if not row:
+        return None
+    if row.get("decision"):
+        return row["decision"]
+    recorded = (row.get("response") or {}).get("responses") or []
+    for item in recorded:
+        if isinstance(item, dict) and item.get("option_id"):
+            return item["option_id"]
+    return None
 
 
 class ApprovalRuntime:
@@ -98,6 +132,12 @@ class ApprovalRuntime:
         return {"responses": [{"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "option_id": "reject"}]}
 
     async def record_decision(self, plan, decision, *, arguments=None):
+        """Record a decision and report what it settled.
+
+        The returned :class:`RecordedDecision` carries the decision that is in
+        effect, which is the authoritative one when the approval was already
+        settled, and whether an earlier authorization may have taken effect.
+        """
         self._check_active()
         # Automatic outcomes retain only identifiers and assessment. Human
         # reviews retain the exact proposal, needed for inspecting/revoking a
@@ -117,13 +157,26 @@ class ApprovalRuntime:
         if decision == "reject" and row is not None and row["kind"] == "audit":
             prior_authorization = row["decision"] in ("approve", "approve_thread", "edit", "allow") or (row["response"] or {}).get("prior_authorization") is True
         response = {**(row["response"] or {}), "prior_authorization": True} if prior_authorization else None
-        await self.store.finish(plan["request_id"], scope=self.scope, decision=decision, response=response)
+        try:
+            settled = await self.store.finish(plan["request_id"], scope=self.scope, decision=decision, response=response)
+        except ApprovalConflict:
+            # The approval was settled by another writer. The decision that is
+            # already in effect is the authoritative one, so report it rather
+            # than the one that lost the race.
+            current = await self.store.get(plan["request_id"], scope=self.scope)
+            if current is None or current["status"] not in ("pending", "decided", "consumed"):
+                # The request is no longer active at all, e.g. it was revoked
+                # or cancelled. That is not a lost race, and the caller has to
+                # see it.
+                raise
+            settled = _settled_decision(current)
+            if settled is None:
+                raise
         if self.journal is not None:
             self.journal.record_middleware(
                 "tool_approval", name="ToolApprovalMiddleware", hook="wrap_tool_call", action=decision, changes={"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "tool_name": plan["tool_name"], "mode": plan["mode"]}
             )
-
-        return prior_authorization
+        return RecordedDecision(decision=settled, prior_authorization=prior_authorization)
 
     async def record_usage(self, response, model_name):
         if self.journal is None:

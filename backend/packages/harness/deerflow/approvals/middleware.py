@@ -336,8 +336,25 @@ class ToolApprovalMiddleware(AgentMiddleware):
         except Exception:
             return denial(request, "Invalid, stale, or schema-incompatible approval response.")
         prior_authorization = False
+        settled = None
         if bridge is not None:
-            prior_authorization = await bridge.record_decision(plan, decision, arguments=args)
+            recorded = await bridge.record_decision(plan, decision, arguments=args)
+            prior_authorization = recorded.prior_authorization
+            settled = recorded.decision
+            # The store holds the decision that is in effect. A write that lost
+            # a race does not decide the outcome here, so the settled decision
+            # is used instead of the one this call wanted to write.
+            if settled is not None and settled != decision:
+                # The recorded decision and this call's response are not the
+                # same answer, so this call's arguments do not belong to the
+                # decision in effect. An approve runs the call as it was
+                # proposed, and an edit needs arguments this call does not
+                # carry, so the operation is refused rather than run with
+                # arguments nobody approved.
+                if settled == "edit":
+                    return denial(request, "The approval was settled with a different decision.")
+                decision = settled
+                args = plan["args"]
         if decision == "reject":
             reason = next((item.get("value", "") for item in response["responses"] if item.get("request_id") == plan["request_id"]), "")
             return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(reason)[:2000])

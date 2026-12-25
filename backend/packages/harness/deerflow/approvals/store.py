@@ -123,7 +123,21 @@ class ApprovalStore:
         A recorded human answer is authoritative, so a decided row may only be
         consumed with the answer that was recorded for it. A consumed row is
         terminal: the same decision is idempotent, a different one is refused.
+
+        An audit row is different. It records an automatic outcome rather than
+        a human answer, so a replayed rejection may settle it with a different
+        decision, which is how the row stops carrying a usable thread grant.
+        The evidence that an earlier authorization happened is kept by adding
+        it to the recorded response, so a later read still sees it.
         """
+        if row["kind"] == "audit":
+            values = {"status": "consumed", "decision": decision}
+            if response is not None:
+                # Evidence is added to the recorded response; a recorded answer
+                # is never replaced by it.
+                merged = {**(row["response"] or {}), **copy.deepcopy(response)}
+                values["response"] = merged
+            return values
         if row["status"] == "consumed":
             if row["decision"] != decision or (response is not None and row["response"] != response):
                 raise ApprovalConflict("Approval already settled with a different decision")
@@ -140,13 +154,16 @@ class ApprovalStore:
             values["response"] = copy.deepcopy(response)
         return values
 
-    async def finish(self, request_id, *, scope, decision, response=None) -> None:
+    async def finish(self, request_id, *, scope, decision, response=None) -> str:
         """Compare-and-set the terminal state of an approval.
 
         A pending request may be consumed, and a decided request may be
         consumed with the answer that was recorded for it. A terminal write
         never replaces a recorded answer with a different decision, and it
         never changes an already-effective decision.
+
+        Returns the decision that is in effect afterwards, which is the
+        authoritative one when the row was already settled.
         """
         if self.sf is None:
             async with self.lock:
@@ -155,16 +172,16 @@ class ApprovalStore:
                     raise ApprovalConflict("Approval is no longer active")
                 values = self._terminal_values(row, decision=decision, response=response)
                 if values is None:
-                    return
+                    return row["decision"]
                 row.update(**values)
-            return
+                return row["decision"]
         for _ in range(3):
             row = await self.get(request_id, scope=scope)
             if row is None or row["status"] not in ("pending", "decided", "consumed"):
                 raise ApprovalConflict("Approval is no longer active")
             values = self._terminal_values(row, decision=decision, response=response)
             if values is None:
-                return
+                return row["decision"]
             # The status is part of the comparison, so a write that raced with
             # a decision or another terminal write matches nothing and is
             # re-evaluated against the state that actually landed.
@@ -172,7 +189,7 @@ class ApprovalStore:
                 result = await session.execute(update(ToolApprovalRow).where(*self._scope(scope), ToolApprovalRow.request_id == request_id, ToolApprovalRow.status == row["status"]).values(**values))
                 await session.commit()
                 if result.rowcount == 1:
-                    return
+                    return values["decision"]
         raise ApprovalConflict("Approval was settled by another writer")
 
     async def cancel_run(self, run_id, *, scope):

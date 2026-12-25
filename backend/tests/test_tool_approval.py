@@ -1324,3 +1324,97 @@ async def test_repeating_the_same_terminal_write_is_idempotent(store):
     row = await store.get("request", scope=SCOPE)
     assert row["status"] == "consumed"
     assert row["decision"] == "approve"
+
+
+def _runtime_plan(request_id="request"):
+    return {
+        "request_id": request_id,
+        "tool_call_id": "call",
+        "fingerprint": "fingerprint",
+        "tool_name": "tool",
+        "mode": "ask",
+        "reason": "reason",
+        "args": {"value": 1},
+        "descriptor": {"source": "model"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_record_decision_reports_the_decision_that_is_in_effect(store):
+    """The runtime reports the decision that is authoritative, not the one requested."""
+    bridge = ApprovalRuntime(store, scope=SCOPE, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        await store.create(pending())
+        assert await bridge.record_decision(_runtime_plan(), "approve") == "approve"
+        row = await store.get("request", scope=SCOPE)
+        assert row["status"] == "consumed"
+        assert row["decision"] == "approve"
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_record_decision_reports_the_settled_decision_when_a_write_loses_the_race(store):
+    """A contradicting write reports the decision that is already in effect."""
+    bridge = ApprovalRuntime(store, scope=SCOPE, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        await store.create(pending())
+        await store.finish("request", scope=SCOPE, decision="approve")
+        assert await bridge.record_decision(_runtime_plan(), "reject") == "approve"
+        row = await store.get("request", scope=SCOPE)
+        assert row["decision"] == "approve"
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_record_decision_reports_the_settled_decision_after_a_human_answer(store):
+    """A recorded human answer stays the decision the runtime reports."""
+    bridge = ApprovalRuntime(store, scope=SCOPE, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
+    try:
+        await store.create(pending())
+        await store.decide("request", answer, scope=SCOPE, fingerprint="fingerprint")
+        assert await bridge.record_decision(_runtime_plan(), "approve") == "approve"
+        row = await store.get("request", scope=SCOPE)
+        assert row["response"] == answer
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_human_answer_cannot_be_contradicted_by_a_terminal_write(store):
+    """The recorded answer wins over a terminal write that contradicts it."""
+    bridge = ApprovalRuntime(store, scope=SCOPE, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
+    try:
+        await store.create(pending())
+        await store.decide("request", answer, scope=SCOPE, fingerprint="fingerprint")
+        assert await bridge.record_decision(_runtime_plan(), "reject") == "approve"
+        row = await store.get("request", scope=SCOPE)
+        # The contradicting write is refused, so the row keeps the answer.
+        assert row["status"] == "decided"
+        assert row["decision"] is None
+        assert row["response"] == answer
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_an_audit_record_moves_from_pending_to_consumed(store):
+    """An approval that no one was asked about is still recorded as settled."""
+    scope = ("audit-owner", "audit-thread", "audit-incarnation")
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    plan = _runtime_plan("audit-request")
+    try:
+        # No live row exists, so the runtime writes the audit record itself.
+        assert await bridge.record_decision(plan, "deny") == "deny"
+        row = await store.get("audit-request", scope=scope)
+        assert row["kind"] == "audit"
+        assert row["status"] == "consumed"
+        assert row["decision"] == "deny"
+        # The audit record keeps the identifiers and the assessment, not the arguments.
+        assert row["payload"]["tool_name"] == "tool"
+        assert "arguments" not in row["payload"]
+    finally:
+        await bridge.close()
