@@ -135,6 +135,8 @@ export interface Translations {
       failedHint: string;
       noPageHint: string;
       guideHint: string;
+      registryMatch: string;
+      registryMatchHint: string;
       technicalDetails: string;
       category: string;
       package: string;
@@ -170,26 +172,9 @@ export interface Translations {
         other: string;
       };
     };
+    registryUnavailable: string;
     catalog: Record<
-      | "officePreview"
-      | "workspaceSearch"
-      | "workflows"
-      | "reportSections"
-      | "agentTeams"
-      | "bookmarks"
-      | "context"
-      | "classify"
-      | "screening"
-      | "retrieval"
-      | "knowledge"
-      | "knowledgeManagement"
-      | "knowledgePlatform"
-      | "knowledgeCenter"
-      | "skillEvolution"
-      | "runPostmortem"
-      | "weknora"
-      | "lightrag"
-      | "example",
+      "bookmarks" | "example",
       {
         title: string;
         description: string;
@@ -1077,6 +1062,12 @@ export interface Translations {
     title: string;
     description: string;
     followUpPending: string;
+    followUpUnknown: string;
+    outcomeUnknown: string;
+    outcomeUnknownCount: (count: number) => string;
+    outcomeUnknownHint: string;
+    errorDetails: string;
+    attemptId: string;
     followUpStopped: string;
     workerUnavailable: string;
     empty: string;
@@ -1997,6 +1988,7 @@ export interface Translations {
   // Subtasks
   subtasks: {
     subtask: string;
+    stepsUnavailable: string;
     executing: (count: number) => string;
     in_progress: string;
     completed: string;

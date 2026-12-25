@@ -346,6 +346,13 @@ attachments and reconcile partial transfers.
 
 Execute the agent with input.
 
+On a normal follow-up at the current thread head, the worker preserves completed
+tool results visible in thread state from the last batch, along with state
+updates from those tasks (such as viewed image metadata), even if the next
+checkpoint was never saved. Explicit input fields take precedence over recovered
+fields other than messages. Sending a message does not resume unfinished
+tools. Explicit checkpoint replay and approval resumes follow separate paths.
+
 ```http
 POST /api/langgraph/threads/{thread_id}/runs
 Content-Type: application/json
@@ -508,6 +515,11 @@ when available and suggests continuing the conversation. Use `stop_reason`
 for programmatic handling. Other failures return a generic summary to keep
 exception details private. Non-error runs omit the field. The run messages
 endpoint returns conversation messages and does not carry stream error frames.
+
+`POST .../runs/wait` and `POST /api/runs/wait` also always return a non-empty
+`error` string when `status` is `error`: the recorded message when present, the
+step-limit explanation for `recursion_capped` records without one, or
+`"Run failed."` otherwise. `__error__.message` matches that `error` string.
 
 **Configurable Options:**
 - `model_name` (string): Override the default model

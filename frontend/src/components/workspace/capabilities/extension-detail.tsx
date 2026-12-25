@@ -193,6 +193,26 @@ export function ExtensionDetail({
               <ExternalLinkIcon className="size-3.5" />
             </a>
           )}
+          {entry.registryMatch && (
+            <section className="mt-6 border-t pt-5 text-sm">
+              <h3 className="font-semibold">{copy.detail.registryMatch}</h3>
+              <p className="text-muted-foreground my-2">
+                {copy.detail.registryMatchHint}
+              </p>
+              <a
+                className="break-words underline"
+                href={entry.registryMatch.guide}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {entry.registryMatch.title}{" "}
+                <ExternalLinkIcon className="inline size-3.5" />
+              </a>
+              <p className="mt-1 font-mono text-xs break-all">
+                {entry.registryMatch.package}
+              </p>
+            </section>
+          )}
           <details className="group mt-6 border-t pt-5">
             <summary className="text-muted-foreground hover:text-foreground flex cursor-pointer list-none items-center justify-between gap-3 text-xs [&::-webkit-details-marker]:hidden">
               {copy.detail.technicalDetails}

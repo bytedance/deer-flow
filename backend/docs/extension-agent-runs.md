@@ -66,9 +66,13 @@ capabilities or interpret the revision as cross-process recovery authority.
   implicitly interrupting each other.
 - `get(thread_id, run_id)` returns an `AgentRun` with IDs, status, originating
   assistant, and stop reason. It follows the normal owner-scoped run API.
-- `wait(thread_id, run_id, timeout=60)` polls until the run leaves pending/running.
-  The timeout must be positive and at most 3600 seconds. Timeout or cancellation
-  of the waiting task leaves the Agent run active; call `cancel` explicitly.
+- `wait(thread_id, run_id, timeout=60)` returns an `AgentRun` once the run store
+  commits a pause or terminal status. The live `get()` view can show a pause
+  earlier. For tool approvals, the store commits the approval request ID and
+  pause together. After `wait()` returns `waiting_for_input`, you can submit
+  the matching response immediately. Another caller can still claim the slot.
+  The timeout must be positive and at most 3600 seconds. Timing out or cancelling
+  the wait leaves the Agent run active. Call `cancel` explicitly to stop it.
 - `get_state(thread_id)` returns the latest normal thread-state projection,
   including values, next nodes and interrupt information. This is **mutable
   thread state**, not a snapshot permanently associated with a run ID.

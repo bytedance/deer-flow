@@ -730,6 +730,48 @@ def _make_channel_manager(tmp_path):
     return bus, store, ChannelManager(bus=bus, store=store)
 
 
+async def _replay_channel_sse(tmp_path, monkeypatch, frames, *, finish="end"):
+    from langgraph_sdk.client import LangGraphClient
+
+    from app.gateway.services import format_sse
+
+    monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
+    bus, _, manager = _make_channel_manager(tmp_path)
+    outbound = []
+    waiting = asyncio.Event()
+
+    async def capture(message):
+        outbound.append((message.text, message.is_final))
+
+    async def body():
+        for frame in frames:
+            yield frame.encode()
+        if finish == "end":
+            yield format_sse("end", None).encode()
+        elif finish == "cancel":
+            waiting.set()
+            await asyncio.Event().wait()
+
+    def stream(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    bus.subscribe_outbound(capture)
+    inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
+        chat = manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
+        if finish == "cancel":
+            task = asyncio.create_task(chat)
+            try:
+                await asyncio.wait_for(waiting.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            await chat
+    return outbound
+
+
 class TestChannelManager:
     def test_get_client_includes_csrf_header_and_cookie(self):
         from app.channels.manager import ChannelManager
@@ -2501,6 +2543,7 @@ class TestChannelManager:
         _run(go())
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("early_snapshot", [False, True], ids=["no-early-state", "after-tool"])
     @pytest.mark.parametrize(
         "event, parts, expected, snapshot",
         [
@@ -2509,34 +2552,51 @@ class TestChannelManager:
         ],
         ids=["numeric-fallback", "cjk-progress"],
     )
-    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot):
+    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot, early_snapshot):
         from langchain_core.messages import AIMessageChunk
-        from langgraph_sdk.client import LangGraphClient
 
         from app.gateway.services import format_sse
         from deerflow.runtime.serialization import serialize_messages_tuple
 
-        monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
-        bus, _, manager = _make_channel_manager(tmp_path)
-        outbound = []
-
-        async def capture(message):
-            outbound.append((message.text, message.is_final))
-
-        bus.subscribe_outbound(capture)
-        frames = [format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts]
+        frames = []
+        if early_snapshot:
+            messages = [
+                {"type": "human", "content": "Hello"},
+                {"type": "ai", "id": "plan", "content": "Let me check.", "tool_calls": [{"name": "read_file", "id": "lookup"}]},
+                {"type": "tool", "name": "read_file", "tool_call_id": "lookup", "content": "ok"},
+            ]
+            frames.append(format_sse("values", {"messages": messages}))
+        frames.extend(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts)
         if snapshot is not None:
             frames.append(format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": snapshot}]}))
-        frames.append(format_sse("end", None))
+            frames.append(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=""), {}))))
 
-        def stream(request):
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(frames))
-
-        inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
-            await manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
-
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames)
         assert outbound == [(parts[0] + " ▉", False), (expected + " ▉", False), (snapshot or expected, True)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message_id, tail, finish, expected",
+        [
+            pytest.param("answer", "\n", "end", "112 total", id="same-id-newline"),
+            pytest.param("next", "\n", "end", "112 total", id="new-id-newline"),
+            pytest.param("next", [{"type": "reasoning", "text": "private"}], "end", "112 total", id="reasoning"),
+            pytest.param("next", [{"type": "reasoning", "text": "private"}, {"type": "text", "text": "113 records"}], "end", "113 records", id="mixed"),
+            pytest.param("next", "113 rec", "eof", "112 total", id="early-eof"),
+            pytest.param("next", "113 rec", "cancel", "112 total", id="cancelled"),
+        ],
+    )
+    async def test_streaming_chat_only_replaces_snapshot_with_completed_visible_text(self, tmp_path, monkeypatch, message_id, tail, finish, expected):
+        from app.gateway.services import format_sse
+
+        frames = [
+            format_sse("messages", [{"type": "AIMessageChunk", "id": "answer", "content": "112 records"}, {}]),
+            format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": "112 total"}]}),
+            format_sse("messages", [{"type": "AIMessageChunk", "id": message_id, "content": tail}, {}]),
+        ]
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish=finish)
+        assert [text for text, final in outbound if final] == [expected]
+        assert all("private" not in text for text, _ in outbound)
 
     def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
@@ -14711,7 +14771,7 @@ def test_accumulate_stream_text_merges_multi_chunk_assistant_stream_across_one_m
     for delta in ("Hello", " ", "world", "!"):
         text, current = _accumulate(buffers, current, [{"id": "ai-1", "content": delta, "type": "AIMessageChunk"}, {"langgraph_node": "agent"}])
         seen.append(text)
-    assert seen == ["Hello", "Hello ", "Hello world", "Hello world!"]
+    assert seen == ["Hello", None, "Hello world", "Hello world!"]
     assert current == "ai-1"
     assert buffers == {"ai-1": "Hello world!"}
 

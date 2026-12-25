@@ -955,3 +955,40 @@ async def test_recovery_accepts_existing_owner_terminal_without_rewriting_source
     terminal = await terminal_events(runtime, record)
     assert terminal == [owner_event]
     assert terminal[0]["metadata"]["recovered"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "error_message"),
+    [(RuntimeError, ""), (ValueError, "   ")],
+    ids=["empty-message", "whitespace-message"],
+)
+async def test_exception_without_message_records_and_streams_a_nonempty_error(runtime, monkeypatch, error_type, error_message):
+    published: list[tuple[str, object]] = []
+    original_publish = MemoryStreamBridge.publish
+
+    async def capture_publish(self, run_id, event, data):
+        published.append((event, data))
+        await original_publish(self, run_id, event, data)
+
+    monkeypatch.setattr(MemoryStreamBridge, "publish", capture_publish)
+    injected: list[bool] = []
+
+    def fail_without_message(state):
+        injected.append(True)
+        raise error_type(error_message)
+
+    saver = InMemorySaver()
+    graph = StateGraph(dict).add_node("boom", fail_without_message).add_edge(START, "boom").add_edge("boom", END).compile(checkpointer=saver)
+    run = await runtime.start(agent=graph, checkpointer=saver)
+    await settled(run.task)
+
+    assert injected
+    row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
+    error_frames = [data for event, data in published if event == "error"]
+    assert run.record.status == RunStatus.error and row["status"] == "error"
+    assert isinstance(run.record.error, str) and run.record.error.strip()
+    assert error_type.__name__ in run.record.error
+    assert row["error"] == run.record.error
+    assert len(error_frames) == 1
+    assert error_frames[0]["message"] == run.record.error

@@ -6,6 +6,7 @@ checks exactly what would reach the public deployment.
 
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 from pathlib import Path
@@ -22,6 +23,7 @@ echo called >> "$CURL_LOG"
 for arg in "$@"; do
     case "$arg" in
         file=@*) cp "${arg#file=@}" "$UPLOAD_COPY" ;;
+        framework=*) printf '%s' "${arg#framework=}" > "$FRAMEWORK_COPY" ;;
     esac
 done
 echo '{"previewUrl":"https://preview.invalid","claimUrl":"https://claim.invalid"}'
@@ -36,10 +38,12 @@ def _run(tmp_path: Path, target: Path, **extra_env: str) -> tuple[subprocess.Com
     curl.chmod(0o755)
     upload = tmp_path / "uploaded.tgz"
     log = tmp_path / "curl.log"
+    caller_path = extra_env.pop("PATH", os.environ["PATH"])
     env = {
         **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "PATH": f"{bin_dir}{os.pathsep}{caller_path}",
         "UPLOAD_COPY": str(upload),
+        "FRAMEWORK_COPY": str(tmp_path / "framework.txt"),
         "CURL_LOG": str(log),
         # macOS bsdtar otherwise adds AppleDouble "._*" entries for extended
         # attributes, with or without this change.
@@ -193,3 +197,120 @@ def test_unreadable_project_file_stops_the_deploy(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert not log.exists()
+
+
+@pytest.mark.parametrize(
+    ("package_json", "expected_framework"),
+    [
+        ('{"dependencies":{"@remix-run/react":"^2.15.0"},"devDependencies":{"vite":"^5.4.0"}}', "remix"),
+        ('{"dependencies":{"@react-router/node":"^7.1.0"},"devDependencies":{"@react-router/dev":"^7.1.0","vite":"^6.0.0"}}', "react-router"),
+        (
+            '{"scripts":{"build":"shopify hydrogen build"},"dependencies":{"@shopify/hydrogen":"^2024.7.0","@remix-run/react":"^2.12.0"}}',
+            "hydrogen",
+        ),
+        (
+            '{"scripts":{"build":"shopify hydrogen build"},"dependencies":{"@shopify/hydrogen":"^2025.1.0","@react-router/node":"^7.1.0","@react-router/dev":"^7.1.0"}}',
+            "hydrogen",
+        ),
+        ('{"devDependencies":{"@redwoodjs/core":"^8.4.0"}}', "redwoodjs"),
+        ('{"dependencies":{"@polymer/polymer":"^3.5.0"}}', "polymer"),
+        ('{"dependencies":{"@sanity/cli":"^2.35.0"}}', "sanity"),
+        (
+            '{"scripts":{"build":"sanity build"},"devDependencies":{"@sanity/cli":"^2.35.0","vite":"^6.0.0"}}',
+            "sanity",
+        ),
+        (
+            '{"scripts":{"build":"vite build","codegen":"sanity typegen generate"},"devDependencies":{"@sanity/cli":"^3.60.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        ('{"dependencies":{"sanity":"^3.60.0","@sanity/vision":"^3.60.0"}}', "sanity-v3"),
+        ('{"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}', "storybook"),
+        (
+            '{"scripts":{"build":"storybook build"},"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}',
+            "storybook",
+        ),
+        (
+            '{"scripts":{"build":"vite build","storybook":"storybook dev"},"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"vite build --mode storybook"},"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}',
+            "vite",
+        ),
+        ('{"dependencies":{"react":"^19.0.0","@sanity/client":"^6.22.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependencies":{"react":"^19.0.0","@remix-run/router":"^1.21.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependencies":{"react":"^19.0.0","@react-router/dom":"^7.1.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependencies":{"react":"^19.0.0","@storybook/icons":"^1.2.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependenc\\u0069es":{"next":"^14.1.0"}}', "nextjs"),
+        ('{"devDependencies":{"@remix-run/\\u0072eact":"^2.15.0","vite":"^5.4.0"}}', "remix"),
+        (
+            '{\n  "name": "next",\n  "description": "say \\"next\\" {gatsby}",\n  "scripts": {"next": "vite build"},\n  "peerDependencies": {"gatsby": "^5.0.0"},\n  "devDependencies": {"vite": "^6.0.0"}\n}\n',
+            "vite",
+        ),
+        ('{"name":"astro","scripts":{"express":"node server.js"}}', "null"),
+    ],
+)
+def test_framework_detection_reads_dependency_keys_and_framework_packages(
+    tmp_path: Path, package_json: str, expected_framework: str
+) -> None:
+    project = tmp_path / "project"
+    _write(project, {"package.json": package_json, "index.js": "export default {};\n"})
+
+    result, _upload, _log = _run(tmp_path, project)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "framework.txt").read_text(encoding="utf-8") == expected_framework
+
+
+def _restricted_shell_bin(root: Path, *, include_awk: bool) -> Path:
+    shell_bin = root / ("shell_with_awk" if include_awk else "shell_no_awk")
+    shell_bin.mkdir()
+    tools = [
+        "bash", "basename", "cat", "cp", "cut", "find", "grep", "gzip", "head",
+        "mkdir", "mktemp", "mv", "pwd", "rm", "sed", "sh", "tar", "tr", "wc",
+    ]
+    if include_awk:
+        tools.append("awk")
+    for tool in tools:
+        if target := shutil.which(tool):
+            (shell_bin / tool).symlink_to(target)
+    return shell_bin
+
+
+def test_restricted_path_without_python_or_node_uses_awk_fallback_and_preserves_static_html(
+    tmp_path: Path,
+) -> None:
+    awk_path = str(_restricted_shell_bin(tmp_path, include_awk=True))
+    no_parser_path = str(_restricted_shell_bin(tmp_path, include_awk=False))
+    awk_cases = [
+        ('{"dependencies":{"next":"^14.1.0"}}', "nextjs"),
+        ('{"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependenc\\u0069es":{"next":"^14.1.0"}}', "nextjs"),
+        ('{"scripts":{"build":"vite build --mode storybook"},"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+    ]
+    for idx, (pkg_json, expected) in enumerate(awk_cases):
+        case_dir = tmp_path / f"awk_case_{idx}"
+        case_dir.mkdir()
+        _write(case_dir / "project", {"package.json": pkg_json, "index.js": "export default {};\n"})
+        result, _upload, _log = _run(case_dir, case_dir / "project", PATH=awk_path)
+        assert result.returncode == 0, result.stderr
+        assert (case_dir / "framework.txt").read_text(encoding="utf-8") == expected
+
+    # If no JSON parser at all (not even awk) is available for a package.json project,
+    # fail with a clear diagnostic before uploading instead of sending framework=null.
+    no_parser_case = tmp_path / "no_parser_pkg"
+    no_parser_case.mkdir()
+    _write(no_parser_case / "project", {"package.json": '{"dependencies":{"next":"^14.1.0"}}'})
+    failed, upload, log = _run(no_parser_case, no_parser_case / "project", PATH=no_parser_path)
+    assert failed.returncode == 1
+    assert "cannot parse" in failed.stderr
+    assert not log.exists() and not upload.exists()
+
+    # Static HTML projects without package.json keep deploying under restricted PATH.
+    static_case = tmp_path / "static_no_parser"
+    static_case.mkdir()
+    _write(static_case / "project", {"report.html": "<h1>static</h1>"})
+    result, upload, _log = _run(static_case, static_case / "project", PATH=no_parser_path)
+    assert result.returncode == 0, result.stderr
+    assert _members(upload) == {"index.html"}
+    assert (static_case / "framework.txt").read_text(encoding="utf-8") == "null"
