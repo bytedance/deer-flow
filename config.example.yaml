@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 70
+config_version: 71
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -32,11 +32,13 @@ config_version: 70
 # Optional per-model request pacing (inside a models[] entry):
 # request_admission:
 #   requests_per_minute: 60
+#   tokens_per_minute: 100000       # optional, estimated tokens in a rolling 60s window
+#   output_reserve_tokens: 0        # extra tokens per attempt when TPM is enabled
 #   group: shared-provider-account  # optional; defaults to the model config name
 #   max_wait_seconds: 300
 #   max_queue_size: 256
-# Off unless configured. Shared groups require identical settings; restart after
-# changes. Process-local RPM only, not TPM or a cluster-wide quota. See the
+# Off unless configured. Budgets apply per process. Shared groups require
+# identical settings. Restart after changes. See the
 # "Model request admission" section in backend/docs/CONFIGURATION.md.
 
 # ============================================================================
@@ -1870,6 +1872,10 @@ uploads:
 # Serves workspace file operations
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
+  # Startup-only namespace for new, external, or migrated sandbox providers
+  # (default: {}). Built-in providers keep their existing top-level fields;
+  # provider-specific option key checks currently run via resolve_and_validate_sandbox_config().
+  # options: {}
   # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
   # sandbox work with the first model call. Disabled by default; ignored by
   # other providers.
@@ -2333,6 +2339,9 @@ subagent_runtime:
 # - running: items from one batch allowed to hold real execution slots
 subagent_batches:
   enabled: false
+  # Frozen for each newly submitted batch. conservative blocks automatic replay
+  # after dispatch when the outcome is unknown; existing batches keep their policy.
+  recovery_policy: retry  # retry | conservative
   poll_interval_seconds: 1
   lease_seconds: 120
   max_items_per_batch: 5000
@@ -3146,22 +3155,21 @@ database:
 # ============================================================================
 # Run Events Configuration
 # ============================================================================
-# Storage backend for run events (messages + execution traces).
+# The chat history and execution traces use this store. Checkpoints can
+# contain only the latest messages after context compaction.
 #
-# backend: memory  -- No persistence, data lost on restart (default)
-# backend: db      -- SQL database via ORM, full query capability (production)
+# backend: db      -- Use the configured SQLite or PostgreSQL database (default).
+#                     With database.backend: memory, events stay in memory.
+# backend: memory  -- Lose history on Gateway restart, even with a persistent database.
 # backend: jsonl   -- Append-only JSONL files (lightweight single-node persistence)
 # backend: <name>  -- A store registered by an enabled extension; Gateway startup
 #                     stops if no loaded extension provides that name
 #
-# run_events:
-#   backend: memory
-#   max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
-#   track_token_usage: true     # Accumulate token counts to RunRow
+# Export any chats held in memory before restarting the Gateway to change stores.
 run_events:
-  backend: memory
-  max_trace_content: 10240
-  track_token_usage: true
+  backend: db
+  max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
+  track_token_usage: true     # Accumulate token counts to RunRow
   # With a fencing-capable SQL RunStore and DB event store:
   # off: host-authorized writes still check Run incarnation, epoch and state;
   #      stale Journal flushes after takeover or deletion may be rejected.

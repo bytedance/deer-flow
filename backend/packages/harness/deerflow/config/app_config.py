@@ -363,7 +363,7 @@ class AppConfig(BaseModel):
         default_factory=RunEventsConfig,
         description=format_field_description(
             "run_events",
-            field_doc="Run-event store backend (memory for dev, db for production queries, jsonl for lightweight single-node persistence).",
+            field_doc="Run-event store backend (db by default for chat history and traces, memory for development, jsonl for single-node file storage).",
         ),
     )
     agent_storage: AgentStorageConfig = Field(
