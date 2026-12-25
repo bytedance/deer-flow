@@ -2135,8 +2135,9 @@ stripped from client-supplied messages and state updates.
 **IM notices ("scheduled task updates").** With `channel_connections.enabled`,
 each item of `GET /api/channels/providers` carries
 `proactive_notifications` (bool): whether scheduled-task updates are pushed to
-that app. Only providers with proactive push (WeCom, Feishu/Lark, WeChat and QQ private chat today) get notices; the
-others get none, and Settings says so. An occurrence sends at most one message,
+that app. WeCom, Feishu/Lark, WeChat, QQ private chat and opt-in DingTalk private
+chat support proactive push. Settings shows which apps support it.
+An occurrence queues at most one notice per target,
 in the owner's `locale` preference (see Account Preferences), else
 `channel_connections.notification_locale`. Notices carry no IDs and no links;
 see `backend/docs/CONFIGURATION.md` for the events and the merge rule.
@@ -2584,11 +2585,16 @@ Both require `X-Expected-User-Id` matching the authenticated viewer; a stale
 account returns 409. Session mutations retain normal CSRF protection. The local
 auth-disabled default identity is supported without creating an auth account.
 
-GET and PATCH return `{ "feishu": true, "wecom": true, "wechat": true, "qq": true }`
-with the owner's effective booleans. PATCH accepts only supplied provider fields,
-strict booleans or `null` (reset to enabled); other fields are rejected. Missing
-preferences preserve the existing connected-channel default. Browser notification
-preferences and chat connection state remain independent.
+With no overrides, GET and PATCH return `{ "feishu": true, "wecom": true, "wechat": true, "qq": true, "dingtalk": false }`.
+PATCH accepts strict booleans or `null` for known provider and event fields.
+Resetting DingTalk switches it off and cancels its pending notices. Other
+providers reset to on. Ordinary tasks and goals also require the matching
+event preference (`run_completed`, `run_failed` or `human_input_requested`),
+which defaults to off. For DingTalk, `GET /api/channels/providers` reports
+`private_notification_ready` separately from runtime connection status.
+`private_notification_restricted` is `true` when a private chat is linked but
+the robot's `allowed_users` excludes it.
+Browser notification preferences and chat connection state remain independent.
 
 Opt-out and cancellation of that owner's pending/sending outbox rows for the
 provider commit together; the internal terminal reason is `disabled_by_owner`.

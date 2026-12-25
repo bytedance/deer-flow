@@ -28,6 +28,7 @@ from deerflow.sandbox.skill_view import (
 from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.status_contract import (
     SUBAGENT_ERROR_KEY,
     SUBAGENT_MODEL_NAME_KEY,
@@ -363,6 +364,67 @@ async def _no_sleep(_: float) -> None:
 class _DummyScheduledTask:
     def add_done_callback(self, _callback):
         return None
+
+
+def test_task_tool_rejects_more_acceptance_criteria_than_the_bound():
+    """A checklist past the documented bound must be rejected, not truncated.
+
+    ``normalize_acceptance_criteria`` cuts the list down to
+    ``MAX_ACCEPTANCE_CRITERIA`` entries without a signal, so the tool has to
+    refuse the delegation and let the model shorten or split it.
+    """
+    result = _run_task_tool(
+        runtime=None,
+        description="too many criteria",
+        prompt="do work",
+        subagent_type="general-purpose",
+        tool_call_id="tc-many",
+        acceptance_criteria=["c"] * (MAX_ACCEPTANCE_CRITERIA + 1),
+    )
+
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert f"at most {MAX_ACCEPTANCE_CRITERIA} are allowed" in message.content
+
+
+def test_task_tool_rejects_an_acceptance_criterion_longer_than_the_bound():
+    result = _run_task_tool(
+        runtime=None,
+        description="criterion too long",
+        prompt="do work",
+        subagent_type="general-purpose",
+        tool_call_id="tc-long",
+        acceptance_criteria=["x" * (MAX_CRITERION_CHARS + 1)],
+    )
+
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert f"limited to {MAX_CRITERION_CHARS} characters" in message.content
+
+
+def test_task_tool_accepts_the_exact_acceptance_criteria_bound(monkeypatch):
+    """The boundary itself must pass: the bound is a bound, not a limit the
+    model can never reach.
+
+    The delegation still fails on the unknown subagent, which proves the
+    checklist was not what stopped it.
+    """
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: None)
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+
+    result = _run_task_tool(
+        runtime=None,
+        description="at the bound",
+        prompt="do work",
+        subagent_type="general-purpose",
+        tool_call_id="tc-bound",
+        acceptance_criteria=["x" * MAX_CRITERION_CHARS] * MAX_ACCEPTANCE_CRITERIA,
+    )
+
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert "acceptance_criteria" not in message.content
+    assert "Unknown subagent type" in message.content
 
 
 def test_task_tool_returns_error_for_unknown_subagent(monkeypatch):
@@ -764,6 +826,7 @@ def test_task_tool_installs_and_closes_narrow_middleware_recorder(monkeypatch):
     proxy = kwargs["loop_detection_recorder"]
     assert kwargs["tool_promotion_recorder"] is proxy
     assert kwargs["tool_progress_recorder"] is proxy
+    assert kwargs["guardrail_recorder"] is proxy
     assert proxy.is_closed is True
     proxy.record_middleware(tag="loop_detection", name="LoopDetectionMiddleware", hook="after_model", action="warn", changes={})
     journal.record_middleware.assert_not_called()
