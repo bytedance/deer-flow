@@ -38,6 +38,7 @@ async def schedule_task(
     task_id: str | None = None,
     title: str | None = None,
     prompt: str | None = None,
+    reminder_text: str | None = None,
     stop_condition: str | None = None,
     schedule_type: Literal["once", "interval", "cron"] | None = None,
     schedule_spec: dict[str, Any] | None = None,
@@ -54,6 +55,12 @@ async def schedule_task(
     Use create only after the user asked for scheduled or recurring work. Ask
     first when the timing or the work itself is unclear. Write the title,
     prompt and stop_condition in the user's language.
+
+    For a one-time literal reminder in a linked Telegram private chat, use
+    reminder_text instead of prompt. Copy the exact message from the current
+    user turn. Ask for the wording if missing. It goes only to this chat at
+    run_at without another model call. Never substitute an agent task when
+    reminder delivery is unavailable. Use prompt for work requiring inference.
 
     Keep the parts of a task apart:
     - prompt: what every run does, written as instructions for a future run of
@@ -86,7 +93,7 @@ async def schedule_task(
     pass that with resume. Use delete only when the user explicitly asks to delete;
     it removes the run history.
 
-    Where results appear: each run posts its result in a new chat of its own,
+    Where agent results appear: each run posts its result in a new chat of its own,
     or in this chat when the task runs in this chat. Nothing else comes back
     to this conversation, so never promise to report back or tell the user
     here unless the task runs in this chat.
@@ -120,7 +127,8 @@ async def schedule_task(
         runtime: Injected runtime containing the host's conversation-bound capability.
         task_id: The task to act on, from list or an earlier result; required except for create and list.
         title: A short task title in the user's language; required for create.
-        prompt: Instructions for every run, in the user's language; required for create.
+        prompt: Instructions for every agent run; required unless creating a literal reminder.
+        reminder_text: Verbatim private reply for create with schedule_type once, up to 2000 characters.
         stop_condition: The user's stop rule in their own words; the run pauses its schedule when it holds.
         schedule_type: once, interval or cron; required for create.
         schedule_spec: run_at (local wall-clock ISO time) for once, every_seconds for interval, or a five-field cron for cron.
@@ -145,6 +153,7 @@ async def schedule_task(
             "task_id": task_id,
             "title": title,
             "prompt": prompt,
+            "reminder_text": reminder_text,
             "stop_condition": stop_condition,
             "schedule_type": schedule_type,
             "schedule_spec": schedule_spec,

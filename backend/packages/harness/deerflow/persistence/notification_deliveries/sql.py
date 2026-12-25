@@ -319,19 +319,18 @@ class NotificationDeliveryRepository:
             row = await session.get(NotificationDeliveryRow, delivery_id)
             if row is None:
                 raise LookupError(f"notification delivery {delivery_id} not found")
-            if row.status in _TERMINAL_DELIVERY_STATUSES:
+            reminder_receipt = row.event == "static_reminder" and claim_token is not None and row.claim_token == claim_token
+            if row.status in _TERMINAL_DELIVERY_STATUSES and not reminder_receipt:
                 # A late write after the row was already finalized (a crash
                 # handler racing a terminal mark_failed, or a stale claimant)
                 # must not reopen or relabel it.
                 logger.info("notification delivery %s is already %s; ignoring late mark_sent", delivery_id, row.status)
                 return self._to_dict(row)
             if claim_token is not None:
-                finalized = await self._fenced_completion(
-                    session,
-                    delivery_id,
-                    claim_token,
-                    values={"status": "sent", "sent_at": datetime.now(UTC), "claim_token": None},
-                )
+                values = {"status": "sent", "sent_at": datetime.now(UTC), "claim_token": None}
+                if reminder_receipt:
+                    values["last_error"] = None
+                finalized = await self._fenced_completion(session, delivery_id, claim_token, values=values)
                 if finalized is None:
                     return await self._fenced_out_row(session, delivery_id, claim_token, "mark_sent")
                 await session.commit()
@@ -351,13 +350,16 @@ class NotificationDeliveryRepository:
         *,
         values: dict[str, Any],
     ) -> NotificationDeliveryRow | None:
-        """Apply a completion only while the token still owns ``sending``."""
+        """Only the original sender can acknowledge a reminder canceled in flight."""
         values = {**values, "updated_at": datetime.now(UTC)}
+        eligible = NotificationDeliveryRow.status == "sending"
+        if values["status"] == "sent":
+            eligible |= (NotificationDeliveryRow.event == "static_reminder") & (NotificationDeliveryRow.status == "failed") & NotificationDeliveryRow.last_error.in_(("reminder_deleted", "reminder_rescheduled"))
         result = await session.execute(
             update(NotificationDeliveryRow)
             .where(
                 NotificationDeliveryRow.id == delivery_id,
-                NotificationDeliveryRow.status == "sending",
+                eligible,
                 NotificationDeliveryRow.claim_token == claim_token,
             )
             .values(**values)

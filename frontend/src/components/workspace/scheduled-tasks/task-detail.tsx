@@ -439,17 +439,19 @@ export function TaskDetail({
               </Button>
             </WithReason>
           )}
-          <WithReason reason={runNowReason}>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={actions.runNow.disabled || trigger.isPending}
-              onClick={doTrigger}
-            >
-              <Play aria-hidden />
-              {st.actions.runNow}
-            </Button>
-          </WithReason>
+          {!task.is_reminder && (
+            <WithReason reason={runNowReason}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={actions.runNow.disabled || trigger.isPending}
+                onClick={doTrigger}
+              >
+                <Play aria-hidden />
+                {st.actions.runNow}
+              </Button>
+            </WithReason>
+          )}
           <WithReason reason={editReason}>
             <Button
               variant="outline"
@@ -472,17 +474,19 @@ export function TaskDetail({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <MenuItemWithReason
-                reason={blockReasonText(actions.duplicate.reason, t)}
-              >
-                <DropdownMenuItem
-                  disabled={actions.duplicate.disabled}
-                  onSelect={() => onDuplicate(task)}
+              {!task.is_reminder && (
+                <MenuItemWithReason
+                  reason={blockReasonText(actions.duplicate.reason, t)}
                 >
-                  <CopyPlus aria-hidden />
-                  {st.actions.duplicate}
-                </DropdownMenuItem>
-              </MenuItemWithReason>
+                  <DropdownMenuItem
+                    disabled={actions.duplicate.disabled}
+                    onSelect={() => onDuplicate(task)}
+                  >
+                    <CopyPlus aria-hidden />
+                    {st.actions.duplicate}
+                  </DropdownMenuItem>
+                </MenuItemWithReason>
+              )}
               <DropdownMenuItem onSelect={copyTaskId}>
                 <Copy aria-hidden />
                 {st.detail.copyTaskId}
@@ -584,7 +588,7 @@ export function TaskDetail({
         </Section>
       )}
 
-      <Section label={st.detail.does}>
+      <Section label={task.is_reminder ? st.detail.reminder : st.detail.does}>
         <p
           ref={promptRef}
           className={cn(
@@ -606,12 +610,14 @@ export function TaskDetail({
           </button>
         )}
         <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 text-xs">
-          {!isDefaultAgent(task.assistant_id) && (
+          {!task.is_reminder && !isDefaultAgent(task.assistant_id) && (
             <span>
               {fill(st.detail.agentLine, { name: task.assistant_id ?? "" })}
             </span>
           )}
-          {task.context_mode === "reuse_thread" ? (
+          {task.is_reminder ? (
+            st.detail.reminderHint
+          ) : task.context_mode === "reuse_thread" ? (
             <span className="inline-flex gap-1">
               {st.detail.contextReuse}
               {task.thread_id && (

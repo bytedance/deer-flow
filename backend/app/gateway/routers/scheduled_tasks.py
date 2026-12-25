@@ -163,19 +163,26 @@ async def _ensure_task_mutable(task: dict[str, Any], repo) -> None:
         raise active_occurrence_error(active_status)
 
 
+def _owner_task(task: dict[str, Any]) -> dict[str, Any]:
+    view = dict(task)
+    if view.pop("reminder_binding_id", None) is not None:
+        view["is_reminder"] = True
+    return view
+
+
 async def _with_run_state(repo, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Add ``automatic_runs_used`` and ``active_run_status`` (one query each)."""
     ids = [task["id"] for task in tasks]
     used = await repo.automatic_runs_used_for(ids)
     active = await repo.active_run_status_for(ids)
-    return [{**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": active.get(task["id"])} for task in tasks]
+    return [{**_owner_task(task), "automatic_runs_used": used.get(task["id"], 0), "active_run_status": active.get(task["id"])} for task in tasks]
 
 
 async def _task_response(repo, task: dict[str, Any], *, summary: bool = False) -> dict[str, Any]:
     if summary:
         return _admin_task_summary(task, await repo.get_active_run_status(task["id"]))
     used = await repo.automatic_runs_used_for([task["id"]])
-    return {**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": await repo.get_active_run_status(task["id"])}
+    return {**_owner_task(task), "automatic_runs_used": used.get(task["id"], 0), "active_run_status": await repo.get_active_run_status(task["id"])}
 
 
 async def _validate_notification_group(request: Request, connection_id: str | None, *, user_id: str) -> str | None:
@@ -421,6 +428,8 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
         now=datetime.now(UTC),
     )
     if "notification_group_connection_id" in body.model_fields_set:
+        if existing.get("reminder_binding_id") is not None and body.notification_group_connection_id is not None:
+            raise scheduler_error(422, "invalid_schedule", "Private reminders cannot target a group")
         updates["notification_group_connection_id"] = await _validate_notification_group(request, body.notification_group_connection_id, user_id=str(user.id))
     try:
         updated = await repo.update(

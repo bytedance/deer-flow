@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from typing import Any
 
 from app.channels.allowed_users import parse_allowed_users
-from app.channels.base import Channel, ChannelStopTimeout
+from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, InvalidNotificationTarget
 from app.channels.connection_identity import attach_connection_identity
 from app.channels.inbound_files import coerce_file_size, safe_inbound_filename
 from app.channels.message_bus import (
@@ -312,6 +312,22 @@ class TelegramChannel(Channel):
         # thread is joining its cleanup after bootstrap cancellation/failure.
         if not self._polling_cleanup_started:
             loop.stop()
+
+    async def send_reminder(self, *, target: str, text: str) -> None:
+        """Send a literal reply without Markdown parsing or an implicit reply target."""
+        user_id = _parse_telegram_user_id(target)
+        if user_id is None or not self._check_user(user_id):
+            raise InvalidNotificationTarget("Invalid or disallowed Telegram reminder recipient")
+        if not self.is_running or self._application is None or not self._application.running or self._tg_loop is None or not self._tg_loop.is_running():
+            raise ChannelUnavailable("Telegram is not running")
+        try:
+            await self._run_on_telegram_loop(self._application.bot.send_message(chat_id=user_id, text=text))
+        except asyncio.CancelledError:
+            # A transport restart cancels the cross-loop future. Only a
+            # cancellation of the worker itself should stop the outbox poller.
+            if asyncio.current_task().cancelling():
+                raise
+            raise ChannelUnavailable("Telegram delivery interrupted") from None
 
     async def send(self, msg: OutboundMessage, *, _max_retries: int = 3) -> None:
         if not self._application:

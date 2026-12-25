@@ -107,6 +107,11 @@ describe("parseScheduleToolResult", () => {
 });
 
 describe("snapshotToTask", () => {
+  it("keeps reminder text and type before the live task loads", () => {
+    const task = snapshotToTask({ id: view.id, reminder_text: "Drink water" });
+    expect(task).toMatchObject({ is_reminder: true, prompt: "Drink water" });
+  });
+
   it("turns the model-facing local times back into instants", () => {
     expect(localTimeToIso("2026-10-07 09:00 (Asia/Shanghai)")).toBe(
       "2026-10-07T01:00:00+00:00",

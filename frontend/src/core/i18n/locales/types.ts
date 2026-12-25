@@ -1199,6 +1199,8 @@ export interface Translations {
       runs: string;
       stopsWhen: string;
       does: string;
+      reminder: string;
+      reminderHint: string;
       goal: string;
       notes: string;
       history: string;

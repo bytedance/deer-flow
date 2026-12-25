@@ -407,16 +407,16 @@ async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, b
         async with engine.begin() as conn:
             await conn.execute(insert)
 
+        # At 0063 the current ORM would select columns added by later revisions.
+        values = sa.text("SELECT subagent_enabled, run_count FROM scheduled_tasks WHERE id = 'existing'").columns(subagent_enabled=sa.Boolean(), run_count=sa.Integer())
         await asyncio.to_thread(command.upgrade, cfg, revision)
-        repo = ScheduledTaskRepository(async_sessionmaker(engine, expire_on_commit=False))
-        task = await repo.get("existing", user_id="owner")
-        assert task["subagent_enabled"] is False
-        assert task["run_count"] == 4
-
-        await repo.update("existing", user_id="owner", updates={"subagent_enabled": True})
+        async with engine.begin() as conn:
+            assert (await conn.execute(values)).one() == (None, 4)
+            await conn.execute(sa.text("UPDATE scheduled_tasks SET subagent_enabled = TRUE WHERE id = 'existing'"))
         await asyncio.to_thread(command.stamp, cfg, previous)
         await asyncio.to_thread(command.upgrade, cfg, revision)
-        assert (await repo.get("existing", user_id="owner"))["subagent_enabled"] is True
+        async with engine.connect() as conn:
+            assert (await conn.execute(values)).one() == (True, 4)
 
         await asyncio.to_thread(command.downgrade, cfg, previous)
         async with engine.connect() as conn:
@@ -426,9 +426,19 @@ async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, b
             assert row == ("Report", 4)
 
         await asyncio.to_thread(command.upgrade, cfg, revision)
+        async with engine.connect() as conn:
+            assert (await conn.execute(values)).one() == (None, 4)
+
+        await asyncio.to_thread(command.upgrade, cfg, HEAD)
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT reminder_binding_id FROM scheduled_tasks WHERE id = 'existing'"))).scalar_one() is None
+        repo = ScheduledTaskRepository(async_sessionmaker(engine, expire_on_commit=False))
         task = await repo.get("existing", user_id="owner")
         assert task["subagent_enabled"] is False
         assert task["run_count"] == 4
+        assert "reminder_binding_id" not in task
+        await repo.update("existing", user_id="owner", updates={"subagent_enabled": True})
+        assert (await repo.get("existing", user_id="owner"))["subagent_enabled"] is True
     finally:
         try:
             if schema:

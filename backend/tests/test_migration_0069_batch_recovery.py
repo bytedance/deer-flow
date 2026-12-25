@@ -14,7 +14,8 @@ from support.postgres import asyncpg_test_url
 from deerflow.persistence import bootstrap
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
-HEAD = "0070_group_shared_agents"
+HEAD = "0071_static_reminders"
+GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISIONS = ("0067_batch_item_provider_backoff", UPSTREAM_HEAD)
@@ -58,6 +59,19 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
+        async with engine.begin() as conn:
+            from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
+
+            await conn.execute(sa.insert(ScheduledTaskRow).values(id="reminder", user_id="alice", title="Reminder", prompt="Hello", schedule_type="once", timezone="UTC", reminder_binding_id="private"))
+        with pytest.raises(RuntimeError, match="Delete static reminders"):
+            await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.begin() as conn:
+            assert (await conn.execute(sa.text("SELECT reminder_binding_id FROM scheduled_tasks WHERE id='reminder'"))).scalar_one() == "private"
+            await conn.execute(sa.text("DELETE FROM scheduled_tasks WHERE id='reminder'"))
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == GROUP_SHARED_AGENTS_REVISION
+            assert "reminder_binding_id" not in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("scheduled_tasks")})
         await asyncio.to_thread(command.downgrade, cfg, UPSTREAM_HEAD)
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [UPSTREAM_HEAD]
