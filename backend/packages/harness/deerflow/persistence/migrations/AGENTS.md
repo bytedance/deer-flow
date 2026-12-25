@@ -60,7 +60,7 @@ Set `TEST_POSTGRES_URI` to run the same cases against PostgreSQL. Test both
   legacy policy and attempt fields nullable. A NULL policy retains retries.
   Check active conservative batches and unknown outcomes before any downgrade
   DDL or version update, so refusal preserves a single bootstrappable head.
-  A successful `downgrade -1` removes only recovery metadata.
+  A successful `downgrade -1` from it removes only recovery metadata.
 - **Concurrent Gateways serialize the upgrade** with a PostgreSQL advisory lock.
 
 ## Tables that Alembic must ignore
