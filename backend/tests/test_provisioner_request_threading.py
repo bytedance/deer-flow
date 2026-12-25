@@ -1797,6 +1797,55 @@ def test_sandbox_service_supports_cluster_ip_with_dns_url(provisioner_module) ->
     assert provisioner_module._sandbox_url("abc123") == ("http://sandbox-abc123-svc.mdv-sit.svc.cluster.local:8080")
 
 
+@pytest.mark.parametrize(("raw", "expected"), [("", "cluster.local"), ("  K8s.Example.org. ", "k8s.example.org")])
+def test_cluster_domain_in_service_url(monkeypatch, provisioner_module, raw, expected):
+    monkeypatch.setenv("K8S_CLUSTER_DOMAIN", raw)
+    provisioner_module.SANDBOX_SERVICE_TYPE = "ClusterIP"
+    provisioner_module.K8S_CLUSTER_DOMAIN = provisioner_module._cluster_domain()
+    assert provisioner_module._sandbox_url("abc") == f"http://sandbox-abc-svc.{provisioner_module.K8S_NAMESPACE}.svc.{expected}:{provisioner_module.SANDBOX_CONTAINER_PORT}"
+
+
+@pytest.mark.parametrize(("suffix_length", "expected_hostname_length"), [(18, 253), (19, 254)])
+def test_cluster_service_hostname_checks_full_dns_length(monkeypatch, provisioner_module, suffix_length, expected_hostname_length):
+    provisioner_module.K8S_NAMESPACE = "deer-flow"
+    provisioner_module.K8S_CLUSTER_DOMAIN = ".".join(["a" * 63] * 3 + ["a" * suffix_length])
+    provisioner_module.SANDBOX_SERVICE_TYPE = "ClusterIP"
+
+    if expected_hostname_length == 253:
+        assert len(provisioner_module._cluster_service_hostname("1234567890abcdef")) == expected_hostname_length
+    else:
+        with pytest.raises(ValueError, match="253-character DNS limit"):
+            provisioner_module._cluster_service_hostname("1234567890abcdef")
+
+
+def test_create_sandbox_rejects_overlong_cluster_hostname_before_kubernetes_writes(monkeypatch, provisioner_module):
+    fake_core_v1 = _RecordingCoreV1(event_loop_thread_id=-1)
+    monkeypatch.setattr(provisioner_module, "core_v1", fake_core_v1)
+    provisioner_module.K8S_NAMESPACE = "deer-flow"
+    provisioner_module.K8S_CLUSTER_DOMAIN = ".".join(["a" * 63] * 3 + ["a" * 19])
+    provisioner_module.SANDBOX_SERVICE_TYPE = "ClusterIP"
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.create_sandbox(
+            provisioner_module.CreateSandboxRequest(
+                sandbox_id="1234567890abcdef",
+                thread_id="thread-1",
+                user_id="user-1",
+            )
+        )
+
+    assert exc_info.value.status_code == 400
+    assert fake_core_v1.created_pods == []
+    assert fake_core_v1.created_services == []
+
+
+@pytest.mark.parametrize("domain", [".", "bad..domain", "-bad.org", "example.org/path", "a" * 64, ".".join(["a" * 63] * 4)])
+def test_invalid_cluster_domain(monkeypatch, provisioner_module, domain):
+    monkeypatch.setenv("K8S_CLUSTER_DOMAIN", domain)
+    with pytest.raises(RuntimeError, match="K8S_CLUSTER_DOMAIN"):
+        provisioner_module._cluster_domain()
+
+
 @pytest.mark.asyncio
 async def test_auth_middleware(monkeypatch: pytest.MonkeyPatch, provisioner_module) -> None:
     """Verify the X-API-Key middleware: /health is open; /api/* requires a correct key."""

@@ -262,6 +262,13 @@ def test_rendered_default_matches_the_previous_single_replica_deployment() -> No
     assert not any(document.get("kind") == "PodDisruptionBudget" for document in documents)
 
 
+@pytest.mark.parametrize(("settings", "expected"), [((), "cluster.local"), (("provisioner.clusterDomain=k8s.example.org",), "k8s.example.org"), (("provisioner.sandboxServiceType=NodePort",), None)])
+def test_rendered_cluster_domain(settings, expected) -> None:
+    deployment = _by_kind(_render_chart(*settings), "Deployment", "-provisioner")
+    env = {item["name"]: item.get("value") for item in deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env.get("K8S_CLUSTER_DOMAIN") == expected
+
+
 def test_rendered_provisioner_passes_sandbox_resources_as_strings() -> None:
     documents = _render_chart("provisioner.sandboxResources.limits.cpu=2", "provisioner.sandboxResources.requests.ephemeral-storage=0")
     deployment = _by_kind(documents, "Deployment", "-provisioner")

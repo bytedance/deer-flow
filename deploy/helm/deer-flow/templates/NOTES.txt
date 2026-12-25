@@ -60,7 +60,7 @@ Provisioner / sandbox notes:
     the gateway runs in-cluster.
 {{- else }}
     The provisioner returns a cluster-DNS URL
-    (`http://sandbox-<id>-svc.{{ include "deer-flow.namespace" . }}.svc.cluster.local:{{ .Values.provisioner.sandboxPort }}`)
+    (`http://sandbox-<id>-svc.{{ include "deer-flow.namespace" . }}.svc.{{ .Values.provisioner.clusterDomain | default "" | trim | default "cluster.local" | trimSuffix "." | lower }}:{{ .Values.provisioner.sandboxPort }}`)
     so the gateway reaches its sandbox inside the cluster - no node IP, no
     external port, no exposure on node interfaces.
 {{- end }}

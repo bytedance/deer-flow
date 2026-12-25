@@ -231,6 +231,8 @@ provisioner:
   #    every node's interfaces. `NodePort` is the Docker-Compose/hybrid escape
   #    hatch (used when the gateway is not in K8s); pair with `nodeHost`.
   sandboxServiceType: "ClusterIP"
+  # -- Kubernetes DNS suffix after .svc for ClusterIP sandbox URLs.
+  clusterDomain: "cluster.local"
   # -- Host the gateway uses to reach sandbox NodePorts. Only consulted when
   #    `sandboxServiceType: NodePort`. Empty (default) falls back to the
   #    provisioner pod's node IP via the Kubernetes downward API, which routes
