@@ -268,7 +268,14 @@ def get_available_tools(
 
     # Add subagent tools only if enabled via runtime parameter
     if subagent_enabled:
-        builtin_tools.extend(SUBAGENT_TOOLS)
+        if isinstance(config, AppConfig) and config.subagents.independent_mcp_enabled is True:
+            from deerflow.tools.builtins.task_tool import bind_task_tool
+
+            # Standalone graphs and embedded clients may invoke task without
+            # an app_config in context. Keep the snapshot used to build the lead.
+            builtin_tools.extend(bind_task_tool(app_config=config) if tool is task_tool else tool for tool in SUBAGENT_TOOLS)
+        else:
+            builtin_tools.extend(SUBAGENT_TOOLS)
         if batch_enabled and is_subagent_batch_runtime_available():
             from deerflow.subagents.batch_runtime import get_subagent_batch_submitter
             from deerflow.tools.builtins.batch_task_tool import bind_batch_tools

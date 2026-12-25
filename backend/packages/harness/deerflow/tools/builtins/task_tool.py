@@ -23,6 +23,7 @@ from deerflow.agents.middlewares.receipt_verification import verify_receipt_cita
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.community.ragflow.sources import cited_source_artifact
 from deerflow.config import get_app_config
+from deerflow.config.app_config import AppConfig
 from deerflow.extensions import resolve_run_extensions
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -47,6 +48,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.registry import get_task_mcp_plugins
 from deerflow.subagents.status_contract import (
     SubagentStatusValue,
     SubagentStopReasonValue,
@@ -62,7 +64,6 @@ from deerflow.utils.file_io import await_drained, run_file_io
 from deerflow.utils.messages import find_tool_dispatch_message_id
 
 if TYPE_CHECKING:
-    from deerflow.config.app_config import AppConfig
     from deerflow.skills.projection import ThreadSkillViewPin
 
 logger = logging.getLogger(__name__)
@@ -646,11 +647,11 @@ _deferred_cleanup_tasks: set[asyncio.Task[None] | concurrent.futures.Future] = s
 
 
 def bind_task_tool(
-    execution_capacity: SubagentExecutionCapacity,
+    execution_capacity: SubagentExecutionCapacity | None = None,
     *,
     app_config: "AppConfig | None" = None,
 ):
-    """Return a task tool bound to one explicit SDK runtime capacity.
+    """Bind a task tool to a host configuration or explicit SDK capacity.
 
     The copied tool keeps the original name, description, and argument schema;
     its coroutine and sync func are wrapped around the bound coroutine.
@@ -1079,6 +1080,11 @@ async def _delegate_task(
     runtime_app_config = _get_runtime_app_config(runtime)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
     allowed_subagents = metadata.get("allowed_subagents")
+    mcp_plugins = metadata.get("mcp_plugins")
+    if not parent_context.get("is_subagent") and isinstance(runtime_app_config, AppConfig):
+        selection = get_task_mcp_plugins(subagent_type, runtime_app_config.subagents)
+        if selection is not None:
+            mcp_plugins = selection
 
     # Preflight: read-only checks with zero side effects. Complete every
     # precondition check in one pass before any side-effecting delegation work
@@ -1233,8 +1239,8 @@ async def _delegate_task(
         "include_upload_tool": upload_state_available,
         "mcp_user_id": user_id,
     }
-    if metadata.get("mcp_plugins") is not None:
-        available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]
+    if mcp_plugins is not None:
+        available_tools_kwargs["mcp_plugins"] = mcp_plugins
     if resolved_app_config is not None:
         available_tools_kwargs["app_config"] = resolved_app_config
     # Assemble off-loop: tool assembly may block on MCP cache initialization,

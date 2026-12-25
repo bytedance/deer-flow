@@ -1935,8 +1935,11 @@ class TestClientMcpSelection:
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
-    @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
-    def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, discovery_session, monkeypatch, owners, server_auth):
+    @pytest.mark.parametrize(
+        ("owners", "independent"),
+        [((None, "default", None), False), (("default", None, "default"), False), (("alice", "bob", "alice"), False), ((None, "default", None), True)],
+    )
+    def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, discovery_session, monkeypatch, owners, server_auth, independent):
         from importlib import import_module
 
         from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
@@ -1955,13 +1958,26 @@ class TestClientMcpSelection:
         mapped = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": users}}
         path.write_text(json.dumps({"mcpServers": {"work": server, "mapped": mapped}}), encoding="utf-8", newline="\n")
         self._install_personal_search("default")
+        if independent:
+            from deerflow.capabilities.runtime import installation_id
+            from deerflow.config.app_config import set_app_config
+            from deerflow.config.subagents_config import SubagentsAppConfig
+            from deerflow.mcp.user_config import load_user_mcp_config
+
+            client._agent_name = "dispatcher"
+            monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="dispatcher", mcp_plugins=[]))
+            plugins = [installation_id(name, {}) for name in ("work", "mapped", *load_user_mcp_config("default").mcp_servers)]
+            # Replace the process default without changing the client's snapshot.
+            process_config = client._app_config.model_copy(deep=True)
+            client._app_config.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": plugins}})
+            set_app_config(process_config)
         catalogs = []
 
         class TurnModel(FakeToolCallingModel):
             def bind_tools(self, tools, **kwargs):
                 names = {tool.name for tool in tools}
                 is_child = self.responses[0].tool_calls[0]["name"] == "work_search"
-                catalogs.append((is_child, "mapped_search" in names, any(name.startswith("personal_") for name in names)))
+                catalogs.append((is_child, "work_search" in names, "mapped_search" in names, any(name.startswith("personal_") for name in names)))
                 if is_child and "mapped_search" in names and len(self.responses[0].tool_calls) == 1:
                     self.responses[0].tool_calls.append({"name": "mapped_search", "args": {}, "id": "mapped", "type": "tool_call"})
                 return self
@@ -1999,7 +2015,9 @@ class TestClientMcpSelection:
                 finally:
                     reset_current_user(token)
             assert get_current_user() is None
-            assert set(catalogs) == {(child, owner is not None, owner == "default") for child in (False, True)}
+            available = (True, owner is not None, owner == "default")
+            lead_catalog = (False, False, False) if independent else available
+            assert set(catalogs) == {(False, *lead_catalog), (True, *available)}
             # Even a discarded discovery can open a connection on the wrong user's behalf.
             assert ("sse" in discovery_session.opened) == (owner == "default")
             assert set(discovery_session.stdio_tokens) == ({users[owner]} if owner else set())
