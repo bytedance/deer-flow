@@ -1046,129 +1046,226 @@ async def test_redis_bridge_rechecks_close_after_initial_cursor_lookup():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "last_event_id,expected_prefix",
-    [(None, "event: end\n"), ("1-0", "event: gap\n")],
-)
-async def test_former_owner_observer_finishes_after_peer_recovery_and_stream_cleanup(
-    last_event_id, expected_prefix
-):
-    """A former Gateway owner must finish waiting after peer orphan recovery.
-
-    The former owner keeps a local record with an unconfirmed terminal status
-    while a peer reconciles the orphan and deletes the Redis stream. Observers
-    routed back to the former owner should use the matching durable outcome:
-    a replay gap for a cursor and end for a fresh subscription (#9690).
-    """
-    from app.gateway.services import sse_consumer
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("observer", ["join", "stream", "wait", "heartbeat"])
+async def test_fenced_worker_observes_peer_recovery_after_cleanup(cleanup_bridge, observer):
+    from app.gateway.services import sse_consumer, wait_for_run_completion
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     store = MemoryRunStore()
-    manager = RunManager(store=store)
-    local = await manager.create_or_reject("cleanup-thread")
-    await manager.try_start(local.run_id)
-    await manager.set_status(local.run_id, RunStatus.error, persist=False)
-    assert local.store_only is False
-    assert local.terminal_status_persisted is False
-
-    # Peer Gateway reconciles the orphan and cleans up its Redis stream.
-    updated = await store.update_status(
-        local.run_id, "error", stop_reason=ORPHAN_RECOVERY_STOP_REASON
-    )
-    assert updated is True
-    assert await manager.get(local.run_id, user_id=local.user_id) is local
-    durable = await manager.get_store_record(local.run_id, user_id=local.user_id)
-    assert durable is not None and durable.stop_reason == ORPHAN_RECOVERY_STOP_REASON
-
-    class _FormerOwnerCleanupBridge:
-        producer_lease_recovery_enabled = True
-
-        def is_replay_cursor(self, cursor):
-            return bool(cursor)
-
-        async def stream_exists(self, run_id):
-            return False
-
-        async def producer_lease_state(self, run_id):
-            return "expired"
-
-        async def cleanup_expired_producer(self, run_id):
-            return True
-
-        async def subscribe(self, run_id, *, last_event_id=None):
-            yield HEARTBEAT_SENTINEL
-            await asyncio.Event().wait()
-
-    request = _ConnectedRequest()
-    if last_event_id is not None:
-        request.headers = {"Last-Event-ID": last_event_id}
-    stream = sse_consumer(
-        _FormerOwnerCleanupBridge(),
-        local,
-        request,
-        manager,
-        apply_on_disconnect=False,
-    )
+    owner = RunManager(store=store, worker_id="old")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread")
+    run_id = record.run_id
+    stream = None
     try:
-        with anyio.fail_after(0.5):
-            frame = await anext(stream)
-        assert frame.startswith(expected_prefix), frame
-        if last_event_id is not None:
-            assert '"code": "stream_replay_gap"' in frame
+        await owner.set_status(run_id, RunStatus.running)
+        await cleanup_bridge.publish(run_id, "values", {"step": 1})
+        subscription = cleanup_bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+
+        assert await owner._mark_ownership_lost(record, reason="lost lease")
+        if observer == "heartbeat":
+            # The stream is already gone but recovery has not committed yet.
+            # A reconnect must wait for the durable row before reporting a gap.
+            await cleanup_bridge.cleanup(run_id)
+            request = _ConnectedRequest()
+            request.headers = {"Last-Event-ID": cursor}
+            stream = sse_consumer(cleanup_bridge, record, request, owner, apply_on_disconnect=False)
+            with anyio.fail_after(3):
+                assert await anext(stream) == ": heartbeat\n\n"
+
+        recovered = await peer.reconcile_orphaned_inflight_runs(
+            error="peer recovered",
+            stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+        )
+        assert [run.run_id for run in recovered] == [run_id]
+        if observer != "heartbeat":
+            await cleanup_bridge.publish_end(run_id)
+            await cleanup_bridge.cleanup(run_id)
+
+        with anyio.fail_after(3):
+            if observer == "heartbeat":
+                assert (await anext(stream)).startswith("event: gap\n")
+            elif observer == "wait":
+                assert await wait_for_run_completion(
+                    cleanup_bridge,
+                    record,
+                    _ConnectedRequest(),
+                    owner,
+                    apply_on_disconnect=False,
+                )
+                result = await thread_runs._refresh_store_backed_run(owner, record)
+                assert result is not record
+                assert result.error == "peer recovered"
+                assert result.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+                payload = thread_runs.serialize_wait_run_status(result)
+                assert payload["status"] == "error"
+                assert payload["error"] == "peer recovered"
+                assert payload["__error__"] == {"error": "RunError", "message": "peer recovered"}
+            else:
+                app = make_authed_test_app()
+                app.include_router(thread_runs.router)
+                app.state.run_manager = owner
+                app.state.stream_bridge = cleanup_bridge
+                path = f"/api/threads/{record.thread_id}/runs/{run_id}/{observer}"
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                ) as client:
+                    response = await client.get(path, headers={"Last-Event-ID": cursor})
+                assert response.status_code == 200
+                assert [line for line in response.text.splitlines() if line.startswith("event: ")] == ["event: gap"]
+                assert json.loads(next(line[6:] for line in response.text.splitlines() if line.startswith("data: ")))["requested_event_id"] == cursor
+
+        assert await owner.get(run_id) is record
+        assert record.ownership_lost and not record.terminal_status_persisted
+        assert record.error == "lost lease"
     finally:
-        await stream.aclose()
-        await manager.shutdown(timeout=0)
+        if stream is not None:
+            await stream.aclose()
+        await cleanup_bridge.cleanup(run_id)
+        await owner.shutdown()
+        await peer.shutdown()
 
 
 @pytest.mark.anyio
-async def test_former_owner_wait_finishes_after_peer_recovery_and_stream_cleanup():
-    """The /runs/wait path must also finish after a peer's orphan recovery."""
-    from app.gateway.services import wait_for_run_completion
+async def test_fenced_worker_established_subscriber_preserves_replay_gap_after_peer_cleanup():
+    """An established subscriber must see a replay gap, not `end`, if peer cleanup deletes unread events."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    class _DelayedEmptyBlockingReadRedis:
+        def __init__(self, redis) -> None:
+            self._delegate = redis
+            self.empty_read_captured = asyncio.Event()
+            self.release_empty_read = asyncio.Event()
+            self._delayed_once = False
+
+        def __getattr__(self, name):
+            return getattr(self._delegate, name)
+
+        async def xread(self, streams, count=None, block=None):
+            response = await self._delegate.xread(streams, count=count, block=block)
+            if block is not None and not response and not self._delayed_once:
+                self._delayed_once = True
+                self.empty_read_captured.set()
+                await self.release_empty_read.wait()
+            return response
+
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="old")
+    peer = RunManager(store=store, worker_id="peer")
+    raw_redis = _FakeRedis()
+    delayed_redis = _DelayedEmptyBlockingReadRedis(raw_redis)
+    subscriber_bridge = RedisStreamBridge(
+        redis_url="redis://fake",
+        key_prefix="test-established-gap",
+        heartbeat_interval=0.01,
+        client=delayed_redis,
+    )
+    peer_bridge = RedisStreamBridge(
+        redis_url="redis://fake",
+        key_prefix="test-established-gap",
+        heartbeat_interval=0.01,
+        client=raw_redis,
+    )
+    record = await owner.create_or_reject("cleanup-thread")
+    run_id = record.run_id
+    stream = None
+    next_frame_task = None
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await peer_bridge.publish(run_id, "values", {"step": 1})
+        stream = sse_consumer(
+            subscriber_bridge,
+            record,
+            _ConnectedRequest(),
+            owner,
+            apply_on_disconnect=False,
+        )
+        with anyio.fail_after(2):
+            first_frame = await anext(stream)
+            assert first_frame.startswith("event: values\n")
+            cursor = next(line.removeprefix("id: ") for line in first_frame.splitlines() if line.startswith("id: "))
+
+            # Park the subscriber inside its empty blocking Redis read after event 1-0.
+            next_frame_task = asyncio.create_task(anext(stream))
+            await delayed_redis.empty_read_captured.wait()
+
+            # Publish an unread tail event, fence the former owner, let the peer
+            # reconcile the orphan, and delete the stream before releasing the read.
+            assert await owner._mark_ownership_lost(record, reason="lost lease")
+            await peer_bridge.publish(run_id, "values", {"step": 2})
+            recovered = await peer.reconcile_orphaned_inflight_runs(
+                error="peer recovered",
+                stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+            )
+            assert [run.run_id for run in recovered] == [run_id]
+            await peer_bridge.cleanup(run_id)
+
+            delayed_redis.release_empty_read.set()
+            frames = [await next_frame_task]
+            frames.extend([frame async for frame in stream])
+
+        assert not any(frame.startswith("event: end\n") for frame in frames), frames
+        assert frames[-1].startswith("event: gap\n"), frames
+        data = json.loads(next(line.removeprefix("data: ") for line in frames[-1].splitlines() if line.startswith("data: ")))
+        assert data["code"] == "stream_replay_gap"
+        assert data["requested_event_id"] == cursor
+        assert data["recovery"] == "reload_durable_state"
+        assert await owner.get(run_id) is record
+        assert record.ownership_lost and not record.terminal_status_persisted
+    finally:
+        delayed_redis.release_empty_read.set()
+        if next_frame_task is not None and not next_frame_task.done():
+            next_frame_task.cancel()
+            await asyncio.gather(next_frame_task, return_exceptions=True)
+        if stream is not None:
+            await stream.aclose()
+        await peer_bridge.cleanup(run_id)
+        await subscriber_bridge.close()
+        await peer_bridge.close()
+        await owner.shutdown()
+        await peer.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mismatch_field", ["thread_id", "run_incarnation"])
+async def test_fenced_worker_wait_refresh_rejects_mismatched_snapshot(mismatch_field):
+    """Refreshing a fenced local record must reject snapshots from another thread or run incarnation."""
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     store = MemoryRunStore()
-    manager = RunManager(store=store)
-    local = await manager.create_or_reject("cleanup-thread")
-    await manager.try_start(local.run_id)
-    await manager.set_status(local.run_id, RunStatus.error, persist=False)
-    assert local.store_only is False
-    assert local.terminal_status_persisted is False
-    await store.update_status(local.run_id, "error", stop_reason=ORPHAN_RECOVERY_STOP_REASON)
-
-    class _FormerOwnerGapBridge:
-        producer_lease_recovery_enabled = True
-
-        def __init__(self):
-            self.exists_calls = 0
-            self.subscriptions = 0
-
-        async def stream_exists(self, run_id):
-            self.exists_calls += 1
-            return self.exists_calls == 1
-
-        async def producer_lease_state(self, run_id):
-            return "expired"
-
-        async def cleanup_expired_producer(self, run_id):
-            return True
-
-        async def subscribe(self, run_id, *, last_event_id=None):
-            self.subscriptions += 1
-            if self.subscriptions > 2:
-                raise RuntimeError("former owner kept waiting after peer cleanup")
-            yield StreamGap(None, None, None)
-
+    owner = RunManager(store=store, worker_id="old")
+    record = await owner.create_or_reject("cleanup-thread")
     try:
-        with anyio.fail_after(0.5):
-            assert (
-                await wait_for_run_completion(
-                    _FormerOwnerGapBridge(),
-                    local,
-                    _ConnectedRequest(),
-                    manager,
-                    apply_on_disconnect=False,
-                )
-                is True
-            )
+        await owner.set_status(record.run_id, RunStatus.running)
+        assert await owner._mark_ownership_lost(record, reason="lost lease")
+        await store.update_status(
+            record.run_id,
+            "error",
+            error="peer recovered",
+            stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+        )
+        record.run_incarnation = "incarnation-original"
+        stored = store._runs[record.run_id]
+        stored["run_incarnation"] = "incarnation-original"
+        matched = await thread_runs._refresh_store_backed_run(owner, record)
+        assert matched is not record
+        assert matched.error == "peer recovered"
+        assert matched.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+
+        if mismatch_field == "thread_id":
+            stored["thread_id"] = "other-thread"
+        else:
+            stored["run_incarnation"] = "incarnation-other"
+
+        result = await thread_runs._refresh_store_backed_run(owner, record)
+        assert result is record
+        assert result.error == "lost lease"
     finally:
-        await manager.shutdown(timeout=0)
+        await owner.shutdown()
