@@ -31,7 +31,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.models.selection import authorize_selected_model
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, resolve_runtime_owner
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
@@ -59,6 +59,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
 from deerflow.utils.file_io import await_drained, run_file_io
+from deerflow.utils.messages import find_tool_dispatch_message_id
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -1044,7 +1045,31 @@ async def task_tool(
             keep the subagent's configured/inherited model. Does not change the
             parent conversation or the saved subagent configuration.
     """
+    # Standalone ToolNodes do not go through the SDK's per-step binding.
+    # Scope assembly and the context copied to the child loop together.
+    owner = resolve_runtime_owner(runtime)
+    with bind_embedded_user(get_current_user(), owner, get_authenticated_user_id()):
+        return await _delegate_task(runtime, prompt, subagent_type, tool_call_id, user_id=owner, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
+
+
+async def _delegate_task(
+    runtime: Runtime,
+    prompt: str,
+    subagent_type: str,
+    tool_call_id: str,
+    *,
+    user_id: str | None,
+    acceptance_criteria: list[str] | None,
+    description: str,
+    context_mode: Literal["isolated", "snapshot"],
+    model_name: str | None,
+) -> str | Command:
     from deerflow.runtime.runs.input_control import run_input_control
+
+    event_identity = {"task_id": tool_call_id}
+    dispatch_message_id = find_tool_dispatch_message_id(getattr(runtime, "state", None), tool_call_id)
+    if dispatch_message_id is not None:
+        event_identity["dispatch_message_id"] = dispatch_message_id
 
     parent_context = getattr(runtime, "context", None)
     parent_context = parent_context if isinstance(parent_context, dict) else {}
@@ -1100,7 +1125,6 @@ async def task_tool(
     thread_id = None
     parent_model = None
     trace_id = None
-    user_id = None
     deerflow_trace_id = None
     if runtime is not None:
         sandbox_state = runtime.state.get("sandbox")
@@ -1124,9 +1148,6 @@ async def task_tool(
         # Get or generate trace_id for distributed tracing
         trace_id = metadata.get("trace_id") or str(uuid.uuid4())[:8]
 
-    # Get user_id for tracing (uses standard resolution order)
-    user_id = resolve_runtime_user_id(runtime)
-
     # Propagate the authenticated runtime context so delegated tool calls are
     # evaluated by GuardrailMiddleware with the same identity/attribution as
     # the lead agent. Sourced from the server-side context written by
@@ -1143,7 +1164,7 @@ async def task_tool(
         try:
             if not isinstance(selected_model, str) or not selected_model.strip():
                 raise ValueError("A configured model name is required.")
-            await run_assembly(authorize_selected_model, selected_model, context=parent_context, app_config=resolved_config)
+            await run_assembly(authorize_selected_model, selected_model, context={**parent_context, "user_id": user_id}, app_config=resolved_config)
         except ValueError as exc:
             return result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
         runtime_app_config = resolved_config
@@ -1307,7 +1328,7 @@ async def task_tool(
                     view_snapshot,
                     config=config,
                     thread_id=str(thread_id),
-                    user_id=user_id,
+                    user_id=user_id or DEFAULT_USER_ID,
                     app_config=resolved_app_config or runtime_app_config,
                     tool_call_id=tool_call_id,
                     capacity=explicit_capacity,
@@ -1364,7 +1385,7 @@ async def task_tool(
         await aemit_custom_event(
             {
                 "type": "task_started",
-                "task_id": tool_call_id,
+                **event_identity,
                 "description": description or prompt,
                 "model_name": effective_model,
             },
@@ -1377,7 +1398,7 @@ async def task_tool(
             if result is None:
                 logger.error(f"[trace={trace_id}] Task {tool_call_id} execution {execution_id} not found in background tasks")
                 await aemit_custom_event(
-                    {"type": "task_failed", "task_id": tool_call_id, "error": "Task disappeared from background tasks"},
+                    {"type": "task_failed", **event_identity, "error": "Task disappeared from background tasks"},
                     writer=writer,
                 )
                 cleanup_background_task(execution_id)
@@ -1408,7 +1429,7 @@ async def task_tool(
                     await aemit_custom_event(
                         {
                             "type": "task_running",
-                            "task_id": tool_call_id,
+                            **event_identity,
                             "message": message,
                             "message_index": i + 1,  # 1-based index for display
                             "total_messages": current_message_count,
@@ -1426,7 +1447,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_completed",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "result": result.result,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1484,7 +1505,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_failed",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1511,7 +1532,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_cancelled",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1534,7 +1555,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_timed_out",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1561,7 +1582,7 @@ async def task_tool(
                 )
 
             # Still running, wait before next poll
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
             poll_count += 1
 
             # Polling timeout as a safety net (in case thread pool timeout doesn't work)
@@ -1586,7 +1607,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_timed_out",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "usage": usage,
                         "model_name": effective_model,
                     },

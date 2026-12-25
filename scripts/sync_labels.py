@@ -28,6 +28,7 @@ except ModuleNotFoundError:  # pragma: no cover - guidance for local runs
     )
 
 LABELS_FILE = Path(__file__).resolve().parent.parent / ".github" / "labels.yml"
+MAX_DESCRIPTION_LENGTH = 100
 
 
 def load_labels(path: Path) -> list[dict[str, str]]:
@@ -38,6 +39,12 @@ def load_labels(path: Path) -> list[dict[str, str]]:
     for label in labels:
         if not isinstance(label, dict) or "name" not in label:
             sys.exit(f"Invalid label entry (missing 'name'): {label!r}")
+        length = len(str(label.get("description", "")))
+        if length > MAX_DESCRIPTION_LENGTH:
+            sys.exit(
+                f"Label {label['name']!r} has a {length}-character description. "
+                f"GitHub allows at most {MAX_DESCRIPTION_LENGTH} characters."
+            )
     return labels
 
 
@@ -84,7 +91,7 @@ def main() -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the gh commands without executing them",
+        help="Validate the labels and print the gh commands without executing them",
     )
     args = parser.parse_args()
 

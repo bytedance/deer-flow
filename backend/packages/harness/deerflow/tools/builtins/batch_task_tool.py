@@ -28,7 +28,7 @@ from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     runtime_thread_incarnation,
 )
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
 from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.batch_runtime import (
@@ -347,7 +347,8 @@ async def batch_task(
     thread_id = context.get("thread_id") or runtime.config.get("configurable", {}).get("thread_id")
     if not thread_id:
         return _result(tool_call_id, content="Durable batches require a thread_id.", error=True)
-    user_id = resolve_runtime_user_id(runtime)
+    owner = resolve_runtime_owner(runtime)
+    user_id = owner or DEFAULT_USER_ID
     identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
     submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
     if item_template is not None:
@@ -390,6 +391,8 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    if owner is None:
+        execution_spec["anonymous"] = True
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
     # The lead's skill view of the thread sandbox and the projection revision

@@ -287,7 +287,8 @@ async def test_mark_approval_answered_acknowledges_worker_finalization_before_st
 async def test_stale_paused_status_ack_cannot_replace_answered_proof():
     store = MemoryRunStore()
     manager = manager_for(store)
-    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}})
+    paused = await manager.create_or_reject("thread", metadata={"retained": True})
+    paused.metadata = {**paused.metadata, "hitl_approval": {"request_id": "approval-1"}}
     await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
     paused_revision = paused.terminal_status_revision
     original_finalize = store.finalize_if_not_cancelled
@@ -303,6 +304,7 @@ async def test_stale_paused_status_ack_cannot_replace_answered_proof():
     worker_commit = asyncio.create_task(manager.set_status_if_not_cancelled(paused.run_id, RunStatus.waiting_for_input))
     try:
         await asyncio.wait_for(committed.wait(), 1)
+        assert (await store.get(paused.run_id))["metadata"] == paused.metadata
         assert await manager.mark_approval_answered("thread") is not None
         assert paused.terminal_status_revision == paused_revision + 1
         assert paused.terminal_commit_proof is not None

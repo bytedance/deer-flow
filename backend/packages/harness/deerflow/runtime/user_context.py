@@ -35,9 +35,9 @@ a background task must *not* see the foreground user, wrap it with
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -52,6 +52,7 @@ class CurrentUser(Protocol):
 
 
 _current_user: Final[ContextVar[CurrentUser | None]] = ContextVar("deerflow_current_user", default=None)
+_embedded_storage_owner: Final[ContextVar[str | None]] = ContextVar("deerflow_embedded_storage_owner", default=None)
 _authenticated_user_id: Final[ContextVar[str | None]] = ContextVar("deerflow_authenticated_user_id", default=None)
 
 
@@ -78,8 +79,13 @@ def get_authenticated_user_id() -> str | None:
     return _authenticated_user_id.get()
 
 
-def set_current_user(user: CurrentUser) -> Token[CurrentUser | None]:
-    """Set the current user for this async task.
+def bind_execution_proof(owner: str | None, authenticated_user_id: str | None) -> AbstractContextManager[None]:
+    """Narrow a verified host binding to its execution owner, before storage fallback."""
+    return bind_authenticated_user(authenticated_user_id if authenticated_user_id == owner else None)
+
+
+def set_current_user(user: CurrentUser | None) -> Token[CurrentUser | None]:
+    """Set or clear the current user for this async task.
 
     Returns a reset token that should be passed to
     :func:`reset_current_user` in a ``finally`` block to restore the
@@ -91,6 +97,23 @@ def set_current_user(user: CurrentUser) -> Token[CurrentUser | None]:
 def reset_current_user(token: Token[CurrentUser | None]) -> None:
     """Restore the context to the state captured by ``token``."""
     _current_user.reset(token)
+
+
+@contextmanager
+def bind_embedded_user(caller: CurrentUser | None, owner: str | None, authenticated_user_id: str | None) -> Iterator[None]:
+    """Align context-only storage helpers with one SDK step, including cleanup.
+
+    The host user and its proof are independent. Retain each only if it
+    matched the execution owner at entry, before any storage fallback.
+    """
+    user_token = set_current_user(caller if caller is not None and str(caller.id) == owner else None)
+    storage_token = _embedded_storage_owner.set(owner)
+    try:
+        with bind_execution_proof(owner, authenticated_user_id):
+            yield
+    finally:
+        _embedded_storage_owner.reset(storage_token)
+        reset_current_user(user_token)
 
 
 def get_current_user() -> CurrentUser | None:
@@ -124,14 +147,14 @@ DEFAULT_USER_ID: Final[str] = "default"
 
 
 def get_effective_user_id() -> str:
-    """Return the current user's id as a string, or DEFAULT_USER_ID if unset.
+    """Return the current user's ID, the SDK turn's storage owner or DEFAULT_USER_ID.
 
     Unlike :func:`require_current_user` this never raises — it is designed
     for filesystem-path resolution where a valid user bucket is always needed.
     """
     user = _current_user.get()
     if user is None:
-        return DEFAULT_USER_ID
+        return _embedded_storage_owner.get() or DEFAULT_USER_ID
     return str(user.id)
 
 
@@ -170,38 +193,44 @@ def _user_id_from_langgraph_config(config: object | None) -> str | None:
     return _user_id_from_auth_user(configurable.get("langgraph_auth_user"))
 
 
+def _context_user_id(context: object | None) -> str | None:
+    if isinstance(context, Mapping) and (user_id := context.get("user_id")):
+        return str(user_id)
+    return None
+
+
 def resolve_config_user_id(config: object | None) -> str:
-    """Resolve the effective user from a LangGraph/Gateway run config.
+    """Keep the legacy configurable.user_id fallback for storage and prompt assembly."""
+    context = config.get("context") if isinstance(config, Mapping) else None
+    configurable = config.get("configurable") if isinstance(config, Mapping) else None
+    return _user_id_from_langgraph_config(config) or _context_user_id(context) or _context_user_id(configurable) or _ambient_owner_if_omitted(context) or DEFAULT_USER_ID
 
-    Server-owned LangGraph authentication fields take precedence over ordinary
-    ``user_id`` values because Agent Server reserves and overwrites the auth
-    fields, while a standalone client may supply regular configurable/context
-    values. Gateway runtime context remains the next source for DeerFlow's
-    embedded run path, followed by the legacy configurable channel and the
-    request ContextVar/default fallback.
-    """
-    langgraph_user_id = _user_id_from_langgraph_config(config)
-    if langgraph_user_id:
-        return langgraph_user_id
 
-    if isinstance(config, Mapping):
-        context = config.get("context")
-        if isinstance(context, Mapping):
-            context_user_id = context.get("user_id")
-            if context_user_id:
-                return str(context_user_id)
+def resolve_config_owner(config: object | None) -> str | None:
+    """Match tool execution, which never takes a caller from legacy storage config."""
+    context = config.get("context") if isinstance(config, Mapping) else None
+    return _user_id_from_langgraph_config(config) or _context_owner(context)
 
-        configurable = config.get("configurable")
-        if isinstance(configurable, Mapping):
-            configurable_user_id = configurable.get("user_id")
-            if configurable_user_id:
-                return str(configurable_user_id)
 
-    return get_effective_user_id()
+def _context_owner(context: object | None) -> str | None:
+    return _context_user_id(context) or _ambient_owner_if_omitted(context)
+
+
+def _ambient_owner_if_omitted(context: object | None) -> str | None:
+    # A caller captured as anonymous must stay anonymous on a reused worker.
+    if isinstance(context, Mapping) and "user_id" in context:
+        return None
+    user = get_current_user()
+    return str(user.id) if user is not None and user.id else None
 
 
 def resolve_runtime_user_id(runtime: object | None) -> str:
-    """Single source of truth for a tool/middleware's effective user_id.
+    """Resolve the storage bucket for tools and middleware, including local runs."""
+    return resolve_runtime_owner(runtime) or DEFAULT_USER_ID
+
+
+def resolve_runtime_owner(runtime: object | None) -> str | None:
+    """Resolve the execution owner without inventing one for local storage.
 
     Resolution order (most authoritative first):
       1. ``runtime.server_info.user.identity`` — populated by current LangGraph
@@ -215,32 +244,28 @@ def resolve_runtime_user_id(runtime: object | None) -> str:
          the only source that survives boundaries where the contextvar may have
          been lost (background tasks scheduled outside the request task,
          worker pools that don't copy_context, future cross-process drivers).
-      4. The ``_current_user`` ContextVar — set by the auth middleware at
+      4. Only if the context omits ``user_id``, the ``_current_user`` ContextVar — set by the auth middleware at
          request entry. Reliable for in-task work; copied by ``asyncio``
          child tasks and by ``ContextThreadPoolExecutor``.
-      5. ``DEFAULT_USER_ID`` — last-resort fallback so unauthenticated
-         CLI / migration / test paths keep working without raising.
 
-    Tools that persist user-scoped state (custom agents, memory, uploads)
-    MUST call this instead of ``get_effective_user_id()`` directly so they
-    benefit from the runtime.context channel that ``setup_agent`` already
-    relies on.
+    Use ``resolve_runtime_user_id`` for storage (custom agents, memory, uploads).
     """
     server_info = getattr(runtime, "server_info", None)
     server_user_id = _user_id_from_auth_user(getattr(server_info, "user", None))
-    if server_user_id:
-        return server_user_id
+    return server_user_id or resolve_context_owner(getattr(runtime, "context", None))
 
-    langgraph_user_id = _user_id_from_langgraph_auth()
-    if langgraph_user_id:
-        return langgraph_user_id
 
+def runtime_authorization_context(runtime: object) -> dict[str, Any]:
+    """Preserve policy inputs but authorize the execution owner, before storage fallback."""
     context = getattr(runtime, "context", None)
-    if isinstance(context, Mapping):
-        ctx_user_id = context.get("user_id")
-        if ctx_user_id:
-            return str(ctx_user_id)
-    return get_effective_user_id()
+    result = dict(context) if isinstance(context, Mapping) else {}
+    result["user_id"] = resolve_runtime_owner(runtime)
+    return result
+
+
+def resolve_context_owner(context: object | None) -> str | None:
+    """Capture the caller before a nested SDK graph replaces the active runnable config."""
+    return _user_id_from_langgraph_auth() or _context_owner(context)
 
 
 def _user_id_from_langgraph_auth() -> str | None:

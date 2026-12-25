@@ -1,11 +1,10 @@
 # MCP (`deerflow/mcp/`)
 
-Connects MCP servers through `langchain-mcp-adapters` and turns their tools into
-agent tools. It also owns OAuth and per-user credentials, the stdio session pool,
-personal (per-user) server configs and the durable runtime for long-running MCP
-tasks in `mcp/tasks/`. Operator documentation:
-[MCP_SERVER.md](../../../../docs/MCP_SERVER.md). Task control leases:
-[mcp-control-leases.md](../../../../docs/mcp-control-leases.md).
+DeerFlow exposes MCP tools through `langchain-mcp-adapters`. This package owns
+stdio sessions, personal server configs, OAuth, per-user credentials and durable
+tasks in `mcp/tasks/`.
+See the [MCP guide](../../../../docs/MCP_SERVER.md) and
+[task control leases](../../../../docs/mcp-control-leases.md).
 
 ## Verify
 
@@ -17,25 +16,23 @@ make test-blocking-io
 
 ## Sessions and cache
 
-- **A stdio session belongs to one event loop and one ownership domain.** The pool
-  key contains the server, the scope, the owning loop and the domain
-  (`deployment` or `personal`). A session is never shared across loops, and two
-  servers with the same name in different domains never share one. Sync wrappers
-  use a fresh loop per call, so parallel sync calls have separate subprocesses.
-- **Drain before `loop.close()`.** A loop that closes while a session owner is
-  pending never runs the teardown. `asyncio.run()` drains for you; a manual loop
-  owner has to.
-- **Thread deletion closes every incarnation** of the user/thread pair
-  (`close_thread_scope`). Use `close_scope` only when the caller holds one exact
-  scope key.
-- **Staleness is a content signature of the resolved config path**, not an mtime
-  comparison. Several workers and coarse filesystem clocks make mtime unreliable.
-- **Discovery errors do not trigger a second discovery.** The `asyncio.run`
-  fallback in `get_cached_mcp_tools()` is for a missing or closed loop only.
-- **`mcp_tasks` is read at startup.** The installed submitter decides whether task
-  tools are exposed. Editing the config on disk does not change a running process.
-
-- **Disconnect cleanup is bounded.** A transport failure waits at most `SESSION_CLOSE_TIMEOUT` for session cleanup; if the owner is still unwinding, its teardown remains strongly tracked in `_teardown_tasks` while the caller receives the original transport error.
+- **Pool stdio sessions by server, scope, event loop and domain** (`deployment`
+  or `personal`). Sync wrappers use a fresh loop per call, so parallel calls
+  have separate subprocesses.
+- **Drain session owners before `loop.close()`** so teardown runs.
+  `asyncio.run()` handles this for you.
+- **On thread deletion, call `close_thread_scope`** for all incarnations of the
+  user/thread pair. Reserve `close_scope` for one exact scope key.
+- **Check the content signature of the resolved config path.** Coarse clocks
+  can hide changes from workers that rely on mtime alone.
+- **Use the `asyncio.run()` fallback in `get_cached_mcp_tools()` only for a
+  missing or closed loop.** Retrying discovery would respawn stdio servers
+  and fetch OAuth tokens again.
+- **Read `mcp_tasks` at startup.** The installed submitter controls which
+  task tools are exposed until restart.
+- **Bound disconnect cleanup by `SESSION_CLOSE_TIMEOUT`.** Return the
+  original transport error and keep a strong reference to unfinished cleanup
+  in `_teardown_tasks` until it completes.
 
 ## Credentials
 
@@ -51,6 +48,12 @@ make test-blocking-io
   deployment credential.
 - **The OAuth store keeps refresh tokens only**, encrypted and keyed by scope,
   owner and server. Personal managers pass `owner_user_id`.
+- **OAuth refresh coordination** keeps the cached token and a loop-independent
+  completion signal in shared `_OAuthState`. The thread lock protects short state
+  transitions. Waiters suspend on their own event loops, keeping executor threads
+  available for the refresh owner's DNS and token-store work. Cancelling a waiter
+  leaves the shared signal intact. Owner failure or cancellation wakes waiters to
+  retry.
 - **Background task calls have no request.** `McpTaskToolCaller` binds the task
   owner's identity for the call and restores the previous value afterwards.
 - **Agent grants are live policy, not run snapshots.** Every protected call

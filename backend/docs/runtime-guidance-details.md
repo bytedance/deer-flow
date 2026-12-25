@@ -376,7 +376,7 @@ Checkpointer storage runs in one of two channel modes, selected by `checkpoint_c
 
 **Where things live**:
 - `runtime/checkpoint_mode.py` — mode + snapshot-frequency freeze, marker injection, delta detection, compatibility gate, both error types
-- `runtime/checkpoint_state.py` — `CheckpointStateAccessor`, `build_state_mutation_graph`, `RollbackPoint`
+- `runtime/checkpoint_state.py` — `CheckpointStateAccessor`, `CheckpointStateRead` (materialized state and pending task writes from one checkpoint tuple via the graph-resolved saver; used by `GET /api/threads/{thread_id}` so retention cannot mix two heads; interrupt recovery follows only the selected parent ancestry), `build_state_mutation_graph`, `RollbackPoint`
 - `checkpoint_patches.py` (package root) — the one remaining patch: `BinaryOperatorAggregate` unwrapping an `Overwrite` first write into an empty channel (#4380; probe-guarded). The `InMemorySaver` delta-history patch is gone: `langgraph-checkpoint` 4.2.0 fixed that write loss upstream (#8526) while keeping its override. The 4.3.0 floor also keeps same-superstep replay in live task-path order; SQLite 3.1.2 and Postgres 3.1.3 carry the matching saver behavior, including paged Postgres ancestor walks. Dependency floors plus the migration, ordering and pagination contract tests are the gates — never re-add version-guarded saver patches or defect-triggered skips.
 - `agents/thread_state.py` — `ThreadState`/`DeltaThreadState`, `delta_messages_field` / `DELTA_MESSAGES_FIELD` (`DeltaChannel` at the configured `snapshot_frequency`, default 10), schema adaptation helpers
 - `runtime/context_compaction.py` — compaction via accessor + mutation graph (reference consumer). Runs stamp their effective agent into server-owned checkpoint metadata; manual compaction uses that binding—not request `agent_name`—for memory policy and bucket. Missing/invalid legacy bindings and unreadable agent configs fail closed by skipping the optional flush while compaction may continue with the default model; a missing pre-binding checkpoint emits a warning so the skipped write is observable.
@@ -423,7 +423,10 @@ publish an immutable outcome proof only on explicit successful commit results;
 matching row fields and legacy `None` results cannot confirm a commit. Atomic
 replacement registers attempts before admission I/O and acknowledges only the
 returned claimed rows, using their committed outcome fields. It does not repeat
-the interrupted update. An interrupted ACK is intermediate while a live Worker
+the interrupted update. Atomic replacement stores the first cancellation action
+with each interrupted row. The Manager uses that stored action for the local Worker.
+Only a stored rollback action can allow checkpoint restoration after interruption.
+An interrupted ACK is intermediate while a live Worker
 still owes rollback: keep a separate rollback barrier and explicitly renew that
 interrupted row under the same live-owner/lease predicates until the final error
 ACK. An active-only renewal that was already in flight across atomic rollback
