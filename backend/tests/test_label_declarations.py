@@ -63,6 +63,17 @@ def test_repository_labels_are_declared():
     assert checker.main() == 0
 
 
+def test_provisioning_approval_label_is_declared_but_not_auto_assigned():
+    manifest = yaml.safe_load((REPO_ROOT / ".github" / "labels.yml").read_text(encoding="utf-8"))
+    declared = {label["name"] for label in manifest["labels"]}
+    approval = "extension:provision-approved"
+    assert {"extension", approval} <= declared
+    assert approval not in checker.applied_labels(checker.TRIAGE_WORKFLOW)
+    for template in (REPO_ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml"):
+        labels = yaml.safe_load(template.read_text(encoding="utf-8")).get("labels") or []
+        assert approval not in labels
+
+
 def test_missing_declaration_is_named(files, capsys):
     labels, triage = files
     labels.write_text("labels:\n" + "".join(f'  - name: "label-{i}"\n' for i in range(1, 21)), encoding="utf-8")

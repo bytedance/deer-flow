@@ -226,10 +226,23 @@ def _template_dispatch(args: dict, *, message_id: str = "ai-template") -> AIMess
     return AIMessage(content="", id=message_id, tool_calls=[{"name": "batch_task", "id": "call_0", "args": {"title": "Chunks", "subagent_type": "general-purpose", **args}}])
 
 
-async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1") -> ToolMessage:
+async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1", *, owner: str | None = "user-1") -> ToolMessage:
     graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tool_module.bind_batch_tools(service))
-    state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": "user-1", "run_id": run_id})
+    state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": owner, "run_id": run_id})
     return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, other", [(None, "default"), ("default", None)])
+async def test_batch_replay_checks_caller_within_default_storage(batch_service, owner, other):
+    service, repository = batch_service
+    first = await _submit_through_graph(service, _dispatch(1), owner=owner)
+    replay = await _submit_through_graph(service, _dispatch(1), "resumed", owner=owner)
+    batch_id = first.additional_kwargs["subagent_batch_id"]
+    assert replay.additional_kwargs["subagent_batch_id"] == batch_id
+    conflict = await _submit_through_graph(service, _dispatch(1), "other", owner=other)
+    assert conflict.status == "error" and "submission conflict" in conflict.content.lower()
+    assert [row["id"] for row in await repository.list_by_thread("thread-1", user_id="default")] == [batch_id]
 
 
 _CHUNK_TEMPLATE = {

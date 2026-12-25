@@ -4,6 +4,66 @@ Optional fields extend the existing SQL-backed batch service. Omitting them keep
 independent batch execution. Items remain read-only or idempotent under the existing
 retry/recovery policy.
 
+## Conservative recovery (opt-in)
+
+Set `subagent_batches.recovery_policy: conservative` and restart the Gateway to
+apply conservative recovery to new batches. The default is `retry`. Admission
+persists the host-selected policy with the batch; changing the configuration
+later does not change existing batches, including after restart. This first
+slice is verified on a single Gateway with SQLite.
+
+Each claim persists a new `attempt_id` bound to its existing item, parent batch,
+thread/run and owner. Before launching the native child, the worker commits
+`dispatch_started_at` under that claim's lease, then revalidates ownership and
+cancellation after the commit acknowledgement. A cancelled or lost lease skips
+launch while retaining the dispatch marker. Recovery distinguishes:
+
+- No dispatch intent: the child was not launched through this path; expired
+  claims may retry within the existing limit.
+- Dispatch intent with no recorded outcome: the item becomes `outcome_unknown`,
+  retains its attempt identity, and cannot be automatically or manually retried.
+  The external operation may already have succeeded. Even a crash immediately
+  after intent commits, before launch, is conservatively unknown.
+- Recorded completion: retain the result and attempt; do not execute it again.
+
+An execution timeout or lost execution/result acknowledgement after dispatch
+also becomes unknown. A recorded failed execution is terminal under this policy,
+without an automatic retry; the existing explicit retry remains available for
+known failures. Proven admission rejection may requeue because execution did
+not start. The default retry policy keeps its existing behavior.
+
+Unknown items use no execution slot. Independent items may finish, but dependent
+items remain waiting and the batch cannot trigger its requested follow-up.
+The browser labels unknown outcomes and retains report inspection and export.
+Pause/resume never clears uncertainty. Cancelling the batch stops pending work
+and follow-up while retaining attempt evidence. A cancelled item with a
+dispatch marker and no saved outcome reports that the outcome remains unknown,
+even before the next recovery poll. The external operation may already have
+taken effect. This slice provides no reconciliation or unknown retry operation.
+Inspect the external system before arranging further work.
+
+Migration `0069_batch_recovery` follows `0068_coordination_parent_thread` and adds
+nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
+Stop batch workers during the metadata upgrade and upgrade all workers before
+enabling this policy. Downgrade is refused while conservative work or unknown
+outcomes remain outstanding, before changing the schema or version stamp.
+Once those guards pass, the standard Alembic `downgrade -1` returns to
+`0068_coordination_parent_thread`, removing only recovery columns while preserving
+upstream tables, reports, item retry generations and provider backoff, and the
+coordination parent-thread metadata and indexes. Startup can safely upgrade that
+single revision again.
+
+There is no guarantee of exactly-once external effects: the regression
+establishes that this crash recovery path does not repeat the write.
+
+`tests/test_batch_gateway_crash_recovery.py` runs an offline scripted model and
+fixed local tool through actual Gateway subprocesses and native batch execution.
+It commits a record to a separate SQLite database, kills the Gateway before the
+batch result commits, and reopens the same storage. It asserts one external
+write, an unknown item, waiting dependents and no follow-up, including across a
+second restart and a changed deployment policy. A committed-result control
+verifies normal completion and one follow-up.
+
 ## Dependencies
 
 Use `depends_on` to name prerequisite item keys in the same batch. Unknown keys,
@@ -78,6 +138,25 @@ Goal can wake it within the remaining budget. An assistant reply from before
 the wait cannot satisfy this turn.
 
 ## Authority, cancellation and recovery
+
+In an embedded host, an anonymous batch shares the `default` storage bucket
+with the named `default` user. Workers preserve the submitting caller across
+retries and restarts. Anonymous items can use shared tools and remain
+anonymous for file checks. They skip personal tools and user-mapped stdio
+servers. A graph that calls `run_once` keeps its own identity. Its Agent Server
+identity and request authentication stay outside the claimed items and
+follow-ups, even when the polling graph and the batch have the same owner.
+Child tools use the batch's storage bucket even when the polling host
+has a different user or embedded workspace. Named items retain the
+worker's existing personal tool catalog selection. Follow-up callbacks
+start without the poller's current user or embedded storage binding.
+Use the batch's explicit owner for repository access.
+
+Automatic follow-up and workers configured with `resolve_principal` require
+a named caller. Such workers cannot run an anonymous item as `default`.
+Batches saved before the anonymous marker was introduced keep their stored
+owner. Drain pending work and upgrade all workers together before accepting
+anonymous batches.
 
 Each Gateway batch item rechecks its owner before tool discovery and again after
 acquiring native execution capacity. This applies to the first attempt and to

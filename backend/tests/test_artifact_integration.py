@@ -297,8 +297,17 @@ def test_remote_url_survives_capture_checkpoint_and_resolved_download(url, closi
     assert downloaded == [httpx.URL(url), httpx.URL(url)]
 
 
-@pytest.mark.parametrize("label", ["https://files.example/report.pdf", "Download [report] https://files.example/report.pdf"])
-def test_url_link_label_keeps_local_file_after_checkpoint_reload(tmp_path, label):
+@pytest.mark.parametrize(
+    "link",
+    [
+        "[https://files.example/report.pdf]({path})",
+        "[Download [report] https://files.example/report.pdf]({path})",
+        "[明细]({path})已生成。",
+        "[report](<{path}>)[data](/mnt/user-data/outputs/data.csv)",
+        "[{path}]({path})[data](/mnt/user-data/outputs/data.csv)",
+    ],
+)
+def test_markdown_link_keeps_local_file_after_checkpoint_reload(tmp_path, link):
     path = "/mnt/user-data/outputs/local.csv"
     contents = "name,value\nexample,42\n"
     local_file = tmp_path / "local.csv"
@@ -308,7 +317,7 @@ def test_url_link_label_keeps_local_file_after_checkpoint_reload(tmp_path, label
     def make_report(name: str) -> str:
         """Create a local CSV and return its Markdown link."""
         local_file.write_text(contents, encoding="utf-8", newline="")
-        return f"[{label}]({path})"
+        return link.format(path=path)
 
     @tool("read_file")
     def read_report(path: str) -> str:
