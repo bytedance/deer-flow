@@ -700,8 +700,16 @@ export function validZonedLocalToUtcIso(
   timezone: string,
 ): string | null {
   if (!localValue) return null;
-  const iso = zonedLocalToUtcIso(localValue, timezone);
-  return iso && utcToZonedLocalInput(iso, timezone) === localValue ? iso : null;
+  try {
+    const iso = zonedLocalToUtcIso(localValue, timezone);
+    return iso && utcToZonedLocalInput(iso, timezone) === localValue
+      ? iso
+      : null;
+  } catch (error) {
+    // An adjacent day used to probe offsets can exceed the Date range.
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
 }
 
 /**

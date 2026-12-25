@@ -12,6 +12,7 @@ describe("one-time local time validation", () => {
     ["Australia/Lord_Howe", "2027-10-03T02:15"],
     ["Pacific/Apia", "2011-12-30T12:00"],
     ["UTC", "2027-02-30T12:00"],
+    ["UTC", "275760-09-12T20:00"],
     ["Invalid/Timezone", "2027-06-01T12:00"],
     ["UTC", ""],
   ])("rejects %s %s without throwing", (timezone, local) => {
