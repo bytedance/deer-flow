@@ -78,3 +78,17 @@ def test_signature_changes_on_soul_only_edit(store: FileAgentStore) -> None:
     soul_path.unlink()
     assert store.get_soul("x", user_id="u1") is None
     assert store.signature() != before
+
+
+def test_signature_keeps_config_digest_when_soul_unreadable(store: FileAgentStore) -> None:
+    store.create("x", {"name": "x", "description": "before"}, "soul", user_id="u1")
+    soul_path = _config_path("u1", "x").with_name("SOUL.md")
+    soul_path.unlink()
+    soul_path.mkdir()  # a directory makes read_bytes() fail with OSError on every OS
+
+    before = store.signature()
+    assert before  # list_all() still exposes this agent, so the token must keep it
+
+    store.update("x", {"name": "x", "description": "after!"}, None, user_id="u1")
+    assert store.get("x", user_id="u1").description == "after!"
+    assert store.signature() != before

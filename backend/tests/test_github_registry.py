@@ -345,6 +345,35 @@ def test_registry_cache_invalidates_on_config_edit_with_preserved_mtime(base_dir
     assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"preserved"}
 
 
+def test_registry_cache_invalidates_on_config_edit_with_unreadable_soul(base_dir: Path) -> None:
+    """An unreadable SOUL.md must not hide a config edit from the cache token.
+
+    list_all() still exposes an agent whose config.yaml is readable when its
+    SOUL.md cannot be read (a directory here), so dropping that agent from the
+    signature would leave the cached registry on the old binding.
+    """
+    agent_dir = _write_agent(
+        base_dir,
+        "default",
+        "unreadable-soul",
+        {"name": "unreadable-soul", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
+    )
+    (agent_dir / "SOUL.md").mkdir()
+
+    first = build_github_agent_registry()
+    assert {m.agent.name for m in lookup_agents(first, "a/b", "pull_request")} == {"unreadable-soul"}
+
+    (agent_dir / "config.yaml").write_text(
+        yaml.safe_dump({"name": "unreadable-soul", "github": {"bindings": [{"repo": "c/d", "triggers": {"pull_request": {}}}]}}),
+        encoding="utf-8",
+    )
+
+    second = build_github_agent_registry()
+    assert second is not first
+    assert lookup_agents(second, "a/b", "pull_request") == []
+    assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"unreadable-soul"}
+
+
 # ---------------------------------------------------------------------------
 # Legacy shared layout ({base_dir}/agents/) for unmigrated installations
 # ---------------------------------------------------------------------------

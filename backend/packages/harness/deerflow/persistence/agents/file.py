@@ -217,7 +217,11 @@ class FileAgentStore(AgentStore):
             except FileNotFoundError:
                 digest.update(b"\x00")
             except OSError:
-                continue
+                # Keep the agent's config digest with its own marker: list_all()
+                # still exposes this agent, and dropping the entry here would
+                # hide config edits from the cache token until the soul is
+                # readable again.
+                digest.update(b"\x02")
             else:
                 digest.update(b"\x01")
                 digest.update(soul_bytes)
