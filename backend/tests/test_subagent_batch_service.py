@@ -10,6 +10,12 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+from support.mcp_agent_auth import child_scope_tool as child_scope_tool
+from support.mcp_agent_auth import real_subagents as real_subagents
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
+from support.mcp_cache import tool_graph
 from support.subagent_batches import batch_repository as batch_repository
 from support.subagent_batches import create_batch, finalize_item, item_state
 
@@ -337,6 +343,162 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
 
     kwargs = repository.create_batch.await_args.kwargs
     assert (kwargs["max_live_items"], kwargs["max_running_items"]) == (live, running)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["continuation", "resolver", "agent", "invalid-flag", "other-bucket"])
+async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(case):
+    repository = SimpleNamespace(create_batch=AsyncMock())
+    prepare = AsyncMock()
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(),
+        prepare_continuation=prepare,
+        dispatch_continuation=AsyncMock(),
+        resolve_principal=AsyncMock() if case == "resolver" else None,
+    )
+    request = _request(user_id="user-1" if case == "other-bucket" else "default", continuation="Continue" if case == "continuation" else None)
+    request.execution_spec["anonymous"] = "true" if case == "invalid-flag" else True
+    if case == "agent":
+        request.execution_spec["mcp_agent_auth"] = []
+    with pytest.raises(ValueError, match="batch (owner|execution identity)"):
+        await service.submit(request)
+    prepare.assert_not_awaited()
+    repository.create_batch.assert_not_awaited()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["user-1", "default", None])
+@pytest.mark.parametrize(
+    ("ambient", "poll_config", "poll_context"),
+    [
+        pytest.param(None, {}, None, id="None"),
+        pytest.param("host", {}, None, id="host"),
+        pytest.param(None, {"langgraph_auth_user_id": "host"}, None, id="server-id"),
+        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, None, id="matching"),
+        pytest.param("host", {"langgraph_auth_user": {"identity": "user-1"}}, None, id="competing"),
+        pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, None, id="server-user"),
+        pytest.param(None, {}, {"user_id": "user-1"}, id="context"),
+        pytest.param(None, {}, {"user_id": "host"}, id="foreign-context"),
+        pytest.param(None, {"langgraph_auth_user_id": "host"}, {"user_id": "user-1"}, id="foreign-server"),
+        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, {"user_id": "host"}, id="matching-server"),
+    ],
+)
+async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config, poll_context):
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.runnables import RunnableLambda
+
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.mcp.user_config import load_user_mcp_config
+    from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, reset_current_user, resolve_runtime_owner, set_current_user
+    from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
+
+    storage = owner or "default"
+    selector = poll_config.get("langgraph_auth_user_id") or poll_config.get("langgraph_auth_user", {}).get("identity") or (poll_context or {}).get("user_id")
+    matching = owner is not None and owner == selector
+    personal_owner = owner if matching else ambient or "default"
+    use_personal = owner == personal_owner
+    owner_catalog(storage, personal_owner, other_owners=("host", "user-1", "default"), shared={"type": "stdio", "command": "fixture"})
+    (personal,) = load_user_mcp_config(personal_owner).mcp_servers
+    app = AppConfig.model_validate(
+        {
+            "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "tool_search": {"enabled": False},
+        }
+    )
+    tool, calls = child_scope_tool
+    app.tools.append(tool)
+    catalogs = []
+    callers = []
+    personal_results = []
+
+    class ChildModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            personal_results.extend(m.status for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == "personal")
+            return super()._generate(messages, *args, **kwargs)
+
+        def bind_tools(self, tools, **kwargs):
+            from langgraph.runtime import get_runtime
+
+            runtime = get_runtime()
+            callers.append((runtime.context["user_id"], resolve_runtime_owner(runtime), get_authenticated_user_id(), get_effective_user_id(), get_current_user() is None))
+            catalogs.append({tool.name for tool in tools})
+            return self
+
+    def model(**kwargs):
+        name = "mapped_search" if owner else "shared_search"
+        responses = build_single_tool_call_model(tool_name=name, tool_args={}).responses
+        if owner is not None:
+            responses[0].tool_calls.append({"name": f"{personal}_search", "args": {}, "id": "personal", "type": "tool_call"})
+        responses[0].tool_calls.append({"name": tool.name, "args": {}, "id": "scope", "type": "tool_call"})
+        return ChildModel(responses=responses)
+
+    monkeypatch.setattr(real_subagents, "create_chat_model", model)
+    service = SubagentBatchService(repository=batch_repository, config=app.subagent_batches, runtime_config=app.subagent_runtime, app_config=app)
+    worker = SubagentBatchService(repository=batch_repository, config=app.subagent_batches, runtime_config=app.subagent_runtime, app_config=app)
+
+    async def poll(_):
+        await worker.run_once(now=datetime.now(UTC))
+        await asyncio.wait_for(asyncio.gather(*list(worker._executions.values())), timeout=30)
+        if poll_context is not None:
+            from langgraph.runtime import get_runtime
+
+            assert resolve_runtime_owner(get_runtime()) == selector
+        elif poll_config:
+            assert resolve_runtime_owner(None) == selector
+        return {}
+
+    set_app_config(app)
+    token = set_current_user(SimpleNamespace(id=ambient) if ambient else None)
+    try:
+        graph = tool_graph(bind_batch_tools(service, app_config=app))
+        args = {"title": "Search", "subagent_type": "general-purpose", "items": [{"key": "item-1", "prompt": "Search."}]}
+        message = AIMessage(content="", tool_calls=[{"name": "batch_task", "args": args, "id": "batch-1", "type": "tool_call"}])
+        result = await graph.ainvoke(
+            {"messages": [message]},
+            config={"metadata": {"model_name": "model-a", "tool_groups": ["mcp", tool.group], "available_skills": []}},
+            context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "batch-thread"},
+        )
+        batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
+        with bind_embedded_user(get_current_user(), ambient or "worker", None), bind_authenticated_user(ambient or storage):
+            if poll_context is not None:
+                from langgraph.graph import START, StateGraph
+
+                polling = StateGraph(dict, context_schema=dict)
+                polling.add_node("poll", poll)
+                polling.add_edge(START, "poll")
+                await polling.compile().ainvoke({}, config={"configurable": poll_config}, context=poll_context)
+            elif poll_config:
+                await RunnableLambda(poll).ainvoke(None, config={"configurable": poll_config})
+            else:
+                await poll(None)
+            assert get_authenticated_user_id() == (ambient or storage)
+            assert get_effective_user_id() == (ambient or "worker")
+        saved = await batch_repository.get_batch(batch_id, user_id=storage)
+        assert saved["counts"]["succeeded"] == 1, saved
+        assert set(callers) == {(owner, owner, None, storage, True)}
+        assert calls == [(owner, storage, None, None)]
+        if owner is None:
+            assert all("mapped_search" not in names and not any(name.startswith("personal_") for name in names) for names in catalogs)
+            assert "sse" not in discovery_session.opened
+            assert set(discovery_session.stdio_tokens) == {None}
+            assert discovery_session.calls == [("search", None)]
+        else:
+            assert any({"mapped_search", f"{personal}_search"} <= names for names in catalogs)
+            # A foreign catalog can be visible without granting the item its owner's tools.
+            assert personal_results == ["success" if use_personal else "error"]
+            assert ("search", f"fixture-{owner}") in discovery_session.calls
+            assert len(discovery_session.calls) == 1 + int(use_personal)
+            assert discovery_session.sse_calls == ([("search", "https://mcp.example")] if use_personal else [])
+    finally:
+        await worker.stop()
+        await service.stop()
+        reset_current_user(token)
+        reset_app_config()
 
 
 @pytest.mark.asyncio
@@ -931,20 +1093,15 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
         (429, "rate_limit_exceeded", False, True),
     ],
 )
+@pytest.mark.parametrize(
+    ("policy", "terminal_status", "expected_status"),
+    [("retry", FakeStatus.FAILED, "pending"), ("conservative", FakeStatus.FAILED, "failed"), ("conservative", FakeStatus.TIMED_OUT, "outcome_unknown")],
+)
 @pytest.mark.asyncio
-async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch, status_code, error_code, pauses_batch, tool_executed) -> None:
-    """A provider outage is requeued with a wait, not finalized as a failure.
-
-    The item did nothing wrong: the shared endpoint was down. Finalizing it
-    would charge the outage against the item's attempts, which is how #8972
-    lost 66 items in 11 minutes.
-
-    A rate limit is the same for the item and different for the batch: this
-    item should wait, but the endpoint answered, so the other items keep their
-    turn. ``pauses_batch`` carries that split to the write that records it.
-    """
+async def test_executor_provider_outage_respects_recovery_policy(batch_repository, monkeypatch, status_code, error_code, pauses_batch, tool_executed, policy, terminal_status, expected_status) -> None:
+    """Only retry batches replay outages; conservative timeouts stay unknown."""
     result = SimpleNamespace(
-        status=FakeStatus.FAILED,
+        status=terminal_status,
         result=None,
         error="The configured LLM provider is temporarily unavailable after multiple retries.",
         stop_reason=None,
@@ -965,47 +1122,17 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
         tool_executed=tool_executed,
     )
 
-    class Repository:
-        def __init__(self) -> None:
-            self.requeued = None
-            self.finalized = False
-
-        async def claim_items(self, **_kwargs):
-            return [
-                {
-                    "id": "item-1",
-                    "item_key": "record-1",
-                    "prompt": "Process record 1",
-                    "batch": {
-                        "id": "batch-1",
-                        "thread_id": "thread-1",
-                        "user_id": "user-1",
-                        "run_id": "run-1",
-                        "execution_spec": _request().execution_spec,
-                    },
-                }
-            ]
-
-        async def renew_item_lease(self, *_args, **_kwargs):
-            return {"valid": True, "cancel_requested": False}
-
-        async def requeue_item_after_provider_outage(self, item_id, **kwargs):
-            self.requeued = (item_id, kwargs)
-            return True
-
-        async def finalize_item(self, *_args, **_kwargs):
-            self.finalized = True
-            return True
-
     class Executor:
         def __init__(self, **_kwargs) -> None:
             pass
 
         def execute_async(self, _prompt, task_id=None):
-            assert task_id == "item-1"
+            assert task_id is not None
             return "execution-1"
 
-    repository = Repository()
+    repository = batch_repository
+    requeue = AsyncMock(wraps=repository.requeue_item_after_provider_outage)
+    monkeypatch.setattr(repository, "requeue_item_after_provider_outage", requeue)
     monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
     monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
@@ -1015,25 +1142,40 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
     service = SubagentBatchService(
         repository=repository,
-        config=SubagentBatchesConfig(),
+        config=SubagentBatchesConfig(recovery_policy=policy),
         runtime_config=SubagentRuntimeConfig(max_running=1),
     )
-
+    batch = await service.submit(_request())
     await service.run_once(now=service_module.datetime.now(service_module.UTC))
     await asyncio.gather(*list(service._executions.values()))
 
-    assert repository.requeued is not None
-    assert repository.requeued[0] == "item-1"
-    assert repository.requeued[1]["error"] == result.error
-    assert repository.requeued[1]["pauses_batch"] is pauses_batch
-    # Handing the attempt back is only honest while nothing has run.
-    assert repository.requeued[1]["refund_attempt"] is not tool_executed
-    # The turn that did run before the outage spent real tokens; handing the
-    # attempt back must not lose them from the usage views.
-    assert repository.requeued[1]["missing_usage"] == {"provider": 1}
-    assert repository.requeued[1]["token_usage"]["input_tokens"] == 13
-    assert repository.requeued[1]["token_usage"]["output_tokens"] == 7
-    assert repository.finalized is False
+    (item,) = await repository.list_items(batch["id"], user_id="user-1")
+    state = await item_state(repository._sf, item["id"])
+    assert state["status"] == expected_status
+    if policy == "retry":
+        requeue.assert_awaited_once()
+        assert requeue.await_args.kwargs["pauses_batch"] is pauses_batch
+        assert requeue.await_args.kwargs["refund_attempt"] is not tool_executed
+        assert state["attempt"] == int(tool_executed)
+        assert state["not_before"] is not None
+        assert state["provider_retries"] == 1
+        assert state["attempt_id"] is None and state["dispatch_started_at"] is None
+    else:
+        requeue.assert_not_awaited()
+        assert state["attempt"] == 1
+        assert state["not_before"] is None and state["provider_retries"] == 0
+        assert state["attempt_id"] and state["dispatch_started_at"] is not None
+        # Neither known failure nor timeout may be automatically claimed again.
+        assert await repository.claim_items(now=datetime.now(UTC) + timedelta(hours=1), lease_owner="replacement", lease_seconds=60, limit=1) == []
+    if expected_status != "outcome_unknown":
+        assert state["error"] == result.error
+    # Every policy retains the tokens spent before the outage or timeout.
+    usage = await repository.list_item_token_usage(user_id="user-1")
+    assert [(entry["input_tokens"], entry["output_tokens"], entry["total_tokens"]) for entry in usage] == [(13, 7, 20)]
+    assert usage[0]["model_name"] == "model-a"
+    priced = await repository.list_item_token_usage(user_id="user-1", include_missing=True)
+    assert [(entry["model_name"], entry["missing_usage_calls"]) for entry in priced if "missing_usage_calls" in entry] == [("provider", 1)]
+    assert "_missing_usage" not in item["token_usage"]
 
 
 @pytest.mark.asyncio
@@ -2046,6 +2188,49 @@ async def test_check_acceptance_with_lease_drains_check_across_repeated_cancella
     assert drained.is_set()
 
 
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_run_once_detaches_followup_and_restores_polling_graph_on_error():
+    from langchain_core.runnables import RunnableLambda
+
+    from deerflow.runtime.user_context import AUTO, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner, resolve_user_id
+
+    observed = []
+    host = SimpleNamespace(id="poller")
+
+    async def dispatch(batch):
+        observed.append((batch["user_id"], resolve_runtime_owner(None), get_authenticated_user_id(), get_effective_user_id()))
+        try:
+            observed.append(resolve_user_id(AUTO))
+        except RuntimeError:
+            observed.append("unbound")
+        return {"status": "dispatched"}
+
+    repo = SimpleNamespace(
+        claim_continuations=AsyncMock(return_value=[{"id": "saved", "user_id": "owner"}]),
+        finish_continuation=AsyncMock(return_value=True),
+        claim_items=AsyncMock(side_effect=RuntimeError("claim failed")),
+    )
+    service = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), dispatch_continuation=dispatch)
+
+    async def poll(_):
+        with pytest.raises(RuntimeError, match="claim failed"):
+            await service.run_once(now=datetime.now(UTC))
+        assert resolve_runtime_owner(None) == "poller"
+        assert get_authenticated_user_id() == "poller"
+        assert get_current_user() is host
+        assert get_effective_user_id() == "poller"
+
+    try:
+        with bind_embedded_user(host, "poller", "poller"):
+            await RunnableLambda(poll).ainvoke(None, config={"configurable": {"langgraph_auth_user_id": "poller"}})
+        await asyncio.gather(*list(service._continuations.values()))
+        assert observed == [("owner", None, None, "default"), "unbound"]
+        repo.finish_continuation.assert_awaited_once()
+    finally:
+        await service.stop()
+
+
 @pytest.mark.asyncio
 async def test_run_once_does_not_spawn_continuations_when_stop_starts_during_claim(monkeypatch: pytest.MonkeyPatch) -> None:
     claim_entered = asyncio.Event()
@@ -2191,7 +2376,7 @@ def recorded_launches(monkeypatch):
 
         def execute_async(self, _prompt, *, task_id):
             launched.append(task_id)
-            pytest.fail("executor launched after shutdown")
+            pytest.fail("executor launched after cancellation or shutdown")
 
     async def fake_run_assembly(fn, *args, **kwargs):
         return [] if fn.__name__ == "get_available_tools" else None
@@ -2199,6 +2384,59 @@ def recorded_launches(monkeypatch):
     monkeypatch.setattr(service_module, "run_assembly", fake_run_assembly)
     monkeypatch.setattr(service_module, "SubagentExecutor", RecordingExecutor)
     return launched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("renew_before_acknowledgement", [False, True], ids=["unobserved-cancellation", "lease-already-invalid"])
+async def test_cancel_after_dispatch_commit_skips_launch(batch_repository, recorded_launches, monkeypatch: pytest.MonkeyPatch, renew_before_acknowledgement: bool) -> None:
+    repo = batch_repository
+    service = SubagentBatchService(
+        repository=repo,
+        config=SubagentBatchesConfig(recovery_policy="conservative", lease_seconds=60),
+        runtime_config=SubagentRuntimeConfig(),
+        app_config=SimpleNamespace(models=[SimpleNamespace(name="model-a")]),
+    )
+    batch = await service.submit(_request())
+    (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-1", lease_seconds=60, limit=1)
+    committed, acknowledge = asyncio.Event(), asyncio.Event()
+    mark_dispatch = repo.mark_item_dispatch_started
+
+    async def hold_dispatch_acknowledgement(*args, **kwargs):
+        recorded = await mark_dispatch(*args, **kwargs)
+        assert recorded
+        committed.set()
+        await acknowledge.wait()
+        return recorded
+
+    monkeypatch.setattr(repo, "mark_item_dispatch_started", hold_dispatch_acknowledgement)
+    # Drive the real lease explicitly so each case controls whether renewal has
+    # already observed cancellation, without waiting for a heartbeat timer.
+    lease = service_module.BatchItemLease(repo, item_id=item["id"], owner="worker-1", seconds=60)
+    task = asyncio.create_task(service._execute_leased_item(item, lease))
+    try:
+        await asyncio.wait_for(committed.wait(), timeout=5)
+        before = await item_state(get_session_factory(), item["id"])
+        assert before["dispatch_started_at"] is not None
+        assert before["attempt_id"] == item["attempt_id"]
+        assert service._execution_ids == {}
+
+        cancelled = await service.cancel_batch(batch_id=batch["id"], user_id="user-1")
+        assert cancelled is not None and cancelled["status"] == "cancelled"
+        if renew_before_acknowledgement:
+            assert not await lease.renew()
+        else:
+            assert lease.valid
+    finally:
+        acknowledge.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert recorded_launches == []
+    after = await item_state(get_session_factory(), item["id"])
+    assert after["status"] == "cancelled"
+    assert after["attempt_id"] == before["attempt_id"]
+    assert after["dispatch_started_at"] == before["dispatch_started_at"]
+    assert after["lease_owner"] is None
 
 
 @pytest.mark.asyncio
@@ -2271,7 +2509,7 @@ async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preservi
         runtime_config=SubagentRuntimeConfig(max_running=1),
     )
 
-    async def fake_execute(item, *, lease_owner):
+    async def fake_execute(item, *, lease_owner, catalog_owner):
         spawned.append(item["id"])
 
     monkeypatch.setattr(service, "_execute_item", fake_execute)
@@ -2357,7 +2595,7 @@ async def test_stop_drains_direct_run_once_claim_and_fences_stale_pass_across_re
         runtime_config=SubagentRuntimeConfig(max_running=1),
     )
 
-    async def fake_execute(item, *, lease_owner):
+    async def fake_execute(item, *, lease_owner, catalog_owner):
         spawned.append(item["id"])
 
     monkeypatch.setattr(service, "_execute_item", fake_execute)

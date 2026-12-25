@@ -1175,6 +1175,13 @@ export const zhCN: Translations = {
     title: "子智能体批处理",
     description: "在后台执行并保留进度的批量任务。",
     followUpPending: "这批任务结束后，会继续完成你要求的后续工作。",
+    followUpUnknown: "存在结果未知的条目，后续工作将继续等待。",
+    outcomeUnknown: "结果未知",
+    outcomeUnknownCount: (count) => `${count} 项结果未知`,
+    outcomeUnknownHint:
+      "操作可能已生效，但结果尚未保存。系统不会自动重试，依赖该条目的任务将继续等待。",
+    errorDetails: "错误详情",
+    attemptId: "执行尝试 ID",
     followUpStopped: "已停止自动接续。",
     workerUnavailable:
       "批处理 worker 未运行。历史批次仍可查看和导出，当前为只读模式。",
@@ -1919,6 +1926,7 @@ export const zhCN: Translations = {
     reconnect: "重新连接",
     addConnection: "添加连接",
     reconnectForNotifications: "重新绑定以接收通知",
+    linkPrivateChat: "绑定私聊",
     unlinkMyAccount: "解绑我的账号",
     accountUnlinked: "账号已解绑",
     channelAdministration: "渠道管理",
@@ -2041,6 +2049,10 @@ export const zhCN: Translations = {
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "在「设置 → 渠道」获取 /connect 命令，私聊发给钉钉机器人后即可开启通知。",
+      dingtalkRestricted:
+        "管理员限制了这个钉钉机器人能给谁发消息，你绑定的账号不在名单里。请联系管理员添加，或绑定其他私聊账号。",
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",
       unsupported: "定时任务通知：此应用暂不支持",
@@ -2886,6 +2898,7 @@ export const zhCN: Translations = {
           wecom: "企业微信",
           wechat: "微信",
           qq: "QQ",
+          dingtalk: "钉钉（仅私聊）",
         },
         toggleLabel: (provider: string) => `${provider}定时任务通知`,
         eventsTitle: "普通任务与目标提醒",

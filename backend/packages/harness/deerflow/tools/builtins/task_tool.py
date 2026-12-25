@@ -17,6 +17,7 @@ from langchain_core.callbacks import BaseCallbackManager
 from langchain_core.messages import ToolMessage
 from langgraph.config import get_stream_writer
 from langgraph.types import Command
+from pydantic import Field
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.receipt_verification import verify_receipt_citations
@@ -31,7 +32,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.models.selection import authorize_selected_model
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, resolve_runtime_owner
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
@@ -47,6 +48,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.status_contract import (
     SubagentStatusValue,
     SubagentStopReasonValue,
@@ -860,6 +862,25 @@ def _get_runtime_app_config(runtime: Any) -> "AppConfig | None":
     return None
 
 
+def _acceptance_criteria_bounds_error(acceptance_criteria: list[str] | None) -> str | None:
+    """Return an actionable error when the criteria exceed the documented bounds.
+
+    The bounds are the same ones ``report_contract`` applies when it normalizes
+    criteria, and the same ones the batch item schema declares. Normalizing
+    would truncate a long criterion and drop the ones past the limit without a
+    signal, so an over-long list is rejected instead: the model can shorten the
+    wording or split the delegation and retry.
+    """
+    if not acceptance_criteria:
+        return None
+    if len(acceptance_criteria) > MAX_ACCEPTANCE_CRITERIA:
+        return f"acceptance_criteria has {len(acceptance_criteria)} criteria; at most {MAX_ACCEPTANCE_CRITERIA} are allowed. Shorten the list or split the delegation."
+    for index, criterion in enumerate(acceptance_criteria):
+        if len(criterion) > MAX_CRITERION_CHARS:
+            return f"acceptance_criteria[{index}] is {len(criterion)} characters; each criterion is limited to {MAX_CRITERION_CHARS} characters. Shorten it or split the delegation."
+    return None
+
+
 def _task_result_command(
     *,
     tool_call_id: str,
@@ -924,7 +945,7 @@ async def task_tool(
     subagent_type: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
     *,
-    acceptance_criteria: list[str] | None = None,
+    acceptance_criteria: Annotated[list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None, Field(max_length=MAX_ACCEPTANCE_CRITERIA)] = None,
     description: str = "",
     context_mode: Literal["isolated", "snapshot"] = "isolated",
     model_name: str | None = None,
@@ -1034,6 +1055,9 @@ async def task_tool(
             ["file:../outputs/report.md non-empty"]. Omit for open-ended
             exploration where no crisp acceptance condition exists.
             JSON example: ["file:../outputs/report.json json-valid"].
+            The checklist is bounded: at most 20 criteria, each at most 500
+            characters. A longer list is rejected instead of truncated, so
+            shorten the wording or split the delegation.
         description: Optional short (3-5 word) description of the task for logging/display.
         context_mode: Defaults to isolated (only the delegated prompt). Choose
             snapshot when relevant requirements or failed approaches are spread
@@ -1045,7 +1069,34 @@ async def task_tool(
             keep the subagent's configured/inherited model. Does not change the
             parent conversation or the saved subagent configuration.
     """
+    # Standalone ToolNodes do not go through the SDK's per-step binding.
+    # Scope assembly and the context copied to the child loop together.
+    owner = resolve_runtime_owner(runtime)
+    with bind_embedded_user(get_current_user(), owner, get_authenticated_user_id()):
+        return await _delegate_task(runtime, prompt, subagent_type, tool_call_id, user_id=owner, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
+
+
+async def _delegate_task(
+    runtime: Runtime,
+    prompt: str,
+    subagent_type: str,
+    tool_call_id: str,
+    *,
+    user_id: str | None,
+    acceptance_criteria: list[str] | None,
+    description: str,
+    context_mode: Literal["isolated", "snapshot"],
+    model_name: str | None,
+) -> str | Command:
     from deerflow.runtime.runs.input_control import run_input_control
+
+    # The declared schema bounds the criteria, but a tool call can also reach
+    # this coroutine through a path that skips schema validation. Reject an
+    # over-long list here as well, so the model gets a message it can act on
+    # instead of a silently truncated checklist.
+    criteria_error = _acceptance_criteria_bounds_error(acceptance_criteria)
+    if criteria_error is not None:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error=criteria_error)
 
     event_identity = {"task_id": tool_call_id}
     dispatch_message_id = find_tool_dispatch_message_id(getattr(runtime, "state", None), tool_call_id)
@@ -1106,7 +1157,6 @@ async def task_tool(
     thread_id = None
     parent_model = None
     trace_id = None
-    user_id = None
     deerflow_trace_id = None
     if runtime is not None:
         sandbox_state = runtime.state.get("sandbox")
@@ -1130,9 +1180,6 @@ async def task_tool(
         # Get or generate trace_id for distributed tracing
         trace_id = metadata.get("trace_id") or str(uuid.uuid4())[:8]
 
-    # Get user_id for tracing (uses standard resolution order)
-    user_id = resolve_runtime_user_id(runtime)
-
     # Propagate the authenticated runtime context so delegated tool calls are
     # evaluated by GuardrailMiddleware with the same identity/attribution as
     # the lead agent. Sourced from the server-side context written by
@@ -1149,7 +1196,7 @@ async def task_tool(
         try:
             if not isinstance(selected_model, str) or not selected_model.strip():
                 raise ValueError("A configured model name is required.")
-            await run_assembly(authorize_selected_model, selected_model, context=parent_context, app_config=resolved_config)
+            await run_assembly(authorize_selected_model, selected_model, context={**parent_context, "user_id": user_id}, app_config=resolved_config)
         except ValueError as exc:
             return result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
         runtime_app_config = resolved_config
@@ -1282,6 +1329,7 @@ async def task_tool(
         executor_kwargs["loop_detection_recorder"] = middleware_recorder
         executor_kwargs["tool_promotion_recorder"] = middleware_recorder
         executor_kwargs["tool_progress_recorder"] = middleware_recorder
+        executor_kwargs["guardrail_recorder"] = middleware_recorder
     if resolved_app_config is not None:
         executor_kwargs["app_config"] = resolved_app_config
     if run_extensions is not None:
@@ -1313,7 +1361,7 @@ async def task_tool(
                     view_snapshot,
                     config=config,
                     thread_id=str(thread_id),
-                    user_id=user_id,
+                    user_id=user_id or DEFAULT_USER_ID,
                     app_config=resolved_app_config or runtime_app_config,
                     tool_call_id=tool_call_id,
                     capacity=explicit_capacity,
@@ -1567,7 +1615,7 @@ async def task_tool(
                 )
 
             # Still running, wait before next poll
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
             poll_count += 1
 
             # Polling timeout as a safety net (in case thread pool timeout doesn't work)
