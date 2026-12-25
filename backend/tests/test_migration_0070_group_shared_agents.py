@@ -37,10 +37,10 @@ async def test_upgrade_downgrade_and_schema(tmp_path, backend):
         if schema:
             async with engine.begin() as conn:
                 await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-        await asyncio.to_thread(command.upgrade, config, "0068_coordination_parent_thread")
+        await asyncio.to_thread(command.upgrade, config, "0069_batch_recovery")
         async with engine.begin() as conn:
             await conn.execute(AgentRow.__table__.insert().values(id="a1", user_id="alice", name="existing", config={}, soul="soul"))
-        await asyncio.to_thread(command.upgrade, config, "0069_group_shared_agents")
+        await asyncio.to_thread(command.upgrade, config, "0070_group_shared_agents")
         async with engine.connect() as conn:
             assert (await conn.execute(text("SELECT soul FROM agents WHERE id='a1'"))).scalar_one() == "soul"
 
@@ -49,10 +49,10 @@ async def test_upgrade_downgrade_and_schema(tmp_path, backend):
                 return compare_metadata(context, Base.metadata)
 
             assert await conn.run_sync(schema_diff) == []
-        await asyncio.to_thread(command.downgrade, config, "0068_coordination_parent_thread")
+        await asyncio.to_thread(command.downgrade, config, "0069_batch_recovery")
         async with engine.connect() as conn:
             assert (await conn.execute(text("SELECT soul FROM agents WHERE id='a1'"))).scalar_one() == "soul"
-        await asyncio.to_thread(command.upgrade, config, "0069_group_shared_agents")
+        await asyncio.to_thread(command.upgrade, config, "0070_group_shared_agents")
     finally:
         if schema:
             async with engine.begin() as conn:

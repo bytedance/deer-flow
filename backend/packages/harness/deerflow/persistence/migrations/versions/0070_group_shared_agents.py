@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0069_group_shared_agents"
-down_revision = "0068_coordination_parent_thread"
+revision = "0070_group_shared_agents"
+down_revision = "0069_batch_recovery"
 branch_labels = None
 depends_on = None
 

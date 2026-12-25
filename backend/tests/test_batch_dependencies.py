@@ -122,9 +122,14 @@ async def test_failed_prerequisite_blocks_descendants_but_keeps_independent_work
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_policy", ["retry", "conservative"])
 @pytest.mark.parametrize("failure", ["final", "provider", "paused-expiry"])
-async def test_manual_retry_before_next_poll_keeps_descendants_failed(repo, failure):
-    await create(repo, [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "c", "prompt": "Use B", "depends_on": ["b"]}])
+async def test_manual_retry_before_next_poll_keeps_descendants_failed(repo, failure, recovery_policy):
+    await create(
+        repo,
+        [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "c", "prompt": "Use B", "depends_on": ["b"]}],
+        recovery_policy=recovery_policy,
+    )
     now = datetime.now(UTC)
     item = (await claim(repo, now=now))[0]
     if failure == "paused-expiry":
