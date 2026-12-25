@@ -46,6 +46,10 @@ if isinstance(b, str):
 else:
     b = ""
 print("B:" + b)
+if isinstance(s, dict):
+    for sn in s:
+        if isinstance(sn, str) and "\n" not in sn and "\r" not in sn:
+            print("S:" + sn)
 for k in ("dependencies", "devDependencies"):
     sec = d.get(k)
     if isinstance(sec, dict):
@@ -259,7 +263,10 @@ print("E")
                 pos++
                 skip_ws()
                 if (depth == 1) {
-                    if (key == "scripts") build = ""
+                    if (key == "scripts") {
+                        build = ""
+                        for (dk in scripts_set) delete scripts_set[dk]
+                    }
                     else if (key == "dependencies") { for (dk in dep_prod) delete dep_prod[dk] }
                     else if (key == "devDependencies") { for (dk in dep_dev) delete dep_dev[dk] }
                     if (!parse_value(2, key, "")) return 0
@@ -268,8 +275,9 @@ print("E")
                         if (index(key, "\n") == 0 && index(key, "\r") == 0) dep_prod[key] = 1
                     } else if (section == "devDependencies") {
                         if (index(key, "\n") == 0 && index(key, "\r") == 0) dep_dev[key] = 1
-                    } else if (section == "scripts" && key == "build") {
-                        build = ""
+                    } else if (section == "scripts") {
+                        if (index(key, "\n") == 0 && index(key, "\r") == 0) scripts_set[key] = 1
+                        if (key == "build") build = ""
                     }
                     if (!parse_value(3, section, key)) return 0
                 } else {
@@ -321,6 +329,7 @@ print("E")
             skip_ws()
             if (pos <= slen) exit 1
             print "B:" build
+            for (k in scripts_set) print "S:" k
             for (k in dep_prod) print "D:" k
             for (k in dep_dev) print "D:" k
             print "E"
@@ -364,6 +373,14 @@ print("E")
                 *"${nl}D:${target}${nl}"*) return 0 ;;
             esac
         done
+        return 1
+    }
+
+    # Helper to check if package.json defines a local npm script with this name.
+    has_script() {
+        case "$parsed" in
+            *"${nl}S:${1}${nl}"*) return 0 ;;
+        esac
         return 1
     }
 
@@ -495,6 +512,9 @@ print("E")
                             done
                             ;;
                         *)
+                            if has_script "${words[idx]}"; then
+                                return 1
+                            fi
                             next="${words[idx]##*/}"
                             next="${next##*\\}"
                             case "$next" in
@@ -541,7 +561,28 @@ print("E")
                                 esac
                             done
                             ;;
+                        run)
+                            idx=$((idx + 1))
+                            local yarn_bin_only=0
+                            while [ "$idx" -lt "$n" ]; do
+                                case "${words[idx]}" in
+                                    --) idx=$((idx + 1)); break ;;
+                                    -B|--binaries-only) yarn_bin_only=1; idx=$((idx + 1)) ;;
+                                    -*) idx=$((idx + 1)) ;;
+                                    *) break ;;
+                                esac
+                            done
+                            if [ "$idx" -ge "$n" ]; then
+                                return 1
+                            fi
+                            if [ "$yarn_bin_only" -eq 0 ] && has_script "${words[idx]}"; then
+                                return 1
+                            fi
+                            ;;
                         *)
+                            if has_script "${words[idx]}"; then
+                                return 1
+                            fi
                             next="${words[idx]##*/}"
                             next="${next##*\\}"
                             case "$next" in
@@ -563,18 +604,49 @@ print("E")
                             *) break ;;
                         esac
                     done
-                    if [ "$idx" -ge "$n" ] || [ "${words[idx]}" != "x" ]; then
+                    if [ "$idx" -ge "$n" ]; then
                         return 1
                     fi
-                    idx=$((idx + 1))
-                    while [ "$idx" -lt "$n" ]; do
-                        case "${words[idx]}" in
-                            --) idx=$((idx + 1)); break ;;
-                            -p|--package) idx=$((idx + 2)) ;;
-                            -*) idx=$((idx + 1)) ;;
-                            *) break ;;
-                        esac
-                    done
+                    case "${words[idx]}" in
+                        x)
+                            idx=$((idx + 1))
+                            while [ "$idx" -lt "$n" ]; do
+                                case "${words[idx]}" in
+                                    --) idx=$((idx + 1)); break ;;
+                                    -p|--package) idx=$((idx + 2)) ;;
+                                    -*) idx=$((idx + 1)) ;;
+                                    *) break ;;
+                                esac
+                            done
+                            ;;
+                        run)
+                            idx=$((idx + 1))
+                            while [ "$idx" -lt "$n" ]; do
+                                case "${words[idx]}" in
+                                    --) idx=$((idx + 1)); break ;;
+                                    --cwd|-c|--config|--env-file|--preload|-r|--define|-d|--filter|--elide-lines)
+                                        idx=$((idx + 2))
+                                        ;;
+                                    -*) idx=$((idx + 1)) ;;
+                                    *) break ;;
+                                esac
+                            done
+                            if [ "$idx" -ge "$n" ] || has_script "${words[idx]}"; then
+                                return 1
+                            fi
+                            ;;
+                        *)
+                            if has_script "${words[idx]}"; then
+                                return 1
+                            fi
+                            next="${words[idx]##*/}"
+                            next="${next##*\\}"
+                            case "$next" in
+                                "$want_cmd"|env|cross-env) ;;
+                                *) return 1 ;;
+                            esac
+                            ;;
+                    esac
                     ;;
                 *)
                     break
@@ -602,6 +674,7 @@ print("E")
         local want_cmd="$1" want_sub="${2:-}"
         [ -z "$build_script" ] && return 1
         local len=${#build_script} i=0 ch="" nch="" quote="" tok="" in_tok=0
+        local tok_quoted=0 skip_redir_target=0
         local -a cmd=()
 
         while [ "$i" -lt "$len" ]; do
@@ -633,6 +706,7 @@ print("E")
                     "'"|'"')
                         quote="$ch"
                         in_tok=1
+                        tok_quoted=1
                         ;;
                     '\')
                         if [ $((i + 1)) -lt "$len" ]; then
@@ -641,6 +715,7 @@ print("E")
                             if [ "$nch" != "$nl" ]; then
                                 tok="${tok}${nch}"
                                 in_tok=1
+                                tok_quoted=1
                             fi
                         fi
                         ;;
@@ -656,29 +731,101 @@ print("E")
                         ;;
                     " "|$'\t'|$'\r')
                         if [ "$in_tok" -eq 1 ]; then
-                            cmd+=("$tok")
+                            if [ "$skip_redir_target" -eq 1 ]; then
+                                skip_redir_target=0
+                            else
+                                cmd+=("$tok")
+                            fi
                             tok=""
                             in_tok=0
+                            tok_quoted=0
                         fi
                         ;;
                     ">"|"<")
                         if [ "$in_tok" -eq 1 ]; then
-                            cmd+=("$tok")
+                            if [ "$skip_redir_target" -eq 1 ]; then
+                                skip_redir_target=0
+                            elif [ "$tok_quoted" -eq 0 ] && [[ "$tok" =~ ^[0-9]+$ ]]; then
+                                :
+                            else
+                                cmd+=("$tok")
+                            fi
                             tok=""
                             in_tok=0
+                            tok_quoted=0
                         fi
                         if [ $((i + 1)) -lt "$len" ]; then
                             nch="${build_script:i+1:1}"
-                            if [ "$nch" = "&" ] || [ "$nch" = ">" ] || [ "$nch" = "<" ]; then
+                            if [ "$ch" = ">" ] && { [ "$nch" = ">" ] || [ "$nch" = "&" ] || [ "$nch" = "|" ]; }; then
+                                i=$((i + 1))
+                            elif [ "$ch" = "<" ] && [ "$nch" = "<" ]; then
+                                i=$((i + 1))
+                                if [ $((i + 1)) -lt "$len" ]; then
+                                    nch="${build_script:i+1:1}"
+                                    if [ "$nch" = "<" ] || [ "$nch" = "-" ]; then
+                                        i=$((i + 1))
+                                    fi
+                                fi
+                            elif [ "$ch" = "<" ] && { [ "$nch" = "&" ] || [ "$nch" = ">" ]; }; then
                                 i=$((i + 1))
                             fi
                         fi
+                        skip_redir_target=1
                         ;;
-                    ";"|"&"|"|"|"("|")"|$'\n')
+                    "&")
+                        if [ $((i + 1)) -lt "$len" ] && [ "${build_script:i+1:1}" = ">" ]; then
+                            if [ "$in_tok" -eq 1 ]; then
+                                if [ "$skip_redir_target" -eq 1 ]; then
+                                    skip_redir_target=0
+                                else
+                                    cmd+=("$tok")
+                                fi
+                                tok=""
+                                in_tok=0
+                                tok_quoted=0
+                            fi
+                            i=$((i + 1))
+                            if [ $((i + 1)) -lt "$len" ] && [ "${build_script:i+1:1}" = ">" ]; then
+                                i=$((i + 1))
+                            fi
+                            skip_redir_target=1
+                        else
+                            if [ "$in_tok" -eq 1 ]; then
+                                if [ "$skip_redir_target" -eq 1 ]; then
+                                    skip_redir_target=0
+                                else
+                                    cmd+=("$tok")
+                                fi
+                                tok=""
+                                in_tok=0
+                                tok_quoted=0
+                            fi
+                            skip_redir_target=0
+                            if [ $((i + 1)) -lt "$len" ] && [ "${build_script:i+1:1}" = "&" ]; then
+                                i=$((i + 1))
+                            fi
+                            if [ "${#cmd[@]}" -gt 0 ]; then
+                                if _match_simple_cmd "$want_cmd" "$want_sub" "${cmd[@]}"; then
+                                    return 0
+                                fi
+                                cmd=()
+                            fi
+                        fi
+                        ;;
+                    ";"|"|"|"("|")"|$'\n')
                         if [ "$in_tok" -eq 1 ]; then
-                            cmd+=("$tok")
+                            if [ "$skip_redir_target" -eq 1 ]; then
+                                skip_redir_target=0
+                            else
+                                cmd+=("$tok")
+                            fi
                             tok=""
                             in_tok=0
+                            tok_quoted=0
+                        fi
+                        skip_redir_target=0
+                        if [ "$ch" = "|" ] && [ $((i + 1)) -lt "$len" ] && [ "${build_script:i+1:1}" = "|" ]; then
+                            i=$((i + 1))
                         fi
                         if [ "${#cmd[@]}" -gt 0 ]; then
                             if _match_simple_cmd "$want_cmd" "$want_sub" "${cmd[@]}"; then
@@ -697,7 +844,9 @@ print("E")
         done
 
         if [ "$in_tok" -eq 1 ]; then
-            cmd+=("$tok")
+            if [ "$skip_redir_target" -eq 0 ]; then
+                cmd+=("$tok")
+            fi
         fi
         if [ "${#cmd[@]}" -gt 0 ]; then
             _match_simple_cmd "$want_cmd" "$want_sub" "${cmd[@]}"

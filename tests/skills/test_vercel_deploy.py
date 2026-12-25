@@ -287,6 +287,34 @@ def test_unreadable_project_file_stops_the_deploy(tmp_path: Path) -> None:
             "vite",
         ),
         (
+            '{"scripts":{"build":"yarn run vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"bun run vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"yarn run lint vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "sanity",
+        ),
+        (
+            '{"scripts":{"vite":"echo noop","build":"yarn run vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","vite":"^6.0.0"}}',
+            "sanity",
+        ),
+        (
+            '{"scripts":{"build":">build.log vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"2>/dev/null vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"echo \\">\\" vite build && sanity build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "sanity",
+        ),
+        (
             '{"scripts":{"build":"storybook build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
             "storybook",
         ),
@@ -363,6 +391,11 @@ def test_restricted_path_without_python_or_node_uses_awk_fallback_and_preserves_
         ('{"scripts":{"build":"echo \\"line1\\nvite build\\" && sanity build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "sanity"),
         ('{"scripts":{"build":"pnpm --filter web exec vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
         ('{"scripts":{"build":"npm exec --package vite -- vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"yarn run vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"bun run vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"yarn run lint vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "sanity"),
+        ('{"scripts":{"build":">build.log vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"2>/dev/null vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
         ('{"scripts":{"build":"storybook build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "storybook"),
         ('{"scripts":{"build":"sanity build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "sanity"),
         ("{}", "null"),
