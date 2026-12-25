@@ -11,6 +11,9 @@ body:
         [deer-flow organization](https://github.com/deer-flow) or host it yourself.
         The community can help set up a new organization repository and set up
         and maintain its CI and release workflows.
+        If you request organization hosting, a maintainer reviews the proposal
+        before adding `extension:provision-approved` to request a provisioning
+        draft PR. The `extension` label alone is only a classification.
 
   - type: input
     id: name

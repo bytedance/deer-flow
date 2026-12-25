@@ -17,7 +17,10 @@ without one there is no budget to enforce, and the overflow recovery in
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, override
 
@@ -27,7 +30,13 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
-from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import (
+    CONTEXT_TRIM_POLICY,
+    count_tool_tokens,
+    overflow_token_counter,
+    replace_request_messages,
+    trim_messages_to_budget,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +45,51 @@ logger = logging.getLogger(__name__)
 # reported in total tokens, so the guard budgets against the same total.
 _DEFAULT_OUTPUT_RESERVE_RATIO = 0.1
 _MIN_OUTPUT_RESERVE_TOKENS = 1024
+
+
+@dataclass(slots=True)
+class InnerBudgetProbe:
+    """Per-attempt coordination between outer error handling and inner budgeting.
+
+    ``LLMErrorHandlingMiddleware`` sets an active probe across one inner
+    ``handler(request)`` invocation so that:
+
+    1. When an inner ``ContextBudgetMiddleware`` runs, the outer middleware
+       observes the post-filter, post-coalesce, post-budget request actually
+       delivered to the provider.
+    2. On a single bounded ``context_overflow`` retry, the outer middleware can
+       tighten the inner budget relative to that delivered request instead of
+       recomputing against the untrimmed outer request.
+    """
+
+    override_budget: int | None = None
+    seen: bool = False
+    delivered_request: Any = None
+    effective_budget: int | None = None
+    output_reserve_tokens: int | None = None
+    token_counter: Callable[..., int] | None = None
+    known_fallback_models: tuple[Any, ...] = ()
+
+
+_ACTIVE_BUDGET_PROBE: ContextVar[InnerBudgetProbe | None] = ContextVar(
+    "deerflow_active_context_budget_probe",
+    default=None,
+)
+
+
+@contextmanager
+def track_inner_budget_probe(override_budget: int | None = None) -> Iterator[InnerBudgetProbe]:
+    """Bind a fresh per-attempt probe for one outer-to-inner model call."""
+    probe = InnerBudgetProbe(override_budget=override_budget)
+    token = _ACTIVE_BUDGET_PROBE.set(probe)
+    try:
+        yield probe
+    finally:
+        _ACTIVE_BUDGET_PROBE.reset(token)
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _callable_identity(counter: Callable[..., int]) -> str:
@@ -57,11 +111,22 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         max_input_tokens: int | None = None,
         *,
         output_reserve_tokens: int | None = None,
+        fallback_models: Sequence[Any] = (),
         token_counter: Callable[..., int] = count_tokens_approximately,
     ) -> None:
         super().__init__()
-        self._max_input_tokens = max_input_tokens if isinstance(max_input_tokens, int) and max_input_tokens > 0 else None
-        self._output_reserve_tokens = output_reserve_tokens if isinstance(output_reserve_tokens, int) and output_reserve_tokens > 0 else None
+        self._max_input_tokens = _positive_int(max_input_tokens)
+        self._output_reserve_tokens = _positive_int(output_reserve_tokens)
+        self._fallback_models = tuple(fallback_models)
+        self._fallback_budgets = tuple(
+            (
+                getattr(fallback, "model", None),
+                _positive_int(getattr(fallback, "context_window", None)),
+                _positive_int(getattr(fallback, "output_cap", None)),
+            )
+            for fallback in self._fallback_models
+        )
+        self._known_fallback_models = tuple(fallback_model for fallback_model, _, _ in self._fallback_budgets if fallback_model is not None)
 
         if token_counter is count_tokens_approximately:
             self._token_counter = partial(token_counter, use_usage_metadata_scaling=True)
@@ -69,57 +134,104 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             self._token_counter = token_counter
 
     def _count_tools(self, tools: list[Any]) -> int:
-        if not tools:
-            return 0
         # Tool-schema tokens are estimated by langchain-core only: it accepts
         # the tools= keyword and knows the schema layout. The injected
         # token_counter governs message counting (and usage_metadata scaling)
         # and may be a plain callable that takes no keywords, so do not route
         # tool counting through it.
-        return count_tokens_approximately([], tools=tools)
+        return count_tool_tokens(tools)
 
     @classmethod
-    def from_model_config(cls, model_config: Any) -> ContextBudgetMiddleware:
+    def from_model_config(cls, model_config: Any, *, fallback_models: Sequence[Any] = ()) -> ContextBudgetMiddleware:
         window = getattr(model_config, "context_window", None)
         output_cap = getattr(model_config, "max_tokens", None)
-        return cls(window if isinstance(window, int) else None, output_reserve_tokens=output_cap if isinstance(output_cap, int) else None)
+        return cls(
+            window if isinstance(window, int) else None,
+            output_reserve_tokens=output_cap if isinstance(output_cap, int) else None,
+            fallback_models=fallback_models,
+        )
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
             "context_trim_policy": CONTEXT_TRIM_POLICY,
             "max_input_tokens": self._max_input_tokens,
             "output_reserve_tokens": self._output_reserve_tokens,
+            "fallback_budgets": [
+                {
+                    "name": getattr(fallback, "name", None),
+                    "context_window": getattr(fallback, "context_window", None),
+                    "output_cap": getattr(fallback, "output_cap", None),
+                }
+                for fallback in self._fallback_models
+            ],
             "default_output_reserve_ratio": _DEFAULT_OUTPUT_RESERVE_RATIO,
             "min_output_reserve_tokens": _MIN_OUTPUT_RESERVE_TOKENS,
             "token_counter": _callable_identity(self._token_counter),
         }
 
-    def _budget_for(self, request: ModelRequest) -> int | None:
+    def _resolve_window_and_reserve(self, request: ModelRequest) -> tuple[int | None, int | None]:
+        model = getattr(request, "model", None)
+        if model is not None:
+            for fallback_model, fallback_window, fallback_output_cap in self._fallback_budgets:
+                if fallback_model is model:
+                    window = fallback_window
+                    if window is None:
+                        profile = getattr(model, "profile", None)
+                        declared = profile.get("max_input_tokens") if isinstance(profile, dict) else None
+                        window = _positive_int(declared)
+                    return window, fallback_output_cap
         window = self._max_input_tokens
         if window is None:
-            profile = getattr(getattr(request, "model", None), "profile", None)
+            profile = getattr(model, "profile", None)
             declared = profile.get("max_input_tokens") if isinstance(profile, dict) else None
-            if isinstance(declared, int) and declared > 0:
-                window = declared
+            window = _positive_int(declared)
+        return window, self._output_reserve_tokens
+
+    def _resolve_budget_and_reserve(self, request: ModelRequest) -> tuple[int | None, int | None]:
+        window, output_reserve = self._resolve_window_and_reserve(request)
         if window is None:
-            return None
-        reserve = self._output_reserve_tokens or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
-        return max(1, window - reserve)
+            return None, output_reserve
+        reserve = output_reserve or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
+        return max(1, window - reserve), output_reserve
 
     def _bounded_request(self, request: ModelRequest) -> ModelRequest:
+        probe = _ACTIVE_BUDGET_PROBE.get()
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list) or not messages:
+            if probe is not None:
+                probe.seen = True
+                probe.delivered_request = request
+                probe.token_counter = self._token_counter
+                probe.known_fallback_models = self._known_fallback_models
             return request
-        budget = self._budget_for(request)
+
+        normal_budget, output_reserve = self._resolve_budget_and_reserve(request)
+        override_budget = _positive_int(probe.override_budget) if probe is not None else None
+        budget = override_budget if override_budget is not None else normal_budget
+
+        def _record_probe(delivered: ModelRequest) -> ModelRequest:
+            if probe is not None:
+                probe.seen = True
+                probe.delivered_request = delivered
+                probe.effective_budget = budget
+                probe.output_reserve_tokens = output_reserve
+                probe.token_counter = self._token_counter
+                probe.known_fallback_models = self._known_fallback_models
+            return delivered
+
         if budget is None:
-            return request
+            return _record_probe(request)
+
+        counter = overflow_token_counter(self._token_counter) if override_budget is not None else self._token_counter
         system_message = getattr(request, "system_message", None)
-        tools = list(request.tools or [])
-        system_tokens = self._token_counter([system_message]) if isinstance(system_message, SystemMessage) else 0
+        tools = list(getattr(request, "tools", None) or [])
+        system_tokens = counter([system_message]) if isinstance(system_message, SystemMessage) else 0
         tool_tokens = self._count_tools(tools)
-        total = self._token_counter(messages) + system_tokens + tool_tokens
+        total = counter(messages) + system_tokens + tool_tokens
+
         if total <= budget:
-            return request
+            return _record_probe(request)
+
         message_budget = budget - system_tokens - tool_tokens
         if message_budget <= 0:
             logger.warning(
@@ -129,15 +241,17 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 system_tokens,
                 tool_tokens,
             )
-            return request
-        trimmed = trim_messages_to_budget(messages, target_tokens=message_budget, token_counter=self._token_counter)
+            return _record_probe(request)
+
+        trimmed = trim_messages_to_budget(messages, target_tokens=message_budget, token_counter=counter)
         if trimmed is None:
             logger.warning(
                 "Request exceeds the model context window and cannot be trimmed without dropping the active turn: tokens=%d budget=%d",
                 total,
                 budget,
             )
-            return request
+            return _record_probe(request)
+
         logger.warning(
             "Request trimmed to fit the model context window: tokens=%d budget=%d messages=%d->%d",
             total,
@@ -145,7 +259,8 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             len(messages),
             len(trimmed),
         )
-        return replace_request_messages(request, trimmed) or request
+        bounded = replace_request_messages(request, trimmed) or request
+        return _record_probe(bounded)
 
     def bound_request(self, request: ModelRequest) -> ModelRequest:
         """Apply this guard's budget to one request copy.

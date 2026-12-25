@@ -12,6 +12,7 @@
 # and never deletes labels that are not listed.
 #
 # Color = 6-digit hex without the leading '#'.
+# GitHub allows up to 100 characters per label description.
 
 labels:
   # ── Type ─────────────────────────────────────────────────────────────────
@@ -121,9 +122,16 @@ labels:
   - name: active-pr
     color: 0e8a16
     description: Linked open PR updated within 30 days; exempt from stale cleanup
+  # Extension classification and explicit human approval are separate.
+  - name: extension
+    color: 98baf8
+    description: Extension-related proposal or issue (classification only)
+  - name: "extension:provision-approved"
+    color: 0e8a16
+    description: Approved by a maintainer for repository provisioning
   - name: extension-compat-regression
     color: b60205
-    description: Released extension fails a host line it declares support for (auto-managed by the compat watch workflow)
+    description: Released extension fails a declared host line (auto-managed)
 
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor

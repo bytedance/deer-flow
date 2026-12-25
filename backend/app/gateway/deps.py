@@ -929,7 +929,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     from deerflow.runtime import make_store, make_stream_bridge
     from deerflow.runtime.checkpoint_mode import freeze_checkpoint_channel_mode, freeze_checkpoint_snapshot_frequency
     from deerflow.runtime.checkpointer.async_provider import make_checkpointer
-    from deerflow.runtime.events.store import make_run_event_store
+    from deerflow.runtime.events.store import MemoryRunEventStore, make_run_event_store
 
     # ------------------------------------------------------------------
     # Multi-worker safety gate: reject SQLite when GATEWAY_WORKERS > 1.
@@ -1082,6 +1082,15 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             failed = sorted({d.source for d in getattr(app.state, "extension_diagnostics", None) or () if d.level == "error"})
             detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
             raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
+        # A db event store also resolves to memory when there is no SQL engine.
+        if isinstance(app.state.run_event_store, MemoryRunEventStore):
+            logger.warning(
+                "The Gateway keeps chat history and execution traces only in memory (run_events.backend=%s, database.backend=%s). "
+                "A restart will discard these events. Export any chats you need before restarting. "
+                "To persist future events, use run_events.backend=db with database.backend=sqlite or postgres.",
+                getattr(run_events_config, "backend", "db"),
+                config.database.backend,
+            )
         if sf is not None:
             from deerflow.persistence.run.producer import validate_producer_fencing
 

@@ -57,6 +57,7 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
@@ -68,7 +69,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
@@ -183,6 +184,34 @@ class _CachedAgent:
     key: tuple
     graph: CompiledStateGraph
     model_name: str | None
+    # A host can supply tools without reading the personal catalog. An empty
+    # tuple means discovery ran and must still detect the first addition.
+    personal_servers: tuple[str, ...] | None = None
+    deployment_revision: str | None = None
+
+    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
+        if self.personal_servers is None:
+            return True
+        if plugins == []:
+            return not self.personal_servers
+        try:
+            # Runtime names include the owner and a digest of the literal
+            # connection definition, even across equal-size, same-mtime edits.
+            from deerflow.mcp.personal_access import authorized_personal_config, requires_admin
+            from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
+            from deerflow.mcp.user_tools import resolve_mcp_selection
+            from deerflow.tools.sync import make_sync_tool_wrapper
+
+            selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
+            if deployment_catalog_revision(selection.deployment, owner, selection.deployment_names) != self.deployment_revision:
+                return False
+            config = selection.selected_personal
+            if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
+                config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
+            return self.personal_servers == tuple(config.get_enabled_mcp_servers())
+        except Exception:
+            # Let normal discovery handle an unreadable or invalid file.
+            return False
 
 
 class DeerFlowClient:
@@ -347,12 +376,9 @@ class DeerFlowClient:
         if context is not None:
             cfg.update(context)
 
-        # Prompt and middleware assembly bind user-scoped SOUL, skills, and
-        # storage even when authorization enforcement is disabled. Keep that
-        # storage identity in the graph cache key independently of the
-        # authorization principal so one trusted embedded client can safely
-        # serve more than one caller.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
+        # Anonymous and named "default" share storage, but must never share a tool catalog.
+        owner = resolve_context_owner(context)
+        effective_user_id = owner or DEFAULT_USER_ID
         agent_config = None
         if self._agent_name is not None:
             loaded_config_key = (self._agent_name, effective_user_id)
@@ -375,7 +401,7 @@ class DeerFlowClient:
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
         from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
 
-        mcp_catalog_revision = user_scoped_stdio_catalog_revision(effective_user_id, mcp_plugins)
+        mcp_catalog_revision = user_scoped_stdio_catalog_revision(owner, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
         config.setdefault("metadata", {})["mcp_plugins"] = mcp_plugins
         config["metadata"]["tool_groups"] = tool_groups
@@ -410,7 +436,7 @@ class DeerFlowClient:
             frozenset(self._available_skills) if self._available_skills is not None else None,
             self._checkpoint_channel_mode,
             self._checkpoint_snapshot_frequency,
-            effective_user_id,
+            owner,
             mcp_catalog_revision,
             authorization_identity,
             is_host_bash_allowed(self._app_config),
@@ -419,7 +445,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key:
+        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -448,14 +474,6 @@ class DeerFlowClient:
         # is left untouched (it feeds the cache key at line 282); the filtered
         # result is a local used for assembly only.
         from deerflow.authz.skill_filter import filter_available_skills_by_authorization, resolve_skill_authorization
-
-        # One effective identity for the whole skill surface: the filter's
-        # candidate universe, the candidate pre-load's cache bucket, and the
-        # middleware's user-scoped storage must all resolve the same user, or
-        # per-user custom skills visible to the middleware would be missing
-        # from the filtered set (and vice versa). Resolved before anything
-        # consumes a user id below.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
 
         skill_authorization = resolve_skill_authorization(cfg, self._app_config)
         # Resolve the filter's candidate names through the cached catalog
@@ -514,14 +532,14 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
-        mcp_discovery_status = {"complete": True}
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
             mcp_plugins=mcp_plugins,
             groups=tool_groups,
             chat_model=chat_model,
-            mcp_user_id=effective_user_id,
+            mcp_user_id=owner,
             mcp_discovery_status=mcp_discovery_status,
         )
 
@@ -626,11 +644,11 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name)
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"), mcp_discovery_status.get("deployment_revision"))
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the
-            # next one in case a selected stdio server has recovered.
+            # next one in case a selected server has recovered.
             self._agent_cache = None
             logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
@@ -645,7 +663,7 @@ class DeerFlowClient:
         mcp_plugins: list[str] | None = None,
         groups: list[str] | None = None,
         mcp_user_id: str | None = None,
-        mcp_discovery_status: dict[str, bool] | None = None,
+        mcp_discovery_status: McpDiscoveryStatus | None = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
@@ -980,20 +998,22 @@ class DeerFlowClient:
         # Per-step set/reset keeps LangGraph node execution and its log
         # records inside the binding while returning control to the caller
         # with the ContextVar restored.
+        # Pin even an absent caller. A host can resume this generator under
+        # another user between the model response and a delegated tool call.
+        caller = get_current_user()
+        owner = resolve_context_owner(overrides)
+        authenticated_user_id = get_authenticated_user_id()
         inner = self._stream_turn(message, emit_values, thread_id=thread_id, **overrides)
-        _EXHAUSTED = object()
         try:
             while True:
                 token = bind_trace_id(trace_id)
                 try:
-                    try:
+                    with bind_embedded_user(caller, owner, authenticated_user_id):
                         event = next(inner)
-                    except StopIteration:
-                        event = _EXHAUSTED
+                except StopIteration:
+                    break
                 finally:
                     reset_trace_id(token)
-                if event is _EXHAUSTED:
-                    break
                 yield event
         finally:
             # close() drives the inner generator's finally path (GeneratorExit
@@ -1004,7 +1024,8 @@ class DeerFlowClient:
             # when GC closes the generator from another Context.
             token = bind_trace_id(trace_id)
             try:
-                inner.close()
+                with bind_embedded_user(caller, owner, authenticated_user_id):
+                    inner.close()
             finally:
                 reset_trace_id(token)
 
@@ -1148,12 +1169,10 @@ class DeerFlowClient:
                 context[key] = kwargs[key]
 
         deerflow_trace_id = ensure_trace_id()
-        effective_user_id = context.get("user_id") or get_effective_user_id()
-        # Materialize the storage owner in runtime context in every auth mode.
-        # ContextVars normally propagate, but this explicit channel also
-        # survives worker/isolated-loop boundaries and matches the identity
-        # used by prompt assembly and the agent cache.
-        context["user_id"] = effective_user_id
+        # Carry the caller across worker boundaries. Anonymous storage shares a
+        # bucket with the user named "default", but their MCP catalogs differ.
+        context["user_id"] = resolve_context_owner(context)
+        effective_user_id = context["user_id"] or DEFAULT_USER_ID
         agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}
         inject_langfuse_metadata(

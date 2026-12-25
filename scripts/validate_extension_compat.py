@@ -23,8 +23,8 @@ Signal and channel are deliberately separate:
 An entry is a confirmed regression when the package declared support for the
 host line (``required == true``) and its status is ``failed``. ``setup_failed``
 and ``missing`` are registry infrastructure signals: they are written to the
-workflow summary as warnings but never open issues, because they say the
-registry could not test the pair, not that the pair is incompatible.
+workflow summary as warnings and leave tracking issues untouched. Close an
+issue only when the pair passes or leaves the full report.
 
 Standard library only — this runs in CI before any environment is synced.
 
@@ -75,7 +75,7 @@ class Entry:
     host_ref: str
     required: bool
     status: str
-    ci_url: str
+    ci_url: str | None
 
     @property
     def title(self) -> str:
@@ -141,8 +141,10 @@ def _parse_entry(raw: object, index: int) -> Entry:
             raise ReportError(f"Result {index} has no {field}")
     if not isinstance(required, bool):
         raise ReportError(f"Result {index} ({package}) has no boolean required")
-    ci_url = raw.get("ci_url")
-    if not isinstance(ci_url, str) or not ci_url:
+    # The registry emits an explicit null when no CI job exists for the pair.
+    ci_url = raw.get("ci_url", "")
+    missing_job = status == "missing" and ci_url is None
+    if not missing_job and (not isinstance(ci_url, str) or not ci_url):
         raise ReportError(f"Result {index} ({package}) has no ci_url")
     return Entry(
         package=package,
@@ -321,10 +323,14 @@ def reconcile(
                 github.add_comment(existing["number"], comment)
                 actions["updated"].append(title)
 
-    # A tracked issue that is no longer a regression recovered or left the report.
+    # Stable and main can share a version. Every result for the title must pass.
     all_titles = {entry.title: entry for entry in entries}
+    unresolved = {entry.title for entry in entries if entry.status != "passed"}
     for title, issue in tracked_by_title.items():
         if title in by_title:
+            continue
+        if title in unresolved:
+            actions["unchanged"].append(title)
             continue
         if dry_run:
             actions["closed"].append(title)
