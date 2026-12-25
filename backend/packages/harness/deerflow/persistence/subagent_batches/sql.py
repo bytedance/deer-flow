@@ -750,11 +750,7 @@ class SubagentBatchRepository:
                 blocked_items.exists(),
             )
             eligible = or_(expired_items.exists(), SubagentBatchRow.status.in_(("queued", "running")) & advanceable)
-            candidates = (
-                select(SubagentBatchRow)
-                .where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible)
-                .order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
-            )
+            candidates = select(SubagentBatchRow).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible).order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
             batches = None
             if session.get_bind().dialect.name == "postgresql":
                 candidates = candidates.limit(1).with_for_update(skip_locked=True)
