@@ -1214,18 +1214,23 @@ def _record_model_failure(key: object, manager: MemoryManager) -> None:
     deadline, not immediately. The mapping is rebuilt rather than mutated
     in place, and bounded, so the memory call path cannot grow it without limit.
     """
-    global _memory_model_failures
     with _manager_lock:
         if manager is not _memory_manager:
             return
-        now = time.monotonic()
-        failures = {failed: deadline for failed, deadline in _memory_model_failures.items() if deadline > now}
-        failures[key] = now + _MODEL_REBUILD_RETRY_SECONDS
-        while len(failures) > _MAX_MODEL_FAILURE_SETS:
-            # Drop the set that unblocks first; the entry just recorded has the
-            # newest deadline, so it survives unless a caller floods the map.
-            del failures[min(failures, key=failures.__getitem__)]
-        _memory_model_failures = failures
+        _record_model_failure_locked(key)
+
+
+def _record_model_failure_locked(key: object) -> None:
+    """Caller holds _manager_lock and has checked the manager is live."""
+    global _memory_model_failures
+    now = time.monotonic()
+    failures = {failed: deadline for failed, deadline in _memory_model_failures.items() if deadline > now}
+    failures[key] = now + _MODEL_REBUILD_RETRY_SECONDS
+    while len(failures) > _MAX_MODEL_FAILURE_SETS:
+        # Drop the set that unblocks first; the entry just recorded has the
+        # newest deadline, so it survives unless a caller floods the map.
+        del failures[min(failures, key=failures.__getitem__)]
+    _memory_model_failures = failures
 
 
 def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
@@ -1312,7 +1317,10 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
             # Another thread armed this same model set while we were building.
             return
         current = _read_model_set()
-        if current is None or current[1] != signature:
+        if current is None:
+            _record_model_failure_locked(_UNREADABLE)
+            return
+        if current[1] != signature:
             # The config moved on while this client was being built; drop it and
             # let the next lookup build for whatever is current.
             return

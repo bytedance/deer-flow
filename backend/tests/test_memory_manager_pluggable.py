@@ -321,7 +321,18 @@ def test_manager_does_not_rearm_a_manager_that_started_with_a_model(monkeypatch)
     assert builds == []
 
 
-def test_manager_retries_after_a_failed_host_model_build(monkeypatch) -> None:
+@pytest.fixture
+def model_clock(monkeypatch):
+    from types import SimpleNamespace
+
+    from deerflow.agents.memory import manager as manager_module
+
+    clock = MagicMock(return_value=100.0)
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=clock))
+    return clock
+
+
+def test_manager_retries_after_a_failed_host_model_build(monkeypatch, model_clock) -> None:
     """A model entry that cannot build a client must not close the self-heal path.
 
     The failure is not recorded as the armed signature (that would gate the
@@ -348,6 +359,7 @@ def test_manager_retries_after_a_failed_host_model_build(monkeypatch) -> None:
     assert manager_module._memory_model_armed_signature is None
     assert manager_module._memory_model_failures[signature] > 0
 
+    model_clock.return_value += 59
     # Still inside the retry window for this same model set: no rebuild, no
     # second traceback.
     host_llm = object()
@@ -356,7 +368,7 @@ def test_manager_retries_after_a_failed_host_model_build(monkeypatch) -> None:
     assert manager._refreshed == []
 
     # Once the window elapses the repaired entry is picked up without a restart.
-    manager_module._memory_model_failures = {signature: 0.0}
+    model_clock.return_value += 1
     assert get_memory_manager() is manager
     assert manager._refreshed == [host_llm]
 
@@ -552,7 +564,7 @@ def test_manager_rearms_when_startup_had_a_model_that_could_not_build(monkeypatc
     assert manager._refreshed == [host_llm]
 
 
-def test_a_changed_model_set_retries_inside_the_failure_window(monkeypatch) -> None:
+def test_a_changed_model_set_retries_inside_the_failure_window(monkeypatch, model_clock) -> None:
     """The retry limit is per model set, not global: a different set is a new
     failure surface and must be tried at once instead of waiting out the window
     opened by an earlier, unrelated failure."""
@@ -583,7 +595,7 @@ def test_a_changed_model_set_retries_inside_the_failure_window(monkeypatch) -> N
     assert manager_module._memory_model_failures == {}
 
 
-def test_a_failed_model_set_keeps_its_window_across_a_different_failure(monkeypatch) -> None:
+def test_a_failed_model_set_keeps_its_window_across_a_different_failure(monkeypatch, model_clock) -> None:
     """The window belongs to the set that failed, not to the most recent failure.
 
     A single deadline per manager would be overwritten when another set fails:
@@ -758,7 +770,7 @@ def test_a_backend_that_owns_its_model_never_reads_the_merged_config(monkeypatch
     assert manager_module._memory_model_armed_signature == ()
 
 
-def test_a_build_for_a_retired_manager_is_not_published(monkeypatch) -> None:
+def test_a_build_for_a_retired_manager_is_not_published(monkeypatch, model_clock) -> None:
     """A build that lost a ``reset_memory_manager()`` race must be dropped: the
     retired backend no longer serves callers, and arming it would close the gate
     for the manager that replaced it."""
@@ -803,12 +815,12 @@ def test_a_build_for_a_retired_manager_is_not_published(monkeypatch) -> None:
     # The replacement still arms once a client can be built for it.
     host_llm = object()
     monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
-    manager_module._memory_model_failures = {}
+    model_clock.return_value += 60
     assert get_memory_manager() is replacement
     assert replacement._refreshed == [host_llm]
 
 
-def test_an_unreadable_model_set_is_not_reread_inside_the_retry_window(monkeypatch) -> None:
+def test_an_unreadable_model_set_is_not_reread_inside_the_retry_window(monkeypatch, model_clock) -> None:
     """Reading the merged config is what fails, so the ``_UNREADABLE`` deadline
     must be honored before the read: a broken catalog is retried once per window,
     not on every memory call (each attempt is a failed decrypt plus a traceback)."""
@@ -1049,3 +1061,68 @@ def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
     monkeypatch.setattr(manager_module, "_refresh_judge_for_reloaded_config", original)
     assert get_memory_manager() is settled
     assert settled._refreshed == [host_llm]
+
+
+def test_unreadable_revalidation_delays_the_next_build(monkeypatch, model_clock) -> None:
+    from deerflow.agents.memory import manager as manager_module
+
+    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
+    manager = get_memory_manager()
+    snapshot = (_SNAPSHOT, _model_signature("shared"))
+    read = MagicMock(side_effect=[snapshot, None, snapshot, snapshot])
+    build = MagicMock(return_value=object())
+    monkeypatch.setattr(manager_module, "_read_model_set", read)
+    monkeypatch.setattr(manager_module, "_build_host_llm", build)
+
+    get_memory_manager()
+    assert manager._refreshed == []
+    model_clock.return_value += 59
+    get_memory_manager()
+    assert read.call_count == 2
+    build.assert_called_once_with(_SNAPSHOT)
+    model_clock.return_value += 1
+    get_memory_manager()
+    assert manager._refreshed == [build.return_value]
+
+
+def test_deermem_extracts_after_first_host_model_is_added(tmp_path, monkeypatch) -> None:
+    import json
+
+    import httpx
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+    from deerflow.config.model_config import ModelConfig
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    requests = []
+    fact = {"content": "User prefers dark mode", "category": "preference", "confidence": 0.9, "scope": "user", "durability": "durable", "authority": "descriptive"}
+
+    def respond(transport, request):
+        requests.append(json.loads(request.content))
+        update = {"user": {}, "history": {}, "newFacts": [fact], "factsToRemove": []}
+        message = {"role": "assistant", "content": json.dumps(update)}
+        choice = {"index": 0, "message": message, "finish_reason": "stop"}
+        return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini", "choices": [choice]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    config = AppConfig(sandbox={"use": "test"}, models=[])
+    push_current_app_config(config)
+    try:
+        set_memory_config(MemoryConfig(manager_class="deermem"))
+        manager = get_memory_manager()
+        assert isinstance(manager, DeerMem)
+        assert manager._llm is None
+    finally:
+        pop_current_app_config()
+
+    model = ModelConfig(name="first", use="langchain_openai:ChatOpenAI", model="gpt-4o-mini", api_key="test", base_url="https://vendor.invalid/v1")
+    push_current_app_config(AppConfig(sandbox={"use": "test"}, models=[model]))
+    try:
+        assert get_memory_manager() is manager
+        manager.add("recovery", [HumanMessage(content="Remember that I always prefer dark mode."), AIMessage(content="I will remember that.")])
+        assert manager.shutdown_flush(5.0)
+        assert requests and requests[0]["model"] == "gpt-4o-mini"
+        assert fact["content"] in [item["content"] for item in manager.get_memory()["facts"]]
+    finally:
+        pop_current_app_config()
