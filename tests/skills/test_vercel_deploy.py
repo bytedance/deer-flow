@@ -259,6 +259,34 @@ def test_unreadable_project_file_stops_the_deploy(tmp_path: Path) -> None:
             "vite",
         ),
         (
+            '{"scripts":{"build":"tsc -b\\nvite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"echo \\"line1\\nvite build\\" && sanity build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "sanity",
+        ),
+        (
+            '{"scripts":{"build":"echo \'line1\\nsanity build\'\\nvite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"pnpm --filter web exec vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"npm exec --package vite -- vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"npm exec --package sanity -- vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
+            '{"scripts":{"build":"pnpm --filter sanity build"},"devDependencies":{"vite":"^6.0.0"}}',
+            "vite",
+        ),
+        (
             '{"scripts":{"build":"storybook build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}',
             "storybook",
         ),
@@ -331,6 +359,10 @@ def test_restricted_path_without_python_or_node_uses_awk_fallback_and_preserves_
         ('{"scripts":{"build":"./node_modules/.bin/vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","vite":"^6.0.0"}}', "vite"),
         ('{"scripts":{"build":"echo Skipping sanity build && vite build"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
         ('{"scripts":{"build":"echo Skipping react-router build && vite build"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"tsc -b\\nvite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"echo \\"line1\\nvite build\\" && sanity build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "sanity"),
+        ('{"scripts":{"build":"pnpm --filter web exec vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
+        ('{"scripts":{"build":"npm exec --package vite -- vite build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "vite"),
         ('{"scripts":{"build":"storybook build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "storybook"),
         ('{"scripts":{"build":"sanity build"},"devDependencies":{"@sanity/cli":"^3.60.0","@storybook/react-vite":"^8.4.0","vite":"^6.0.0"}}', "sanity"),
         ("{}", "null"),
@@ -385,6 +417,36 @@ def test_malformed_package_json_fails_before_upload_across_parsers(
 
     project = tmp_path / "project"
     _write(project, {"package.json": bad_json, "index.js": "export default {};\n"})
+
+    result, upload, log = _run(tmp_path, project, PATH=parser_path)
+
+    assert result.returncode == 1
+    assert "cannot parse" in result.stderr
+    assert not log.exists() and not upload.exists()
+
+
+@pytest.mark.parametrize("parser_mode", ["python3", "python", "awk"])
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        b'{"description":"caf\xe9","dependencies":{"next":"^14.1.0"}}',
+        b'{"description":"overlong \xc0\xaf","dependencies":{"next":"^14.1.0"}}',
+        b'{"description":"surrogate \xed\xa0\x80","dependencies":{"next":"^14.1.0"}}',
+        b'{"description":"stray \x80","dependencies":{"next":"^14.1.0"}}',
+    ],
+)
+def test_malformed_utf8_package_json_fails_before_upload_across_parsers(
+    tmp_path: Path, parser_mode: str, bad_bytes: bytes
+) -> None:
+    if parser_mode == "awk":
+        parser_path = str(_restricted_shell_bin(tmp_path, include_awk=True))
+    else:
+        parser_path = str(_restricted_shell_bin(tmp_path, include_awk=False, python_name=parser_mode))
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "package.json").write_bytes(bad_bytes)
+    (project / "index.js").write_text("export default {};\n", encoding="utf-8")
 
     result, upload, log = _run(tmp_path, project, PATH=parser_path)
 

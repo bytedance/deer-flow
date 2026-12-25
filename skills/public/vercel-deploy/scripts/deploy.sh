@@ -41,7 +41,11 @@ if not isinstance(d, dict):
     sys.exit(1)
 s = d.get("scripts")
 b = s.get("build") if isinstance(s, dict) else ""
-print("B:" + (b.replace("\r", " ").replace("\n", " ").lower() if isinstance(b, str) else ""))
+if isinstance(b, str):
+    b = b.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+else:
+    b = ""
+print("B:" + b)
 for k in ("dependencies", "devDependencies"):
     sec = d.get(k)
     if isinstance(sec, dict):
@@ -57,6 +61,64 @@ print("E")
         if ! raw="$(LC_ALL=C awk '
         BEGIN {
             for (k = 1; k < 256; k++) ord[sprintf("%c", k)] = k
+        }
+        function valid_utf8(s,    i, n, b1, b2, b3, b4) {
+            n = length(s)
+            i = 1
+            while (i <= n) {
+                b1 = ord[substr(s, i, 1)]
+                if (b1 == "") return 0
+                if (b1 < 128) {
+                    i++
+                } else if (b1 >= 194 && b1 <= 223) {
+                    if (i + 1 > n) return 0
+                    b2 = ord[substr(s, i + 1, 1)]
+                    if (b2 < 128 || b2 > 191) return 0
+                    i += 2
+                } else if (b1 >= 224 && b1 <= 239) {
+                    if (i + 2 > n) return 0
+                    b2 = ord[substr(s, i + 1, 1)]
+                    b3 = ord[substr(s, i + 2, 1)]
+                    if (b3 < 128 || b3 > 191) return 0
+                    if (b1 == 224) {
+                        if (b2 < 160 || b2 > 191) return 0
+                    } else if (b1 == 237) {
+                        if (b2 < 128 || b2 > 159) return 0
+                    } else if (b2 < 128 || b2 > 191) {
+                        return 0
+                    }
+                    i += 3
+                } else if (b1 >= 240 && b1 <= 244) {
+                    if (i + 3 > n) return 0
+                    b2 = ord[substr(s, i + 1, 1)]
+                    b3 = ord[substr(s, i + 2, 1)]
+                    b4 = ord[substr(s, i + 3, 1)]
+                    if (b3 < 128 || b3 > 191 || b4 < 128 || b4 > 191) return 0
+                    if (b1 == 240) {
+                        if (b2 < 144 || b2 > 191) return 0
+                    } else if (b1 == 244) {
+                        if (b2 < 128 || b2 > 143) return 0
+                    } else if (b2 < 128 || b2 > 191) {
+                        return 0
+                    }
+                    i += 4
+                } else {
+                    return 0
+                }
+            }
+            return 1
+        }
+        function esc_build(s,    i, n, c, out) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == "\n") out = out "\\n"
+                else if (c == "\r") out = out "\\r"
+                else out = out c
+            }
+            return out
         }
         function hex4(s,    j, k, c, v) {
             if (length(s) < 4) return -1
@@ -221,7 +283,7 @@ print("E")
                 skip_ws()
             }
         }
-        function parse_value(depth, section, key,    c, tmp) {
+        function parse_value(depth, section, key,    c) {
             skip_ws()
             if (pos > slen) return 0
             c = substr(src, pos, 1)
@@ -235,9 +297,7 @@ print("E")
             if (c == "\"") {
                 if (!parse_string()) return 0
                 if (depth == 3 && section == "scripts" && key == "build") {
-                    tmp = str_val
-                    gsub(/[\r\n]/, " ", tmp)
-                    build = tolower(tmp)
+                    build = esc_build(str_val)
                 }
                 return 1
             }
@@ -252,6 +312,7 @@ print("E")
         }
         END {
             if (NR == 0) exit 1
+            if (!valid_utf8(src)) exit 1
             if (substr(src, 1, 3) == sprintf("%c%c%c", 239, 187, 191)) src = substr(src, 4)
             slen = length(src)
             pos = 1
@@ -276,8 +337,23 @@ print("E")
         echo "Error: cannot parse $pkg_json (incomplete parser output)." >&2
         return 1
     fi
-    build_script="${raw%%"$nl"*}"
-    build_script="${build_script#B:}"
+    local enc_build="${raw%%"$nl"*}"
+    enc_build="${enc_build#B:}"
+    build_script=""
+    local bi=0 blen=${#enc_build} bch="" bnch=""
+    while [ "$bi" -lt "$blen" ]; do
+        bch="${enc_build:bi:1}"
+        if [ "$bch" = '\' ] && [ $((bi + 1)) -lt "$blen" ]; then
+            bnch="${enc_build:bi+1:1}"
+            case "$bnch" in
+                '\') build_script="${build_script}\\"; bi=$((bi + 2)); continue ;;
+                n) build_script="${build_script}${nl}"; bi=$((bi + 2)); continue ;;
+                r) build_script="${build_script}"$'\r'; bi=$((bi + 2)); continue ;;
+            esac
+        fi
+        build_script="${build_script}${bch}"
+        bi=$((bi + 1))
+    done
     parsed="${nl}${raw}${nl}"
 
     # Helper to check if any listed package exists in dependencies or devDependencies.
@@ -311,7 +387,7 @@ print("E")
         done
 
         while [ "$idx" -lt "$n" ]; do
-            if [[ "${words[idx]}" =~ ^[a-z_][a-z0-9_]*= ]]; then
+            if [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
                 idx=$((idx + 1))
                 continue
             fi
@@ -323,9 +399,11 @@ print("E")
                     while [ "$idx" -lt "$n" ]; do
                         case "${words[idx]}" in
                             --) idx=$((idx + 1)); break ;;
+                            -u|--unset|-C|--chdir|-P) idx=$((idx + 2)) ;;
+                            -S|--split-string) return 1 ;;
                             -*) idx=$((idx + 1)) ;;
                             *)
-                                if [[ "${words[idx]}" =~ ^[a-z_][a-z0-9_]*= ]]; then
+                                if [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
                                     idx=$((idx + 1))
                                 else
                                     break
@@ -339,21 +417,111 @@ print("E")
                     while [ "$idx" -lt "$n" ]; do
                         case "${words[idx]}" in
                             --) idx=$((idx + 1)); break ;;
-                            -p|--package) idx=$((idx + 2)) ;;
+                            -p|--package|--prefix|-C|--workspace|-w|--userconfig|--cache|--registry|--shell|--cwd|--config|--env-file|--preload|-r|--define|-d)
+                                idx=$((idx + 2))
+                                ;;
                             -c|--call) return 1 ;;
                             -*) idx=$((idx + 1)) ;;
                             *) break ;;
                         esac
                     done
                     ;;
-                pnpm|yarn|npm|bun)
-                    if [ $((idx + 1)) -ge "$n" ]; then
+                npm)
+                    idx=$((idx + 1))
+                    while [ "$idx" -lt "$n" ]; do
+                        case "${words[idx]}" in
+                            --) return 1 ;;
+                            -w|--workspace|--prefix|-C|--userconfig|--cache|--registry|--loglevel|--location)
+                                idx=$((idx + 2))
+                                ;;
+                            -*) idx=$((idx + 1)) ;;
+                            *) break ;;
+                        esac
+                    done
+                    if [ "$idx" -ge "$n" ] || [ "${words[idx]}" != "exec" ]; then
                         return 1
                     fi
-                    next="${words[idx + 1]}"
-                    case "$exe:$next" in
-                        pnpm:exec|pnpm:dlx|yarn:exec|yarn:dlx|npm:exec|bun:x)
-                            idx=$((idx + 2))
+                    idx=$((idx + 1))
+                    while [ "$idx" -lt "$n" ]; do
+                        case "${words[idx]}" in
+                            --) idx=$((idx + 1)); break ;;
+                            -p|--package|-w|--workspace|--prefix|-C|--userconfig|--cache|--registry|--shell|--loglevel)
+                                idx=$((idx + 2))
+                                ;;
+                            -c|--call) return 1 ;;
+                            -*) idx=$((idx + 1)) ;;
+                            *) break ;;
+                        esac
+                    done
+                    ;;
+                pnpm)
+                    idx=$((idx + 1))
+                    while [ "$idx" -lt "$n" ]; do
+                        case "${words[idx]}" in
+                            --) return 1 ;;
+                            -F|--filter|--filter-prod|-C|--dir|--config|--loglevel|--reporter|--store-dir|--virtual-store-dir|--modules-dir|--workspace-concurrency|--changed-files-ignore-pattern|--test-pattern)
+                                idx=$((idx + 2))
+                                ;;
+                            -*) idx=$((idx + 1)) ;;
+                            *) break ;;
+                        esac
+                    done
+                    if [ "$idx" -ge "$n" ]; then
+                        return 1
+                    fi
+                    case "${words[idx]}" in
+                        exec)
+                            idx=$((idx + 1))
+                            while [ "$idx" -lt "$n" ]; do
+                                case "${words[idx]}" in
+                                    --) idx=$((idx + 1)); break ;;
+                                    -F|--filter|--filter-prod|-C|--dir|--workspace-concurrency|--resume-from|--loglevel|--reporter)
+                                        idx=$((idx + 2))
+                                        ;;
+                                    -*) idx=$((idx + 1)) ;;
+                                    *) break ;;
+                                esac
+                            done
+                            ;;
+                        dlx)
+                            idx=$((idx + 1))
+                            while [ "$idx" -lt "$n" ]; do
+                                case "${words[idx]}" in
+                                    --) idx=$((idx + 1)); break ;;
+                                    --package|--allow-build) idx=$((idx + 2)) ;;
+                                    -*) idx=$((idx + 1)) ;;
+                                    *) break ;;
+                                esac
+                            done
+                            ;;
+                        *)
+                            next="${words[idx]##*/}"
+                            next="${next##*\\}"
+                            case "$next" in
+                                "$want_cmd"|env|cross-env) ;;
+                                *) return 1 ;;
+                            esac
+                            ;;
+                    esac
+                    ;;
+                yarn)
+                    idx=$((idx + 1))
+                    while [ "$idx" -lt "$n" ]; do
+                        case "${words[idx]}" in
+                            --) return 1 ;;
+                            --cwd|--registry|--modules-folder|--cache-folder|--preferred-cache-folder|workspace)
+                                idx=$((idx + 2))
+                                ;;
+                            -*) idx=$((idx + 1)) ;;
+                            *) break ;;
+                        esac
+                    done
+                    if [ "$idx" -ge "$n" ]; then
+                        return 1
+                    fi
+                    case "${words[idx]}" in
+                        exec)
+                            idx=$((idx + 1))
                             while [ "$idx" -lt "$n" ]; do
                                 case "${words[idx]}" in
                                     --) idx=$((idx + 1)); break ;;
@@ -362,19 +530,51 @@ print("E")
                                 esac
                             done
                             ;;
-                        pnpm:*|yarn:*)
-                            next="${next##*/}"
-                            next="${next##*\\}"
-                            if [ "$next" = "$want_cmd" ]; then
-                                idx=$((idx + 1))
-                            else
-                                break
-                            fi
+                        dlx)
+                            idx=$((idx + 1))
+                            while [ "$idx" -lt "$n" ]; do
+                                case "${words[idx]}" in
+                                    --) idx=$((idx + 1)); break ;;
+                                    -p|--package) idx=$((idx + 2)) ;;
+                                    -*) idx=$((idx + 1)) ;;
+                                    *) break ;;
+                                esac
+                            done
                             ;;
                         *)
-                            break
+                            next="${words[idx]##*/}"
+                            next="${next##*\\}"
+                            case "$next" in
+                                "$want_cmd"|env|cross-env) ;;
+                                *) return 1 ;;
+                            esac
                             ;;
                     esac
+                    ;;
+                bun)
+                    idx=$((idx + 1))
+                    while [ "$idx" -lt "$n" ]; do
+                        case "${words[idx]}" in
+                            --) return 1 ;;
+                            --cwd|-c|--config|--env-file|--preload|-r|--define|-d|--filter)
+                                idx=$((idx + 2))
+                                ;;
+                            -*) idx=$((idx + 1)) ;;
+                            *) break ;;
+                        esac
+                    done
+                    if [ "$idx" -ge "$n" ] || [ "${words[idx]}" != "x" ]; then
+                        return 1
+                    fi
+                    idx=$((idx + 1))
+                    while [ "$idx" -lt "$n" ]; do
+                        case "${words[idx]}" in
+                            --) idx=$((idx + 1)); break ;;
+                            -p|--package) idx=$((idx + 2)) ;;
+                            -*) idx=$((idx + 1)) ;;
+                            *) break ;;
+                        esac
+                    done
                     ;;
                 *)
                     break
@@ -417,7 +617,9 @@ print("E")
                     quote=""
                 elif [ "$ch" = '\' ] && [ $((i + 1)) -lt "$len" ]; then
                     nch="${build_script:i+1:1}"
-                    if [ "$nch" = '"' ] || [ "$nch" = '\' ] || [ "$nch" = '$' ] || [ "$nch" = '`' ]; then
+                    if [ "$nch" = "$nl" ]; then
+                        i=$((i + 1))
+                    elif [ "$nch" = '"' ] || [ "$nch" = '\' ] || [ "$nch" = '$' ] || [ "$nch" = '`' ]; then
                         tok="${tok}${nch}"
                         i=$((i + 1))
                     else
@@ -434,12 +636,25 @@ print("E")
                         ;;
                     '\')
                         if [ $((i + 1)) -lt "$len" ]; then
+                            nch="${build_script:i+1:1}"
                             i=$((i + 1))
-                            tok="${tok}${build_script:i:1}"
+                            if [ "$nch" != "$nl" ]; then
+                                tok="${tok}${nch}"
+                                in_tok=1
+                            fi
+                        fi
+                        ;;
+                    "#")
+                        if [ "$in_tok" -eq 0 ]; then
+                            while [ $((i + 1)) -lt "$len" ] && [ "${build_script:i+1:1}" != "$nl" ]; do
+                                i=$((i + 1))
+                            done
+                        else
+                            tok="${tok}${ch}"
                             in_tok=1
                         fi
                         ;;
-                    " "|$'\t')
+                    " "|$'\t'|$'\r')
                         if [ "$in_tok" -eq 1 ]; then
                             cmd+=("$tok")
                             tok=""
@@ -459,7 +674,7 @@ print("E")
                             fi
                         fi
                         ;;
-                    ";"|"&"|"|"|"("|")")
+                    ";"|"&"|"|"|"("|")"|$'\n')
                         if [ "$in_tok" -eq 1 ]; then
                             cmd+=("$tok")
                             tok=""
