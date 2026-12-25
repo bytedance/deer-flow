@@ -70,15 +70,22 @@ _SUMMARY_MAX_CHARS = 160
 _MARKDOWN_PREFIX = re.compile(r"^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)+")
 _MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _MARKDOWN_MARKERS = re.compile(r"(\*\*|__|~~|`+)")
+# The label of a backtick fence cannot contain a backtick: ```word``` is inline code.
+_CODE_FENCE = re.compile(r"^(?:`{3,}[^`]*|~{3,}.*)$")
 _LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _TASK_CHECKBOX = re.compile(r"^\[[ xX]\]\s*")
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 
 
 def _summary_line(line: str) -> str:
-    """One reply line as plain text: no list/heading/quote prefix, checkbox, links or emphasis markers."""
+    """One reply line as plain text: no list/heading/quote prefix, checkbox, links or emphasis markers.
+
+    A code fence line gives an empty string, with or without a language tag.
+    """
     text = _MARKDOWN_PREFIX.sub("", line.strip())
     text = _TASK_CHECKBOX.sub("", text)
+    if _CODE_FENCE.match(text):
+        return ""
     text = _MARKDOWN_MARKERS.sub("", _MARKDOWN_LINK.sub(r"\1", text)).strip()
     if text.startswith(("*", "_")) and text.endswith(("*", "_")) and len(text) > 2:
         text = text[1:-1].strip()
@@ -105,9 +112,10 @@ def _lead_in_items(lines: list[str]) -> list[str]:
 def run_summary(last_ai_message: str | None) -> str | None:
     """One readable line from the agent's final reply, without markdown markers.
 
-    It is the reply's first non-empty line. When that line only introduces a
-    list (it ends with ":" or "："), the list items follow it, joined with
-    "；" for CJK text and "; " otherwise, so the line still says something.
+    It is the reply's first non-empty line, not counting code fences. When that
+    line only introduces a list (it ends with ":" or "："), the list items follow
+    it, joined with "；" for CJK text and "; " otherwise, so the line still says
+    something. When it only opens pretty-printed JSON, the lines after it follow.
     The result is capped at ``_SUMMARY_MAX_CHARS`` with an ellipsis.
     """
     if not isinstance(last_ai_message, str):
@@ -117,7 +125,10 @@ def run_summary(last_ai_message: str | None) -> str | None:
         text = _summary_line(line)
         if not (text and set(text) - set("-*_=|: ")):
             continue
-        if text.endswith((":", "：")):
+        if not set(text) - set("{["):
+            # Pretty-printed JSON: the opening bracket alone says nothing.
+            text = " ".join(filter(None, map(_summary_line, lines[index:])))
+        elif text.endswith((":", "：")):
             items = _lead_in_items(lines[index + 1 :])
             if items:
                 if _CJK.search(text):

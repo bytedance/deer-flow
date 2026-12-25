@@ -166,3 +166,20 @@ def test_a_long_lead_in_list_is_capped_with_an_ellipsis():
     summary = run_summary(reply)
     assert len(summary) == 160 and summary.endswith("…")
     assert summary.startswith("还有这些未完成：第 1 项任务，负责人是一位很忙的同事；第 2 项任务")
+
+
+def test_a_code_fence_line_is_not_the_summary():
+    from deerflow.persistence.scheduled_task_runs.sql import run_summary
+
+    # The language tag only names the format. The reply starts on the next line.
+    assert run_summary("```markdown\n# Weekly report\n\nAll 5 checks passed.\n```") == "Weekly report"
+    assert run_summary('```json\n{"status": "ok", "open_items": 2}\n```') == '{"status": "ok", "open_items": 2}'
+    assert run_summary("~~~text\nDisk usage is 71%.\n~~~") == "Disk usage is 71%."
+    assert run_summary("> ```text\n> Disk usage is 71%.\n> ```") == "Disk usage is 71%."
+    # Pretty-printed JSON: the opening bracket alone says nothing, so the lines after it follow.
+    assert run_summary('```json\n{\n  "status": "ok",\n  "open_items": 2\n}\n```') == '{ "status": "ok", "open_items": 2 }'
+    assert run_summary('```json\n[\n  {\n    "name": "docs"\n  }\n]\n```') == '[ { "name": "docs" } ]'
+    # An empty block has nothing to show.
+    assert run_summary("```json\n```") is None
+    # Three backticks around text on one line are inline code, not a fence.
+    assert run_summary("```Done.```") == "Done."
