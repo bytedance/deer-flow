@@ -8,10 +8,11 @@ import string
 from collections.abc import Callable
 from urllib.parse import ParseResult, urlparse
 
+import idna
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 _BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
-_IDNA_DOT_TRANSLATION = str.maketrans("\u3002\uff0e\uff61", "...")
+_FORBIDDEN_HOST_CHARS = frozenset("#/<>?@[\\]^|%")
 _IPV4_BASE_DIGITS = {
     8: frozenset(string.octdigits),
     10: frozenset(string.digits),
@@ -21,12 +22,39 @@ _NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
 
 
-def _normalize_hostname(host: str) -> str:
-    """Canonicalize whitespace, Unicode IDNA label separators, case, and trailing dots."""
-    return host.strip().translate(_IDNA_DOT_TRANSLATION).lower().rstrip(".")
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
-def _is_blocked_hostname(normalized_host: str) -> bool:
+def _normalize_hostname(host: str) -> str | None:
+    """Canonicalize whitespace, UTS #46 IDNA mappings, case, and trailing dots.
+
+    Returns ``None`` when the hostname contains parser-divergence characters
+    (percent-encoding, control characters, whitespace, or forbidden host
+    delimiters) or fails UTS #46 / IDNA2008 validation, so callers fail closed.
+    """
+    raw = host.strip()
+    if not raw or _has_control_chars(raw) or any(ch.isspace() for ch in raw) or any(ch in _FORBIDDEN_HOST_CHARS for ch in raw):
+        return None
+    try:
+        # UTS #46 mapping is context-sensitive; run it before lowercasing.
+        remapped = idna.uts46_remap(raw, std3_rules=False, transitional=False)
+    except UnicodeError:
+        return None
+    normalized = remapped.lower().rstrip(".")
+    if not normalized or _has_control_chars(normalized) or any(ch.isspace() for ch in normalized) or any(ch in _FORBIDDEN_HOST_CHARS for ch in normalized):
+        return None
+    if not normalized.isascii():
+        try:
+            for label in normalized.split("."):
+                if label and not label.isascii():
+                    idna.encode(label)
+        except UnicodeError:
+            return None
+    return normalized
+
+
+def _is_blocked_hostname(normalized_host: str | None) -> bool:
     return not normalized_host or normalized_host in _BLOCKED_HOSTNAMES or normalized_host.endswith(".localhost")
 
 
@@ -49,14 +77,10 @@ def safe_public_result_url(value: object) -> str:
     if not isinstance(value, str):
         return ""
     url = value.strip()
-    try:
-        parsed = urlparse(url)
-        host = parsed.hostname
-    except ValueError:
+    parsed = _parse_url(url)
+    if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         return ""
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not host:
-        return ""
-    return url if _is_public_url_host(host) else ""
+    return url if _is_public_url_host(parsed.hostname) else ""
 
 
 def validate_hosted_fetch_url(url: str) -> str | None:
@@ -81,16 +105,17 @@ def validate_hosted_fetch_url(url: str) -> str | None:
 
 
 def _is_public_url_host(host: str) -> bool:
-    # IDNA clients treat these Unicode label separators as ASCII dots. Screen
-    # the normalized host so an IP literal cannot masquerade as a DNS name.
-    host = _normalize_hostname(host)
-    if _is_blocked_hostname(host):
+    # Normalize via UTS #46 / IDNA2008 so fullwidth characters, soft hyphens,
+    # circled digits, and Unicode label separators cannot masquerade as DNS names.
+    normalized = _normalize_hostname(host)
+    if _is_blocked_hostname(normalized):
         return False
+    assert normalized is not None
 
     try:
-        address: ipaddress._BaseAddress = ipaddress.ip_address(host)
+        address: ipaddress._BaseAddress = ipaddress.ip_address(normalized)
     except ValueError:
-        decoded = _decode_result_ipv4(host)
+        decoded = _decode_result_ipv4(normalized)
         if decoded is None:
             return True
         address = decoded
@@ -180,6 +205,7 @@ def resolve_public_addresses(
     normalized_host = _normalize_hostname(hostname)
     if _is_blocked_hostname(normalized_host):
         raise ValueError(f"Error: Refusing to {action} a private or loopback address")
+    assert normalized_host is not None
 
     try:
         literal_ip: ipaddress._BaseAddress | None = ipaddress.ip_address(normalized_host)
@@ -200,28 +226,34 @@ def resolve_public_addresses(
 
 
 def _parse_url(value: str) -> ParseResult | None:
-    """Parse a URL, returning ``None`` for malformed input.
+    """Parse a URL, returning ``None`` for malformed or ambiguous input.
 
     ``urlparse`` raises ``ValueError`` for some malformed authorities (for
-    example an unmatched IPv6 bracket). The validators' contract is to return an
+    example an unmatched IPv6 bracket or an invalid port) and silently strips
+    ASCII tab/CR/LF characters. The validators' contract is to return an
     ``"Error: ..."`` string, so callers must never see that exception.
 
-    A raw bracket in the userinfo slot is malformed per RFC 3986. Modern CPython
-    rejects some of those forms inside ``urlparse`` already, but which ones
-    differs across versions, so rejecting all of them here keeps the result
-    version-independent; this also blocks the ``[literal]@[IPv6]`` shape that
-    ``urlparse`` accepts without complaint. Mirrors the SkillScan host parser
-    (#8017). Non-string input is malformed too, matching
-    :func:`safe_public_result_url`.
+    Rejecting control characters, backslashes, whitespace, multiple ``@``
+    separators, raw brackets in userinfo, and percent-encoded hostnames closes
+    RFC 3986 vs WHATWG URL parser divergences across Python, browsers, and
+    delegated fetch services. Mirrors the SkillScan host parser (#8017).
+    Non-string input is malformed too, matching :func:`safe_public_result_url`.
     """
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _has_control_chars(value):
         return None
     try:
         parsed = urlparse(value)
+        _ = parsed.port
+        host = parsed.hostname
     except ValueError:
         return None
-    userinfo, _, _ = parsed.netloc.rpartition("@")
+    netloc = parsed.netloc
+    if "\\" in netloc or netloc.count("@") > 1 or any(ch.isspace() for ch in netloc):
+        return None
+    userinfo, _, _ = netloc.rpartition("@")
     if "[" in userinfo or "]" in userinfo:
+        return None
+    if host is not None and "%" in host:
         return None
     return parsed
 

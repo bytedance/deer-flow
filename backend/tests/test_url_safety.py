@@ -7,6 +7,7 @@ import pytest
 from deerflow.community.url_safety import (
     is_blocked_address,
     resolve_public_addresses,
+    safe_public_result_url,
     validate_delegated_backend_url,
     validate_hosted_fetch_url,
     validate_public_http_url,
@@ -158,7 +159,23 @@ _MALFORMED_URLS = [
     "http://[]@example.com/api",  # empty bracketed host in userinfo: urlparse() raises
     "http://[@[::1]/",  # raw "[" in userinfo: urlparse() succeeds, userinfo check fires
     "http://u]@[::1]/",  # raw "]" in userinfo: exercises the closing-bracket half
-    "http://a@b[c]@[2606:4700:4700::1111]/",  # the last "@" separates userinfo from host
+    "http://[127.0.0.1]@[2606:4700:4700::1111]/",  # bracketed userinfo before IPv6 host
+    "http://a@b[c]@[2606:4700:4700::1111]/",  # multiple "@" and brackets in authority
+    "http://user@127.0.0.1@8.8.8.8/",  # multiple "@" causes RFC 3986 vs WHATWG split
+    "http://169.254.169.254\\@8.8.8.8/latest/meta-data/",  # backslash authority confusion
+    "http://127.0.0.1\\@8.8.8.8/secret",
+    "http://localhost\\@8.8.8.8/secret",
+    "http://metadata.google.internal\\@8.8.8.8/computeMetadata/v1/",
+    "http://%31%32%37.0.0.1/secret",  # percent-encoded IPv4 host
+    "http://%6c%6f%63%61%6c%68%6f%73%74/secret",  # percent-encoded localhost
+    "http://%31%36%39.%32%35%34.%31%36%39.%32%35%34/latest/meta-data/",
+    "http://loc\talhost/secret",  # ASCII tab stripped by WHATWG/urlparse
+    "http://loc\nalhost/secret",  # ASCII LF stripped by WHATWG/urlparse
+    "http://loc\ralhost/secret",  # ASCII CR stripped by WHATWG/urlparse
+    "http://127.0.0.1 /secret",  # whitespace inside authority
+    "http://[fe80::1%25eth0]/",  # IPv6 zone ID
+    "http://example.com:\uff18\uff10/",  # non-ASCII port digits
+    "http://example.com:invalid/",
 ]
 
 
@@ -174,6 +191,16 @@ def test_delegated_backend_validator_returns_error_for_malformed_url(url):
     error = validate_delegated_backend_url(url, resolver=_must_not_resolve)
 
     assert error == "Error: Backend URL could not be parsed"
+
+
+@pytest.mark.parametrize("url", _MALFORMED_URLS)
+def test_safe_public_result_url_rejects_malformed_url(url):
+    assert safe_public_result_url(url) == ""
+
+
+@pytest.mark.parametrize("url", _MALFORMED_URLS)
+def test_hosted_fetch_validator_rejects_malformed_url(url):
+    assert validate_hosted_fetch_url(url) is not None
 
 
 @pytest.mark.parametrize("value", [b"http://example.com", None, 123, ["http://example.com"]])
@@ -243,6 +270,17 @@ _BLOCKED_HOSTNAME_AND_LITERAL_URLS = [
     "http://2130706433/",
     "http://0177.0.0.1/",
     "http://127.1/",
+    "http://\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54/secret",  # fullwidth localhost
+    "http://sub.\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54/secret",
+    "http://\uff11\uff12\uff17.\uff10.\uff10.\uff11/secret",  # fullwidth 127.0.0.1
+    "http://\uff11\uff16\uff19.\uff12\uff15\uff14.\uff11\uff16\uff19.\uff12\uff15\uff14/latest/meta-data/",
+    "http://\uff4d\uff45\uff54\uff41\uff44\uff41\uff54\uff41.google.internal/computeMetadata/v1/",
+    "http://local\xadhost/secret",  # UTS #46 soft hyphen
+    "http://local\u200bhost/secret",  # UTS #46 zero-width space
+    "http://local\u200chost/secret",  # invalid IDNA2008 ZWNJ context
+    "http://\u2460\u2461\u2466.0.0.1/secret",  # circled digits -> 127.0.0.1
+    "http://0\uff587f000001/secret",  # fullwidth hex prefix -> 127.0.0.1
+    "http://\uff12\uff11\uff13\uff10\uff17\uff10\uff16\uff14\uff13\uff13/secret",  # fullwidth integer 127.0.0.1
 ]
 
 
@@ -262,6 +300,16 @@ def test_delegated_backend_validator_blocks_localhost_subdomains_idna_dots_and_n
     assert "network_isolation_confirmed" in error
 
 
+@pytest.mark.parametrize("url", _BLOCKED_HOSTNAME_AND_LITERAL_URLS)
+def test_safe_public_result_url_blocks_idna_and_noncanonical_private_hosts(url):
+    assert safe_public_result_url(url) == ""
+
+
+@pytest.mark.parametrize("url", _BLOCKED_HOSTNAME_AND_LITERAL_URLS)
+def test_hosted_fetch_validator_blocks_idna_and_noncanonical_private_hosts(url):
+    assert validate_hosted_fetch_url(url) is not None
+
+
 @pytest.mark.parametrize(
     "hostname",
     [
@@ -274,11 +322,37 @@ def test_delegated_backend_validator_blocks_localhost_subdomains_idna_dots_and_n
         "2130706433",
         "0177.0.0.1",
         "127.1",
+        "%31%32%37.0.0.1",
+        "%6c%6f%63%61%6c%68%6f%73%74",
+        "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",
+        "sub.\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",
+        "\uff11\uff12\uff17.\uff10.\uff10.\uff11",
+        "local\xadhost",
+        "local\u200chost",
+        "\u2460\u2461\u2466.0.0.1",
+        "0\uff587f000001",
+        "fe80::1%eth0",
     ],
 )
 def test_resolve_public_addresses_blocks_localhost_subdomains_idna_dots_and_noncanonical_ipv4_without_dns(hostname):
     with pytest.raises(ValueError, match="Refusing to connect to "):
         resolve_public_addresses(hostname, resolver=_must_not_resolve_blocked_host)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://b\u00fccher.example/path",
+        "https://stra\u00dfe.de/",
+        "https://\u4f8b\u5b50.\u6d4b\u8bd5/",
+        "https://docs.example/catalog?filter[tag][]=api#details[1]",
+    ],
+)
+def test_legitimate_idn_and_bracketed_query_urls_remain_allowed(url):
+    public = [ipaddress.ip_address("93.184.216.34")]
+
+    assert safe_public_result_url(url) == url
+    assert validate_public_http_url(url, resolver=lambda _host: public) is None
 
 
 @pytest.mark.parametrize("hostname", ["localhost.example", "notlocalhost.example"])
@@ -311,7 +385,6 @@ def test_embedded_ipv4_in_ipv6_is_blocked(address):
         "0_10.8.8.8",
         "+134744072",
         "8.+8.8.8",
-        "\uff11\uff13\uff14\uff17\uff14\uff14\uff10\uff17\uff12",
         "0x",
         "8..8.8",
     ],
@@ -328,3 +401,9 @@ def test_malformed_numeric_hostnames_are_not_decoded_as_ipv4_literals(hostname):
     assert looked_up == [hostname]
     with pytest.raises(ValueError, match="URL host could not be resolved"):
         resolve_public_addresses(hostname, resolver=lambda _host: [])
+
+
+def test_fullwidth_numeric_hostname_normalizes_to_ipv4_literal_without_dns():
+    # Both WHATWG URL parsing (Node new URL) and CPython socket.getaddrinfo
+    # normalize fullwidth digits via UTS #46 / IDNA NFKC to 134744072 (8.8.8.8).
+    assert resolve_public_addresses("\uff11\uff13\uff14\uff17\uff14\uff14\uff10\uff17\uff12", resolver=_must_not_resolve_blocked_host) == [ipaddress.ip_address("8.8.8.8")]
