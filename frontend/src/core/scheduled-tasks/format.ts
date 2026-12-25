@@ -45,7 +45,9 @@ const WEEKDAY_INDEX: Record<string, number> = {
 };
 
 // A history page shares one zone. Reuse the formatter, never its date parts.
-let lastZoneFormat: { zone: string; formatter: Intl.DateTimeFormat } | undefined;
+let lastZoneFormat:
+  | { zone: string; formatter: Intl.DateTimeFormat }
+  | undefined;
 
 function zonedParts(date: Date, timeZone: string): ZonedParts {
   if (!lastZoneFormat || lastZoneFormat.zone !== timeZone) {
