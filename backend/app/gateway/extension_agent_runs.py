@@ -773,13 +773,20 @@ class _BoundAgentRuns:
                 await cancel_run(thread_id, run_id, request, wait=False, action="interrupt")
 
     async def wait(self, *, thread_id, run_id, timeout=60) -> AgentRun:
+        from app.gateway.deps import get_run_store
+
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 3600:
             raise AgentRunError(422, "Wait timeout must be between 0 and 3600 seconds")
         async with asyncio.timeout(timeout):
             delay = 0.25
             while True:
-                run = await self.get(thread_id=thread_id, run_id=run_id)
-                if run.status not in ("pending", "running"):
-                    return run
+                # The worker stages pauses and terminal outcomes in memory before
+                # the run store releases the thread for resume or another start.
+                async with self._request("runs:read", thread_id) as request:
+                    row = await get_run_store(request).get(run_id, user_id=self._user_id)
+                    if row is None or row["thread_id"] != thread_id or row.get("operation_kind", "run") != "run":
+                        raise AgentRunError(404, f"Run {run_id} not found")
+                    if row["status"] not in ("pending", "running"):
+                        return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)

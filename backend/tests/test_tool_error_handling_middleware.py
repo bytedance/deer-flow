@@ -227,6 +227,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     # + 1 ModelContentCompatibilityMiddleware (unconditional read-time
     # sanitizer between DurableContext and the date/coalescer tail).
     # + 1 HarnessGuardMiddleware (enabled by default).
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
     from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
@@ -237,7 +238,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
 
-    assert len(middlewares) == 24
+    assert len(middlewares) == 25
     assert isinstance(middlewares[0], FakeMiddleware)  # InputSanitizationMiddleware stub
     assert isinstance(middlewares[1], KnowledgeScopeMiddleware)
     assert isinstance(middlewares[2], ToolOutputBudgetMiddleware)
@@ -251,15 +252,15 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     assert any(isinstance(m, TokenBudgetMiddleware) for m in middlewares)
     assert any(isinstance(m, SafetyFinishReasonMiddleware) for m in middlewares)
     activation_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SkillActivationMiddleware))
-    # DurableContextMiddleware is present but not last: the coalescer (#4040) is
-    # appended innermost so it can merge the SystemMessage DurableContext injects.
-    # The coalescer is appended unconditionally (after the optional summarization
-    # middleware), so it is the last element regardless of summarization.enabled —
-    # unlike DurableContextMiddleware, which is only last when summarization is off.
+    # DurableContextMiddleware is followed by SubagentDateContextMiddleware,
+    # SystemMessageCoalescingMiddleware (#4040), and ContextBudgetMiddleware
+    # innermost so it enforces the active model's context budget on the final
+    # request message list.
     durable_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, DurableContextMiddleware))
     date_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SubagentDateContextMiddleware))
-    assert isinstance(middlewares[-1], SystemMessageCoalescingMiddleware)
-    assert activation_idx < durable_idx < date_idx == len(middlewares) - 2
+    assert isinstance(middlewares[-2], SystemMessageCoalescingMiddleware)
+    assert isinstance(middlewares[-1], ContextBudgetMiddleware)
+    assert activation_idx < durable_idx < date_idx == len(middlewares) - 3
 
 
 def test_subagent_runtime_sandbox_does_not_own_lead_skill_projection() -> None:

@@ -10,7 +10,8 @@ from deerflow.agents.middlewares.input_sanitization_middleware import neutralize
 from deerflow.mcp.tasks.models import TaskStatus
 from deerflow.mcp.tasks.runtime import get_mcp_task_submitter
 from deerflow.mcp_scope import runtime_thread_incarnation
-from deerflow.tools.builtins.list_uploaded_files_tool import _resolve_thread_id, _resolve_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner
+from deerflow.tools.builtins.list_uploaded_files_tool import _resolve_thread_id
 from deerflow.tools.types import Runtime
 
 
@@ -38,7 +39,7 @@ async def _list_background_tasks_impl(
         return {"tasks": [], "message": "The current thread could not be resolved."}
     records = await get_mcp_task_submitter().list_tasks(
         thread_id=thread_id,
-        user_id=_resolve_user_id(runtime),
+        user_id=resolve_runtime_owner(runtime),
         thread_incarnation=runtime_thread_incarnation(runtime),
         limit=max(1, min(limit, 50)),
         active_only=active_only,
@@ -77,7 +78,7 @@ async def cancel_background_task(
     try:
         record = await get_mcp_task_submitter().cancel_matching_task(
             thread_id=thread_id,
-            user_id=_resolve_user_id(runtime),
+            user_id=resolve_runtime_owner(runtime),
             thread_incarnation=runtime_thread_incarnation(runtime),
             task=task,
         )

@@ -1,9 +1,7 @@
 """Administrator-granted MCP identities stay owner-bound and revocable."""
 
 import asyncio
-import importlib.util
 import json
-import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
 from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import real_subagents as real_subagents
 
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config, reset_app_config, set_app_config
@@ -44,23 +43,6 @@ from deerflow.persistence.mcp_agent_grants.sql import SqlMcpAgentGrantStore
 def test_agent_auth_rejects_competing_sources_and_unsupported_transports(options):
     with pytest.raises(ValidationError):
         McpServerConfig.model_validate({"type": "http", "url": "https://mcp.example", "agent_auth": True, **options})
-
-
-@pytest.fixture
-def real_subagents(monkeypatch):
-    # conftest stubs this module to break collection-time import cycles.
-    # Restore production execution, including its persistent loop and registry.
-    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
-    spec = importlib.util.spec_from_file_location("_mcp_auth_executor", path)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
-        target = importlib.import_module(name)
-        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
-            monkeypatch.setattr(target, attribute, getattr(module, attribute))
-    yield module
-    module._shutdown_isolated_subagent_loop()
 
 
 def test_admission_pins_the_approved_definition(agent_auth_env):
@@ -178,6 +160,39 @@ def test_personal_file_cannot_claim_deployment_credentials(agent_auth_env):
     path.write_text(agent_auth_env.config.extensions.model_dump_json(by_alias=True), encoding="utf-8")
     with pytest.raises(ValueError, match="deployment"):
         load_user_mcp_config("alice")
+
+
+@pytest.mark.asyncio
+async def test_anonymous_turn_cannot_use_default_agent_grant(agent_auth_env, agent_mcp_transport, monkeypatch):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage
+    from support.mcp_cache import tool_graph
+
+    from deerflow.agents.lead_agent.agent import assemble_lead_agent
+    from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, McpAgentAuthorizationError, capture_agent_authority
+    from deerflow.mcp.tools import get_mcp_tools
+
+    env = agent_auth_env
+    directory = env.directory.parents[2] / "default" / "agents" / env.agent.name
+    directory.mkdir(parents=True)
+    (directory / "SOUL.md").write_text(env.soul, encoding="utf-8", newline="\n")
+    env.config.mcp_agent_auth["research-tickets"].owners = ["default"]
+    authority = capture_agent_authority(env.config, user_id="default", agent_config=env.agent)
+
+    app = AppConfig.model_validate({**env.config.model_dump(), "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}]})
+    monkeypatch.setattr("deerflow.agents.lead_agent.agent.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="ok")]))
+    context = {AGENT_AUTH_CONTEXT_KEY: authority, "user_id": "default", "agent_name": env.agent.name}
+    assemble_lead_agent({"context": dict(context)}, app_config=app)
+    with pytest.raises(ValueError, match="Admitted MCP agent definition"):
+        assemble_lead_agent({"context": {**context, "user_id": None}}, app_config=app)
+
+    graph = tool_graph(await get_mcp_tools(env.config.extensions))
+    value = {"messages": [AIMessage(content="", tool_calls=[{"name": "tickets_search", "args": {}, "id": "search-1", "type": "tool_call"}])]}
+    await graph.ainvoke(value, context=context)
+    assert agent_mcp_transport.calls == [("search", "Bearer research-client-token")]
+    with pytest.raises(McpAgentAuthorizationError):
+        await graph.ainvoke(value, context={**context, "user_id": None})
+    assert agent_mcp_transport.calls == [("search", "Bearer research-client-token")]
 
 
 @pytest.mark.asyncio

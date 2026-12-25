@@ -1187,8 +1187,11 @@ class TestWrapModelCall:
         request, expected = _blob_backed_request(monkeypatch)
         seen: list[ModelRequest] = []
 
+        request.runtime.server_info = SimpleNamespace(user={"identity": "server"})
+        principals = []
+
         async def authorize(**kwargs):
-            return None
+            principals.append(kwargs["context"]["user_id"])
 
         monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution_async", authorize)
 
@@ -1198,6 +1201,7 @@ class TestWrapModelCall:
 
         await ViewImageMiddleware().awrap_model_call(request, handler)
 
+        assert principals == ["server"]
         assert _image_urls(seen[0]) == [expected]
 
 

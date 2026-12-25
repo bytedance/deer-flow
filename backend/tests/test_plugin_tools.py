@@ -35,6 +35,7 @@ from deerflow.knowledge import (
 from deerflow.runtime.checkpoint_mode import inject_checkpoint_mode
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.serialization import serialize_channel_values_for_api
+from deerflow.runtime.user_context import bind_embedded_user
 
 
 @pytest.fixture
@@ -68,25 +69,54 @@ async def test_real_tool_node_binds_identity_and_deployment_policy(installed):
     graph.add_edge("tools", END)
     agent = graph.compile()
 
-    async def invoke(args):
+    async def invoke(args, **context):
         return (
             await agent.ainvoke(
                 {"messages": [AIMessage(content="", tool_calls=[{"id": "c", "name": tool.name, "args": args}])]},
-                context={"user_id": "trusted-user", "thread_id": "thread-a"},
+                context={"thread_id": "thread-a", **context},
             )
         )["messages"][-1]
 
-    result = await invoke({"query": "hello"})
+    result = await invoke({"query": "hello"}, user_id="trusted-user")
     assert json.loads(result.content) == {"query": "hello", "user": "trusted-user"}
     assert calls[0].thread_id == "thread-a"
     with pytest.raises(TypeError):
         calls[0].settings["enabled"] = False
-    assert (await invoke({"query": "x", "user_id": "victim"})).status == "error"
-    assert len(calls) == 1
+    assert (await invoke({"query": "x", "user_id": "victim"}, user_id="trusted-user")).status == "error"
+    with bind_embedded_user(SimpleNamespace(id="host"), "host", "host"):
+        assert (await invoke({"query": "hello"}, user_id=None)).status == "error"
+        assert len(calls) == 1
+        inherited = await invoke({"query": "hello"})
+        assert inherited.status == "success"
+        assert json.loads(inherited.content)["user"] == "host"
+        assert json.loads((await invoke({"query": "hello"}, user_id="default")).content)["user"] == "default"
+    assert [call.principal.user_id for call in calls] == ["trusted-user", "host", "default"]
     registry = ExtensionRegistry()
     with registry.attributed_to("test"):
         registry.plugin(replace(plugin, enabled=False))
     assert build_plugin_tools(registry.build()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["host", None])
+async def test_plugin_owner_without_run_context(installed, host):
+    loaded, _, calls = installed
+    (tool,) = build_plugin_tools(loaded)
+    graph = StateGraph(MessagesState)
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    agent = graph.compile()
+    message = AIMessage(content="", tool_calls=[{"id": "c", "name": tool.name, "args": {"query": "hello"}}])
+    with bind_embedded_user(SimpleNamespace(id=host) if host else None, host, None):
+        result = (await agent.ainvoke({"messages": [message]}))["messages"][-1]
+    if host is None:
+        assert result.status == "error"
+        assert not calls
+    else:
+        assert result.status == "success"
+        assert json.loads(result.content)["user"] == host
+        assert [call.principal.user_id for call in calls] == [host]
 
 
 def test_registration_rejects_invalid_schema_without_partial_install(installed):

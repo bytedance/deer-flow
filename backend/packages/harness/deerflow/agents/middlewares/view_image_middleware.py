@@ -17,6 +17,7 @@ from deerflow.agents.middlewares.message_utils import genuine_user_turn_id, is_g
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.agents.thread_state import ThreadState, ViewedImageData
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, thread_directory_name, thread_id_from_directory
+from deerflow.runtime.user_context import runtime_authorization_context
 from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 
@@ -556,8 +557,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
     @staticmethod
     def _authorization_context(request: ModelRequest) -> Mapping:
-        context = getattr(request.runtime, "context", None)
-        return context if isinstance(context, Mapping) else {}
+        return runtime_authorization_context(request.runtime)
 
     @staticmethod
     def _is_valid_sha256(value: object) -> bool:
