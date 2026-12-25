@@ -1290,6 +1290,7 @@ class SubagentExecutor:
             "agent_name": self.config.name,
             "available_skills": self._available_skill_names,
             "user_id": self.user_id or DEFAULT_USER_ID,
+            "max_turns": self.config.max_turns,
         }
         if extensions is not None:
             middleware_kwargs["extensions"] = extensions

@@ -1,0 +1,80 @@
+"""Let a subagent report its findings before ``max_turns`` ends the run.
+
+A subagent that is still calling tools when its turns run out never writes a
+report. The executor can then only recover the text next to the last tool calls,
+which is usually empty or a line such as "Let me search for X", so everything
+the subagent gathered is lost to the lead. The results of those last tool calls
+are lost as well, because no model call is left to read them.
+
+This middleware tells the model when it is on its last turn, so that turn is
+spent on the report. The notice exists only in that model request. It is not
+written to state, and no extra turn is granted. A model that calls tools anyway
+runs into the existing ``GraphRecursionError`` handling in the executor.
+"""
+
+from collections.abc import Awaitable, Callable
+from typing import override
+
+from deerflow_extension_api.provenance import ContentKind, provenance_kwargs
+from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
+from langchain_core.messages import HumanMessage
+from langgraph.runtime import Runtime
+
+FINAL_TURN_NOTICE = (
+    "[FINAL TURN] This is your last turn: the turn budget for this task ends with this reply. "
+    "Do not call any more tools, because you will not see their results. "
+    "Write your final report now from what you have already gathered, and state clearly what is unfinished."
+)
+
+
+class FinalTurnMiddleware(AgentMiddleware[AgentState]):
+    """Ask for the final report on the last turn of one subagent execution.
+
+    Construct a fresh instance per execution: the turn count lives on it.
+    """
+
+    def __init__(self, max_turns: int) -> None:
+        super().__init__()
+        self._max_turns = max_turns
+        self._turn = 0
+
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {"max_turns": self._max_turns}
+
+    @property
+    def _is_final_turn(self) -> bool:
+        # With a single turn there is no earlier work to report, so the notice
+        # would only keep the agent from acting at all.
+        return self._max_turns > 1 and self._turn >= self._max_turns
+
+    def consume_stop_reason(self, run_id: str | None) -> str | None:
+        """Report ``turn_capped`` when the final report was requested."""
+        return "turn_capped" if self._is_final_turn else None
+
+    # Turns are counted here rather than in ``wrap_model_call``, which runs
+    # again for every retry of a failed model request.
+    @override
+    def before_model(self, state: AgentState, runtime: Runtime) -> None:
+        self._turn += 1
+
+    @override
+    async def abefore_model(self, state: AgentState, runtime: Runtime) -> None:
+        self._turn += 1
+
+    def _with_notice(self, request: ModelRequest) -> ModelRequest:
+        if not self._is_final_turn:
+            return request
+        notice = HumanMessage(
+            content=FINAL_TURN_NOTICE,
+            additional_kwargs={"hide_from_ui": True, **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "final_turn")},
+        )
+        return request.override(messages=[*request.messages, notice])
+
+    @override
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
+        return handler(self._with_notice(request))
+
+    @override
+    async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
+        return await handler(self._with_notice(request))

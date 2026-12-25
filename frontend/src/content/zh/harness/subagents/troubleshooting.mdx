@@ -47,7 +47,7 @@ import { Callout } from "nextra/components";
 
 ### 状态是 `failed`，错误为 `Reached max_turns=N`
 
-轮次用尽且最后一条助手消息没有可用文本，结果正文为 `Task failed (capped: turn budget). Error: Reached max_turns=N`。处理办法同上。
+轮次用尽，模型在最后一轮没有按提示写报告而是继续调用工具，并且那条消息没有可用文本，结果正文为 `Task failed (capped: turn budget). Error: Reached max_turns=N`。处理办法同上。
 
 ## 容量与限制
 
