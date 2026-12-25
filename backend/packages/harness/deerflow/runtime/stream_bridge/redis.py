@@ -150,11 +150,20 @@ _CLEANUP_IF_NO_ACTIVE_PRODUCER_SCRIPT = """
 if redis.call("exists", KEYS[3]) == 1 then return 0 end
 return redis.call("del", KEYS[1], KEYS[2])
 """
-_DELETE_EXPIRED_TRACKING_SCRIPT = """
+_RECOVER_EXPIRED_PRODUCER_SCRIPT = (
+    _END_MARKER_CHECK_LUA
+    + """
 if redis.call("exists", KEYS[2]) == 1 then return 0 end
 if not redis.call("get", KEYS[1]) then return 2 end
+-- Other readers cannot distinguish a deleted marker from a legacy producer.
+-- Seal the retained stream before forgetting the lease. The data is already
+-- bounded, so append one END without trimming history or refreshing its TTL.
+if redis.call("exists", KEYS[3]) == 1 and not has_end_marker(KEYS[3], ARGV[1]) then
+  redis.call("xadd", KEYS[3], "*", "kind", "end", "event", "", "data", "")
+end
 return redis.call("del", KEYS[1])
 """
+)
 
 
 @dataclass
@@ -164,6 +173,7 @@ class _ProducerLease:
     renewal_task: asyncio.Task[None] | None = None
     lost: bool = False
     stopped: bool = False
+    release_completed: bool = False
     discard_tracking_requested: bool = False
 
 
@@ -208,6 +218,7 @@ class RedisStreamBridge(StreamBridge):
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
         self._producer_lease_locks = AsyncKeyedLockTable[str]()
+        self._owner_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._closing = False
         self._producer_setups = 0
         self._producer_setups_drained = asyncio.Event()
@@ -312,6 +323,8 @@ class RedisStreamBridge(StreamBridge):
                 name=f"redis-stream-producer-owner-cleanup:{run_id}",
                 context=Context(),
             )
+            self._owner_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(self._owner_cleanup_tasks.discard)
             cleanup.add_done_callback(
                 lambda task: self._log_owner_cleanup_result(
                     run_id,
@@ -338,6 +351,8 @@ class RedisStreamBridge(StreamBridge):
             )
 
     def _ensure_producer_can_publish(self, run_id: str) -> None:
+        if self._closing:
+            raise RuntimeError("Stream bridge is closing")
         lease = self._producer_leases.get(run_id)
         if lease is None:
             return
@@ -552,6 +567,9 @@ class RedisStreamBridge(StreamBridge):
                 return
             if lease is None:
                 return
+
+            # Fence local publication and lease reuse before any cancellable work.
+            lease.stopped = True
             discard_tracking = discard_tracking or lease.discard_tracking_requested
 
             renewal_task = lease.renewal_task
@@ -566,47 +584,36 @@ class RedisStreamBridge(StreamBridge):
                     run_id,
                     lease.token,
                 )
-                lease.stopped = True
                 if discarded:
                     self._producer_leases.pop(run_id, None)
                 elif closing:
                     raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
                 return
 
-            if lease.stopped:
-                if closing:
-                    self._producer_leases.pop(run_id, None)
-                return
-            release_deadline = asyncio.get_running_loop().time() + _PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS
-            try:
-                async with asyncio.timeout(
-                    max(
-                        0.0,
-                        release_deadline - asyncio.get_running_loop().time(),
-                    )
-                ):
-                    await self._delete_if_token(
-                        self._producer_active_key(run_id),
-                        lease.token,
-                    )
-            except (RedisError, TimeoutError):
-                # The key still has a short TTL; consumers remain conservative until it expires.
-                logger.warning(
-                    "Failed to stop Redis stream producer lease for run %s",
-                    run_id,
-                    exc_info=True,
-                )
-            finally:
-                lease.stopped = True
-                if closing:
-                    if lease.discard_tracking_requested:
-                        discarded = await self._rollback_producer_lease(
-                            run_id,
+            if not lease.release_completed:
+                try:
+                    async with asyncio.timeout(_PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS):
+                        await self._delete_if_token(
+                            self._producer_active_key(run_id),
                             lease.token,
                         )
-                        if not discarded:
-                            raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
-                    self._producer_leases.pop(run_id, None)
+                except (RedisError, TimeoutError):
+                    # The key still has a short TTL; consumers remain conservative until it expires.
+                    logger.warning(
+                        "Failed to stop Redis stream producer lease for run %s",
+                        run_id,
+                        exc_info=True,
+                    )
+                # Cancellation skips this write so the next cleanup can retry.
+                lease.release_completed = True
+
+            if closing:
+                # Abort can request rollback while the Redis release is in flight.
+                if lease.discard_tracking_requested:
+                    discarded = await self._rollback_producer_lease(run_id, lease.token)
+                    if not discarded:
+                        raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
+                self._producer_leases.pop(run_id, None)
 
     async def finish_producer_lease(self, run_id: str) -> None:
         await self._stop_producer_lease(
@@ -647,10 +654,12 @@ class RedisStreamBridge(StreamBridge):
     async def cleanup_expired_producer(self, run_id: str) -> bool:
         return bool(
             await self._redis.eval(
-                _DELETE_EXPIRED_TRACKING_SCRIPT,
-                2,
+                _RECOVER_EXPIRED_PRODUCER_SCRIPT,
+                3,
                 self._producer_tracking_key(run_id),
                 self._producer_active_key(run_id),
+                self._stream_key(run_id),
+                int(self._legacy_end_scan_enabled),
             )
         )
 
@@ -724,6 +733,10 @@ class RedisStreamBridge(StreamBridge):
             return None
         # Redis stream id components are unsigned 64-bit integers.
         return parts if max(parts) <= _MAX_STREAM_ID_COMPONENT else None
+
+    def is_replay_cursor(self, event_id: str | None) -> bool:
+        """Check whether the ID has the Redis bridge's replay cursor format."""
+        return event_id is not None and self._parse_stream_id(event_id) is not None
 
     @classmethod
     def _stream_id_lt(cls, left: str, right: str) -> bool:
@@ -800,8 +813,11 @@ class RedisStreamBridge(StreamBridge):
     async def _resolve_start_stream_id(self, key: str, last_event_id: str | None) -> str:
         if last_event_id is None:
             return "0-0"
-        if self._parse_stream_id(last_event_id) is not None:
-            return last_event_id
+        parts = self._parse_stream_id(last_event_id)
+        if parts is not None:
+            # Redis returns canonical IDs. A millisecond-only cursor must
+            # match the same END marker as its explicit "-0" form.
+            return f"{parts[0]}-{parts[1]}"
         entries = await self._redis.xrevrange(key, count=1)
         if not entries:
             return "0-0"
@@ -839,9 +855,16 @@ class RedisStreamBridge(StreamBridge):
         heartbeat_interval: float | None = None,
     ) -> AsyncIterator[StreamItem]:
         heartbeat_interval = self._resolve_heartbeat_interval(heartbeat_interval)
+        if self._closing:
+            raise RuntimeError("Stream bridge is closing")
         key = self._stream_key(run_id)
         stream_id = await self._resolve_start_stream_id(key, last_event_id)
-        gap_detection_enabled = last_event_id is not None and self._parse_stream_id(last_event_id) is not None
+        # Closing may begin while the initial cursor lookup is waiting on Redis.
+        if self._closing:
+            raise RuntimeError("Stream bridge is closing")
+        gap_detection_enabled = self.is_replay_cursor(last_event_id)
+        # Gaps report the original client cursor until we deliver an event.
+        cursor_event_id = last_event_id if gap_detection_enabled else stream_id
         pending_initial_response: list[Any] | None = None
         block_ms = max(1, int(heartbeat_interval * 1000)) if heartbeat_interval > 0 else 1
         consecutive_errors = 0
@@ -903,7 +926,7 @@ class RedisStreamBridge(StreamBridge):
                 # subscriber drains its fetched batch. An absent observed stream
                 # is lost history, not an idle stream waiting for its producer.
                 yield StreamGap(
-                    requested_event_id=stream_id if pending_initial_response is None else None,
+                    requested_event_id=cursor_event_id if pending_initial_response is None else None,
                     earliest_available_event_id=None,
                     latest_available_event_id=None,
                 )
@@ -919,7 +942,7 @@ class RedisStreamBridge(StreamBridge):
                         snapshot_stream_id,
                     )
                     yield StreamGap(
-                        requested_event_id=None if pending_initial_tail_id is not None else stream_id,
+                        requested_event_id=None if pending_initial_tail_id is not None else cursor_event_id,
                         earliest_available_event_id=earliest_id,
                         latest_available_event_id=latest_id,
                     )
@@ -939,7 +962,7 @@ class RedisStreamBridge(StreamBridge):
                         latest_id,
                     )
                     yield StreamGap(
-                        requested_event_id=stream_id,
+                        requested_event_id=cursor_event_id,
                         earliest_available_event_id=earliest_id,
                         latest_available_event_id=latest_id,
                     )
@@ -1002,6 +1025,7 @@ class RedisStreamBridge(StreamBridge):
                     for event_id, fields in entries:
                         event_id = self._decode(event_id)
                         stream_id = event_id
+                        cursor_event_id = event_id
                         gap_detection_enabled = True
                         entry = self._entry_from_redis(event_id, fields)
                         if entry is END_SENTINEL:
@@ -1055,6 +1079,9 @@ class RedisStreamBridge(StreamBridge):
                 return_exceptions=True,
             )
             failures = [result for result in results if isinstance(result, BaseException)]
+        while self._owner_cleanup_tasks:
+            pending_cleanups = tuple(self._owner_cleanup_tasks)
+            await asyncio.gather(*pending_cleanups, return_exceptions=True)
         if not self._owns_client:
             if failures:
                 raise failures[0]

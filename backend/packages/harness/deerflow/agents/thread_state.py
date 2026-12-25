@@ -12,13 +12,14 @@ from langchain_core.messages import (
     convert_to_messages,
     message_chunk_to_message,
 )
-from langgraph.channels import DeltaChannel
+from langgraph.channels import DeltaChannel, LastValue
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 import deerflow.checkpoint_patches as _checkpoint_patches  # noqa: F401 - import-time saver fixes
 from deerflow.agents.goal_state import GoalOutcomeState, GoalState
 from deerflow.agents.task_continuity.state import TaskNotesChannel, merge_task_notes
 from deerflow.config.database_config import DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY, CheckpointChannelMode
+from deerflow.config.paths import current_thread_file_path
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
@@ -41,6 +42,27 @@ class ThreadDataState(TypedDict):
     workspace_path: NotRequired[str | None]
     uploads_path: NotRequired[str | None]
     outputs_path: NotRequired[str | None]
+
+
+class _ThreadDataChannel(LastValue):
+    """Rebind user-scoped paths saved before the directory upgrade, including on tool resume."""
+
+    def get(self):
+        data = super().get()
+        if not isinstance(data, dict):
+            return data
+        for area in ("workspace", "uploads", "outputs"):
+            key = f"{area}_path"
+            value = data.get(key)
+            if not isinstance(value, str):
+                continue
+            current = current_thread_file_path(value, area)
+            if current != value:
+                data = {**data, key: current}
+        return data
+
+
+ThreadDataStateField = Annotated[NotRequired[ThreadDataState | None], _ThreadDataChannel]
 
 
 class BackgroundTaskState(TypedDict):
@@ -72,6 +94,8 @@ class ViewedImageData(TypedDict):
     size: int
     actual_path: str
     sha256: str
+    # Last successful read, scoped to the genuine user message; older checkpoints omit it.
+    viewed_turn_id: NotRequired[str]
     source_sandbox_id: NotRequired[str]
     blob_ref: NotRequired[BlobRefData]
 
@@ -101,13 +125,20 @@ SandboxStateField = Annotated[NotRequired[SandboxState | None], merge_sandbox]
 
 
 def merge_artifacts(existing: list[str] | None, new: list[str] | None) -> list[str]:
-    """Reducer for artifacts list - merges and deduplicates artifacts."""
-    if existing is None:
-        return new or []
-    if new is None:
-        return existing
+    """Reducer for artifacts list - merges and deduplicates artifacts.
+
+    The thread-state route writes reducer channels with ``Overwrite``, so a
+    caller-supplied non-list value can be persisted without ever reaching this
+    reducer, and a checkpoint written before the boundary validation can carry
+    one. Ignore a non-list side and non-string entries instead of raising on
+    ``existing + new`` or on an unhashable entry: one bad write must not fail
+    every later run that produces an artifact. Entries are display paths, so
+    only strings survive.
+    """
+    existing_items = [item for item in existing if isinstance(item, str)] if isinstance(existing, list) else []
+    new_items = [item for item in new if isinstance(item, str)] if isinstance(new, list) else []
     # Use dict.fromkeys to deduplicate while preserving order
-    return list(dict.fromkeys(existing + new))
+    return list(dict.fromkeys(existing_items + new_items))
 
 
 def merge_viewed_images(existing: dict[str, ViewedImageData] | None, new: dict[str, ViewedImageData] | None) -> dict[str, ViewedImageData]:
@@ -456,7 +487,7 @@ def merge_tool_artifacts(existing: list[ArtifactEntry] | None, new: list[Artifac
 
 class ThreadState(AgentState):
     sandbox: SandboxStateField
-    thread_data: NotRequired[ThreadDataState | None]
+    thread_data: ThreadDataStateField
     title: NotRequired[str | None]
     artifacts: Annotated[list[str], merge_artifacts]
     todos: Annotated[list | None, merge_todos]
@@ -473,7 +504,13 @@ class ThreadState(AgentState):
     task_notes: Annotated[dict | None, TaskNotesChannel(dict | None, merge_task_notes)]
     task_history: NotRequired[dict | None]
     summary_text: NotRequired[str | None]
+    # Frozen durable-context view; replay applies the current PII policy.
+    # A stable policy preserves the prompt prefix (#7320). Later changes ride
+    # as appended hidden messages; see durable_context_middleware.
+    durable_context_snapshot: NotRequired[dict | None]
     background_tasks: NotRequired[list[BackgroundTaskState]]
+    # Server-owned: see ``deerflow.utils.messages.IMPORTED_HISTORY_CHANNEL``.
+    imported_history: NotRequired[str | None]
 
 
 def _normalize_messages(value: Any) -> list[AnyMessage]:

@@ -123,12 +123,20 @@ def test_generate_spreadsheet_is_mapped_and_prints_url(tmp_path):
     assert calls[0]["url"] == "http://127.0.0.1:9/api/gpt-vis"
 
 
-def test_unknown_tool_exits_nonzero_without_calling_the_service(tmp_path):
-    result, calls = _run(tmp_path, {"tool": "generate_not_a_chart", "args": {}})
+@pytest.mark.parametrize(
+    "tool, name",
+    [
+        ("generate_not_a_chart", "generate_not_a_chart"),
+        ("constructor", "constructor"),
+        (["generate_spreadsheet"], '["generate_spreadsheet"]'),
+    ],
+)
+def test_unknown_tool_exits_nonzero_without_calling_the_service(tmp_path, tool, name):
+    result, calls = _run(tmp_path, {"tool": tool, "args": {}})
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert "Unknown tool 'generate_not_a_chart'" in result.stderr
+    assert f"Unknown tool '{name}'" in result.stderr
     assert calls == []
 
 

@@ -7,14 +7,17 @@ loop: keypress -> submit -> worker thread -> stream_actions -> reducer -> state.
 import asyncio
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 from textual import events
 from textual.containers import VerticalScroll
+from textual.css.query import NoMatches
 
 from deerflow.client import StreamEvent
 from deerflow.tui.app import DeerFlowTUI
 from deerflow.tui.cli import LaunchPlan
+from deerflow.tui.persistence import ThreadMetaWriter
 from deerflow.tui.view_state import SystemMessage
 
 
@@ -64,9 +67,32 @@ async def _fill_scrollable_transcript(app: DeerFlowTUI, pilot) -> VerticalScroll
     return scroll
 
 
+def test_tui_launch_reports_an_unverified_resume_and_closes_session(monkeypatch, capsys):
+    from deerflow.tui.app import run_tui
+
+    closed = []
+
+    class UnavailableSession(_FakeSession):
+        def resolve_thread(self, plan):
+            raise ValueError("Could not verify saved thread ID 'planning'.")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("deerflow.tui.session.open_session", UnavailableSession)
+    run = DeerFlowTUI.run
+    monkeypatch.setattr(DeerFlowTUI, "run", lambda app: run(app, headless=True))
+
+    assert run_tui(LaunchPlan(mode="tui", thread_id="planning")) == 1
+    assert closed == [True]
+    assert "Could not verify saved thread ID" in capsys.readouterr().err
+
+
 @pytest.mark.asyncio
 async def test_app_runs_a_turn_and_renders_streamed_assistant():
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
+    session = _FakeSession()
+    session.writer = Mock(spec=ThreadMetaWriter)
+    app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
     async with app.run_test() as pilot:
         await pilot.pause()
         await pilot.press("h", "i")
@@ -82,6 +108,40 @@ async def test_app_runs_a_turn_and_renders_streamed_assistant():
     assistant = [r for r in app.state.rows if r.kind == "assistant"][-1]
     assert assistant.text == "Hello world"
     assert app.state.usage == {"total_tokens": 3}
+    session.writer.ensure_created.assert_called_once_with(session.client.stream_calls[0][1], assistant_id="lead_agent", metadata={"source": "tui"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback_name", "pending_flag", "widget"),
+    [
+        pytest.param("_tick_spinner", "_streaming", "#status", id="spinner"),
+        pytest.param("_flush_transcript", "_transcript_dirty", "#scroll", id="transcript"),
+    ],
+)
+async def test_periodic_refresh_skips_shutdown(monkeypatch, callback_name, pending_flag, widget):
+    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
+    original_close_all = app._close_all
+    errors: list[str] = []
+
+    async def close_all_with_late_tick():
+        # Force the callback after its widget is gone, while the app's message
+        # pump is still open. Let Textual finish teardown even on regression.
+        await app.query_one(widget).remove()
+        setattr(app, pending_flag, True)
+        try:
+            getattr(app, callback_name)()
+        except NoMatches as exc:
+            errors.append(str(exc))
+        finally:
+            setattr(app, pending_flag, False)
+            await original_close_all()
+
+    monkeypatch.setattr(app, "_close_all", close_all_with_late_tick)
+    async with app.run_test():
+        assert app.is_running
+
+    assert not errors, errors
 
 
 @pytest.mark.asyncio
@@ -197,6 +257,25 @@ async def test_app_assigns_thread_id_on_first_send():
         await pilot.press("enter")
         await _wait_until(lambda: app._conv_thread_id is not None, pilot)
     assert app._conv_thread_id is not None
+
+
+@pytest.mark.asyncio
+async def test_memory_command_shows_saved_top_of_mind(tmp_path, monkeypatch):
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+    memory = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    session = _FakeSession()
+    monkeypatch.setattr(session.client, "get_memory", memory.get_memory, raising=False)
+    try:
+        document, _ = memory.create_fact("Use SVG for charts")
+        document["user"]["topOfMind"]["summary"] = "Preparing the quarterly report"
+        memory.import_memory(document)
+        app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
+        async with app.run_test() as pilot:
+            await pilot.press(*"/memory", "enter")
+            assert app.state.rows[-1].text.endswith("top of mind: Preparing the quarterly report")
+    finally:
+        memory.close()
 
 
 @pytest.mark.asyncio

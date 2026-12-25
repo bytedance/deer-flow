@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from deerflow_extension_api import EvidenceLimits
+from langchain_core.messages import ToolMessage
 from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -40,6 +42,10 @@ async def put_run(runs, run_id="r", *, owner="alice", status="success", **kwargs
 
 async def put_event(events, run_id="r", content="hello", owner="alice"):
     return await events.put_batch([dict(thread_id=f"t-{run_id}", run_id=run_id, user_id=owner, event_type="test", category="message", content=content)])
+
+
+def page_bytes(page):
+    return len(json.dumps(asdict(page), ensure_ascii=False, separators=(",", ":")).encode())
 
 
 @pytest.mark.asyncio
@@ -102,6 +108,27 @@ async def test_legacy_digest_budget_is_cumulative_and_never_trusts_metadata(evid
 
 
 @pytest.mark.asyncio
+async def test_deferred_legacy_event_uses_next_pages_digest_budget(evidence):
+    sf, _, runs, reader = evidence
+    await put_run(runs)
+    bodies = ["a" * (600 * 1024), "b" * (600 * 1024)]
+    async with sf() as session:
+        session.add_all([RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content=body, seq=i) for i, body in enumerate(bodies, 1)])
+        await session.commit()
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    limits = EvidenceLimits(max_bytes=1024 * 1024)
+    first = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=limits)
+    assert first.has_more and first.next_cursor
+    second = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=limits)
+    assert not second.has_more
+    for page, body in zip((first, second), bodies, strict=True):
+        (item,) = page.items
+        assert not item.truncated and json.loads(item.content_json) == body
+        assert item.content_sha256 == hashlib.sha256(body.encode()).hexdigest()
+        assert page_bytes(page) <= limits.max_bytes
+
+
+@pytest.mark.asyncio
 async def test_legacy_digest_within_budget_is_exact(evidence):
     sf, events, runs, reader = evidence
     await put_run(runs)
@@ -110,8 +137,6 @@ async def test_legacy_digest_within_budget_is_exact(evidence):
         session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content=content, seq=1))
         await session.commit()
     snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
-    from deerflow_extension_api.completed_run_evidence import EvidenceLimits
-
     page = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=EvidenceLimits(max_bytes=1024))
     assert page.items[0].content_sha256 == hashlib.sha256(content.encode()).hexdigest()
 
@@ -128,7 +153,7 @@ async def test_legacy_digest_deadline_interrupts_query_wait(evidence, monkeypatc
     sf, events, runs, reader = evidence
     await put_run(runs)
     async with sf() as session:
-        session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content="x" * 200000, seq=1))
+        session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content="x" * (300 * 1024), seq=1))
         await session.commit()
     snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
     clock = iter([0, 1.999])
@@ -327,22 +352,99 @@ async def test_internal_resolver_rechecks_current_retention_without_reading_even
         await reader.resolve_snapshot(snap.snapshot_ref)
 
 
-@pytest.mark.asyncio
-async def test_giant_event_preview_fits_envelope_and_advances(evidence):
-    from deerflow_extension_api.completed_run_evidence import EvidenceLimits
+async def seal_tool_results(evidence, messages):
+    _, events, runs, reader = evidence
+    await put_run(runs, owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    journal = RunJournal("r", "t-r", events, user_id="alice")
+    try:
+        for message in messages:
+            journal.on_tool_end(message, run_id=message.tool_call_id)
+        assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=await journal.finish_evidence())
+    finally:
+        await journal.close()
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    assert snap.seal_state == "sealed"
+    return reader, snap.snapshot_ref
 
+
+@pytest.mark.asyncio
+async def test_structured_tool_result_fits_after_json_compaction(evidence):
+    message = ToolMessage(content="failed", status="error", tool_call_id="call", artifact={"data": [0] * 90000})
+    reader, ref = await seal_tool_results(evidence, [message])
+    page = await reader.read_events(snapshot_ref=ref)
+    larger = await reader.read_events(snapshot_ref=ref, limits=EvidenceLimits(max_bytes=512 * 1024))
+    (item,) = page.items
+    assert page_bytes(page) <= EvidenceLimits().max_bytes < item.content_bytes
+    assert not item.truncated and not page.has_more
+    assert page == larger
+    result = json.loads(item.content_json)
+    assert result["status"] == "error" and result["artifact"] == message.artifact
+
+
+@pytest.mark.asyncio
+async def test_sealed_tool_results_match_single_event_reads(evidence):
+    statuses = ["success", "error"] * 3
+    reader, ref = await seal_tool_results(evidence, [ToolMessage(content="x" * 96000, status=status, tool_call_id=str(i)) for i, status in enumerate(statuses)])
+
+    async def read_all(limits):
+        cursor, items = None, []
+        for _ in statuses:
+            page = await reader.read_events(snapshot_ref=ref, cursor=cursor, limits=limits)
+            assert page.items and page_bytes(page) <= limits.max_bytes
+            items.extend(page.items)
+            if not page.has_more:
+                return items
+            assert page.next_cursor and page.next_cursor != cursor
+            cursor = page.next_cursor
+        pytest.fail("reader did not finish within one page per event")
+
+    results = await read_all(EvidenceLimits())
+    assert results == await read_all(EvidenceLimits(max_events=1))
+    assert [json.loads(item.content_json)["status"] for item in results] == statuses
+
+
+@pytest.mark.asyncio
+async def test_event_pages_preserve_structured_results_across_byte_boundary(evidence):
+    _, events, runs, reader = evidence
+    await put_run(runs)
+    results = [{"status": status, "content": "x" * size} for status, size in (("success", 1000), ("success", 1400), ("error", 2400))]
+    for result in results:
+        await put_event(events, content=result)
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    limits = EvidenceLimits(max_bytes=4096)
+    first = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=limits)
+    assert first.has_more and first.next_cursor
+    second = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=limits)
+    assert not second.has_more
+    assert [[item.seq for item in page.items] for page in (first, second)] == [[1, 2], [3]]
+    assert max(page_bytes(first), page_bytes(second)) <= limits.max_bytes
+    items = first.items + second.items
+    assert not any(item.truncated for item in items)
+    assert [json.loads(item.content_json) for item in items] == results
+
+    # The final page encodes has_more as false, one byte longer than true.
+    tight = EvidenceLimits(max_bytes=page_bytes(second) - 1)
+    preview = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=tight)
+    assert preview.items[0].truncated and not preview.has_more
+    assert page_bytes(preview) <= tight.max_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["巨大" * 100000, '"' * 1500], ids=["giant", "json-escaping"])
+async def test_giant_event_preview_fits_envelope_and_advances(evidence, content):
     sf, events, runs, reader = evidence
     await put_run(runs)
-    await put_event(events, content="巨大" * 100000)
+    await put_event(events, content=content)
     await put_event(events, content="last")
     snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
     limits = EvidenceLimits(max_events=1, max_bytes=4096)
     first = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=None, limits=limits)
     assert first.has_more
     assert first.items[0].truncated
-    assert first.items[0].content_bytes == 600000
+    assert json.loads(first.items[0].content_json) == content.encode()[:128].decode(errors="ignore")
+    assert first.items[0].content_bytes == len(content.encode())
     assert len(first.items[0].content_sha256) == 64
-    assert len(json.dumps(asdict(first), ensure_ascii=False, separators=(",", ":")).encode()) <= 4096
+    assert page_bytes(first) <= limits.max_bytes
     second = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=limits)
     assert json.loads(second.items[0].content_json) == "last"
     assert not second.has_more
@@ -363,9 +465,11 @@ async def test_content_hash_and_body_preserve_embedded_null(evidence):
 
 
 @pytest.mark.asyncio
-async def test_seal_requires_drain_and_current_owner(evidence):
+async def test_seal_requires_drain_and_current_owner(evidence, run_lease_clock):
     sf, events, runs, reader = evidence
-    await put_run(runs, owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    await put_run(runs, owner_worker_id="worker", lease_expires_at=(run_lease_clock.current + timedelta(minutes=5)).isoformat())
+    completed = await runs.get("r", user_id="alice")
+    run_lease_clock.current += timedelta(seconds=10)
     journal = RunJournal("r", "t-r", events, user_id="alice")
     journal.record_middleware("test", name="test", hook="test", action="test", changes={})
     receipt = await journal.finish_evidence()
@@ -378,6 +482,25 @@ async def test_seal_requires_drain_and_current_owner(evidence):
     assert snap.event_count == 1
     assert snap.upper_event_seq == 1
     await journal.close()
+    sealed = await runs.get("r", user_id="alice")
+    assert sealed["change_seq"] > completed["change_seq"]
+    assert sealed["evidence_revision"] != completed["evidence_revision"]
+    assert sealed["updated_at"] == completed["updated_at"]
+
+
+@pytest.mark.asyncio
+async def test_partial_evidence_preserves_completion_time(evidence, run_lease_clock):
+    _, _, runs, _ = evidence
+    await put_run(runs, owner_worker_id="worker")
+    completed = await runs.get("r", user_id="alice")
+    run_lease_clock.current += timedelta(minutes=1)
+    assert await runs.mark_evidence_partial("r", owner_worker_id="worker", error="drain failed")
+    partial = await runs.get("r", user_id="alice")
+    assert partial["evidence_seal_state"] == "partial"
+    assert partial["evidence_seal_error"] == "drain failed"
+    assert partial["change_seq"] > completed["change_seq"]
+    assert partial["evidence_revision"] != completed["evidence_revision"]
+    assert partial["updated_at"] == completed["updated_at"]
 
 
 @pytest.mark.asyncio
@@ -402,7 +525,8 @@ async def test_waiting_for_input_run_seals_drained_evidence(evidence):
 
 
 @pytest.mark.asyncio
-async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidence):
+@pytest.mark.parametrize("heartbeat", [True, False])
+async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidence, run_lease_clock, heartbeat):
     import asyncio
     from contextlib import suppress
 
@@ -414,7 +538,7 @@ async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidenc
     manager = RunManager(
         store=runs,
         worker_id="owner",
-        run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=0),
+        run_ownership_config=RunOwnershipConfig(heartbeat_enabled=heartbeat, lease_seconds=30, grace_seconds=0),
     )
     paused = await manager.create_or_reject(
         "t-answered",
@@ -460,8 +584,10 @@ async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidenc
     paused.task = worker
     try:
         await asyncio.wait_for(terminal_committed.wait(), 1)
-        assert await manager.mark_approval_answered(paused.thread_id) is not None
+        answer = await manager.mark_approval_answered(paused.thread_id)
+        assert answer is not None
         assert paused.status == RunStatus.success
+        run_lease_clock.current += timedelta(seconds=5)
         release_terminal.set()
         await asyncio.wait_for(worker, 1)
     finally:
@@ -480,6 +606,10 @@ async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidenc
     answered = await runs.get(paused.run_id, user_id="alice")
     assert answered["total_tokens"] == 17
     assert answered["message_count"] == 2
+    # Failed worker attachment must still be able to restore this exact answer.
+    assert answered["updated_at"] == answer.answered_updated_at
+    assert await manager.restore_approval_answer(answer)
+    assert (await runs.get(paused.run_id, user_id="alice"))["status"] == "waiting_for_input"
 
 
 @pytest.mark.asyncio
@@ -567,6 +697,43 @@ async def test_unsealed_crash_recovery_advances_discovery(evidence, status):
 
 
 @pytest.mark.asyncio
+async def test_jsonl_startup_recovery_preserves_completed_run_duration(evidence, tmp_path, run_lease_clock):
+    from app.gateway.routers.thread_runs import compute_run_durations
+    from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.worker import RunContext, run_agent
+    from deerflow.runtime.stream_bridge import MemoryStreamBridge
+
+    _, _, runs, _ = evidence
+    events = JsonlRunEventStore(tmp_path)
+    manager = RunManager(store=runs, event_store=events)
+    record = await manager.create_or_reject("thread", user_id="alice")
+
+    class Agent:
+        async def astream(self, *args, **kwargs):
+            run_lease_clock.current += timedelta(seconds=35)
+            yield {"messages": []}
+
+    await run_agent(MemoryStreamBridge(), manager, record, ctx=RunContext(checkpointer=None, event_store=events), agent_factory=lambda **kwargs: Agent(), graph_input={}, config={})
+    completed = await runs.get(record.run_id, user_id="alice")
+    assert completed["status"] == "success"
+    assert completed["evidence_seal_state"] == "pending"
+    assert compute_run_durations([record]) == {record.run_id: 35}
+    assert completed["updated_at"] == run_lease_clock.current.isoformat()
+
+    run_lease_clock.current += timedelta(hours=2)
+    restarted = RunManager(store=runs, event_store=JsonlRunEventStore(tmp_path))
+    await restarted.reconcile_orphaned_inflight_runs(error="Gateway restarted")
+    recovered = await runs.get(record.run_id, user_id="alice")
+    assert recovered["status"] == "success"
+    assert recovered["evidence_seal_state"] == "partial"
+    assert recovered["change_seq"] > completed["change_seq"]
+    assert recovered["evidence_revision"] != completed["evidence_revision"]
+    assert compute_run_durations(await restarted.list_by_thread("thread", user_id="alice")) == {record.run_id: 35}
+    assert recovered["updated_at"] == completed["updated_at"]
+
+
+@pytest.mark.asyncio
 async def test_startup_recovers_more_than_one_evidence_batch(evidence):
     from deerflow.runtime.runs.manager import RunManager
 
@@ -597,6 +764,65 @@ async def test_terminal_unsealed_recovery_keeps_live_local_finalization(evidence
     await manager.reconcile_orphaned_inflight_runs(error="owner died")
     assert (await runs.get(record.run_id, user_id="alice"))["evidence_seal_state"] == "pending"
     assert (await runs.get("crashed-without-lease", user_id="alice"))["evidence_seal_state"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_queued_input_dispatch_preserves_sealed_run_duration(evidence, run_lease_clock):
+    from app.gateway.routers.thread_runs import compute_run_durations
+    from deerflow.runtime.runs.inputs import RunInputs
+    from deerflow.runtime.runs.manager import RunManager
+
+    _, events, runs, _ = evidence
+    await put_run(runs, status="pending", owner_worker_id="worker")
+    run_lease_clock.current += timedelta(seconds=1)
+    assert await runs.start_run("r")
+    assert (await runs.get("r", user_id="alice"))["updated_at"] == run_lease_clock.current.isoformat()
+    inputs = RunInputs(runs, "r", "alice")
+    await inputs.submit("q", "Follow up", "queue")
+    await put_event(events)
+    run_lease_clock.current += timedelta(seconds=4)
+    await runs.update_run_progress("r", message_count=1)
+    assert (await runs.get("r", user_id="alice"))["updated_at"] == run_lease_clock.current.isoformat()
+    run_lease_clock.current += timedelta(seconds=30)
+    assert await runs.update_run_completion("r", status="success")
+    completed_at = run_lease_clock.current
+    run_lease_clock.current += timedelta(seconds=5)
+    receipt = await events.evidence_receipt("t-r", "r")
+    assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=receipt)
+    sealed = await runs.get("r", user_id="alice")
+    assert sealed["updated_at"] == completed_at.isoformat()
+
+    run_lease_clock.current = completed_at + timedelta(hours=2)
+    assert (await inputs.claim("q"))["status"] == "dispatching"
+    await inputs.dispatched("q", "next-run")
+    dispatched = await runs.get("r", user_id="alice")
+    assert dispatched["run_inputs"]["items"][0]["run_id"] == "next-run"
+    assert dispatched["change_seq"] == sealed["change_seq"]
+    assert dispatched["evidence_seal_state"] == "sealed"
+    assert compute_run_durations(await RunManager(store=runs).list_by_thread("t-r", user_id="alice")) == {"r": 35}
+    assert dispatched["updated_at"] == sealed["updated_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["run", "thread"])
+async def test_event_deletion_preserves_completion_time(evidence, run_lease_clock, scope):
+    _, events, runs, _ = evidence
+    await put_run(runs, owner_worker_id="worker")
+    await put_event(events)
+    receipt = await events.evidence_receipt("t-r", "r")
+    assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=receipt)
+    sealed = await runs.get("r", user_id="alice")
+    run_lease_clock.current += timedelta(days=1)
+    if scope == "run":
+        assert await events.delete_by_run("t-r", "r", user_id="alice") == 1
+    else:
+        assert await events.delete_by_thread("t-r", user_id="alice") == 1
+    invalidated = await runs.get("r", user_id="alice")
+    assert invalidated["producer_state"] == "revoked"
+    assert invalidated["evidence_seal_state"] == "partial"
+    assert invalidated["evidence_retention_revision"] == sealed["evidence_retention_revision"] + 1
+    assert invalidated["change_seq"] > sealed["change_seq"]
+    assert invalidated["updated_at"] == sealed["updated_at"]
 
 
 @pytest.mark.asyncio
@@ -647,6 +873,60 @@ async def test_worker_seals_after_completion_hook_before_end(evidence, outcome):
     await run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None, event_store=events, on_run_completed=completion_hook), agent_factory=lambda **kwargs: Agent(), graph_input={}, config={})
     assert record.status.value == outcome
     assert captured[0]._closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("subtasks", "write_outcomes", "producer_state"),
+    [
+        pytest.param(1, ["lost_ack"], "open", id="committed-but-unconfirmed"),
+        pytest.param(1, ["rejected"] * 2, "open", id="retry-pending"),
+        pytest.param(3, ["rejected"] * 3, "open", id="retries-exhausted"),
+        pytest.param(1, ["rejected", "success"], "closed", id="retry-confirmed"),
+    ],
+)
+async def test_worker_closes_producer_only_after_subagent_writes_are_confirmed(evidence, monkeypatch, subtasks, write_outcomes, producer_state):
+    from deerflow.runtime.events.store.base import RunEventStoreNotCommittedError
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.worker import RunContext, run_agent
+    from deerflow.runtime.stream_bridge import MemoryStreamBridge
+
+    _, events, runs, _ = evidence
+    manager = RunManager(store=runs, event_store=events)
+    record = await manager.create("worker-thread", user_id="alice")
+    bridge = MemoryStreamBridge()
+    put_batch = events.put_batch
+    attempts = 0
+
+    async def write(batch):
+        nonlocal attempts
+        if batch[0]["event_type"] != "subagent.end":
+            return await put_batch(batch)
+        attempts += 1
+        outcome = write_outcomes[attempts - 1]
+        if outcome == "rejected":
+            raise RunEventStoreNotCommittedError("rejected before commit")
+        rows = await put_batch(batch)
+        if outcome == "lost_ack":
+            raise OSError("lost acknowledgement after commit")
+        return rows
+
+    class Agent:
+        async def astream(self, *args, **kwargs):
+            for i in range(subtasks):
+                yield "custom", {"type": "task_completed", "task_id": f"child-{i}", "result": "done"}
+            yield "values", {"messages": []}
+
+    monkeypatch.setattr(events, "put_batch", write)
+    await run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None, event_store=events), agent_factory=lambda **kwargs: Agent(), graph_input={}, config={}, stream_modes=["custom", "values"])
+
+    assert attempts == len(write_outcomes)
+    row = await runs.get(record.run_id, user_id="alice")
+    assert row["producer_state"] == producer_state
+    assert row["status"] == "success"
+    assert row["evidence_seal_state"] == "sealed"
+    streamed = [event async for event in bridge.subscribe(record.run_id)]
+    assert streamed[-1].event == "__end__"
 
 
 @pytest.mark.asyncio

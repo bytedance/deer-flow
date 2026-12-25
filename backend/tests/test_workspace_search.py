@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from langgraph.store.memory import InMemoryStore
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
@@ -39,6 +41,26 @@ async def test_title_query_is_literal_unicode_and_precedes_pagination(threads):
 
 
 @pytest.mark.anyio
+async def test_search_routes_legacy_tui_threads_to_the_default_agent(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    for thread_id, metadata in [
+        ("legacy", {"source": "tui"}),
+        ("custom", {}),
+        ("explicit-custom", {"source": "tui", "agent_name": "lead-agent"}),
+    ]:
+        await threads.create(thread_id, user_id="default", assistant_id="lead-agent", metadata=metadata)
+    await threads.create("other-owner", user_id="alice", assistant_id="lead-agent", metadata={"source": "tui"})
+
+    async def routes(owner):
+        corpus = GatewaySearchCorpus(threads, None, None, owner)
+        return {thread.thread_id: thread.agent_name for thread in await corpus.threads()}
+
+    assert await routes("default") == {"legacy": None, "custom": "lead-agent", "explicit-custom": "lead-agent"}
+    assert await routes("alice") == {"other-owner": "lead-agent"}
+
+
+@pytest.mark.anyio
 async def test_search_corpus_hides_internal_and_superseded_text_and_normalizes_ids(threads):
     from app.gateway.search_corpus import GatewaySearchCorpus
 
@@ -65,6 +87,21 @@ async def test_search_corpus_hides_internal_and_superseded_text_and_normalizes_i
 
 
 @pytest.mark.anyio
+async def test_search_corpus_excludes_coordination_threads_and_keeps_ordinary_prefixed_ids(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    metadata = {"deerflow_origin": {"kind": "extension", "namespace": "native-coordination"}}
+    await threads.create("coord-worker-managed", user_id="alice", metadata=metadata)
+    await threads.create("coord-worker-chosen", user_id="alice")
+    corpus = GatewaySearchCorpus(threads, MemoryRunEventStore(), AsyncMock(), "alice")
+    assert [thread.thread_id for thread in await corpus.threads()] == ["coord-worker-chosen"]
+    managed = await corpus.thread("coord-worker-managed")
+    assert managed is not None and not await corpus.owns(managed)
+    assert await corpus.thread("coord-worker-chosen") is not None
+    assert await threads.get("coord-worker-managed", user_id="alice") is not None
+
+
+@pytest.mark.anyio
 async def test_message_window_finds_unloaded_history_and_rejects_hidden_target(threads):
     from app.gateway.search_corpus import GatewaySearchCorpus
 
@@ -86,18 +123,17 @@ async def test_message_window_finds_unloaded_history_and_rejects_hidden_target(t
 
 
 @pytest.fixture
-async def index(tmp_path, monkeypatch):
-    from pathlib import Path
+def search_provider():
+    from deerflow_extension_api.search import SearchPage
 
-    from deerflow_extension_api import ExtensionRuntimeDeps
+    async def search(corpus, *, query, threads, limit, cursor=None):
+        hits = []
+        for thread in threads:
+            page = await corpus.messages(thread, before_seq=None)
+            hits.extend(message for message in page.items if query.casefold() in message.text.casefold())
+        return SearchPage(items=tuple(hits[:limit]))
 
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/deerflow-extension-workspace-search"))
-    from deerflow_workspace_search.index import WorkspaceSearchIndex
-
-    instance = WorkspaceSearchIndex(path=str(tmp_path / "search.db"), wait_seconds=10)
-    await instance.start(ExtensionRuntimeDeps())
-    yield instance
-    await instance.stop()
+    return SimpleNamespace(search=search)
 
 
 def manager():
@@ -112,98 +148,7 @@ async def put(events, thread_id, message_id, body, *, run_id="r", extra=None):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("event_backend", ["memory", "jsonl", "sqlite"])
-async def test_index_backfills_short_chinese_code_unicode_and_literal_punctuation(index, tmp_path, event_backend):
-    from app.gateway.search_corpus import GatewaySearchCorpus
-    from deerflow.persistence.models.run_event import RunEventRow
-    from deerflow.runtime.events.store.db import DbRunEventStore
-    from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-    from deerflow.runtime.user_context import get_effective_user_id
-
-    owner = str(get_effective_user_id())
-    threads = MemoryThreadMetaStore(InMemoryStore())
-    await threads.create("t", user_id=owner)
-    engine = None
-    if event_backend == "sqlite":
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'events.db'}")
-        async with engine.begin() as connection:
-            await connection.run_sync(RunEventRow.metadata.create_all)
-        events = DbRunEventStore(async_sessionmaker(engine, expire_on_commit=False))
-    else:
-        events = MemoryRunEventStore() if event_backend == "memory" else JsonlRunEventStore(tmp_path / "events")
-    try:
-        for i in range(230):
-            await put(events, "t", f"m-{i}", f"普通历史 {i}")
-        await put(events, "t", "match", "旧版调研报告")
-        await put(events, "t", "match", "调研报告 Straße parse_config_v2 100%_done ")
-        await put(events, "t", "hidden", "机密报告", extra={"hide_from_ui": True})
-        corpus = GatewaySearchCorpus(threads, events, manager(), owner)
-        scope = await corpus.threads()
-        for query in ["报告", "调研报告", "STRASSE", "parse_config_v2", "%_", "100%_done"]:
-            page = await index.search(corpus, query=query, threads=scope, limit=10)
-            assert not page.indexing
-            assert [m.message_id for m in page.items] == ["match"]
-            assert "旧版" not in page.items[0].text
-        for query in ["机密", '" OR *', "100X_done"]:
-            assert not (await index.search(corpus, query=query, threads=scope, limit=10)).items
-    finally:
-        if engine:
-            await engine.dispose()
-
-
-@pytest.mark.anyio
-async def test_index_refreshes_regeneration_deletion_recreation_and_owner_scope(index):
-    from app.gateway.search_corpus import GatewaySearchCorpus
-
-    threads = MemoryThreadMetaStore(InMemoryStore())
-    events = MemoryRunEventStore()
-    runs = manager()
-    await threads.create("t", user_id="alice")
-    await threads.create("other", user_id="bob")
-    await put(events, "t", "first", "报告第一版", run_id="old")
-    await put(events, "other", "foreign", "报告秘密")
-    corpus = GatewaySearchCorpus(threads, events, runs, "alice")
-
-    async def search(query="报告", limit=10, cursor=None):
-        return await index.search(corpus, query=query, threads=await corpus.threads(), limit=limit, cursor=cursor)
-
-    assert [m.message_id for m in (await search()).items] == ["first"]
-    await put(events, "t", "second", "报告第二版", run_id="new")
-    runs.list_successful_regenerate_sources.return_value = {"old"}
-    assert [m.message_id for m in (await search()).items] == ["second"]
-    await threads.delete("t", user_id="alice")
-    assert not (await search()).items
-    await events.delete_by_thread("t", user_id="alice")
-    await threads.create("t", user_id="alice")
-    assert not (await search()).items
-
-
-@pytest.mark.anyio
-async def test_index_cursor_pages_every_match_and_rejects_another_query(index):
-    from app.gateway.search_corpus import GatewaySearchCorpus
-
-    threads = MemoryThreadMetaStore(InMemoryStore())
-    await threads.create("t", user_id="alice")
-    events = MemoryRunEventStore()
-    for i in range(7):
-        await put(events, "t", f"m-{i}", "报告")
-    corpus = GatewaySearchCorpus(threads, events, manager(), "alice")
-    scope = await corpus.threads()
-    first = await index.search(corpus, query="报告", threads=scope, limit=2)
-    assert first.cursor
-    with pytest.raises(ValueError):
-        await index.search(corpus, query="other", threads=scope, limit=2, cursor=first.cursor)
-    ids = [m.message_id for m in first.items]
-    page = first
-    while page.cursor:
-        page = await index.search(corpus, query="报告", threads=scope, limit=2, cursor=page.cursor)
-        ids.extend(m.message_id for m in page.items)
-    assert ids == [f"m-{i}" for i in reversed(range(7))]
-
-
-@pytest.mark.anyio
-async def test_http_search_and_jump_are_owner_bound_and_keep_title_contract(index):
-    from types import SimpleNamespace
+async def test_http_search_and_jump_are_owner_bound_and_keep_title_contract(search_provider):
     from uuid import UUID
 
     from _router_auth_helpers import make_authed_test_app
@@ -220,7 +165,7 @@ async def test_http_search_and_jump_are_owner_bound_and_keep_title_contract(inde
     app.state.thread_store = MemoryThreadMetaStore(InMemoryStore())
     app.state.run_event_store = MemoryRunEventStore()
     app.state.run_manager = manager()
-    app.state.extensions = SimpleNamespace(workspace_search_providers=(("test", index),))
+    app.state.extensions = SimpleNamespace(workspace_search_providers=(("test", search_provider),))
     await app.state.thread_store.create("t", user_id=str(user.id), display_name="调研报告", assistant_id="researcher")
     await app.state.thread_store.create("other", user_id="bob", display_name="调研报告秘密")
     await put(app.state.run_event_store, "t", "old-message", "包含报告正文")
@@ -268,50 +213,60 @@ def test_snippet_preserves_unicode_expansions_and_never_returns_markup():
 
 
 @pytest.mark.anyio
-async def test_search_projection_matches_chat_control_message_exclusions(index):
+async def test_search_projection_matches_chat_control_message_exclusions():
     from app.gateway.search_corpus import GatewaySearchCorpus
+    from deerflow.utils.messages import SYNTHETIC_HINT_MESSAGE_NAMES
 
     threads = MemoryThreadMetaStore(InMemoryStore())
     events = MemoryRunEventStore()
     await threads.create("t", user_id="alice")
-    for name in ("summary", "loop_warning", "todo_reminder", "todo_completion_reminder"):
+    for name in ("summary", "todo_reminder", "todo_completion_reminder", *sorted(SYNTHETIC_HINT_MESSAGE_NAMES)):
         await events.put(thread_id="t", run_id="r", event_type="llm.ai.response", category="message", content={"type": "ai", "id": name, "name": name, "content": "hidden marker"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "activation", "content": "<slash_skill_activation>hidden marker</slash_skill_activation>"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "upload", "content": "user text<current_uploads>hidden marker</current_uploads>"})
     corpus = GatewaySearchCorpus(threads, events, manager(), "alice")
     scope = await corpus.threads()
-    assert not (await index.search(corpus, query="hidden marker", threads=scope, limit=20)).items
-    assert (await index.search(corpus, query="user text", threads=scope, limit=20)).items[0].text == "user text"
+    page = await corpus.messages(scope[0], before_seq=None)
+    assert [message.text for message in page.items] == ["user text"]
+
+
+def _user_row(text: str) -> dict:
+    return {"event_type": "llm.human.input", "category": "message", "content": {"type": "human", "id": "u", "content": text}}
+
+
+# Each pair pins what the former ``re.sub`` with a ``</\1>`` backreference left.
+# A block ends only at the closing tag of its own name, and an opening whose
+# closing never comes stays in the text.
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("<uploaded_files>a<current_uploads>b</uploaded_files>c</current_uploads>d", "c</current_uploads>d"),
+        ("<current_uploads>open <slash_skill_activation>s</slash_skill_activation>text", "<current_uploads>open text"),
+        ("x<uploaded_files>never<current_uploads>u</current_uploads>y", "x<uploaded_files>nevery"),
+        ("a<current_uploads>u</current_uploads>b<current_uploads>open", "ab<current_uploads>open"),
+    ],
+)
+def test_search_text_strips_hidden_blocks_like_the_former_regex(text, kept):
+    from app.gateway.search_corpus import visible_search_text
+
+    assert visible_search_text(_user_row(text), thread_id="t") == ("user", kept)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda n: "text " + "<current_uploads>" * n,
+        lambda n: "text " + "<uploaded_files><slash_skill_activation>" * n + "<current_uploads>u</current_uploads>",
+    ],
+)
+def test_search_text_strip_is_linear_in_unclosed_openings(make):
+    from app.gateway.search_corpus import visible_search_text
+
+    assert growth(lambda n: visible_search_text(_user_row(make(n)), thread_id="t"), 100) < LINEAR_LIMIT
 
 
 @pytest.mark.anyio
-async def test_slow_backfill_is_reported_and_reused(index, monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-
-    completed = asyncio.Event()
-    refresh = AsyncMock(side_effect=lambda _: completed.wait())
-
-    async def wait_for_release(_):
-        await completed.wait()
-        return True
-
-    refresh.side_effect = wait_for_release
-    monkeypatch.setattr(index, "_refresh", refresh)
-    index.wait_seconds = 0.001
-    corpus = SimpleNamespace(user_id="alice")
-    pending = await index.search(corpus, query="报告", threads=(), limit=10)
-    assert pending.indexing and not pending.items
-    completed.set()
-    index.wait_seconds = 10
-    ready = await index.search(corpus, query="报告", threads=(), limit=10)
-    assert not ready.indexing
-    assert refresh.await_count == 1
-
-
-@pytest.mark.anyio
-async def test_route_filters_and_permission_boundary(monkeypatch, index):
-    from types import SimpleNamespace
+async def test_route_filters_and_permission_boundary(monkeypatch, search_provider):
 
     import _router_auth_helpers as auth_helpers
     from httpx import ASGITransport, AsyncClient
@@ -325,7 +280,7 @@ async def test_route_filters_and_permission_boundary(monkeypatch, index):
     app.state.thread_store = MemoryThreadMetaStore(InMemoryStore())
     app.state.run_event_store = MemoryRunEventStore()
     app.state.run_manager = manager()
-    app.state.extensions = SimpleNamespace(workspace_search_providers=(("test", index),))
+    app.state.extensions = SimpleNamespace(workspace_search_providers=(("test", search_provider),))
     for tid, meta in (("active", {}), ("archived", {"deerflow_archived": True}), ("project", {"deerflow_project_id": "p"}), ("sidecar", {"deerflow_sidecar": True})):
         await app.state.thread_store.create(tid, user_id=str(user.id), display_name="报告", metadata=meta)
         await put(app.state.run_event_store, tid, "m", "报告正文")

@@ -1,7 +1,6 @@
 # Workspace components (`frontend/src/components/workspace/`)
 
-The signed-in workspace UI: sidebar, composer, artifact panel, settings dialogs,
-the Capability Center and plugin pages. Product contracts:
+The signed-in workspace UI. Product contracts:
 [capability center](../../../../docs/capability-center.md),
 [full-stack plugins](../../../../docs/full-stack-plugins.md#frontend-implementation-invariants).
 Message rendering rules are in the [frontend source guide](../../AGENTS.md).
@@ -17,9 +16,11 @@ pnpm catalog:sync   # after a change to the capability catalog
 
 ## Requests and dialogs
 
-- **A dialog aborts its requests when it closes**, and ignores a callback that
-  arrives for an earlier user, skill or thread. A late response must not write
-  into a dialog that now shows something else.
+- **`outcome_unknown` items stay unresolved, with no retry.** Localize status,
+  count and waiting follow-up; show errors and attempt IDs as plain text in
+  the result dialog.
+- **Dialogs abort requests on close.** Ignore callbacks for earlier users,
+  skills or threads so stale responses cannot overwrite current content.
 - **A write is never retried automatically.** Model import, plugin backend calls
   and deletion show the failure and let the user retry.
 - **A change to a connection's destination clears its credential draft.** A key
@@ -57,6 +58,26 @@ pnpm catalog:sync   # after a change to the capability catalog
   do not interpret parser exception wording in the UI.
 - **`pluginPages` lists enabled runtime entries.** A catalog entry does not imply
   activation.
+
+## Sidebar menu
+
+- **`nav-registry.ts` is the one list of core entries.** Add an item with a
+  stable `key`, `order`, label and gate; renaming a shipped key drops its saved
+  position.
+- **Pick the treatment by what the destination can still do.** `isEnabled:
+false` hides an entry users cannot access; `isDisabled: true` greys a page
+  that cannot work and needs a `disabledReason`; a degraded page stays a normal
+  link with an in-page notice.
+- **`NavGateContext` carries one boolean per real switch.** Reuse the feature's
+  own cache hook in `nav-gate.ts`; do not call feature hooks from the sidebar or
+  dialog.
+- **`nav-layout.ts` owns the stored shape.** Pinned entries never enter it;
+  disabled entries stay in it. `mergeNavLayout` reattaches each hidden key to its
+  visible neighbor, so another account keeps that position.
+- **A cross-group drag keeps both `SortableContext` lists fixed.** Moving the
+  active row remounts refs and React loops ("Maximum update depth exceeded").
+  Show a `dropTarget` line and commit on drop.
+- **Plugin pages stay in `PluginNavigation`** and are not customizable yet.
 
 ## Composer references
 

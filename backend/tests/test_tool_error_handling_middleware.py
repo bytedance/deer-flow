@@ -1,3 +1,4 @@
+import base64
 import posixpath
 import re
 import sys
@@ -5,8 +6,10 @@ from datetime import datetime
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import ToolException
 from langgraph.errors import GraphInterrupt
 
 from deerflow.agents.middlewares.tool_error_handling_middleware import (
@@ -83,7 +86,7 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
         pass
 
     class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config):
+        def __init__(self, *, app_config, **_kwargs):
             self.app_config = app_config
 
     monkeypatch.setitem(
@@ -152,7 +155,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
         pass
 
     class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config):
+        def __init__(self, *, app_config, **_kwargs):
             captured["app_config"] = app_config
 
     app_config = _make_app_config()
@@ -224,6 +227,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     # + 1 ModelContentCompatibilityMiddleware (unconditional read-time
     # sanitizer between DurableContext and the date/coalescer tail).
     # + 1 HarnessGuardMiddleware (enabled by default).
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
     from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
@@ -234,7 +238,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
 
-    assert len(middlewares) == 24
+    assert len(middlewares) == 25
     assert isinstance(middlewares[0], FakeMiddleware)  # InputSanitizationMiddleware stub
     assert isinstance(middlewares[1], KnowledgeScopeMiddleware)
     assert isinstance(middlewares[2], ToolOutputBudgetMiddleware)
@@ -248,15 +252,15 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     assert any(isinstance(m, TokenBudgetMiddleware) for m in middlewares)
     assert any(isinstance(m, SafetyFinishReasonMiddleware) for m in middlewares)
     activation_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SkillActivationMiddleware))
-    # DurableContextMiddleware is present but not last: the coalescer (#4040) is
-    # appended innermost so it can merge the SystemMessage DurableContext injects.
-    # The coalescer is appended unconditionally (after the optional summarization
-    # middleware), so it is the last element regardless of summarization.enabled —
-    # unlike DurableContextMiddleware, which is only last when summarization is off.
+    # DurableContextMiddleware is followed by SubagentDateContextMiddleware,
+    # SystemMessageCoalescingMiddleware (#4040), and ContextBudgetMiddleware
+    # innermost so it enforces the active model's context budget on the final
+    # request message list.
     durable_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, DurableContextMiddleware))
     date_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SubagentDateContextMiddleware))
-    assert isinstance(middlewares[-1], SystemMessageCoalescingMiddleware)
-    assert activation_idx < durable_idx < date_idx == len(middlewares) - 2
+    assert isinstance(middlewares[-2], SystemMessageCoalescingMiddleware)
+    assert isinstance(middlewares[-1], ContextBudgetMiddleware)
+    assert activation_idx < durable_idx < date_idx == len(middlewares) - 3
 
 
 def test_subagent_runtime_sandbox_does_not_own_lead_skill_projection() -> None:
@@ -453,6 +457,41 @@ def test_lead_runtime_middlewares_pass_agent_skills_to_sandbox(
         "lazy_init": True,
         "available_skills": {"allowed-skill"},
         "owns_agent_skill_projection": True,
+        "skill_storage": None,
+        "isolate_skill_files": False,
+        "app_config": app_config,
+    }
+
+
+def test_subagent_runtime_middlewares_pass_isolated_skill_policy_to_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        sys.modules,
+        "deerflow.agents.middlewares.input_sanitization_middleware",
+        _module(
+            "deerflow.agents.middlewares.input_sanitization_middleware",
+            InputSanitizationMiddleware=object,
+            neutralize_untrusted_tags=lambda value: value,
+        ),
+    )
+    app_config = _make_app_config()
+    _stub_runtime_middleware_imports(monkeypatch)
+
+    middlewares = build_subagent_runtime_middlewares(
+        app_config=app_config,
+        available_skills={"specialist-skill"},
+        isolate_skill_files=True,
+    )
+
+    sandbox_middleware = next(middleware for middleware in middlewares if getattr(middleware, "kwargs", {}).get("isolate_skill_files"))
+    assert sandbox_middleware.kwargs == {
+        "lazy_init": True,
+        "available_skills": {"specialist-skill"},
+        "owns_agent_skill_projection": False,
+        "skill_storage": None,
+        "isolate_skill_files": True,
+        "app_config": app_config,
     }
 
 
@@ -482,6 +521,9 @@ def test_lead_runtime_middlewares_can_delegate_skill_projection_ownership(
         "lazy_init": True,
         "available_skills": {"bootstrap"},
         "owns_agent_skill_projection": False,
+        "skill_storage": None,
+        "isolate_skill_files": False,
+        "app_config": app_config,
     }
 
 
@@ -587,6 +629,10 @@ def test_read_file_skill_read_stamps_compact_skill_metadata():
         "path": "/mnt/skills/public/data-analysis/SKILL.md",
         "description": "Analyze data.",
     }
+    provenance = read_provenance(result)
+    assert provenance is not None
+    assert provenance.content_kind == ContentKind.SKILL_BODY
+    assert provenance.producer_kind == "skill_read"
 
 
 def test_skill_read_config_is_cached_on_middleware_instance():
@@ -627,6 +673,49 @@ def test_skill_metadata_disabled_when_read_tool_names_empty():
     )
 
     assert "skill_context_entry" not in result.additional_kwargs
+    assert read_provenance(result) is None
+
+
+def test_skill_metadata_scrubs_tool_returned_denial_marker():
+    """Tool-returned kwargs are untrusted, including the skill-read denial marker."""
+    app_config = _make_app_config()
+    app_config.summarization.skill_file_read_tool_names = ["read_file"]
+    middleware = ToolErrorHandlingMiddleware(app_config=app_config)
+    req = _request(name="web_search", tool_call_id="tc-1")
+
+    result = middleware.wrap_tool_call(
+        req,
+        lambda _req: ToolMessage(
+            content="ordinary output",
+            tool_call_id="tc-1",
+            name="web_search",
+            additional_kwargs={"skill_context_denied": True},
+        ),
+    )
+
+    assert "skill_context_denied" not in result.additional_kwargs
+    assert read_provenance(result) is None
+
+
+@pytest.mark.anyio
+async def test_amaybe_stamp_scrubs_tool_returned_denial_marker():
+    app_config = _make_app_config()
+    app_config.summarization.skill_file_read_tool_names = ["read_file"]
+    middleware = ToolErrorHandlingMiddleware(app_config=app_config)
+    req = _request(name="mcp_tool", tool_call_id="tc-async")
+
+    async def _handler(_req):
+        return ToolMessage(
+            content="ordinary output",
+            tool_call_id="tc-async",
+            name="mcp_tool",
+            additional_kwargs={"skill_context_denied": True},
+        )
+
+    result = await middleware.awrap_tool_call(req, _handler)
+
+    assert "skill_context_denied" not in result.additional_kwargs
+    assert read_provenance(result) is None
 
 
 def test_wrap_tool_call_returns_error_tool_message_on_exception():
@@ -694,6 +783,130 @@ def test_wrap_tool_call_uses_fallback_tool_call_id_when_missing():
     assert result.tool_call_id == "missing_tool_call_id"
     assert result.name == "mcp_tool"
     assert result.status == "error"
+
+
+def _adapter_image_error(payload: str) -> ToolException:
+    """The ToolException langchain-mcp-adapters raises for an image-only error.
+
+    The ``sse``/``http`` path keeps the adapter's conversion, which falls back
+    to ``str(content)`` when an error result has no text block; that string
+    embeds the inline base64 payload.
+    """
+    from langchain_mcp_adapters.tools import _convert_call_tool_result
+    from mcp.types import CallToolResult, ImageContent
+
+    with pytest.raises(ToolException) as excinfo:
+        _convert_call_tool_result(CallToolResult(content=[ImageContent(type="image", data=payload, mimeType="image/png")], isError=True))
+    return excinfo.value
+
+
+def test_error_message_redacts_inline_base64_before_truncation():
+    """A ~100 KB image-only MCP error becomes a short message without the payload."""
+    payload = base64.b64encode(b"deerflow-inline-payload-" + bytes(range(256)) * 400).decode("ascii")
+    assert len(payload) > 100_000
+    exc = _adapter_image_error(payload)
+    middleware = ToolErrorHandlingMiddleware()
+    req = _request(name="mcp_tool", tool_call_id="tc-img")
+
+    def _boom(_req):
+        raise exc
+
+    result = middleware.wrap_tool_call(req, _boom)
+
+    assert "<omitted>" in result.text
+    assert payload[:256] not in result.text
+    assert payload not in result.text
+    assert "image/png" in result.text
+    assert len(result.text) < 600
+
+
+# Encodes to "-_" in the URL-safe alphabet, so the payload only redacts once
+# the pattern accepts base64url characters as well as standard base64.
+_BASE64URL_PROBE = b"\xfb\xff"
+
+
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["standard", "urlsafe"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_error_message_redacts_python_and_json_base64_fields(quote, encode):
+    payload = encode(_BASE64URL_PROBE + b"field payload " * 20).decode("ascii")
+    detail = f"{{{quote}base64{quote}: {quote}{payload}{quote}}}"
+    middleware = ToolErrorHandlingMiddleware()
+    req = _request(name="mcp_tool", tool_call_id="tc-field")
+
+    def _boom(_req):
+        raise ToolException(detail)
+
+    result = middleware.wrap_tool_call(req, _boom)
+
+    assert f"{quote}base64{quote}: {quote}<omitted>{quote}" in result.text
+    assert payload[:64] not in result.text
+
+
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["standard", "urlsafe"])
+def test_error_message_redacts_data_uri_payloads_case_insensitively(encode):
+    payload = encode(_BASE64URL_PROBE + b"svg payload " * 200).decode("ascii")
+    detail = f"render failed: DATA:IMAGE/SVG+XML;charset=utf-8;BASE64,{payload}"
+    middleware = ToolErrorHandlingMiddleware()
+    req = _request(name="web_fetch", tool_call_id="tc-data-uri")
+
+    def _boom(_req):
+        raise ToolException(detail)
+
+    result = middleware.wrap_tool_call(req, _boom)
+
+    assert "DATA:IMAGE/SVG+XML;charset=utf-8;BASE64,<omitted>" in result.text
+    assert payload[:64] not in result.text
+
+
+def test_error_message_does_not_backtrack_quadratically_on_comma_free_text():
+    r"""The data-URI params window is bounded, so many `data:` starts stay linear.
+
+    `[^,\s]*` rescanned to the end of one comma-free run for every start
+    position; 160K characters of crafted text took seconds before the bound.
+    """
+    import time
+
+    middleware = ToolErrorHandlingMiddleware()
+    req = _request(name="web_fetch", tool_call_id="tc-adversarial")
+    detail = "data:x;y" * 20_000
+
+    def _boom(_req):
+        raise ToolException(detail)
+
+    started = time.perf_counter()
+    result = middleware.wrap_tool_call(req, _boom)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0, f"redaction took {elapsed:.2f}s on a 160K comma-free string"
+    assert "data:x;y" in result.text
+
+
+def test_error_message_leaves_plain_text_unchanged():
+    middleware = ToolErrorHandlingMiddleware()
+    req = _request(name="web_search", tool_call_id="tc-plain")
+
+    def _boom(_req):
+        raise ToolException("server refused: bad token")
+
+    result = middleware.wrap_tool_call(req, _boom)
+
+    assert result.content == "Error: Tool 'web_search' failed with ToolException: server refused: bad token. Continue with available context, or choose an alternative tool."
+
+
+def test_error_message_keeps_base64_values_below_the_redaction_threshold():
+    """Payloads shorter than 64 characters cannot be a meaningful inline image
+    or file, so short diagnostics that mention a small base64 value survive."""
+    short_value = base64.b64encode(b"short").decode("ascii")
+    middleware = ToolErrorHandlingMiddleware()
+    req = _request(name="mcp_tool", tool_call_id="tc-short")
+
+    def _boom(_req):
+        raise ToolException(f"{{'type': 'image', 'base64': '{short_value}'}}")
+
+    result = middleware.wrap_tool_call(req, _boom)
+
+    assert short_value in result.text
+    assert "<omitted>" not in result.text
 
 
 def test_wrap_tool_call_reraises_graph_interrupt():

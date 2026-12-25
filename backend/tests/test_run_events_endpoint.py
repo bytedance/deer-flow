@@ -6,10 +6,13 @@ query params; this locks the wiring so a rename/typo can't silently drop them
 """
 
 import hashlib
+import os
 from types import SimpleNamespace
 from unittest import mock
+from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from langchain_core.messages import HumanMessage
 
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
@@ -50,7 +53,7 @@ async def test_list_run_events_forwards_task_id_and_after_seq():
         _deerflow_test_bypass_auth = True
         cookies: dict = {}
 
-    result = await list_run_events(
+    query = dict(
         thread_id="t1",
         run_id="r1",
         request=FakeRequest(),
@@ -59,12 +62,102 @@ async def test_list_run_events_forwards_task_id_and_after_seq():
         limit=500,
         after_seq=7,
     )
+    result = await list_run_events(**query)
 
     assert result == [{"seq": 1, "event_type": "subagent.step"}]
     assert calls["task_id"] == "task-A"
     assert calls["after_seq"] == 7
     assert calls["event_types"] == ["subagent.start", "subagent.step", "subagent.end"]
     assert calls["user_id"] is None
+
+    calls.clear()
+    with pytest.raises(HTTPException) as exc:
+        await list_run_events(**query, dispatch_message_id="dispatch-a")
+    assert exc.value.status_code == 501
+    assert calls == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "jsonl", "sqlite", "postgres"])
+async def test_run_event_pages_do_not_mix_dispatches_that_share_call_zero(tmp_path, backend):
+    from _router_auth_helpers import make_authed_test_app
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy.schema import DropSchema
+    from support.postgres import asyncpg_test_url
+
+    from app.gateway.auth.models import User
+    from app.gateway.routers import thread_runs
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+    from deerflow.runtime.events.store.db import DbRunEventStore
+    from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    schema = None
+    if backend == "postgres":
+        uri = os.getenv("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI (run event filters on PostgreSQL)")
+        schema = f"run_events_dispatch_{uuid4().hex}"
+        await init_engine("postgres", url=asyncpg_test_url(uri), postgres_schema=schema)
+    elif backend == "sqlite":
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'events.db'}", sqlite_dir=str(tmp_path))
+
+    if backend == "memory":
+        store = MemoryRunEventStore()
+    elif backend == "jsonl":
+        store = JsonlRunEventStore(tmp_path)
+    else:
+        store = DbRunEventStore(get_session_factory())
+
+    user = User(id=uuid4(), email="dispatch-test@example.com", password_hash="x", system_role="user")
+    app = make_authed_test_app(user_factory=lambda: user)
+    app.include_router(thread_runs.router)
+    app.state.run_event_store = store
+    url = "/api/threads/t1/runs/r1/events"
+    second_dispatch_id = "dispatch-b's + notes & review"
+    token = set_current_user(user)
+    try:
+        for task_id, dispatch_id, step in [
+            ("call_0", "dispatch-a", "first dispatch"),
+            ("call_0", second_dispatch_id, "second dispatch, first step"),
+            ("call_1", second_dispatch_id, "another call in the same dispatch"),
+            ("call_0", "dispatch-a", "first dispatch, late step"),
+            ("call_0", None, "legacy step"),
+            ("call_0", second_dispatch_id, "second dispatch, second step"),
+        ]:
+            identity = {"task_id": task_id}
+            if dispatch_id is not None:
+                identity["dispatch_message_id"] = dispatch_id
+            await store.put(
+                thread_id="t1",
+                run_id="r1",
+                event_type="subagent.step",
+                category="subagent",
+                content={"text": step, **identity},
+                metadata=identity,
+            )
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            params = {"task_id": "call_0", "event_types": "subagent.step"}
+            dispatch_params = {**params, "dispatch_message_id": second_dispatch_id}
+            first_page = (await client.get(url, params={**dispatch_params, "limit": 1})).raise_for_status().json()
+            assert [event["content"]["text"] for event in first_page] == ["second dispatch, first step"]
+            next_page = (await client.get(url, params={**dispatch_params, "after_seq": first_page[0]["seq"]})).raise_for_status().json()
+            assert [event["content"]["text"] for event in next_page] == ["second dispatch, second step"]
+            earlier = (await client.get(url, params={**params, "dispatch_message_id": "dispatch-a"})).raise_for_status().json()
+            assert [event["content"]["text"] for event in earlier] == ["first dispatch", "first dispatch, late step"]
+            unscoped = (await client.get(url, params=params)).raise_for_status().json()
+            assert len(unscoped) == 5
+            assert any(event["content"]["text"] == "legacy step" for event in unscoped)
+    finally:
+        reset_current_user(token)
+        if backend in {"sqlite", "postgres"}:
+            try:
+                if schema is not None:
+                    async with get_session_factory().begin() as session:
+                        await session.execute(DropSchema(schema, cascade=True))
+            finally:
+                await close_engine()
 
 
 @pytest.mark.anyio

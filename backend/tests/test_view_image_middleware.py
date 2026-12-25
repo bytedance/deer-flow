@@ -23,28 +23,40 @@ Covered behavior:
 
 import base64
 import hashlib
+import json
+import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelRequest
+from langchain.tools import tool
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
 from PIL import Image
 from support.symlinks import symlink_or_skip
 
+from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.view_image_middleware import (
     _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
     ViewImageMiddleware,
 )
-from deerflow.agents.thread_state import merge_viewed_images
+from deerflow.agents.thread_state import get_thread_state_schema, merge_viewed_images, normalize_middleware_state_schemas
 from deerflow.config.paths import Paths
+from deerflow.runtime.checkpoint_mode import inject_checkpoint_mode
 from deerflow.storage import BlobRef
-from deerflow.tools.builtins.view_image_tool import view_image_tool
+from deerflow.tools.builtins.view_image_tool import VIEW_IMAGE_SUCCESS_TEXT, view_image_tool
 
 
 @pytest.fixture
@@ -148,6 +160,207 @@ async def test_revisited_image_returns_to_model_context(budget_image_runtime, us
     assert list(saved) == paths
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("same_turn", [False, True], ids=["new-turn", "same-turn"])
+async def test_failed_view_image_batch_respects_turn_boundary(budget_image_runtime, use_async, same_turn):
+    """A later failed batch keeps A visible only if the user turn has not changed (#9756)."""
+    runtime, payloads = budget_image_runtime
+    image_a = next(iter(payloads))
+    first = _view_budget_image(runtime, image_a, "a")
+    first_urls = await _capture_budget_request(first, use_async)
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in first_urls] == [payloads[image_a]]
+
+    path = "/mnt/user-data/outputs/B.png"
+    result = view_image_tool.func(runtime=runtime, image_path=path, tool_call_id="b")
+    error = result.update["messages"][0]
+    assert error.status == "error"
+    messages = [
+        HumanMessage(content="Compare A and B"),
+        *first.messages,
+        *([] if same_turn else [AIMessage(content="Done"), HumanMessage(content="View B.png")]),
+        AIMessage(content="", tool_calls=[_view_image_call("b", path)]),
+        error,
+    ]
+    request = first.override(messages=messages, state={**runtime.state, "messages": messages})
+    assert await _capture_budget_request(request, use_async) == (first_urls if same_turn else [])
+    assert list(runtime.state["viewed_images"]) == [image_a]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_mixed_view_image_batch_keeps_image_context(budget_image_runtime, use_async):
+    """A batch with at least one successful read keeps the existing
+    multi-image behavior, including images from earlier turns (#9756)."""
+    runtime, payloads = budget_image_runtime
+    paths = list(payloads)
+    first = _view_budget_image(runtime, paths[0], "a")
+    assert await _capture_budget_request(first, use_async)
+
+    missing = "/mnt/user-data/outputs/B-missing.png"
+    ok_result = view_image_tool.func(runtime=runtime, image_path=paths[1], tool_call_id="b")
+    assert ok_result.update["messages"][0].content == "Successfully read image"
+    runtime.state["viewed_images"] = merge_viewed_images(runtime.state.get("viewed_images"), ok_result.update["viewed_images"])
+    error_result = view_image_tool.func(runtime=runtime, image_path=missing, tool_call_id="c")
+    error = error_result.update["messages"][0]
+    assert error.status == "error"
+    messages = [
+        *first.messages,
+        AIMessage(content="Done"),
+        HumanMessage(content="View both"),
+        AIMessage(content="", tool_calls=[_view_image_call("b", paths[1]), _view_image_call("c", missing)]),
+        ok_result.update["messages"][0],
+        error,
+    ]
+    request = first.override(messages=messages, state={**runtime.state, "messages": messages})
+    urls = await _capture_budget_request(request, use_async)
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in urls] == [payloads[paths[0]], payloads[paths[1]]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("failure", ["corrupt.png", "unsupported.txt", "directory.png", "missing.png"])
+async def test_failed_image_read_in_new_turn_does_not_reinject_history(budget_image_runtime, use_async, failure):
+    """Both native and normalized errors from real tool calls keep old A out."""
+    runtime, payloads = budget_image_runtime
+    outputs = Path(runtime.state["thread_data"]["outputs_path"])
+    (outputs / "corrupt.png").write_bytes(b"not a PNG")
+    (outputs / "unsupported.txt").write_bytes(b"text")
+    (outputs / "directory.png").mkdir()
+    image_a = next(iter(payloads))
+    calls = [_view_image_call("a", image_a), None, _view_image_call("b", f"/mnt/user-data/outputs/{failure}"), None]
+    requests, states = await _run_image_graph(runtime, calls, [HumanMessage(content="Read A", id="turn-a"), HumanMessage(content="Read B", id="turn-b")], use_async)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    assert _wire_images(requests[2]) == []
+    assert _wire_images(requests[3]) == []
+    assert set(states[-1]["viewed_images"]) == {image_a}
+    assert states[-1]["viewed_images"][image_a]["viewed_turn_id"] == "turn-a"
+    failed = next(message for message in states[-1]["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "b")
+    assert failed.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_successful_image_read_survives_real_same_turn_compaction(budget_image_runtime, use_async):
+    runtime, payloads = budget_image_runtime
+    image_a = next(iter(payloads))
+    calls = [
+        _view_image_call("a", image_a),
+        *[{"id": f"filler-{i}", "name": "large_result", "args": {}} for i in range(9)],
+        _view_image_call("b", "/mnt/user-data/outputs/missing.png"),
+        None,
+        _view_image_call("c", "/mnt/user-data/outputs/still-missing.png"),
+        None,
+    ]
+    requests, states = await _run_image_graph(runtime, calls, [HumanMessage(content="Read A then B", id="turn-a"), HumanMessage(content="Read C", id="turn-c")], use_async, compact=True)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    after_b = requests[-3]
+    assert any(message["role"] == "tool" and message["tool_call_id"] == "b" for message in after_b)
+    assert not any(message["role"] == "tool" and message["tool_call_id"] == "a" for message in after_b)
+    assert not any(isinstance(message, ToolMessage) and message.tool_call_id == "a" for message in states[0]["messages"])
+    assert states[0]["summary_text"]
+    assert any(isinstance(message, HumanMessage) and message.id == "turn-a" for message in states[0]["messages"])
+    assert _wire_images(after_b) == [payloads[image_a]]
+    assert _wire_images(requests[-1]) == []
+    assert set(states[-1]["viewed_images"]) == {image_a}
+    assert states[-1]["viewed_images"][image_a]["viewed_turn_id"] == "turn-a"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_parallel_image_batches_and_revisit_keep_correct_turn_context(budget_image_runtime, use_async):
+    runtime, payloads = budget_image_runtime
+    image_a, image_c = list(payloads)[:2]
+    missing = "/mnt/user-data/outputs/missing.png"
+    calls = [
+        _view_image_call("a", image_a),
+        None,
+        [_view_image_call("revisit", image_a), _view_image_call("c", image_c), _view_image_call("b", missing)],
+        _view_image_call("d", missing),
+        None,
+        [_view_image_call("e", missing), _view_image_call("f", missing), {"id": "other", "name": "large_result", "args": {}}],
+        None,
+    ]
+    turns = [HumanMessage(content="Read A", id="turn-a"), HumanMessage(content="Read A, B and C", id="turn-b"), HumanMessage(content="Read missing files", id="turn-c")]
+    requests, states = await _run_image_graph(runtime, calls, turns, use_async)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    assert sorted(_wire_images(requests[3])) == sorted([payloads[image_a], payloads[image_c]])
+    assert sorted(_wire_images(requests[4])) == sorted([payloads[image_a], payloads[image_c]])
+    assert _wire_images(requests[-1]) == []
+    assert set(states[-1]["viewed_images"]) == {image_a, image_c}
+    assert all(image["viewed_turn_id"] == "turn-b" for image in states[-1]["viewed_images"].values())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+async def test_image_turn_evidence_survives_checkpoint_resume(budget_image_runtime, use_async, checkpoint_mode):
+    runtime, payloads = budget_image_runtime
+    image_a = next(iter(payloads))
+    calls = [_view_image_call("a", image_a), _view_image_call("b", "/mnt/user-data/outputs/missing.png"), None]
+    requests, states = await _run_image_graph(runtime, calls, [HumanMessage(content="Read A and B", id="turn-a")], use_async, interrupt_after_tools=True, checkpoint_mode=checkpoint_mode, dynamic_context=True)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    assert _wire_images(requests[2]) == [payloads[image_a]]
+    # Dynamic context swaps the first user message ID before tools run.
+    assert states[0]["viewed_images"][image_a]["viewed_turn_id"] == "turn-a__user"
+
+
+def _wire_images(messages):
+    return [base64.b64decode(block["image_url"]["url"].split(",", 1)[1]) for message in messages if isinstance(message.get("content"), list) for block in message["content"] if block.get("type") == "image_url"]
+
+
+async def _run_image_graph(runtime, calls, turns, use_async, *, compact=False, interrupt_after_tools=False, checkpoint_mode="full", dynamic_context=False):
+    """Real graph and SDK; only the provider responses and large tool data are scripted."""
+    requests = []
+    states = []
+
+    @tool
+    def large_result() -> str:
+        """Return a large tool result to force context compaction."""
+        return "log entry " * 2400
+
+    def respond(request):
+        requests.append(json.loads(request.content)["messages"])
+        call = calls[len(requests) - 1]
+        reply = {"role": "assistant", "content": "Done" if call is None else None}
+        if call is not None:
+            batch = call if isinstance(call, list) else [call]
+            reply["tool_calls"] = [{"id": item["id"], "type": "function", "function": {"name": item["name"], "arguments": json.dumps(item["args"])}} for item in batch]
+        return httpx.Response(200, json={"id": "offline", "object": "chat.completion", "created": 1, "model": "offline", "choices": [{"index": 0, "message": reply, "finish_reason": "stop" if call is None else "tool_calls"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as async_client:
+            model = ChatOpenAI(model="offline", api_key="offline-placeholder", base_url="https://offline.invalid/v1", http_client=client, http_async_client=async_client, use_responses_api=False, max_retries=0)
+            middleware = [ToolErrorHandlingMiddleware(), ViewImageMiddleware()]
+            if compact:
+                summary_model = FakeMessagesListChatModel(responses=[AIMessage(content="Compacted earlier tool results")])
+                middleware.insert(0, DeerFlowSummarizationMiddleware(model=summary_model, trigger=("tokens", 32_000), keep=("messages", 10), token_counter=count_tokens_approximately))
+            if dynamic_context:
+                middleware.insert(0, DynamicContextMiddleware(memory_enabled=False))
+            graph = create_agent(
+                model,
+                tools=[view_image_tool, large_result],
+                middleware=normalize_middleware_state_schemas(middleware, checkpoint_mode, 2),
+                state_schema=get_thread_state_schema(checkpoint_mode, 2),
+                checkpointer=InMemorySaver(),
+                interrupt_after=["tools"] if interrupt_after_tools else None,
+            )
+            config = {"configurable": {"thread_id": runtime.context["thread_id"]}}
+            inject_checkpoint_mode(config, checkpoint_mode)
+            for turn in turns:
+                state = {"thread_data": runtime.state["thread_data"], "messages": [turn]}
+                result = await graph.ainvoke(state, config, context=runtime.context) if use_async else graph.invoke(state, config, context=runtime.context)
+                if interrupt_after_tools:
+                    while True:
+                        snapshot = await graph.aget_state(config) if use_async else graph.get_state(config)
+                        if not snapshot.next:
+                            break
+                        result = await graph.ainvoke(None, config, context=runtime.context) if use_async else graph.invoke(None, config, context=runtime.context)
+                states.append(result)
+    assert len(requests) == len(calls)
+    return requests, states
+
+
 def _view_image_call(call_id: str = "call_1", path: str = "/mnt/user-data/uploads/img.png") -> dict:
     return {"name": "view_image", "id": call_id, "args": {"image_path": path}}
 
@@ -224,7 +437,7 @@ def _blob_backed_request(monkeypatch):
     virtual_path = "/mnt/user-data/outputs/shared.png"
     assistant = AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)])
     request = _model_request(
-        [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+        [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
         {
             virtual_path: {
                 "mime_type": "image/png",
@@ -316,7 +529,7 @@ class TestAllToolsCompleted:
         )
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             ToolMessage(content="ok", tool_call_id="c2"),
         ]
         assert mw._all_tools_completed(messages, assistant) is True
@@ -327,7 +540,7 @@ class TestAllToolsCompleted:
             content="",
             tool_calls=[_view_image_call("c1"), _view_image_call("c2", "/p2.png")],
         )
-        messages = [assistant, ToolMessage(content="ok", tool_call_id="c1")]
+        messages = [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")]
         assert mw._all_tools_completed(messages, assistant) is False
 
     def test_returns_false_when_assistant_not_in_messages(self):
@@ -725,8 +938,40 @@ class TestShouldInjectImageMessage:
     def test_true_when_all_preconditions_met(self):
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
-        messages = [assistant, ToolMessage(content="ok", tool_call_id="c1")]
+        messages = [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")]
         assert mw._should_inject_image_message(messages) is True
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1", additional_kwargs={TOOL_META_KEY: {"status": "error"}}),
+            ToolMessage(content="Error: bad image", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1", status="error", additional_kwargs={TOOL_META_KEY: {"status": "success"}}),
+            ToolMessage(content="Error reading image file: read failed", tool_call_id="c1", additional_kwargs={TOOL_META_KEY: {"status": "success"}}),
+            ToolMessage(content="Error reading image file: read failed", tool_call_id="c1"),
+        ],
+        ids=["normalized-error", "unstamped-error", "native-error", "inferred-success-for-error", "unstamped-legacy-error"],
+    )
+    def test_legacy_result_cannot_use_default_success_for_failed_read(self, result):
+        messages = [HumanMessage(content="View A", id="turn-a"), AIMessage(content="", tool_calls=[_view_image_call("c1")]), result]
+        original = result.model_dump()
+        assert not ViewImageMiddleware()._should_inject_image_message(messages)
+        assert result.model_dump() == original
+
+    def test_same_turn_marker_ignores_hidden_context_but_not_new_user(self):
+        mw = ViewImageMiddleware()
+        image = {"/img.png": {"viewed_turn_id": "turn-a"}}
+        messages = [
+            HumanMessage(content="Compare images", id="turn-a"),
+            HumanMessage(content="Summary", name="summary", id="summary"),
+            AIMessage(content="", tool_calls=[_view_image_call("c1")]),
+            ToolMessage(content="missing", tool_call_id="c1", status="error"),
+        ]
+        assert mw._should_inject_image_message(messages, image)
+        messages.insert(2, HumanMessage(content="Read another image", id="turn-b"))
+        assert not mw._should_inject_image_message(messages, image)
+        messages[2] = HumanMessage(content="No usable turn id")
+        assert not mw._should_inject_image_message(messages, image)
 
     def test_false_when_already_injected(self):
         """A checkpoint written by an older version (or by a run that died before
@@ -737,7 +982,7 @@ class TestShouldInjectImageMessage:
         already_injected = HumanMessage(content="Here are the images you've viewed: /img.png")
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             already_injected,
         ]
         assert mw._should_inject_image_message(messages) is False
@@ -760,7 +1005,7 @@ class TestShouldInjectImageMessage:
 
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             HumanMessage(content=real_injected_content),
         ]
         assert mw._should_inject_image_message(messages) is False
@@ -773,13 +1018,24 @@ class TestShouldInjectImageMessage:
         legacy = HumanMessage(content="Here are the details of the images you've viewed: ...")
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             legacy,
         ]
         assert mw._should_inject_image_message(messages) is False
 
 
 class TestInject:
+    def test_request_projection_does_not_change_checkpoint_turn(self):
+        mw = ViewImageMiddleware()
+        old_turn = HumanMessage(content="Read A", id="turn-a")
+        current_turn = HumanMessage(content="Read B", id="turn-b")
+        latest_batch = [AIMessage(content="", tool_calls=[_view_image_call("b")]), ToolMessage(content="missing", tool_call_id="b", status="error")]
+        request = _model_request([old_turn, *latest_batch], viewed_images={"/img.png": {"viewed_turn_id": "turn-a"}})
+        # A request admission/projection can drop the most recent visible user
+        # message; the canonical graph history identifies the actual new turn.
+        request = request.override(state={**request.state, "messages": [old_turn, current_turn, *latest_batch]})
+        assert mw._inject(request) is request
+
     def test_returns_request_unchanged_when_should_not_inject(self):
         mw = ViewImageMiddleware()
         request = _model_request([HumanMessage(content="hi")])
@@ -789,7 +1045,7 @@ class TestInject:
         mw = ViewImageMiddleware()
         virtual_path, image_metadata = _authorized_host_view(tmp_path, monkeypatch)
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)])
-        original = [assistant, ToolMessage(content="ok", tool_call_id="c1")]
+        original = [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")]
         request = _model_request(original, {virtual_path: image_metadata})
         request.runtime.context = {"user_id": "user-test", "thread_id": "thread-test"}
 
@@ -819,7 +1075,7 @@ class TestInject:
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)])
         stranded = ViewImageMiddleware._create_image_context_message([{"type": "text", "text": "stale"}])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1"), stranded],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"), stranded],
             {virtual_path: image_metadata},
         )
         request.runtime.context = {"user_id": "user-test", "thread_id": "thread-test"}
@@ -857,7 +1113,7 @@ class TestInject:
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
             {"/img.png": _make_viewed_image(tmp_path)},
         )
 
@@ -882,7 +1138,7 @@ class TestWrapModelCall:
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
             {"/img.png": _make_viewed_image(tmp_path)},
         )
         seen: list[ModelRequest] = []
@@ -910,7 +1166,7 @@ class TestWrapModelCall:
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
             {"/img.png": _make_viewed_image(tmp_path)},
         )
         seen: list[ModelRequest] = []
@@ -931,8 +1187,11 @@ class TestWrapModelCall:
         request, expected = _blob_backed_request(monkeypatch)
         seen: list[ModelRequest] = []
 
+        request.runtime.server_info = SimpleNamespace(user={"identity": "server"})
+        principals = []
+
         async def authorize(**kwargs):
-            return None
+            principals.append(kwargs["context"]["user_id"])
 
         monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution_async", authorize)
 
@@ -942,6 +1201,7 @@ class TestWrapModelCall:
 
         await ViewImageMiddleware().awrap_model_call(request, handler)
 
+        assert principals == ["server"]
         assert _image_urls(seen[0]) == [expected]
 
 
@@ -959,7 +1219,7 @@ class TestGraphIntegration:
         return {
             "messages": [
                 AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)]),
-                ToolMessage(content="ok", tool_call_id="c1"),
+                ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             ],
             "viewed_images": {virtual_path: image_metadata},
         }
@@ -1057,7 +1317,7 @@ def test_host_image_copy_is_scoped_to_current_user_and_thread(tmp_path, monkeypa
     owner_path.parent.mkdir(parents=True)
     owner_path.write_bytes(image_bytes)
     metadata = {"mime_type": "image/png", "size": len(image_bytes), "actual_path": str(owner_path)}
-    messages = [AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]), ToolMessage(content="Successfully read image", tool_call_id="call-image")]
+    messages = [AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]), ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image")]
 
     def model_payloads(user_id: str, thread_id: str | None, actual_path: Path = owner_path) -> list[str]:
         request = _model_request(messages, {virtual_path: {**metadata, "actual_path": str(actual_path)}})
@@ -1106,7 +1366,7 @@ def _custom_base_view_request(tmp_path, monkeypatch):
 
     messages = [
         AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]),
-        ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+        ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image"),
     ]
     request = _model_request(messages, {virtual_path: metadata})
     request.state["thread_data"] = thread_data
@@ -1261,6 +1521,27 @@ def test_injection_budget_skips_reads_for_omitted_entries(tmp_path):
     assert len(calls) == 1
 
 
+def test_injection_budget_skips_resolver_for_omitted_entries(tmp_path):
+    """Entries over budget must not even resolve a host path (see #6825)."""
+    viewed_images = {}
+    for i in range(3):
+        viewed_images[f"/mnt/user-data/outputs/img_{i}.png"] = _make_viewed_image(tmp_path, f"img_{i}.png", data=bytes([i]) + b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    state = {"viewed_images": viewed_images}
+
+    mw = ViewImageMiddleware(max_injected_images=1)
+    resolved = []
+
+    def _fake_resolver(image_path, actual_path, expected_sha256):
+        resolved.append(image_path)
+        return None
+
+    blocks = mw._create_image_details_message(state, resolve_host_path=_fake_resolver)
+
+    assert len([b for b in blocks if isinstance(b, dict) and b.get("type") == "image_url"]) == 0
+    # Admission runs newest first, so only img_2 is inside the budget.
+    assert resolved == ["/mnt/user-data/outputs/img_2.png"]
+
+
 def test_reviewing_omitted_image_rescues_it_from_budget(tmp_path):
     """Re-viewing an omitted image must move it to the newest slot so the
     placeholder's recovery advice actually works (see #6829 review)."""
@@ -1293,3 +1574,386 @@ def test_reviewing_omitted_image_rescues_it_from_budget(tmp_path):
     payloads = [base64.b64decode(url.split(",", 1)[1]) for url in urls]
     assert payloads[0].startswith(bytes([3]))
     assert payloads[1].startswith(bytes([0]))
+
+
+_BRANCH_VIRTUAL_PATH = "/mnt/user-data/uploads/sample.png"
+
+
+def _branch_png_bytes() -> bytes:
+    """Return real PNG bytes, so nothing downstream depends on a fake image."""
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), (10, 120, 200)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _different_png_same_length(original: bytes) -> bytes:
+    """Return a real PNG that differs from *original* but has the same length.
+
+    The branch-copy mismatch case has to keep ``size`` equal to the recorded
+    metadata: a same-size check alone must never authorize the branch copy.
+    """
+    for shift in range(256):
+        buffer = BytesIO()
+        Image.new("RGB", (8, 8), (shift, 255 - shift, (shift * 7) % 256)).save(buffer, format="PNG")
+        candidate = buffer.getvalue()
+        if len(candidate) == len(original) and candidate != original:
+            return candidate
+    raise AssertionError("could not build a same-length PNG fixture")
+
+
+def _isolate_sandbox_gate(monkeypatch) -> None:
+    """Keep the suite offline: no app config, no blob store, no live sandbox."""
+    from deerflow.authz import sandbox_authz
+
+    async def authorize_nothing(**kwargs):
+        return None
+
+    async def no_app_config():
+        return None
+
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution", lambda **kwargs: None)
+    monkeypatch.setattr(sandbox_authz, "authorize_sandbox_execution_async", authorize_nothing)
+    monkeypatch.setattr(sandbox_authz, "safe_app_config", lambda: None)
+    monkeypatch.setattr(sandbox_authz, "safe_app_config_async", no_app_config)
+
+
+def _branch_rebind_scenario(
+    tmp_path,
+    monkeypatch,
+    *,
+    parent_thread_id: str = "parent-thread",
+    branch_thread_id: str = "branch-thread",
+    branch_user_id: str = "worker-1",
+    with_thread_data: bool = False,
+    branch_copy: bool = True,
+    branch_data: bytes | None = None,
+):
+    """Record a viewed image under a parent thread, then run under its branch.
+
+    A branch/fork inherits the parent's ``viewed_images``, so ``actual_path``
+    still points at the parent thread's host copy while the run executes as the
+    branch thread, which owns its own identical copy of the same upload (see
+    issue #9134).
+    """
+    _isolate_sandbox_gate(monkeypatch)
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sandbox_id: None))
+
+    data = _branch_png_bytes()
+    parent_uploads = paths.sandbox_uploads_dir(parent_thread_id, user_id="worker-1")
+    parent_uploads.mkdir(parents=True)
+    parent_image = parent_uploads / "sample.png"
+    parent_image.write_bytes(data)
+
+    branch_uploads = paths.sandbox_uploads_dir(branch_thread_id, user_id=branch_user_id)
+    branch_uploads.mkdir(parents=True)
+    branch_image = branch_uploads / "sample.png"
+    if branch_copy:
+        branch_image.write_bytes(branch_data if branch_data is not None else data)
+
+    thread_data = None
+    if with_thread_data:
+        thread_data = {
+            "workspace_path": str(paths.sandbox_work_dir(branch_thread_id, user_id=branch_user_id)),
+            "uploads_path": str(branch_uploads),
+            "outputs_path": str(paths.sandbox_outputs_dir(branch_thread_id, user_id=branch_user_id)),
+        }
+
+    sha256 = hashlib.sha256(data).hexdigest()
+    return SimpleNamespace(
+        paths=paths,
+        data=data,
+        sha256=sha256,
+        expected_url="data:image/png;base64," + base64.b64encode(data).decode("ascii"),
+        virtual_path=_BRANCH_VIRTUAL_PATH,
+        parent_image=parent_image,
+        branch_image=branch_image,
+        branch_thread_id=branch_thread_id,
+        branch_user_id=branch_user_id,
+        thread_data=thread_data,
+        # The inherited metadata still describes the parent's host copy.
+        metadata={"mime_type": "image/png", "size": len(data), "sha256": sha256, "actual_path": str(parent_image)},
+        messages=[
+            AIMessage(content="", tool_calls=[_view_image_call("call-image", _BRANCH_VIRTUAL_PATH)]),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image"),
+        ],
+    )
+
+
+def _branch_rebind_request(scenario, *, metadata: dict | None = None) -> ModelRequest:
+    request = _model_request(scenario.messages, {scenario.virtual_path: metadata or scenario.metadata})
+    request.runtime.context = {"user_id": scenario.branch_user_id, "thread_id": scenario.branch_thread_id}
+    if scenario.thread_data is not None:
+        request.state["thread_data"] = scenario.thread_data
+    return request
+
+
+def _record_opened_files(monkeypatch) -> list[Path]:
+    """Record every path passed to ``open``, so a wrong-copy read is visible."""
+    import builtins
+
+    opened: list[Path] = []
+    original_open = builtins.open
+
+    def record_open(file, *args, **kwargs):
+        if isinstance(file, (str, Path)):
+            try:
+                opened.append(Path(file).resolve())
+            except (OSError, ValueError):
+                pass
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", record_open)
+    return opened
+
+
+def _middleware_prepared_request(request: ModelRequest) -> ModelRequest:
+    """Drive the sync entry point and return what the model would have seen."""
+    seen: list[ModelRequest] = []
+
+    ViewImageMiddleware().wrap_model_call(request, lambda prepared: seen.append(prepared) or AIMessage(content="ok"))
+
+    assert len(seen) == 1
+    return seen[0]
+
+
+async def _async_middleware_prepared_request(request: ModelRequest, *, use_async: bool) -> ModelRequest:
+    """Drive the entry point selected by *use_async* and return the model request."""
+    seen: list[ModelRequest] = []
+    middleware = ViewImageMiddleware()
+
+    if use_async:
+
+        async def async_handler(prepared: ModelRequest) -> AIMessage:
+            seen.append(prepared)
+            return AIMessage(content="ok")
+
+        await middleware.awrap_model_call(request, async_handler)
+    else:
+        middleware.wrap_model_call(request, lambda prepared: seen.append(prepared) or AIMessage(content="ok"))
+
+    assert len(seen) == 1
+    return seen[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_thread_data", [False, True], ids=["without-thread-data", "with-thread-data"])
+async def test_branch_rebinds_inherited_image_when_branch_copy_matches_sha256(tmp_path, monkeypatch, use_async, with_thread_data):
+    """A branch reads its own copy of an inherited upload, never the parent's file."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch, with_thread_data=with_thread_data)
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = await _async_middleware_prepared_request(_branch_rebind_request(scenario), use_async=use_async)
+
+    assert _image_urls(prepared) == [scenario.expected_url]
+    assert scenario.branch_image.resolve() in opened
+    assert scenario.parent_image.resolve() not in opened
+
+
+@pytest.mark.anyio
+async def test_branch_graph_rebinds_inherited_image_via_create_agent(tmp_path, monkeypatch):
+    """The graph path of issue #9134: a branch re-runs with inherited state."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch)
+    capture = _CaptureChatMessages()
+    model = FakeMessagesListChatModel(responses=[AIMessage(content="I can see the image.")], callbacks=[capture])
+    graph = create_agent(model=model, tools=[], middleware=[ViewImageMiddleware()])
+
+    result = await graph.ainvoke(
+        {"messages": scenario.messages, "viewed_images": {scenario.virtual_path: scenario.metadata}},
+        config={"configurable": {"thread_id": scenario.branch_thread_id}},
+        context={"user_id": scenario.branch_user_id},
+    )
+
+    image_urls = [block["image_url"]["url"] for message in capture.messages if isinstance(message.content, list) for block in message.content if isinstance(block, dict) and block.get("type") == "image_url"]
+    assert image_urls == [scenario.expected_url]
+    # Still model-only: the payload must not be written into the branch history.
+    assert _image_context_messages(result["messages"]) == []
+
+
+def test_branch_rebinds_inherited_image_after_parent_copy_is_deleted(tmp_path, monkeypatch):
+    """The branch copy is the only copy left once the parent thread is deleted."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch)
+    scenario.parent_image.unlink()
+    assert not scenario.parent_image.exists()
+    assert hashlib.sha256(scenario.branch_image.read_bytes()).hexdigest() == scenario.sha256
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = _middleware_prepared_request(_branch_rebind_request(scenario))
+
+    assert _image_urls(prepared) == [scenario.expected_url]
+    assert scenario.branch_image.resolve() in opened
+
+
+def test_branch_rebinds_inherited_image_with_mixed_case_parent_thread_id(tmp_path, monkeypatch):
+    """A mixed-case parent thread lives under its ``~hex`` directory spelling."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch, parent_thread_id="Parent-Thread")
+    assert scenario.parent_image.parent.parent.parent.name == "~" + "Parent-Thread".encode("ascii").hex()
+    assert scenario.branch_image.parent.parent.parent.name == scenario.branch_thread_id
+    assert hashlib.sha256(scenario.branch_image.read_bytes()).hexdigest() == scenario.sha256
+
+    prepared = _middleware_prepared_request(_branch_rebind_request(scenario))
+
+    assert _image_urls(prepared) == [scenario.expected_url]
+
+
+def test_branch_drops_inherited_image_when_branch_copy_sha256_mismatches(tmp_path, monkeypatch):
+    """An equal length is not proof: only the recorded digest authorizes a rebind."""
+    original = _branch_png_bytes()
+    mismatch = _different_png_same_length(original)
+    assert len(mismatch) == len(original)
+    assert mismatch != original
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch, branch_data=mismatch)
+    assert hashlib.sha256(scenario.parent_image.read_bytes()).hexdigest() == scenario.sha256
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = _middleware_prepared_request(_branch_rebind_request(scenario))
+
+    assert _image_urls(prepared) == []
+    assert scenario.parent_image.resolve() not in opened
+
+
+def test_branch_drops_inherited_image_when_branch_copy_is_missing(tmp_path, monkeypatch):
+    """No branch copy means no image: the parent thread's file stays untouched."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch, branch_copy=False)
+    assert not scenario.branch_image.exists()
+    assert hashlib.sha256(scenario.parent_image.read_bytes()).hexdigest() == scenario.sha256
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = _middleware_prepared_request(_branch_rebind_request(scenario))
+
+    assert _image_urls(prepared) == []
+    assert scenario.parent_image.resolve() not in opened
+
+
+def test_branch_drops_legacy_inherited_image_without_sha256(tmp_path, monkeypatch):
+    """Legacy metadata without a digest never authorizes a cross-thread rebind."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch)
+    assert scenario.branch_image.read_bytes() == scenario.parent_image.read_bytes()
+    legacy_metadata = {"mime_type": "image/png", "size": len(scenario.data), "actual_path": str(scenario.parent_image)}
+    assert "sha256" not in legacy_metadata
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = _middleware_prepared_request(_branch_rebind_request(scenario, metadata=legacy_metadata))
+
+    assert _image_urls(prepared) == []
+    assert scenario.parent_image.resolve() not in opened
+    assert scenario.branch_image.resolve() not in opened
+
+
+def test_branch_rejects_cross_user_and_wrong_virtual_path_rebind(tmp_path, monkeypatch):
+    """A matching branch copy cannot launder another user's file or a wrong root."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch)
+    opened = _record_opened_files(monkeypatch)
+
+    other_user_uploads = scenario.paths.sandbox_uploads_dir("parent-thread", user_id="other-user")
+    other_user_uploads.mkdir(parents=True)
+    other_user_image = other_user_uploads / "sample.png"
+    other_user_image.write_bytes(scenario.data)
+    other_user_request = _branch_rebind_request(scenario, metadata={**scenario.metadata, "actual_path": str(other_user_image)})
+    assert _image_urls(_middleware_prepared_request(other_user_request)) == []
+
+    parent_outputs = scenario.paths.sandbox_outputs_dir("parent-thread", user_id=scenario.branch_user_id)
+    parent_outputs.mkdir(parents=True)
+    outputs_image = parent_outputs / "sample.png"
+    outputs_image.write_bytes(scenario.data)
+    wrong_root_request = _branch_rebind_request(scenario, metadata={**scenario.metadata, "actual_path": str(outputs_image)})
+    assert _image_urls(_middleware_prepared_request(wrong_root_request)) == []
+
+    assert other_user_image.resolve() not in opened
+    assert outputs_image.resolve() not in opened
+
+
+def test_branch_rejects_symlink_to_parent_image(tmp_path, monkeypatch):
+    """A branch copy that is a symlink to the parent file is not a branch copy."""
+    scenario = _branch_rebind_scenario(tmp_path, monkeypatch, branch_copy=False)
+    symlink_or_skip(scenario.branch_image, scenario.parent_image)
+    assert hashlib.sha256(scenario.branch_image.read_bytes()).hexdigest() == scenario.sha256
+
+    prepared = _middleware_prepared_request(_branch_rebind_request(scenario))
+
+    assert _image_urls(prepared) == []
+
+
+_BACKSLASH_VIRTUAL_PATH = "/mnt/user-data/uploads/a\\b.png"
+
+
+def _backslash_view_request(tmp_path, monkeypatch, *, stored_thread: str = "thread-test"):
+    """Record a viewed image whose virtual name holds a literal backslash.
+
+    POSIX stores ``a\\b.png`` as one file name; Windows resolves it as a nested
+    path. Either way both copies sit inside this user's own thread mounts, so the
+    middleware must still hand the image to the model (see #9187).
+    """
+    from deerflow.sandbox.tools import resolve_and_validate_user_data_path
+
+    _isolate_sandbox_gate(monkeypatch)
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+
+    def thread_data(thread_id: str) -> dict:
+        return {
+            "workspace_path": str(paths.sandbox_work_dir(thread_id, user_id="user-test")),
+            "uploads_path": str(paths.sandbox_uploads_dir(thread_id, user_id="user-test")),
+            "outputs_path": str(paths.sandbox_outputs_dir(thread_id, user_id="user-test")),
+        }
+
+    request_thread_data = thread_data("thread-test")
+    data = _branch_png_bytes()
+    current_copy = Path(resolve_and_validate_user_data_path(_BACKSLASH_VIRTUAL_PATH, request_thread_data))
+    stored_path = Path(resolve_and_validate_user_data_path(_BACKSLASH_VIRTUAL_PATH, thread_data(stored_thread)))
+    current_copy.parent.mkdir(parents=True, exist_ok=True)
+    current_copy.write_bytes(data)
+    if stored_path != current_copy:
+        stored_path.parent.mkdir(parents=True, exist_ok=True)
+        stored_path.write_bytes(data)
+
+    messages = [
+        AIMessage(content="", tool_calls=[_view_image_call("call-image", _BACKSLASH_VIRTUAL_PATH)]),
+        ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image"),
+    ]
+    metadata = {
+        "mime_type": "image/png",
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "actual_path": str(stored_path),
+    }
+    request = _model_request(messages, {_BACKSLASH_VIRTUAL_PATH: metadata})
+    request.runtime.context = {"user_id": "user-test", "thread_id": "thread-test"}
+    request.state["thread_data"] = request_thread_data
+    expected_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+    return SimpleNamespace(request=request, expected_url=expected_url, stored_path=stored_path, current_copy=current_copy)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_same_thread_host_copy_with_backslash_name_reaches_model(tmp_path, monkeypatch, use_async):
+    """A same-thread name with a literal backslash must not drop its image (#9187)."""
+    scenario = _backslash_view_request(tmp_path, monkeypatch)
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = await _async_middleware_prepared_request(scenario.request, use_async=use_async)
+
+    assert _image_urls(prepared) == [scenario.expected_url]
+    assert scenario.current_copy.resolve() in opened
+
+
+@pytest.mark.skipif(os.name == "nt", reason="only POSIX stores a backslash as one name component")
+def test_cross_thread_rebind_still_rejects_backslash_name(tmp_path, monkeypatch):
+    """The rebind keeps the backslash refusal, because it rebuilds another thread's root.
+
+    The branch owns an identical copy of the same virtual path, so a rebind that
+    did not refuse the name would read it; the inherited parent path must stay
+    declined. Windows resolves the name into more path parts, so its refusal
+    comes from the suffix check instead and this case cannot distinguish them.
+    """
+    scenario = _backslash_view_request(tmp_path, monkeypatch, stored_thread="parent-thread")
+    opened = _record_opened_files(monkeypatch)
+
+    prepared = _middleware_prepared_request(scenario.request)
+
+    assert _image_urls(prepared) == []
+    assert scenario.current_copy.resolve() not in opened
+    assert scenario.stored_path.resolve() not in opened

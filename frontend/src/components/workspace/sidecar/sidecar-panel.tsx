@@ -196,12 +196,14 @@ export function SidecarPanel({ className }: { className?: string }) {
     displayThreadId: sidecar.sidecarThreadId ?? undefined,
     context: sidecar.context,
     isMock: sidecar.isMock,
+    hiddenFromThreadLists: true,
     onStart: (createdThreadId) => {
       sidecar.setSidecarThreadId(createdThreadId);
     },
     restInterrupts: threadMetadata.data?.interrupts,
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
+    restInterruptsUpdatedAt: threadMetadata.dataUpdatedAt,
   });
 
   const referenceCountLabel = useMemo(() => {
@@ -731,6 +733,7 @@ export function SidecarPanel({ className }: { className?: string }) {
                 />
                 <Tooltip content={t.sidecar.send}>
                   <PromptInputSubmit
+                    aria-label={t.sidecar.send}
                     className="rounded-full"
                     disabled={disabled}
                     status={

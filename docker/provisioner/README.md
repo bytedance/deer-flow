@@ -61,6 +61,11 @@ Host machine with a running Kubernetes cluster (Docker Desktop K8s, OrbStack, mi
 
 ## API Endpoints
 
+Every `/api/*` endpoint requires an `X-API-Key` header that matches
+`PROVISIONER_API_KEY`. Without a match it answers `401`, and while
+`PROVISIONER_API_KEY` is empty it answers `401` to every request. `/health`
+needs no key.
+
 ### `GET /health`
 Health check endpoint.
 
@@ -130,6 +135,44 @@ Destroy a sandbox Pod + Service.
 ### `GET /api/sandboxes`
 List all sandboxes currently managed.
 
+The listing returns HTTP 500 instead of a partial one, so the Gateway never
+reads an incomplete enumeration as a complete one:
+
+- A Service with no `sandbox-id` label, or with no usable endpoint. The listing
+  selects Services by the `app=deer-flow-sandbox` label and requires a
+  `sandbox-id` label; it builds each URL from the `http` NodePort mapping;
+  ClusterIP mode uses the Service DNS name (see
+  [Running several replicas](#running-several-replicas)).
+- A Pod that cannot be read or whose capacity metadata is invalid. Fix or
+  delete the offending sandbox.
+
+A 404 for the Pod is skipped because its Service can outlive it. A failure
+answers with the free-form `detail` for a human and, next to it, a known
+`error_code` and the `sandbox_id` when one is known:
+
+```json
+{
+  "detail": "Failed to inspect sandbox abc-123: HTTP 503",
+  "error_code": "pod_inspect_failed",
+  "sandbox_id": "abc-123"
+}
+```
+
+`error_code` is one of `service_list_failed`, `service_missing_sandbox_id`,
+`service_without_endpoint`, `pod_inspect_failed`, or `pod_metadata_invalid`.
+The Gateway reports only the known `error_code`, the validated `sandbox_id` and
+the HTTP status; it does not copy `detail`, because a proxy in front of the
+provisioner can rewrite the body to echo request headers. The `sandbox_id` is
+read from that same body, so the Gateway scrubs its configured API key out of
+the value before reporting it.
+
+A Gateway older than these fields ignores them and reports the failure the way
+it did before. A Gateway newer than a provisioner that does not send them
+reports the HTTP status alone. Either way the reason stays in the provisioner's
+own log. Upgrade the provisioner before the Gateway: an older provisioner can
+still answer HTTP 200 with a partial list, which the Gateway cannot tell from a
+complete enumeration.
+
 **Response**:
 ```json
 {
@@ -143,6 +186,9 @@ List all sandboxes currently managed.
   "count": 1
 }
 ```
+
+The Gateway requires `count` to be present and to equal the number of returned
+entries; a missing or mismatched count fails the enumeration.
 
 ## Configuration
 
@@ -161,19 +207,29 @@ The provisioner is configured via environment variables (set in [docker-compose-
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `PROVISIONER_API_KEY` | empty | **Required.** The key the Gateway sends as `X-API-Key`. While it is empty, every `/api/*` request answers `401`. Set it in the root `.env` (generate one with `openssl rand -hex 32`); Compose passes it to the provisioner and the Gateway, and `config.yaml` sends it with `sandbox.provisioner_api_key: $PROVISIONER_API_KEY` |
 | `K8S_NAMESPACE` | `deer-flow` | Kubernetes namespace for sandbox resources |
 | `SANDBOX_IMAGE` | `enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest` | AIO-compatible container image for sandbox Pods |
+| `SANDBOX_CONTAINER_PORT` | `8080` | Sandbox container port the image listens on. Values below 1024 add the safe `net.ipv4.ip_unprivileged_port_start=0` Pod sysctl, which the cluster must allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+), because the container drops `NET_BIND_SERVICE` |
+| `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | `5` | Seconds before the first [sandbox readiness check](../../docs/guide/sandbox.md#kubernetes-sandbox-readiness) (minimum 0) |
+| `SANDBOX_READINESS_PERIOD_SECONDS` | `5` | Seconds between sandbox readiness checks (minimum 1) |
 | `LARK_CLI_INIT_IMAGE` | empty (feature off) | Optional lark-cli init image (Pattern A). When set, sandbox Pods requesting the lark-cli runtime get an init container + shared `emptyDir` that provisions `lark-cli`, instead of a hostPath/PVC runtime mount. See [`docker/lark-cli-init`](../lark-cli-init/README.md) |
 | `LARK_CLI_BROKER_IMAGE` | empty (feature off) | Optional lark-cli broker image (Pattern B, issue #4338). When set, sandbox Pods requesting the broker get a shim init container + a `lark-cli-broker` sidecar that holds the credentials; the plaintext `config`/`data` are mounted into the **sidecar only**, never the sandbox. Supersedes `LARK_CLI_INIT_IMAGE` when both are set. See [`docker/lark-cli-broker`](../lark-cli-broker/README.md) |
 | `THREADS_HOST_PATH` | - | **Host machine** path to threads data directory (must be absolute) |
 | `DEER_FLOW_HOST_BASE_DIR` | `/.deer-flow` | **Host machine** DeerFlow data root containing global and per-user `skills_view` projections |
 | `SKILLS_PVC_NAME` | empty (use hostPath) | PVC name for skills volume; when set, sandbox Pods use PVC instead of hostPath |
-| `SKILLS_PVC_SUBPATH_TEMPLATE` | empty | Optional `subPath` template for `SKILLS_PVC_NAME`. Supports `{user_id}` and `{thread_id}`. When empty, the skills PVC root is mounted unchanged |
+| `SKILLS_PVC_SUBPATH_TEMPLATE` | empty | Optional `subPath` template for `SKILLS_PVC_NAME`. Supports `{user_id}` and `{thread_id}`. When empty, the skills PVC root is mounted unchanged. The template is validated at startup even when `SKILLS_PVC_NAME` is empty: other placeholders, non-empty format specs or conversions, and rendered subPaths that are absolute, contain a `..` path segment, or contain literal braces are rejected |
 | `USERDATA_PVC_NAME` | empty (use hostPath) | PVC name for user-data volume; when set, uses PVC with `subPath: deer-flow/users/{user_id}/threads/{thread_id}/user-data` |
-| `KUBECONFIG_PATH` | `/root/.kube/config` | Path to kubeconfig **inside** the provisioner container |
+| `KUBECONFIG_PATH` | `/root/.kube/config` | Path to kubeconfig **inside** the provisioner container. If the default file is absent and in-cluster configuration loads successfully, startup skips the 30-second wait. Set this variable explicitly (even to the default path) to wait for a delayed mount before falling back to in-cluster configuration. |
 | `SANDBOX_SERVICE_TYPE` | `NodePort` | Service type for sandbox access. Use `ClusterIP` when backend and provisioner run inside the same Kubernetes cluster |
 | `NODE_HOST` | `host.docker.internal` | Hostname that backend containers use to reach host NodePorts; ignored when `SANDBOX_SERVICE_TYPE=ClusterIP` |
-| `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`) |
+| `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`). Must use `https://` |
+| `K8S_API_SERVER_CA_FILE` | (from kubeconfig) | CA bundle used to verify the API server certificate when `K8S_API_SERVER` overrides the address |
+| `K8S_API_SERVER_TLS_SERVER_NAME` | kubeconfig `tls-server-name`, else the original kubeconfig host | Certificate name to match after the address rewrite; set it when the certificate does not cover the original kubeconfig host |
+| `K8S_API_SERVER_INSECURE` | empty (verification on) | Set to `1` to disable TLS verification for a trusted local cluster. Logs a warning; the URL must still use `https://` |
+
+For the sandbox CPU, memory and ephemeral storage environment variables and their
+defaults, see [Kubernetes sandbox Pod resources](../../docs/guide/sandbox.md#kubernetes-sandbox-pod-resources).
 
 For new sandbox requests, the Gateway also sends the effective AIO shell-session
 capacity derived from `subagent_runtime.max_running`. The provisioner writes it
@@ -186,13 +242,90 @@ provisioner does not delete an existing Pod to upgrade its capacity, including
 after a transient Gateway discovery failure. If the old Pod has already gone
 but its Service remains, create can safely provision the missing Pod.
 
+The Gateway also forwards the operator's `sandbox.environment` map, and the
+provisioner writes those entries to the sandbox container so image-level knobs
+such as `DISABLE_JUPYTER=true` or `DISABLE_CODE_SERVER=true` reach Kubernetes
+sandboxes the same way they reach local Docker ones. A Gateway that provisions
+through this service leaves `AIO_BASH_MAX_SESSIONS`, `MAX_SHELL_SESSIONS` and
+`DEERFLOW_LARK_BROKER_URL` out of that map, because it already sends them
+through the dedicated fields above; the provisioner ignores those names in the
+map if another client sends them anyway, so one Pod keeps a single source per
+setting. All 32 entries a request may carry are therefore the operator's own,
+keys must match `[A-Za-z_][A-Za-z0-9_]*` within 64 characters, and a value is
+limited to 1024 characters. Values are written literally: a `$` is escaped so
+Kubernetes does not expand `$(NAME)` or collapse `$$` before the container reads
+the value.
+
+The Gateway applies those limits to the filtered map while it starts, so a map
+this service would refuse stops the Gateway with `sandbox.environment` named
+instead of failing the first sandbox create. Sandbox allocation itself stays
+lazy.
+
+Both directions of a version skew drop the profile silently, so upgrade the
+provisioner before you rely on it. A request from a Gateway older than this
+change carries no map and produces the same Pods as before; a new Gateway
+talking to a provisioner from before this change gets a successful create whose
+Pod ignores the map. Existing Pods also keep the environment they were created
+with until they are recreated.
+
 ### Custom sandbox image
 
 Provisioner-created sandbox Pods use the provisioner's `SANDBOX_IMAGE` environment variable. This is separate from `sandbox.image` in `config.yaml`, which applies to local Docker or Apple Container mode.
 
-For persistent dependencies, build an image that extends the default `all-in-one-sandbox` image and set `SANDBOX_IMAGE` to your published tag. A from-scratch image must remain compatible with the AIO sandbox HTTP API consumed by `agent-sandbox`, keep `/mnt/user-data` writable, and listen on the configured sandbox port.
+For persistent dependencies, build an image that extends the default `all-in-one-sandbox` image and set `SANDBOX_IMAGE` to your published tag. A from-scratch image must remain compatible with the AIO sandbox HTTP API consumed by `agent-sandbox`, keep `/mnt/user-data` writable, and listen on the configured sandbox port. Provisioner-created Pods do not mount the default ServiceAccount token, so a custom image must not assume `/var/run/secrets/kubernetes.io/serviceaccount/` exists. The provisioner has no setting for a projected ServiceAccount-token volume, and an image cannot add Pod volumes or mounts; an image that needs in-cluster credentials or the API server CA must obtain them another way, such as including them in the image or receiving them through `sandbox.environment`. The sandbox container also keeps only the five capabilities listed in [Security Considerations](#security-considerations). `SANDBOX_CONTAINER_PORT` (Helm `provisioner.sandboxPort`) may be below 1024; the provisioner then sets the safe `net.ipv4.ip_unprivileged_port_start=0` Pod sysctl, which the cluster must allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+), because the sandbox container drops `NET_BIND_SERVICE`, so every low port is bindable. With a port at or above 1024 the Pod sets no sysctl, so a secondary low port (for example 443 next to an 8080 API) may fail if it falls below the runtime's effective `ip_unprivileged_port_start`: containerd 2.0 defaults that floor to 0 for CRI Pods, while older or differently configured runtimes may leave it at 1024, and the provisioner has no switch for that case. Because the container sets `allowPrivilegeEscalation: false`, the kernel also ignores file capabilities, so a binary that relies on one (for example `cap_net_raw+ep`) cannot be restored through the allowlist. An image that needs another capability requires changing that allowlist in the provisioner.
 
 See [Building a Custom AIO Sandbox Image](../../backend/docs/CONFIGURATION.md#building-a-custom-aio-sandbox-image) for the runtime contract and a minimal Dockerfile example.
+
+### Computer Use desktop manifests
+
+`desktop.py` renders the unprivileged desktop that the Gateway's `remote_cua`
+Computer Use backend connects to: a single-replica Deployment, its Service, a
+mandatory egress NetworkPolicy that blocks cluster-internal ranges and an
+ingress NetworkPolicy that admits only the Gateway. It does not use the
+provisioner API: run it once and apply the output. The Helm chart renders the
+same objects from `computerUse.desktop`. Read
+[Kubernetes desktop template](../../docs/guide/computer-use.md#kubernetes-desktop-template)
+for the security model and the Gateway configuration.
+
+```bash
+docker exec -e DESKTOP_IMAGE=registry.example.com/my-desktop:1.0 \
+  -e DESKTOP_TOKEN_SECRET=deer-flow-desktop-token \
+  deer-flow-provisioner python desktop.py > desktop.yaml
+kubectl apply --dry-run=server -f desktop.yaml && kubectl apply -f desktop.yaml
+```
+
+Validate on the server first: `kubectl apply` keeps going after one object
+fails, so a rejected NetworkPolicy would leave the desktop running without
+isolation. A Gateway in Docker Compose is outside the cluster, so use
+`DESKTOP_SERVICE_TYPE=NodePort` with `DESKTOP_INGRESS_CIDRS` set to the node
+addresses, and `base_url: http://<NODE_HOST>:<nodePort>`.
+
+The command prints the matching `computer_use.remote.base_url` on stderr, and
+any invalid setting stops it before it prints a manifest. Desktop Pods are
+labelled `app=deer-flow-desktop` and never `app=deer-flow-sandbox`, so the
+sandbox orphan sweep leaves them alone.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DESKTOP_IMAGE` | none | **Required.** The operator-supplied desktop runtime image. DeerFlow ships none and never defaults to an FSL-1.1-MIT image such as `cua-spacesd` |
+| `DESKTOP_TOKEN_SECRET` | none | **Required.** Secret that holds the bearer token the Gateway sends as `computer_use.remote.token` |
+| `DESKTOP_TOKEN_SECRET_KEY` / `DESKTOP_TOKEN_ENV` | `CUA_ENV_TOKEN` / `CUA_ENV_TOKEN` | Key in that Secret, and the variable the image reads it from |
+| `K8S_NAMESPACE` | `deer-flow` | Namespace of every rendered object |
+| `DESKTOP_NAME` | `deer-flow-desktop` | Name of the Deployment and Service, and the prefix of the NetworkPolicies |
+| `DESKTOP_PORT` | `3211` | Port the image serves MCP-over-HTTP on |
+| `DESKTOP_IMAGE_PULL_POLICY` / `DESKTOP_IMAGE_PULL_SECRETS` | `IfNotPresent` / empty | Pull policy and comma-separated pull Secret names |
+| `DESKTOP_RUN_AS_USER` / `DESKTOP_RUN_AS_GROUP` / `DESKTOP_FS_GROUP` | `1000` | Non-root ids; `0` is refused |
+| `DESKTOP_READ_ONLY_ROOT_FILESYSTEM` | `true` | Set `false` only for an image that cannot run read-only |
+| `DESKTOP_WRITABLE_PATHS` | `/tmp,/var/tmp,/run` | Comma-separated paths that each get an `emptyDir`; add the image's HOME |
+| `DESKTOP_WRITABLE_SIZE_LIMIT` / `DESKTOP_SHM_SIZE_LIMIT` | `1Gi` / `1Gi` | Size of each writable `emptyDir` and of the memory-backed `/dev/shm` |
+| `DESKTOP_{CPU,MEMORY,EPHEMERAL_STORAGE}_{REQUEST,LIMIT}` | `500m`/`2`, `1Gi`/`4Gi`, `1Gi`/`4Gi` | Container requests and limits |
+| `DESKTOP_SERVICE_TYPE` | `ClusterIP` | `NodePort` only for a Gateway outside the cluster |
+| `DESKTOP_GATEWAY_POD_LABELS` | `app.kubernetes.io/component=gateway` | Labels of the Gateway Pods the ingress policy admits; empty admits only `DESKTOP_INGRESS_CIDRS` |
+| `DESKTOP_GATEWAY_NAMESPACE` | empty (same namespace) | Namespace of those Gateway Pods |
+| `DESKTOP_INGRESS_CIDRS` | empty | Extra ingress sources, for a Gateway outside the cluster |
+| `DESKTOP_EGRESS_BLOCKED_CIDRS` | empty | Destinations blocked on top of the built-in internal ranges, such as the cluster Pod and Service CIDRs |
+| `DESKTOP_DNS_NAMESPACE` / `DESKTOP_DNS_POD_LABELS` | `kube-system` / `k8s-app=kube-dns` | The DNS Pods the desktop may query on port 53 |
+| `DESKTOP_DNS_CIDRS` | empty | Extra DNS server addresses reachable on port 53 only, such as a NodeLocal DNSCache address |
 
 ### Lark CLI sandbox runtime (Pattern A)
 
@@ -261,6 +394,60 @@ Check your kubeconfig API server:
 kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'
 ```
 
+**TLS verification stays on.** Overriding the address does not turn off certificate
+verification. The provisioner reuses the kubeconfig's CA and verifies against the
+original kubeconfig address, so a certificate issued for `127.0.0.1` or
+`localhost` still matches after the host is rewritten to `host.docker.internal`.
+
+If the kubeconfig sets `insecure-skip-tls-verify`, verification is re-enabled for
+the overridden connection, because the address now crosses to a different network
+hop. Keep it disabled only with an explicit opt-in (below).
+
+If the API server certificate does not cover the original kubeconfig host, point
+the client at the right name and CA explicitly:
+
+```yaml
+services:
+  provisioner:
+    environment:
+      - K8S_API_SERVER=https://host.docker.internal:26443
+      - K8S_API_SERVER_TLS_SERVER_NAME=my-cluster.local
+      # Optional, when the kubeconfig does not carry a CA. The file must exist
+      # inside the container, so mount it:
+      - K8S_API_SERVER_CA_FILE=/certs/ca.pem
+    volumes:
+      - ./ca.pem:/certs/ca.pem:ro
+```
+
+If the kubeconfig address is a wildcard bind address such as `0.0.0.0` or `::`, it
+is kept as the name to verify against, because a privately issued certificate can
+list it as an IP SAN. When the certificate lists other names instead, the match
+fails and the provisioner logs which address it verified; set
+`K8S_API_SERVER_TLS_SERVER_NAME` to a name the certificate does list.
+
+`K8S_API_SERVER_CA_FILE` replaces the CA the client trusts. It is applied while
+the kubeconfig is loaded, so it takes effect even when the kubeconfig's own
+`certificate-authority` path does not resolve inside the container, and it
+replaces an embedded `certificate-authority-data` bundle as well. The bundle is
+embedded as `certificate-authority-data` on that private copy, so exec
+credential plugins that read the cluster info from `KUBERNETES_EXEC_INFO`
+receive it too. The substitution is private to that load: the mounted kubeconfig
+file is never rewritten. The CA file itself must exist inside the container, so
+mount it; a relative path resolves against the provisioner working directory.
+The variable has no effect without `K8S_API_SERVER`, and a missing file is
+tolerated under `K8S_API_SERVER_INSECURE` because verification is off there.
+
+The name to verify against is normalized the way the client normalizes it:
+internationalized names are IDNA-encoded, and trailing dots are stripped. A
+kubeconfig addressing `api.example.com.` therefore still matches a certificate
+issued for `api.example.com`.
+
+Only for a trusted local cluster, where you accept the risk of a man-in-the-middle
+between the container and the API server, set `K8S_API_SERVER_INSECURE=1`. It
+disables verification and logs a warning. The address must still use `https`:
+turning off certificate verification does not require sending the credential in
+cleartext, and a self-signed local cluster serves TLS anyway.
+
 ## Prerequisites
 
 ### Host Machine Requirements
@@ -276,8 +463,9 @@ kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'
 
 3. **Kubernetes Access**:
    - The provisioner needs permissions to:
-     - Create/read/delete Pods in the `deer-flow` namespace
-     - Create/read/delete Services in the `deer-flow` namespace
+     - Get/list/create/delete and patch Pods in the `deer-flow` namespace (patch
+       writes the adoption mark a concurrent creator records)
+     - Get/list/create/delete Services in the `deer-flow` namespace
      - Read Namespaces (to create `deer-flow` if missing)
 
 4. **Host Paths**:
@@ -287,45 +475,68 @@ kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'
 
 ### Docker Compose Setup
 
-The provisioner runs as part of the docker-compose-dev stack:
+The provisioner runs as part of the docker-compose-dev stack. Set its key in the
+root `.env` first, and reference it from `config.yaml`:
+
+```bash
+# .env
+PROVISIONER_API_KEY=<output of: openssl rand -hex 32>
+```
+
+```yaml
+# config.yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  provisioner_url: http://provisioner:8002
+  provisioner_api_key: $PROVISIONER_API_KEY
+```
 
 ```bash
 # Start Docker services (provisioner starts only when config.yaml enables provisioner mode)
 make docker-start
 
-# Or start just the provisioner
-docker compose -p deer-flow-dev -f docker/docker-compose-dev.yaml up -d provisioner
+# Or start just the provisioner, from the repository root. Compose reads
+# ${VAR} values from --env-file, and the host paths need DEER_FLOW_ROOT.
+DEER_FLOW_ROOT="$PWD" docker compose -p deer-flow-dev -f docker/docker-compose-dev.yaml --env-file .env up -d provisioner
 ```
 
 The compose file:
 - Mounts your host's `~/.kube/config` into the container
 - Adds `extra_hosts` entry for `host.docker.internal` (required on Linux)
 - Configures environment variables for K8s access
+- Passes `PROVISIONER_API_KEY` from `.env` to the provisioner and the gateway
 
 ## Testing
 
 ### Manual API Testing
 
+The provisioner port is not published to the host, so the requests run inside
+its container. `/api/*` requests send the key the container runs with.
+
 ```bash
 # Health check
-curl http://localhost:8002/health
+docker exec deer-flow-provisioner curl http://localhost:8002/health
+
+# The key the provisioner checks
+PROVISIONER_API_KEY=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
 
 # Create a sandbox (via provisioner container for internal DNS)
 docker exec deer-flow-provisioner curl -X POST http://localhost:8002/api/sandboxes \
+  -H "X-API-Key: $PROVISIONER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"sandbox_id":"test-001","thread_id":"thread-001","user_id":"user-001"}'
 
 # Check sandbox status
-docker exec deer-flow-provisioner curl http://localhost:8002/api/sandboxes/test-001
+docker exec deer-flow-provisioner curl -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes/test-001
 
 # List all sandboxes
-docker exec deer-flow-provisioner curl http://localhost:8002/api/sandboxes
+docker exec deer-flow-provisioner curl -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes
 
 # Verify Pod and Service in K8s
 kubectl get pod,svc -n deer-flow -l sandbox-id=test-001
 
 # Delete sandbox
-docker exec deer-flow-provisioner curl -X DELETE http://localhost:8002/api/sandboxes/test-001
+docker exec deer-flow-provisioner curl -X DELETE -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes/test-001
 ```
 
 ### Verify from Backend Containers
@@ -334,13 +545,37 @@ Once a sandbox is created, the backend containers (gateway, langgraph) can acces
 
 ```bash
 # Get sandbox URL from provisioner
-SANDBOX_URL=$(docker exec deer-flow-provisioner curl -s http://localhost:8002/api/sandboxes/test-001 | jq -r .sandbox_url)
+PROVISIONER_API_KEY=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
+SANDBOX_URL=$(docker exec deer-flow-provisioner curl -s -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes/test-001 | jq -r .sandbox_url)
 
 # Test from gateway container
 docker exec deer-flow-gateway curl -s $SANDBOX_URL/v1/sandbox
 ```
 
 ## Troubleshooting
+
+### Issue: `401 Unauthorized` from `/api/*`
+
+**Cause**: The request has no `X-API-Key` header, the key does not match
+`PROVISIONER_API_KEY`, or `PROVISIONER_API_KEY` is empty on the provisioner.
+The provisioner logs `provisioner auth rejected` for each such request.
+
+**Solution**:
+- Set `PROVISIONER_API_KEY` in the root `.env`
+- Set `sandbox.provisioner_api_key: $PROVISIONER_API_KEY` in `config.yaml`, so
+  the Gateway sends the same key
+- Recreate the containers with `make docker-stop` and `make docker-start`.
+  `scripts/docker.sh restart` keeps the environment the containers were created
+  with
+- Verify that both containers run with the same nonempty value. This compares
+  the keys without printing them:
+  ```bash
+  provisioner_key=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
+  gateway_key=$(docker exec deer-flow-gateway printenv PROVISIONER_API_KEY)
+  if [ -z "$provisioner_key" ]; then echo "provisioner key is empty"
+  elif [ "$provisioner_key" != "$gateway_key" ]; then echo "keys differ"
+  else echo "keys match"; fi
+  ```
 
 ### Issue: "Kubeconfig not found"
 
@@ -377,6 +612,41 @@ docker exec deer-flow-gateway curl -s $SANDBOX_URL/v1/sandbox
    environment:
      - K8S_API_SERVER=https://host.docker.internal:PORT
    ```
+
+### Issue: TLS certificate verification fails after setting K8S_API_SERVER
+
+**Cause**: The API server certificate does not cover the original kubeconfig
+address (for example it was issued for a DNS name while the kubeconfig uses
+`127.0.0.1`), or the kubeconfig has no CA. Verification is on by default.
+
+**Solution**:
+1. Set the name the certificate was issued for:
+   ```yaml
+   environment:
+     - K8S_API_SERVER_TLS_SERVER_NAME=my-cluster.local
+   ```
+2. Provide the CA bundle if the kubeconfig does not carry one. The file must be
+   mounted into the container:
+   ```yaml
+   environment:
+     - K8S_API_SERVER_CA_FILE=/certs/ca.crt
+   volumes:
+     - ./ca.crt:/certs/ca.crt:ro
+   ```
+3. Only for a trusted local cluster, fall back to `K8S_API_SERVER_INSECURE=1`.
+   This disables verification and logs a warning.
+
+### Issue: "File does not exist" for a certificate authority when starting
+
+**Cause**: The kubeconfig references `certificate-authority` by a host file path
+that is not mounted into the provisioner container, and no override supplies a
+readable bundle.
+
+**Solution**: Mount a CA bundle and point `K8S_API_SERVER_CA_FILE` at it. The
+override is applied while the kubeconfig loads, so it replaces the unreadable
+path. Without an override, mount the referenced file at a path that resolves
+inside the container, or switch the kubeconfig to embedded
+`certificate-authority-data`.
 
 ### Issue: "Unprocessable Entity" when creating Pod
 
@@ -425,20 +695,60 @@ chart's `provisioner.replicas`; compose runs a single container):
   its own success before reading the winner's objects back (including
   `MAX_SHELL_SESSIONS`, so a lower-capacity winner is still reported to the
   Gateway as `409`). Several Gateway Pods already run this race against a
-  single provisioner.
+  single provisioner. When a Service create fails for another reason, the
+  handler rolls back only a Pod it created itself, and only once the Service
+  is confirmed absent. A create that serves a Pod it did not create, a create
+  whose own Pod was replaced by the time it reads the response, and the fast
+  path that returns an existing sandbox all mark the Pod before reporting it
+  Running. The mark is a strategic merge patch that carries the UID the create
+  attested (before the access-URL wait, the UID it just read) in the Pod's
+  immutable `metadata.uid`, so the API server rejects it when the name now
+  addresses a same-name replacement; a stale create cannot mark a replacement
+  behind a peer's Running response, and a matching UID merges only the adoption
+  annotation. Every path that marks the Pod then rejects a Pod that is
+  terminating, or whose UID no longer matches the one it attested, after the
+  mark lands, reporting `409` instead of Running. A create that lost the Pod
+  race marks the Pod once before the access-URL wait and again after the final
+  attestation, so a rollback that runs during the wait keeps the Pod; when a
+  rollback commits before the pre-adoption mark, that create reports `409` or
+  `500` to the retrying Gateway, unless another create has meanwhile placed a
+  new Pod under the name, which the final attestation marks before Running. The
+  rollback checks the mark and deletes
+  conditionally on the UID its own create returned and the resourceVersion it
+  read, so a Pod behind a Running create response is never torn down. This
+  coordination only holds once every replica runs this version: during a
+  rolling upgrade, a replica on the previous image does not read the adoption
+  mark and can still delete a Pod that another replica adopted.
+- A Pod whose create committed while its Service write failed can be left
+  with no Service and would stay invisible to `GET /api/sandboxes`, which
+  enumerates Services. A sweep at startup, and inline on creates that reach
+  the creation path, deletes those leftovers once they are older than a
+  ten-minute grace period, so a caller that never retries does not leak them
+  past the next provisioner restart or such a create; each candidate is
+  re-read and deleted only while its listed UID still matches, and the Service
+  is read again before that Pod re-read and conditional delete, so a Service
+  created or restored after the list keeps the Pod. A Service created between
+  that recheck and the delete can still lose the race: the concurrent create
+  then reports `409` while the Pod is terminating, or `500` once it is gone,
+  never Running. A Pod carrying a live adoption mark (the current Pod's UID, or the
+  legacy `true`) is never swept (if `destroy_sandbox` deletes the Service but
+  fails to delete such a Pod, it needs manual cleanup).
 - `DELETE /api/sandboxes/{sandbox_id}` tolerates `404`, so two replicas
   deleting the same sandbox both return success.
 - NodePorts are allocated by the API server when the Service is created; the
   provisioner only reads the assigned port back.
-- No replica runs a background loop (there is no reaper or cache), and
-  `/api/capabilities` is derived from environment variables every replica of
-  one Deployment shares.
+- No replica runs a background loop or keeps a process-local cache: the
+  orphan sweep runs at startup and inline on create, and `/api/capabilities`
+  is derived from environment variables every replica of one Deployment
+  shares.
 
-The one startup write is `_ensure_namespace()`: when `K8S_NAMESPACE` does not
-exist yet, two replicas starting together can both see `404` and race to create
-it; the loser's `409 AlreadyExists` is treated as "the namespace exists", so
-both replicas start. Under the Helm chart the provisioner runs inside the
-namespace it manages, so this path never runs there.
+At startup the provisioner waits for the kubeconfig, initializes the client,
+ensures the namespace exists, and then runs the orphan sweep as a best-effort
+step that cannot stop startup. When `K8S_NAMESPACE` does not exist yet, two
+replicas starting together can both see `404` and race to create it; the
+loser's `409 AlreadyExists` is treated as "the namespace exists", so both
+replicas start. Under the Helm chart the provisioner runs inside the namespace
+it manages, so this path never runs there.
 
 ## Security Considerations
 
@@ -451,6 +761,10 @@ namespace it manages, so this path never runs there.
 4. **kubeconfig Access**: The provisioner has full access to your Kubernetes cluster via the mounted kubeconfig. Run it only in trusted environments.
 
 5. **Image Trust**: The sandbox image should come from a trusted registry. Review and audit the image contents.
+
+6. **Sandbox Pod Identity**: New sandbox Pods use the namespace's `default` ServiceAccount but set `automountServiceAccountToken: false` and `enableServiceLinks: false`. Sandboxed code receives neither a ServiceAccount token nor same-namespace Service environment variables. DNS resolution is unchanged, and the API server's `KUBERNETES_*` link variables (including `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`) are still injected. A sandbox that needs a cluster endpoint must receive it explicitly through the Gateway's `sandbox.environment` map. Existing Pods keep the spec they were created with until they are recreated, and a provisioner that predates this change does not apply it.
+
+7. **Sandbox Container Hardening**: The sandbox container sets `allowPrivilegeEscalation: false` and drops all Linux capabilities except `CHOWN`, `FOWNER`, `SETUID`, `SETGID`, and `DAC_OVERRIDE`. The default AIO image's entrypoint starts as root, creates its runtime user, uses `su` to drop to it, lets the root nginx master write gem-owned logs, and (on AIO 1.11.x) runs `chmod /run/user/1000`; those five capabilities cover that path. This matches the local Docker backend's capability and no-new-privileges defaults. The container still starts as root and keeps the compatibility capabilities for its lifetime, so this narrows rather than removes the container's privileges; the provisioner has no environment switch to relax the set, so an image that needs another capability needs a provisioner build that extends the allowlist. These Pods set no `seccompProfile`. When neither the Pod nor the container specifies a profile, the kubelet requests `Unconfined`; with `seccompDefault` enabled, it requests `RuntimeDefault`. `RuntimeDefault` may prevent the AIO Chromium browser from starting. Pod Security Admission does not choose a profile, but a `restricted` namespace rejects this Pod because it starts as root, adds capabilities, and sets no `seccompProfile`. Existing Pods keep their original spec until they are recreated, and a provisioner that predates this change does not apply it. A configured sandbox port below 1024 adds the safe `net.ipv4.ip_unprivileged_port_start=0` sysctl, which the cluster must allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+); a higher port adds none, so a secondary low port depends on the runtime's effective port floor (see [Custom sandbox image](#custom-sandbox-image)).
 
 ## Future Enhancements
 

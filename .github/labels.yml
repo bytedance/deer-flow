@@ -12,6 +12,7 @@
 # and never deletes labels that are not listed.
 #
 # Color = 6-digit hex without the leading '#'.
+# GitHub allows up to 100 characters per label description.
 
 labels:
   # ── Type ─────────────────────────────────────────────────────────────────
@@ -112,6 +113,30 @@ labels:
   - name: reviewing
     color: 5319e7
     description: A maintainer is reviewing this PR
+  - name: stale
+    color: cccccc
+    description: No activity for 30 days; closes after 60 more inactive days
+  - name: keep-open
+    color: 0e8a16
+    description: Exempt from automatic inactivity closure
+  - name: active-pr
+    color: 0e8a16
+    description: Linked open PR updated within 30 days; exempt from stale cleanup
+  # Extension classification and explicit human approval are separate.
+  - name: extension
+    color: 98baf8
+    description: Extension-related proposal or issue (classification only)
+  - name: "extension:provision-approved"
+    color: 0e8a16
+    description: Approved by a maintainer for repository provisioning
+  - name: extension-compat-regression
+    color: b60205
+    description: Released extension fails a declared host line (auto-managed)
+
+  # ── Topic (manual) ────────────────────────────────────────────────────────
+  - name: extension-api
+    color: 616fa7
+    description: Related to the extension-api package and DeerFlow's implementation of the extension API contract
 
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor

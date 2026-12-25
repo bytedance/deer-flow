@@ -359,6 +359,91 @@ def test_authorize_sandbox_calls_provider_with_correct_request(monkeypatch):
 # artifact edit) still succeeds with the sandbox sync skipped.
 
 
+@pytest.mark.anyio
+async def test_gateway_does_not_retry_legacy_acquisition_when_opted_in_provider_fails():
+    from app.gateway.authz import try_acquire_sandbox_for_request
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    provider = MagicMock()
+    provider.supports_instance_recovery = True
+    failure = NotImplementedError("failure inside the configured provider")
+    provider.acquire_instance_async = AsyncMock(side_effect=failure)
+    provider.acquire_async = AsyncMock()
+    try:
+        with pytest.raises(NotImplementedError) as caught:
+            await try_acquire_sandbox_for_request(None, provider, "thread", user_id="user", app_config=None)
+        assert caught.value is failure
+        provider.acquire_instance_async.assert_awaited_once_with("thread", user_id="user")
+        provider.acquire_async.assert_not_awaited()
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
+@pytest.mark.anyio
+async def test_gateway_reports_deferred_recovery_as_temporarily_unavailable():
+    from fastapi import HTTPException
+
+    from app.gateway.authz import try_acquire_sandbox_for_request
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    provider = MagicMock()
+    provider.supports_instance_recovery = True
+    error = SandboxRecoveryDeferredError("sandbox", "runtime health remains unverified")
+    provider.acquire_instance_async = AsyncMock(side_effect=error)
+    try:
+        with pytest.raises(HTTPException) as caught:
+            await try_acquire_sandbox_for_request(None, provider, "thread", user_id="user", app_config=None)
+        assert caught.value.status_code == 503
+        assert caught.value.detail == error.message
+        provider.acquire_instance_async.assert_awaited_once()
+        provider.acquire_async.assert_not_called()
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("instance_api", [False, True])
+async def test_gateway_can_retry_release_after_provider_error(monkeypatch, instance_api):
+    from app.gateway.authz import try_acquire_sandbox_for_request
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager
+    from deerflow.sandbox.recovery import SandboxInstanceRef
+
+    provider = MagicMock()
+    provider.supports_instance_recovery = instance_api
+    ref = SandboxInstanceRef("sandbox", provider.get.return_value)
+    provider.acquire_instance_async = AsyncMock(return_value=ref)
+    provider.acquire_async = AsyncMock(return_value="sandbox")
+    try:
+        lease = await try_acquire_sandbox_for_request(None, provider, "thread", user_id="user", app_config=None)
+        manager = get_sandbox_lease_manager(provider)
+        release = manager.release_async
+        calls = []
+
+        async def fail_once(owner, **kwargs):
+            calls.append((owner, kwargs))
+            if len(calls) == 1:
+                raise OSError("ownership store unavailable")
+            await release(owner, **kwargs)
+
+        monkeypatch.setattr(manager, "release_async", fail_once)
+        owner = lease.owner_id
+        with pytest.raises(OSError, match="ownership store"):
+            await lease.release()
+        assert lease.owner_id == owner
+        await lease.release()
+        await lease.release()
+        expected = {"expected_ref": ref} if instance_api else {}
+        assert calls == [(owner, expected), (owner, expected)]
+        if instance_api:
+            provider.release_instance.assert_called_once_with(ref)
+            provider.release.assert_not_called()
+        else:
+            provider.release.assert_called_once_with("sandbox")
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
 def test_gateway_missing_client_keeps_infrastructure_error_lease():
     from app.gateway.authz import try_acquire_sandbox_for_request
     from deerflow.sandbox.lease import discard_sandbox_lease_manager
@@ -968,6 +1053,76 @@ def _install_composed_file_authz(monkeypatch, *, allow=True):
         config=None,
     )
     return provider, sandbox, runtime
+
+
+@pytest.mark.no_auto_user
+def test_copied_sandbox_grant_expires_even_for_default_runtime(monkeypatch):
+    from contextvars import copy_context
+
+    from deerflow.sandbox import tools
+
+    provider, _, _ = _install_composed_file_authz(monkeypatch)
+    with tools.sandbox_authorization_scope(None):
+        saved = copy_context()
+        with tools.sandbox_authorization_scope(None):
+            provider.authorize.assert_called_once()
+
+    def enter_again():
+        with tools.sandbox_authorization_scope(None):
+            pass
+
+    provider.authorize.return_value = AuthzDecision(allow=False)
+    with pytest.raises(SandboxAuthorizationError):
+        saved.run(enter_again)
+    assert provider.authorize.call_count == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("change", ["runtime", "owner", "expired"])
+def test_sandbox_grant_is_limited_to_the_admitted_call(monkeypatch, change, asynchronous):
+    from contextvars import copy_context
+
+    from deerflow.sandbox import tools
+
+    provider, sandbox, outer = _install_composed_file_authz(monkeypatch)
+    observed = []
+
+    def authorize(request):
+        observed.append(request.principal.user_id)
+        return AuthzDecision(allow=len(observed) == 1)
+
+    provider.authorize.side_effect = provider.aauthorize.side_effect = authorize
+    sandbox.list_dir.return_value = ["private-marker"]
+    inner = SimpleNamespace(**vars(outer)) if change == "runtime" else outer
+    path = "/mnt/user-data/workspace"
+
+    async def run():
+        async with tools.sandbox_authorization_scope_async(outer):
+            assert "private-marker" in await tools.ls_tool.coroutine(outer, path)
+            if change == "owner":
+                inner.context["user_id"] = None
+            child = asyncio.create_task(tools.ls_tool.coroutine(inner, path))
+            if change != "expired":
+                return await child
+        return await child
+
+    if asynchronous:
+        result = asyncio.run(run())
+    else:
+        with tools.sandbox_authorization_scope(outer):
+            assert "private-marker" in tools.ls_tool.func(outer, path)
+            if change == "owner":
+                inner.context["user_id"] = None
+            if change == "expired":
+                saved = copy_context()
+            else:
+                result = tools.ls_tool.func(inner, path)
+        if change == "expired":
+            result = saved.run(tools.ls_tool.func, inner, path)
+
+    assert "private-marker" not in result
+    assert observed == ["u1", None if change == "owner" else "u1"]
+    sandbox.list_dir.assert_called_once()
 
 
 @pytest.mark.parametrize("tool_name", ["read_file", "write_file", "str_replace"])

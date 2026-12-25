@@ -11,6 +11,7 @@ from sqlalchemy import case, column, select, table, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
 
+from deerflow.persistence.coordination.model import CoordinationAssignmentRow
 from deerflow.persistence.json_compat import json_match
 from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, InvalidMetadataFilterError, ThreadMetaStore, _ProjectFilterUnset
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
@@ -219,6 +220,7 @@ class ThreadMetaRepository(ThreadMetaStore):
         status: str | None = None,
         archived: bool | None = None,
         project_id: str | None | _ProjectFilterUnset = PROJECT_FILTER_UNSET,
+        exclude_managed_workers: bool = False,
         limit: int = 100,
         offset: int = 0,
         user_id: str | None | _AutoSentinel = AUTO,
@@ -242,6 +244,8 @@ class ThreadMetaRepository(ThreadMetaStore):
             stmt = stmt.where(ThreadMetaRow.user_id == resolved_user_id)
         if status:
             stmt = stmt.where(ThreadMetaRow.status == status)
+        if exclude_managed_workers:
+            stmt = stmt.where(~ThreadMetaRow.thread_id.in_(select(CoordinationAssignmentRow.thread_id)))
 
         if metadata:
             applied = 0
@@ -295,13 +299,6 @@ class ThreadMetaRepository(ThreadMetaStore):
                 scanned += len(batch)
             return matches
 
-    async def _check_ownership(self, session: AsyncSession, thread_id: str, resolved_user_id: str | None) -> bool:
-        """Return True if the row exists and is owned (or filter bypassed)."""
-        if resolved_user_id is None:
-            return True  # explicit bypass
-        row = await session.get(ThreadMetaRow, thread_id)
-        return row is not None and row.user_id == resolved_user_id
-
     async def update_display_name(
         self,
         thread_id: str,
@@ -337,10 +334,14 @@ class ThreadMetaRepository(ThreadMetaStore):
         user_id: str | None | _AutoSentinel = AUTO,
     ) -> None:
         resolved_user_id = resolve_user_id(user_id, method_name="ThreadMetaRepository.update_status")
+        # The owner condition stays in the UPDATE itself. A separate ownership
+        # read leaves a window in which the row can move to another owner, and
+        # the write would then land on that owner's thread.
+        stmt = update(ThreadMetaRow).where(ThreadMetaRow.thread_id == thread_id)
+        if resolved_user_id is not None:
+            stmt = stmt.where(ThreadMetaRow.user_id == resolved_user_id)
         async with self._sf() as session:
-            if not await self._check_ownership(session, thread_id, resolved_user_id):
-                return
-            await session.execute(update(ThreadMetaRow).where(ThreadMetaRow.thread_id == thread_id).values(status=status, updated_at=datetime.now(UTC)))
+            await session.execute(stmt.values(status=status, updated_at=datetime.now(UTC)))
             await session.commit()
 
     async def update_metadata(

@@ -40,10 +40,17 @@ make test-blocking-io                                  # channels share the Gate
 - **Goal handoff pins the saved thread.** Recheck the conversation binding after
   confirmation delivery and run preparation. Use run-admission evidence when
   reporting a rejected start or a response lost after submission.
-- **Telegram photo fallback is narrow.** Only a photo `BadRequest` with
-  `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` is retried, once, as a
-  document with the same bytes, file name and reply target. Other errors and
-  cancellation keep their behavior. Count only the delivery that succeeds.
+- **Slack upload retries require an explicit HTTP 429.** The SDK's default retry
+  handlers cover connection failures only. At the channel layer, retry an upload
+  only when Slack reports a 429 because an ambiguous failure can follow a
+  successful share. Text replies and attachments bound each rate-limit wait so
+  a long `Retry-After` cannot tie up a shared inbound worker.
+- **Telegram attachment fallback and retry stay narrow.** A photo `BadRequest`
+  with `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` retries once as a
+  document with the same bytes, file name and reply target. Uploads retry once
+  only on a `RetryAfter` within the 60 s inline wait budget: a flood-wait
+  means it was not delivered. Transport errors, long hints and cancellation
+  keep one attempt. Count only the delivery that succeeds.
 - **Docker networking.** Channels run inside the `gateway` container, so
   `localhost` in `channels.langgraph_url` / `channels.gateway_url` points at that
   container. Compose deployments use `http://gateway:8001`.
@@ -80,8 +87,10 @@ make test-blocking-io                                  # channels share the Gate
 
 - The webhook route skips session auth and CSRF because the HMAC signature
   authenticates it. It is mounted only when `GITHUB_WEBHOOK_SECRET` is set.
-- Outbound is log-only by design. Each agent posts its own comment with `gh` from
-  its sandbox, so the manager starts the run and does not wait for it.
+- Triggers fail closed on author authorization (`allow_authors` or
+  sender-matched `allow_author_associations`).
+- Outbound is log-only. The agent uses configured GitHub tools for outbound
+  actions. Webhook admission stays independent of tool authentication.
 - Follow-up buffering while a thread is busy is process-local. Read
   [the contract](../../docs/GITHUB_AGENTS.md#follow-up-buffering-while-busy-4121)
   before you change it.

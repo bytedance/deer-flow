@@ -21,22 +21,8 @@ on:
       - 'backend/app/gateway/**'
       - 'backend/tests/conftest.py'
       - 'backend/tests/support/**'
-      - 'backend/tests/test_agent_teams_plugin.py'
       - 'backend/tests/test_bookmark_plugin.py'
       - 'backend/tests/test_bundled_extension_ci.py'
-      - 'backend/tests/test_jev_classify_extension.py'
-      - 'backend/tests/test_jev_context_extension.py'
-      - 'backend/tests/test_jev_result_screening_extension.py'
-      - 'backend/tests/test_jev_screening_pipeline.py'
-      - 'backend/tests/test_jev_screening_policy.py'
-      - 'backend/tests/test_knowledge_center_extension.py'
-      - 'backend/tests/test_knowledge_management_extension.py'
-      - 'backend/tests/test_knowledge_platform_extension.py'
-      - 'backend/tests/test_lightrag_relations_extension.py'
-      - 'backend/tests/test_report_sections_extension.py'
-      - 'backend/tests/test_retrieval_plugin_artifacts.py'
-      - 'backend/tests/test_weknora_extension.py'
-      - 'backend/tests/test_workflow_plugin.py'
       - 'backend/pyproject.toml'
       - 'backend/uv.lock'
       - 'backend/Makefile'
@@ -49,22 +35,8 @@ on:
       - 'backend/app/gateway/**'
       - 'backend/tests/conftest.py'
       - 'backend/tests/support/**'
-      - 'backend/tests/test_agent_teams_plugin.py'
       - 'backend/tests/test_bookmark_plugin.py'
       - 'backend/tests/test_bundled_extension_ci.py'
-      - 'backend/tests/test_jev_classify_extension.py'
-      - 'backend/tests/test_jev_context_extension.py'
-      - 'backend/tests/test_jev_result_screening_extension.py'
-      - 'backend/tests/test_jev_screening_pipeline.py'
-      - 'backend/tests/test_jev_screening_policy.py'
-      - 'backend/tests/test_knowledge_center_extension.py'
-      - 'backend/tests/test_knowledge_management_extension.py'
-      - 'backend/tests/test_knowledge_platform_extension.py'
-      - 'backend/tests/test_lightrag_relations_extension.py'
-      - 'backend/tests/test_report_sections_extension.py'
-      - 'backend/tests/test_retrieval_plugin_artifacts.py'
-      - 'backend/tests/test_weknora_extension.py'
-      - 'backend/tests/test_workflow_plugin.py'
       - 'backend/pyproject.toml'
       - 'backend/uv.lock'
       - 'backend/Makefile'
@@ -74,7 +46,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: bundled-extension-tests-${{ github.event.pull_request.number || github.ref }}
+  group: bundled-extension-tests-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -82,7 +54,6 @@ jobs:
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     steps:
       - uses: actions/checkout@v6
 
@@ -101,4 +72,6 @@ jobs:
 
       - name: Run bundled extension behavior tests
         working-directory: backend
+        env:
+          UV_NO_SYNC: '1'
         run: make test-bundled-extensions
