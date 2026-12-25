@@ -43,12 +43,20 @@ DeerFlow requires login by default, so API calls without a credential fail
 with 401, or 403 "CSRF token missing" for POST requests. Create a personal
 access token while logged in with `POST /api/v1/auth/pats` and the scopes
 `threads:read`, `threads:write`, `runs:create` and `runs:read` (see
-"Personal Access Tokens" in `backend/docs/API.md`), and set
-`DEERFLOW_TOKEN` to it.
+"Personal Access Tokens" in `backend/docs/API.md`), and
+`export DEERFLOW_TOKEN=dfp_...` before starting Claude Code.
 
-Add `-H "Authorization: Bearer $DEERFLOW_TOKEN"` only to the thread and run
-calls (sections 2, 3, 11 and 12) and, on deployments where the operator has
-enabled `agents_api.enabled`, to List Agents with the `agents:read` scope.
+Send the token only on the thread and run calls (sections 2, 3, 11 and 12)
+and, on deployments where the operator has enabled `agents_api.enabled`, on
+List Agents with the `agents:read` scope. Pipe the header to curl on stdin
+so the token stays out of the process list (curl 7.55 or later):
+
+```bash
+printf 'Authorization: Bearer %s\n' "$DEERFLOW_TOKEN" | curl -H @- -s -X POST "$DEERFLOW_LANGGRAPH_URL/threads" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
 The helper scripts do this automatically. Do not send the token to the
 models, skills, memory or upload routes: the Gateway checks a Bearer
 credential before the session cookie and rejects tokens there with 403.

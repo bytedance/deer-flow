@@ -4,6 +4,8 @@ A fake ``curl`` on PATH stands in for the Gateway. Like the real one, it
 rejects API calls that carry no credential (403 CSRF for POST, 401 for GET),
 checks a Bearer token before any session and refuses it on routes outside
 the PAT policy, and only serves thread history to POST with a JSON body.
+It reads ``-H @-`` headers from stdin and logs its argv, so the tests can
+check that the token never appears on the command line.
 """
 
 import json
@@ -25,11 +27,20 @@ args = sys.argv[1:]
 url = next(a for a in args if a.startswith("http"))
 path = re.sub(r"^https?://[^/]+", "", url)
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
-headers = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-H"]
+headers = []
+for i, a in enumerate(args[:-1]):
+    if a != "-H":
+        continue
+    value = args[i + 1]
+    if value.startswith("@"):
+        source = sys.stdin if value == "@-" else open(value[1:], encoding="utf-8")
+        headers.extend(line.strip() for line in source if line.strip())
+    else:
+        headers.append(value)
 auth = next((h for h in headers if h.lower().startswith("authorization:")), None)
 data = args[args.index("-d") + 1] if "-d" in args else None
 with open(os.environ["CURL_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"method": method, "path": path, "auth": auth, "data": data, "headers": headers}) + "\n")
+    log.write(json.dumps({"method": method, "path": path, "auth": auth, "data": data, "headers": headers, "argv": args}) + "\n")
 
 PAT_ROUTES = [
     ("POST", r"/api/langgraph/threads"),
@@ -94,6 +105,7 @@ def _run(
     curl.chmod(0o755)
     log = tmp_path / "curl.log"
     env = {k: v for k, v in os.environ.items() if not k.startswith("DEERFLOW_")}
+    env.pop("SESSION", None)
     env.update(
         PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         CURL_LOG=str(log),
@@ -125,6 +137,7 @@ def test_chat_sends_the_token_on_every_api_call(tmp_path: Path) -> None:
     api_calls = [c for c in calls if c["path"] != "/health"]
     assert [c["path"].rsplit("/", 1)[-1] for c in api_calls] == ["threads", "stream"]
     assert all(c["auth"] == f"Authorization: Bearer {TOKEN}" for c in api_calls)
+    assert not any(TOKEN in arg for c in calls for arg in c["argv"])
 
 
 @pytest.mark.parametrize(
@@ -141,6 +154,7 @@ def test_status_sends_the_token_on_pat_routes(tmp_path: Path, args: tuple[str, .
     assert result.returncode == 0, result.stderr
     assert expected in result.stdout
     assert [c["auth"] for c in calls] == [f"Authorization: Bearer {TOKEN}"]
+    assert not any(TOKEN in arg for arg in calls[0]["argv"])
 
 
 @pytest.mark.parametrize("command", ["models", "skills", "memory"])

@@ -27,7 +27,9 @@ MODE="${3:-pro}"
 # Send the personal access token, if set, on API requests.
 api_curl() {
   if [ -n "${DEERFLOW_TOKEN-}" ]; then
-    curl -H "Authorization: Bearer ${DEERFLOW_TOKEN}" "$@"
+    # Pass the header on stdin (curl >= 7.55) so the token stays out of
+    # the process list; printf is a builtin, so it never shows up there.
+    printf 'Authorization: Bearer %s\n' "$DEERFLOW_TOKEN" | curl -H @- "$@"
   else
     curl "$@"
   fi
