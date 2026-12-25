@@ -13,6 +13,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -349,6 +350,11 @@ def test_dry_run_performs_no_mutation():
 
 
 def test_stream_encoding_is_guarded(monkeypatch):
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
     class Narrow:
         kwargs = None
 
@@ -359,9 +365,12 @@ def test_stream_encoding_is_guarded(monkeypatch):
             return len(text)
 
     stdout, stderr = Narrow(), Narrow()
+    # Keep the fixed report fresh in main() without changing the process-wide clock.
+    monkeypatch.setattr(watcher, "dt", SimpleNamespace(datetime=FrozenDateTime, timedelta=dt.timedelta, UTC=dt.UTC))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setattr(watcher.sys, "stdout", stdout)
     monkeypatch.setattr(watcher.sys, "stderr", stderr)
     monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([entry()]))
     monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
     assert watcher.main() == 0
-    assert stdout.kwargs["encoding"] == "utf-8"
+    assert stdout.kwargs == stderr.kwargs == {"encoding": "utf-8", "errors": "backslashreplace"}

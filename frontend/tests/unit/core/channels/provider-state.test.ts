@@ -110,6 +110,33 @@ describe("providerCanConnect", () => {
     ).toBe(false);
   });
 
+  it("lets a loginless DingTalk bot bind privately with no prior binding or only a group", () => {
+    const bot = makeProvider({
+      provider: "dingtalk",
+      personal_binding_enabled: false,
+      proactive_notifications: true,
+      connection_status: "connected",
+    });
+    expect(providerCanConnect(bot)).toBe(true);
+    expect(
+      providerCanConnect(
+        { ...bot, private_notification_ready: false },
+        "connected",
+      ),
+    ).toBe(true);
+    expect(
+      providerCanConnect(
+        { ...bot, private_notification_ready: true },
+        "connected",
+      ),
+    ).toBe(false);
+    expect(providerCanConnect({ ...bot, proactive_notifications: false })).toBe(
+      false,
+    );
+    expect(providerCanConnect({ ...bot, auth_mode: "deep_link" })).toBe(false);
+    expect(providerCanConnect({ ...bot, connectable: false })).toBe(false);
+  });
+
   it("rejects a non-connectable provider", () => {
     expect(providerCanConnect(makeProvider({ connectable: false }))).toBe(
       false,
