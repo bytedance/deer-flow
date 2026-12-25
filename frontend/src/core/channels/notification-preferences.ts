@@ -9,6 +9,7 @@ export const notificationProviderIds = [
   "wecom",
   "wechat",
   "qq",
+  "dingtalk",
 ] as const;
 export type NotificationProviderId = (typeof notificationProviderIds)[number];
 
@@ -27,6 +28,8 @@ const preferencesSchema = z.object({
   wecom: z.boolean(),
   wechat: z.boolean(),
   qq: z.boolean(),
+  // Older Gateways omit this opt-in provider.
+  dingtalk: z.boolean().default(false),
   run_completed: z.boolean().optional(),
   run_failed: z.boolean().optional(),
   human_input_requested: z.boolean().optional(),

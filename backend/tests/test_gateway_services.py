@@ -5687,6 +5687,7 @@ def test_strip_internal_context_keys_scrubs_audit_attribution_and_recorders():
         "__run_loop_detection_recorder": "forged",
         "__run_tool_promotion_recorder": "forged",
         "__run_tool_progress_recorder": "forged",
+        "__run_guardrail_recorder": "forged",
         "__deerflow_thread_incarnation_metadata_guard": True,
     }
     config = build_run_config(
@@ -6004,6 +6005,8 @@ async def test_run_agent_full_mode_rejects_delta_before_graph_invocation():
         set_status=set_status,
         set_status_if_not_cancelled=AsyncMock(side_effect=set_status_if_not_cancelled),
         cleanup=AsyncMock(),
+        # A real RunManager without a run_ownership config reports False.
+        heartbeat_enabled=False,
     )
     record = RunRecord(
         run_id="run-checkpoint-mode",
@@ -6084,6 +6087,8 @@ async def test_run_agent_full_mode_checks_selected_checkpoint_before_graph():
         set_status=set_status,
         set_status_if_not_cancelled=AsyncMock(side_effect=set_status_if_not_cancelled),
         cleanup=AsyncMock(),
+        # A real RunManager without a run_ownership config reports False.
+        heartbeat_enabled=False,
     )
     record = RunRecord(
         run_id="run-selected-checkpoint-mode",

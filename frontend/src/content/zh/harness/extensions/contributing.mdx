@@ -15,7 +15,7 @@ description: 从提交扩展提案、选择托管方式，到测试独立 Python
 
 ## 选择托管方式
 
-- **DeerFlow 组织托管**。在提案中申请仓库，确认包名、维护者账号、许可证和版权署名。社区维护者在 [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops) 提交建仓 PR。新项目可以使用 Python 模板，迁移项目需要确认源码仓库、完整提交 SHA 和子目录。建仓后接受 GitHub 邀请，审阅初始化 PR 和集成测试。社区可以协助维护 CI 和发布流程。
+- **DeerFlow 组织托管**。在提案中选择 **Yes, I would like a repository under deer-flow** 申请仓库，确认包名、维护者账号、许可证和版权署名。社区维护者审核提案后添加 `extension:provision-approved` 标签，触发 [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops) 的建仓 Draft PR。`extension` 仅用于分类，Draft PR 仍需维护者审核和合并。新项目可以使用 Python 模板，迁移项目需要确认源码仓库、完整提交 SHA 和子目录。建仓后接受 GitHub 邀请，审阅初始化 PR 和集成测试。社区可以协助维护 CI 和发布流程。
 - **自行托管**。你负责仓库权限、CI 和发布配置，可以沿用现有组织的流程。发布后同样可以申请收录。
 
 ## 开发和验证

@@ -1,0 +1,117 @@
+---
+title: "The Report Succeeded. Why Will the Agent Make the Same Mistake Again?"
+description: "Follow two tool results to an outdated flag, then replay a Skill Review draft, a lost response, and a rollback in DeerFlow."
+date: 2026-12-24
+tags:
+  - Extensions
+  - Skills
+  - Agent Harness
+authors:
+  - name: shaojunying
+    url: https://github.com/shaojunying
+---
+
+## The Report Succeeded. Why Will the Agent Make the Same Mistake Again?
+
+On Friday, you ask DeerFlow to build the weekly CSV report. The agent replies that the report is ready, and the file is there. It looks like there is nothing to check.
+
+Scroll back a few tool calls, though. The reporting script changed, but the skill still tells the agent to use an old flag. The first command failed. The agent read the help text, tried a different flag and wrote the file.
+
+You have this week’s report. Next Friday, the same instructions will send the agent down the same dead end.
+
+[Skill Review 0.1.0](https://github.com/deer-flow/deerflow-extension-skill-review/tree/v0.1.0) is an opt-in DeerFlow extension built for this. After a run finishes, it examines the record and drafts a revision to an existing custom skill. The skill owner decides whether to use it.
+
+We’ll follow a scripted example from the extension’s tests. The report and tool responses are fixtures, and the reviewer model’s answer is scripted too. The example lets us test the review process and its permissions. It cannot tell us how often a live model will suggest the right change.
+
+## Three tool results that explain the edit
+
+In the [CSV example](https://github.com/deer-flow/deerflow-extension-skill-review/blob/v0.1.0/tests/fakes.py#L65-L78), the agent first reads `/mnt/skills/custom/csv-report/SKILL.md`. Three results in the event log tell the story.
+
+| Event | Tool result | What we learn |
+| --- | --- | --- |
+| 5 | `error: unrecognized arguments: --fmt` | The script rejects the flag in the skill. |
+| 7 | `usage: report.py --format {csv,json}` | The help text gives us the flag and its accepted values. |
+| 9 | `wrote report.csv` | The retry with the new flag wrote the file. |
+
+Event 5 alone doesn’t tell us what to put in the skill. Event 9 alone doesn’t even tell us the skill was wrong. Together, events 5 and 7 explain a one-line edit.
+
+```diff
+-Run `python scripts/report.py --fmt csv`.
++Run `python scripts/report.py --format csv`.
+```
+
+The draft cites `evidence_seqs: [5, 7]`. The extension checks that those numbers appeared in the transcript it sent to the reviewer. If the model cites a nonexistent event 99, the extension rejects the draft. A valid reference tells you where to look. The owner still has to decide whether event 7 justifies the edit.
+
+## When does a review run?
+
+Reviewing every tool error risks turning a temporary failure into permanent instructions. So the extension waits until the end, when the reviewer can see the mistake, the recovery and the outcome together.
+
+The extension counts the lead agent’s decisions to call tools across a thread. Three tools requested in parallel count as one round. By default, once the counter reaches ten rounds and the current task finishes successfully, the extension queues that run for review. Failed, cancelled and paused runs don’t trigger a review, but they keep their count. The table above shows only the events needed to explain the edit. The test drives ten tool rounds separately to exercise the trigger.
+
+The background worker waits for the host to seal the run evidence, then works out which skill the run used. The host checks ownership and which skills the operator allows the extension to revise. The reviewer drafts a change to one eligible skill at a time.
+
+## What happens if you apply twice or roll back?
+
+A review only produces a draft. The live skill stays byte-for-byte unchanged, and only the skill owner can see the draft. Another signed-in user requesting its details gets HTTP 404. Files change only when the owner applies or reverts a draft, and both steps have safeguards.
+
+- **Applying twice writes once.** If the owner applies the same draft twice, both calls return the same operation and there is one commit.
+- **A lost response doesn’t cause a second write.** You click Apply and lose the response, and the screen still says “pending”. That is a poor reason to write the skill again. The extension first asks the host what happened to the original proposal and returns the existing operation if the host already accepted it.
+- **Reverting won’t overwrite someone else’s edit.** Normally, a revert restores the original text and appends a rollback operation, so the history is preserved. If someone edited the skill independently after approval, rolling back would overwrite the newer content. The extension returns HTTP 409 and leaves the newer file intact.
+
+The extension’s tests cover repeated approval, a lost response and a normal rollback. I also ran three local integration cases with the published 0.1.0 wheel and the DeerFlow checkout pinned below. After an independent edit, two consecutive revert attempts both returned HTTP 409 and left the newer text intact. Those tests used the host’s skill activation middleware, run journal, SQLite evidence store and skill mutation service. Only the model and scanner responses were scripted, and HTTP requests ran in process.
+
+## Known limitation: slash commands can hide the skill
+
+The extension needs to know which skill a run used before it can draft a change. It looks in two places: skill observations supplied by the host, and custom skill paths in tool arguments. If a slash command loaded the skill, the tool may see only a short command name. If the host supplied no skill observation either, the extension has no target. It skips review instead of guessing.
+
+The integration tests show the difference. When the agent loaded a custom skill through a slash command alone, the sealed snapshot had no skill observations. Skill Review returned `NO_SKILL_USED` and made zero reviewer calls. With the same skill’s path in the command, one reviewer call produced a pending draft.
+
+If a run met the threshold but no review appeared, check whether either source identified the skill. [DeerFlow #9550](https://github.com/bytedance/deer-flow/pull/9550) proposes carrying observed skill names into the sealed snapshot. That would give the extension another way to find the skill when a slash command leaves no path. The results above use unmodified main without that proposal. The CSV example reads the skill file explicitly, so it isn’t affected.
+
+## Try it yourself
+
+### Replay the tests locally
+
+Start in an empty directory with Git, uv and Python 3.12. This walkthrough was tested against DeerFlow main on December 24, 2026, at [commit 6472fc7c](https://github.com/bytedance/deer-flow/commit/6472fc7ce1ae18e720fa5574d8a477570821ec69) (2.3.0-dev), Extension API 0.2.16 and Skill Review 0.1.0. Fetching the source and dependencies needs network access. The tests use a fake host and a scripted model and require no model credentials.
+
+```sh
+git clone --depth 1 --branch v0.1.0 https://github.com/deer-flow/deerflow-extension-skill-review.git
+git init -q deer-flow
+git -C deer-flow fetch --depth 1 https://github.com/bytedance/deer-flow.git 6472fc7ce1ae18e720fa5574d8a477570821ec69
+git -C deer-flow checkout --detach 6472fc7ce1ae18e720fa5574d8a477570821ec69
+cd deerflow-extension-skill-review
+
+uv run --no-project --python 3.12 --with pytest --with pytest-asyncio --with httpx \
+  --with ../deer-flow/backend/packages/extension-api --with-editable . \
+  python -m pytest -q \
+  tests/test_review.py::test_a_tool_heavy_run_yields_one_candidate_that_the_owner_applies_and_reverts \
+  tests/test_routes.py::test_the_owner_reviews_the_diff_applies_and_reverts \
+  tests/test_review.py::test_a_run_that_used_no_custom_skill_is_skipped_without_a_model_call \
+  tests/test_review.py::test_an_apply_cancelled_after_host_admission_reconciles_on_retry
+```
+
+Expect `4 passed`. Here is what each case checks. The assertions in the tests are worth reading too.
+
+| Case | Expected result |
+| --- | --- |
+| A run reaches the threshold | One reviewer call, one pending draft and a byte-for-byte unchanged live skill. |
+| The owner applies twice and then reverts | Both calls return the same operation. There is one commit. Reverting restores the original text. |
+| No custom skill was used | The result is `NO_SKILL_USED`. The reviewer model receives zero calls. |
+| The caller is cancelled after the host accepted the commit | A retry finds the original operation and avoids a second commit. |
+
+### Use it with your own skill
+
+On a compatible development checkout with DeerFlow already configured, install the adjacent extension from the DeerFlow repository root.
+
+```sh
+make extension-install SOURCE="$PWD/../deerflow-extension-skill-review"
+make extension-list
+```
+
+Read the [full configuration example](https://github.com/deer-flow/deerflow-extension-skill-review/tree/v0.1.0#install-and-configure) first. This release requires Extension API 0.2.13 or a later 0.2.x version. Skill mutations also need a durable database, `run_events.backend: db` and a single POSIX host with local storage. Install only extensions you trust.
+
+In the `skill-review` entry in `config.yaml`, grant access to the intended owner’s evidence, a configured reviewer model and skill mutations. If you already have a custom skill named `csv-report`, narrow `host_access.skill_mutations.target_skills` to `[csv-report]`. Restart the Gateway and check `ready` at `GET /api/extension-skill-review/health`. The offline tests above do not install a skill on your host.
+
+As the owner, list proposals at `/api/extension-skill-review/candidates` and use the returned candidate ID to inspect the diff. Choose `apply` only if the change fits your environment. The host checks the proposal before committing it. If two environments still use different script versions, you might choose `discard` and keep the original instructions. An applied change can be rolled back with `revert`.
+
+The next time you review a successful run, look for the point where the agent stopped following the skill. If it had a good reason, and the same instructions would lead it astray next week, that’s the step worth showing the owner.

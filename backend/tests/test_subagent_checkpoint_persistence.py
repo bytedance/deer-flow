@@ -31,7 +31,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 
-from deerflow.config.app_config import AppConfig
+from deerflow.config.app_config import AppConfig, reset_app_config
 from deerflow.config.paths import Paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.runtime.checkpointer.async_provider import make_checkpointer
@@ -102,7 +102,7 @@ def native_executor(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def native_task_tool(native_executor, monkeypatch):
+def native_task_tool(native_executor, monkeypatch, isolated_extensions_config):
     import deerflow.subagents as package
 
     # The package export also comes from conftest's executor stub. Restore the
@@ -114,7 +114,13 @@ def native_task_tool(native_executor, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    return module.task_tool
+    # The child can cache the temporary YAML process-wide. Standalone MCP
+    # callers use the presence of that cache to decide whether to load YAML.
+    reset_app_config()
+    try:
+        yield module.task_tool
+    finally:
+        reset_app_config()
 
 
 def _config(tmp_path, *, enabled=True, mode="full"):
@@ -191,10 +197,7 @@ async def test_task_tool_checkpoint_history_reopens_with_delegation_identity(nat
     app_config = _config(tmp_path, enabled=enabled, mode=mode)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(app_config.model_dump_json(), encoding="utf-8")
-    extensions_path = tmp_path / "extensions_config.json"
-    extensions_path.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [echo])
     freeze_checkpoint_channel_mode(mode)
 
@@ -644,6 +647,8 @@ async def test_gateway_runtime_installs_and_closes_peer(native_executor, tmp_pat
     from deerflow.subagents.checkpoints import _runtimes
 
     config = _config(tmp_path)
+    # Child checkpoints must persist even when the operator opts out of event persistence.
+    config.run_events.backend = "memory"
     app = FastAPI()
     async with langgraph_runtime(app, config):
         saver = app.state.checkpointer

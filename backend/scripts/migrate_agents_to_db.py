@@ -85,8 +85,8 @@ def main() -> int:
 
     asyncio.run(init_engine_from_config(config.database))
 
-    agent_dest = SqlAgentStore(config.database.app_sync_sqlalchemy_url)
-    managed_dest = SqlManagedSubagentStore(config.database.app_sync_sqlalchemy_url)
+    agent_dest = SqlAgentStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
+    managed_dest = SqlManagedSubagentStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
     imported_agents = 0
     skipped_agents = 0
     for user_id, cfg in agents:

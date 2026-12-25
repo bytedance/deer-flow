@@ -11,6 +11,7 @@ import string
 from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import islice, pairwise
 from pathlib import Path
@@ -35,7 +36,7 @@ from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner, resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox.command_scope import command_owner
 from deerflow.sandbox.exceptions import (
     SandboxAuthorizationError,
@@ -87,17 +88,23 @@ from deerflow.utils.messages import is_real_user_message
 
 logger = logging.getLogger(__name__)
 
-# The read-before-write middleware can enter the sandbox before or after the
-# tool body. Scope this marker to the complete composed invocation so all of
-# those entries share one live provider decision. Context variables are copied
-# into ``asyncio.to_thread`` workers, keeping the handoff task-local.
 # The async wrapper admits the operation before dispatching its sync body.
 # Pin that exact client so execution and its cancellation signal share a generation.
 _ADMITTED_SANDBOX: ContextVar[tuple[Runtime, Sandbox] | None] = ContextVar("admitted_tool_sandbox", default=None)
-_SANDBOX_AUTHORIZATION_CHECKED: ContextVar[bool] = ContextVar(
-    "deerflow_sandbox_authorization_checked",
-    default=False,
-)
+
+
+_EXPIRED_SANDBOX_GRANT = object()
+
+
+@dataclass
+class _SandboxGrant:
+    """Share a live decision across read-before-write and the tool's worker thread."""
+
+    runtime: object
+    owner: str | None
+
+
+_SANDBOX_GRANT: ContextVar[_SandboxGrant | None] = ContextVar("deerflow_sandbox_grant", default=None)
 
 _ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w])(?<!:/)/(?:[^\s\"'`;&|<>()]+)")
 # ``$NAME/...`` expands to a host path at runtime (``$HOME/.ssh/id_rsa``), but
@@ -2251,40 +2258,47 @@ async def _rollback_failed_sandbox_lookup_async(
         )
 
 
-@contextmanager
-def sandbox_authorization_scope(runtime: Runtime) -> Iterator[None]:
-    """Authorize once for one complete synchronous sandbox tool invocation."""
-    if _SANDBOX_AUTHORIZATION_CHECKED.get():
-        yield
-        return
+def _has_sandbox_grant(runtime: Runtime) -> bool:
+    grant = _SANDBOX_GRANT.get()
+    return grant is not None and grant.runtime is runtime and grant.owner == resolve_runtime_owner(runtime)
 
-    authorize_sandbox_execution(
-        context=runtime.context or {},
-        app_config=safe_app_config(),
-    )
-    token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
+
+@contextmanager
+def _share_sandbox_grant(runtime: Runtime, owner: str | None) -> Iterator[None]:
+    grant = _SandboxGrant(runtime, owner)
+    token = _SANDBOX_GRANT.set(grant)
     try:
         yield
     finally:
-        _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
+        # A child task may still hold a copy of this context after the call.
+        grant.runtime = _EXPIRED_SANDBOX_GRANT
+        _SANDBOX_GRANT.reset(token)
+
+
+@contextmanager
+def sandbox_authorization_scope(runtime: Runtime) -> Iterator[None]:
+    """Authorize once for one complete synchronous sandbox tool invocation."""
+    if _has_sandbox_grant(runtime):
+        yield
+        return
+
+    context = runtime_authorization_context(runtime)
+    authorize_sandbox_execution(context=context, app_config=safe_app_config())
+    with _share_sandbox_grant(runtime, context["user_id"]):
+        yield
 
 
 @asynccontextmanager
 async def sandbox_authorization_scope_async(runtime: Runtime) -> AsyncIterator[None]:
     """Authorize once for one complete asynchronous sandbox tool invocation."""
-    if _SANDBOX_AUTHORIZATION_CHECKED.get():
+    if _has_sandbox_grant(runtime):
         yield
         return
 
-    await authorize_sandbox_execution_async(
-        context=runtime.context or {},
-        app_config=await safe_app_config_async(),
-    )
-    token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
-    try:
+    context = runtime_authorization_context(runtime)
+    await authorize_sandbox_execution_async(context=context, app_config=await safe_app_config_async())
+    with _share_sandbox_grant(runtime, context["user_id"]):
         yield
-    finally:
-        _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
@@ -2394,9 +2408,9 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     # Authorization is a live execution policy, not a lifetime property of a
     # sandbox id. Re-check before both reuse and acquisition so a role or policy
     # change takes effect on the next sandbox-backed tool call.
-    if not _SANDBOX_AUTHORIZATION_CHECKED.get():
+    if not _has_sandbox_grant(runtime):
         authorize_sandbox_execution(
-            context=runtime.context or {},
+            context=runtime_authorization_context(runtime),
             app_config=safe_app_config(),
         )
 
@@ -2495,9 +2509,9 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
 
     # Keep the async path aligned with the sync path: persisted sandbox state
     # must not bypass a newly-revoked sandbox:execute grant.
-    if not _SANDBOX_AUTHORIZATION_CHECKED.get():
+    if not _has_sandbox_grant(runtime):
         await authorize_sandbox_execution_async(
-            context=runtime.context or {},
+            context=runtime_authorization_context(runtime),
             app_config=await safe_app_config_async(),
         )
 

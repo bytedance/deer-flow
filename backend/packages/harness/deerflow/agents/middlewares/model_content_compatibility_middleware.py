@@ -27,6 +27,8 @@ rewriting the *request view* at the model boundary:
   cannot fetch (anything outside ``http``/``https``/``data``) becomes the same
   placeholder — local images are meant to reach the model through the
   ``view_image`` tool, not as unresolvable URLs.
+- for Chat Completions, bare strings inside a tool result list become
+  ``text`` parts. A string is valid as the entire result but not as a list item.
 - a ``ToolMessage`` whose content is an empty list becomes a short text note.
   An MCP tool that returns nothing (a FastMCP tool returning ``None``)
   produces ``content=[]``, which serializes as ``"content": []``; Chat
@@ -210,10 +212,10 @@ def _sanitize_block(block: Any, accepts_http_file_urls: bool, supports_vision: b
 _EMPTY_TOOL_RESULT_TEXT = "[The tool completed without returning any text content.]"
 
 
-def _sanitize_message(message: AnyMessage, accepts_http_file_urls: bool, supports_vision: bool | None) -> AnyMessage:
+def _sanitize_message(message: AnyMessage, accepts_http_file_urls: bool, supports_vision: bool | None, *, text_only_tools: bool) -> AnyMessage:
     """Return *message* unchanged, or a copy with incompatible blocks replaced.
 
-    Role-agnostic on purpose: any message with list-form content can carry a
+    Only tool results need string wrapping. Any role can carry a
     persisted or imported URL block that Chat Completions cannot serialize.
     """
     content = message.content
@@ -221,18 +223,19 @@ def _sanitize_message(message: AnyMessage, accepts_http_file_urls: bool, support
         return message
     if not content and isinstance(message, ToolMessage):
         return message.model_copy(update={"content": [{"type": "text", "text": _EMPTY_TOOL_RESULT_TEXT}]})
-    patched = [_sanitize_block(block, accepts_http_file_urls, supports_vision) for block in content]
+    wrap_strings = text_only_tools and isinstance(message, ToolMessage)
+    patched = [{"type": "text", "text": block} if wrap_strings and isinstance(block, str) else _sanitize_block(block, accepts_http_file_urls, supports_vision) for block in content]
     if all(new is old for new, old in zip(patched, content, strict=True)):
         return message
     return message.model_copy(update={"content": patched})
 
 
-def _sanitize_messages(messages: list[AnyMessage], accepts_http_file_urls: bool, supports_vision: bool | None) -> list[AnyMessage] | None:
+def _sanitize_messages(messages: list[AnyMessage], accepts_http_file_urls: bool, supports_vision: bool | None, *, text_only_tools: bool) -> list[AnyMessage] | None:
     """Rewrite *messages* for the model request, or ``None`` when nothing changed."""
     updated: list[AnyMessage] = []
     changed = False
     for message in messages:
-        patched = _sanitize_message(message, accepts_http_file_urls, supports_vision)
+        patched = _sanitize_message(message, accepts_http_file_urls, supports_vision, text_only_tools=text_only_tools)
         changed = changed or patched is not message
         updated.append(patched)
     return updated if changed else None
@@ -253,8 +256,9 @@ def _uses_chat_completions(request: ModelRequest) -> bool:
     call: the model's own settings, the request's model settings and its
     provider tools. So a built-in tool such as ``{"type": "web_search"}`` or a
     Responses-only setting such as ``reasoning`` selects the Responses API, as
-    it does for the call. Function tools never select it, so only dict tools
-    are converted. A middleware inside this one runs after the rewrite, so a
+    it does for the call. Match bind_tools by converting every bound tool
+    (including custom tools), but keep the configured tools when the agent
+    uses bind instead. A middleware inside this one runs after the rewrite, so a
     tool or setting that it adds is not part of the check.
     """
     model = request.model
@@ -262,8 +266,12 @@ def _uses_chat_completions(request: ModelRequest) -> bool:
         return False
     # These private APIs mirror BaseChatOpenAI._get_request_payload. On upgrades,
     # rerun test_openai_file_url_matches_request_serializer to verify routing parity.
-    provider_tools = [convert_to_openai_tool(tool) for tool in request.tools if isinstance(tool, dict)]
-    return not model._use_responses_api({**model._default_params, **request.model_settings, "tools": provider_tools})
+    params = {**model._default_params, **request.model_settings}
+    # Structured output also calls bind_tools, replacing defaults even with
+    # no explicit tools. Any added schema tools are ordinary functions.
+    if request.tools or request.response_format is not None:
+        params["tools"] = [convert_to_openai_tool(tool) for tool in request.tools]
+    return not model._use_responses_api(params)
 
 
 def _is_tool_image(block: Any) -> bool:
@@ -422,10 +430,10 @@ class ModelContentCompatibilityMiddleware(AgentMiddleware[AgentState]):
 
     def _sanitize_request(self, request: ModelRequest) -> ModelRequest:
         supports_vision = self._supports_vision_for(request.model)
-        uses_chat_completions = _uses_chat_completions(request)
-        accepts_files = _accepts_http_file_urls(request.model, uses_chat_completions=uses_chat_completions)
-        patched = _sanitize_messages(request.messages, accepts_files, supports_vision)
-        if supports_vision is True and uses_chat_completions:
+        text_only_tools = _uses_chat_completions(request)
+        accepts_files = _accepts_http_file_urls(request.model, uses_chat_completions=text_only_tools)
+        patched = _sanitize_messages(request.messages, accepts_files, supports_vision, text_only_tools=text_only_tools)
+        if supports_vision is True and text_only_tools:
             patched = _move_tool_images_to_user_message(patched if patched is not None else request.messages) or patched
         if patched is None:
             return request
