@@ -1687,11 +1687,11 @@ async def test_runtime_with_mcp_pool_shutdown_skips_shared_session_teardown_on_b
 
 @pytest.mark.asyncio
 async def test_lifespan_conflict_preserves_cached_config_singletons_and_subagent_capacity(tmp_path, monkeypatch):
-    """Conflicting Gateway startup must reject before committing AppConfig, singletons, or shared capacity."""
+    """Conflicting Gateway startup (including ``create_app()``) must reject before committing AppConfig, singletons, or shared capacity."""
     import yaml
 
     import deerflow.config.app_config as app_config_module
-    from app.gateway.app import lifespan
+    from app.gateway.app import create_app, lifespan
     from deerflow.client import DeerFlowClient
     from deerflow.config.app_config import reset_app_config
     from deerflow.config.title_config import get_title_config, load_title_config_from_dict
@@ -1742,13 +1742,13 @@ async def test_lifespan_conflict_preserves_cached_config_singletons_and_subagent
         # 2. Edit config.yaml on disk to AIO with different title and subagent capacity settings.
         _write("aio", title_enabled=True, max_running=9)
 
-        # 3. Attempt Gateway startup using the real get_app_config() (not mocked).
+        # 3. Construct the Gateway app via create_app() and then enter lifespan using real get_app_config().
         pool = MagicMock(close_all=AsyncMock())
         computer_manager = MagicMock(close_all=AsyncMock(return_value=0))
         channel_service = MagicMock()
         channel_service.get_status.return_value = {}
         with (
-            patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
+            patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0, enable_docs=False, cors_origins=[])),
             patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
             patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
             patch("app.channels.service.start_channel_service", AsyncMock(return_value=channel_service)),
@@ -1758,8 +1758,14 @@ async def test_lifespan_conflict_preserves_cached_config_singletons_and_subagent
             patch("deerflow.mcp.session_pool.get_session_pool", return_value=pool),
             patch("deerflow.computer.get_computer_session_manager", return_value=computer_manager),
         ):
+            gateway_app = create_app()
+            # create_app() must not publish the conflicting AIO config or mutate title singletons.
+            assert app_config_module._app_config is not None
+            assert app_config_module._app_config.sandbox.use == "local"
+            assert get_title_config().enabled is False
+
             with pytest.raises(SystemExit) as exc_info:
-                async with lifespan(FastAPI()):
+                async with lifespan(gateway_app):
                     pytest.fail("conflicting AIO gateway startup must abort")
 
         assert "config.yaml" in str(exc_info.value)
@@ -1770,6 +1776,153 @@ async def test_lifespan_conflict_preserves_cached_config_singletons_and_subagent
         assert capacity_module.configured_subagent_max_running() == 3
         pool.close_all.assert_not_awaited()
         computer_manager.close_all.assert_not_awaited()
+    finally:
+        reset_app_config()
+        load_title_config_from_dict(saved_title_config.model_dump())
+        with capacity_module._state_lock:
+            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state
+
+
+@pytest.mark.asyncio
+async def test_lifespan_reuse_preserves_existing_client_provider_and_sessions_when_runtime_gate_fails(tmp_path, monkeypatch):
+    """When Gateway reuses an existing client's binding and a startup/runtime gate fails, preserve client config, capacity, provider, and sessions."""
+    import yaml
+
+    import deerflow.config.app_config as app_config_module
+    from app.gateway.app import lifespan
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.app_config import reset_app_config
+    from deerflow.config.title_config import get_title_config, load_title_config_from_dict
+    from deerflow.sandbox import sandbox_provider
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
+    from deerflow.subagents import capacity as capacity_module
+
+    local_cfg = tmp_path / "config.yaml"
+    aio_cfg = tmp_path / "aio.yaml"
+
+    def _write_local(*, title_enabled: bool, max_running: int) -> None:
+        local_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "sandbox": {"use": "local"},
+                    "database": {"backend": "memory"},
+                    "memory": {"enabled": False},
+                    "title": {"enabled": title_enabled},
+                    "subagent_runtime": {"max_running": max_running},
+                    "models": [{"name": "local-model", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    aio_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "sandbox": {"use": "aio"},
+                "database": {"backend": "memory"},
+                "memory": {"enabled": False},
+                "models": [{"name": "aio-model", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(app_config_module, "_legacy_config_candidates", lambda: ())
+
+    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
+    saved_title_config = get_title_config()
+    try:
+        reset_app_config()
+        load_title_config_from_dict({})
+        with capacity_module._state_lock:
+            capacity_module._config = capacity_module.SubagentRuntimeConfig()
+            capacity_module._controller = None
+            capacity_module._controller_loop = None
+
+        # 1. Initialize a local embedded client (title disabled, capacity 3) and materialize its provider.
+        _write_local(title_enabled=False, max_running=3)
+        DeerFlowClient(config_path=str(local_cfg))
+        local_binding = sandbox_provider.get_active_sandbox_binding()
+        local_provider = sandbox_provider.get_sandbox_provider()
+        assert local_binding is not None
+        assert local_binding.provider_id == "local"
+        assert sandbox_provider.get_initialized_sandbox_provider() is local_provider
+        assert get_title_config().enabled is False
+        assert capacity_module.configured_subagent_max_running() == 3
+
+        # 2. Edit config.yaml keeping sandbox=local but changing title=true and capacity=9,
+        # then start Gateway with GATEWAY_WORKERS=2 on memory DB.
+        _write_local(title_enabled=True, max_running=9)
+        monkeypatch.setenv("GATEWAY_WORKERS", "2")
+        pool = MagicMock(close_all=AsyncMock())
+        computer_manager = MagicMock(close_all=AsyncMock(return_value=0))
+        channel_service = MagicMock()
+        channel_service.get_status.return_value = {}
+        gateway_app = FastAPI()
+        with (
+            patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
+            patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
+            patch("app.channels.service.start_channel_service", AsyncMock(return_value=channel_service)),
+            patch("app.channels.service.stop_channel_service", AsyncMock()),
+            patch("deerflow.skills.projection.ensure_public_skill_projection"),
+            patch("deerflow.agents.memory.get_memory_manager", return_value=MagicMock()),
+            patch("deerflow.mcp.session_pool.get_session_pool", return_value=pool),
+            patch("deerflow.computer.get_computer_session_manager", return_value=computer_manager),
+        ):
+            with pytest.raises(SystemExit):
+                async with lifespan(gateway_app):
+                    pytest.fail("multi-worker gate must reject memory database")
+
+        # Pre-existing local client's config, singletons, capacity, provider, binding, and shared pools must survive intact.
+        assert sandbox_provider.get_active_sandbox_binding() is local_binding
+        assert sandbox_provider.get_initialized_sandbox_provider() is local_provider
+        assert app_config_module._app_config is not None
+        assert app_config_module._app_config.title.enabled is False
+        assert get_title_config().enabled is False
+        assert capacity_module.configured_subagent_max_running() == 3
+        pool.close_all.assert_not_awaited()
+        computer_manager.close_all.assert_not_awaited()
+
+        # 3. Also verify that when startup gates pass and provisional reuse reaches langgraph_runtime(),
+        # a later failure inside langgraph_runtime() before yield releases adoption without tearing down
+        # the existing client's provider, binding, or shared session pools.
+        monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
+        _write_local(title_enabled=False, max_running=3)
+
+        @asynccontextmanager
+        async def failing_runtime(_app, _cfg):
+            raise RuntimeError("late runtime init failure")
+            yield  # pragma: no cover
+
+        late_fail_app = FastAPI()
+        with (
+            patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
+            patch("app.gateway.app.langgraph_runtime", failing_runtime),
+            patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
+            patch("app.channels.service.start_channel_service", AsyncMock(return_value=channel_service)),
+            patch("app.channels.service.stop_channel_service", AsyncMock()),
+            patch("deerflow.skills.projection.ensure_public_skill_projection"),
+            patch("deerflow.agents.memory.get_memory_manager", return_value=MagicMock()),
+            patch("deerflow.mcp.session_pool.get_session_pool", return_value=pool),
+            patch("deerflow.computer.get_computer_session_manager", return_value=computer_manager),
+        ):
+            with pytest.raises(RuntimeError, match="late runtime init failure"):
+                async with lifespan(late_fail_app):
+                    pytest.fail("failing runtime must abort startup")
+
+        assert sandbox_provider.get_active_sandbox_binding() is local_binding
+        assert sandbox_provider.get_initialized_sandbox_provider() is local_provider
+        assert late_fail_app.state.sandbox_binding is None
+        pool.close_all.assert_not_awaited()
+        computer_manager.close_all.assert_not_awaited()
+
+        # 4. A new incompatible AIO client must still be rejected while the original local client is alive.
+        with pytest.raises(SandboxConfigBindingError, match="Sandbox configuration conflict"):
+            DeerFlowClient(config_path=str(aio_cfg))
+        assert sandbox_provider.get_active_sandbox_binding() is local_binding
+        assert sandbox_provider.get_initialized_sandbox_provider() is local_provider
     finally:
         reset_app_config()
         load_title_config_from_dict(saved_title_config.model_dump())

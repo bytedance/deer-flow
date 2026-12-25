@@ -301,15 +301,29 @@ class SandboxProvider(ABC):
 
 
 class _BindingToken:
-    """Per-binding lifecycle token tracking rollback and adoption state."""
+    """Per-binding lifecycle token tracking rollback, adoption, and bound config snapshots."""
 
-    __slots__ = ("rolled_back", "pending_adopters", "confirmed_adopters", "creator_rolled_back")
+    __slots__ = (
+        "rolled_back",
+        "pending_adopters",
+        "confirmed_adopters",
+        "creator_rolled_back",
+        "app_config_snapshot",
+        "sandbox_config_snapshot",
+    )
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        app_config_snapshot: Any | None = None,
+        sandbox_config_snapshot: Any | None = None,
+    ) -> None:
         self.rolled_back = False
         self.pending_adopters = 0
         self.confirmed_adopters = 0
         self.creator_rolled_back = False
+        self.app_config_snapshot = app_config_snapshot
+        self.sandbox_config_snapshot = sandbox_config_snapshot
 
 
 _default_sandbox_provider: SandboxProvider | None = None
@@ -426,10 +440,85 @@ def get_active_sandbox_binding() -> EffectiveSandboxBindingSpec | None:
         return _active_sandbox_binding
 
 
+def _snapshot_bound_configs(
+    sandbox_config: Any,
+    app_config: Any | None = None,
+) -> tuple[Any | None, Any | None]:
+    """Capture isolated startup snapshots for lazy provider construction.
+
+    Returns ``(app_config_snapshot, sandbox_config_snapshot)``. When only
+    *sandbox_config* is supplied (e.g., direct ``bind_sandbox_config()``),
+    captures non-sandbox fields (such as ``skills.container_path`` and
+    ``subagent_runtime``) from the loaded config or a non-committing read of
+    ``config.yaml`` (via ``defer_app_config_commit()``) without publishing
+    ``_app_config`` or applying singletons, then overlays *sandbox_config*.
+    Lightweight test stubs and mocks return ``(None, None)`` so synthetic
+    test fixtures keep their existing ``get_app_config()`` behavior.
+    """
+    from deerflow.config.app_config import (
+        AppConfig,
+        defer_app_config_commit,
+        peek_loaded_app_config,
+    )
+    from deerflow.config.app_config import get_app_config as load_app_config
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_snapshot: SandboxConfig | None = None
+    if isinstance(sandbox_config, SandboxConfig) and not _is_mock_object(sandbox_config):
+        sandbox_snapshot = sandbox_config.model_copy(deep=True)
+    elif isinstance(sandbox_config, Mapping):
+        try:
+            sandbox_snapshot = SandboxConfig.model_validate(dict(sandbox_config))
+        except Exception:
+            sandbox_snapshot = None
+
+    app_snapshot: AppConfig | None = None
+    if app_config is not None:
+        if not (isinstance(app_config, AppConfig) and not _is_mock_object(app_config)):
+            return None, None
+        try:
+            app_snapshot = app_config.model_copy(deep=True)
+        except Exception:
+            app_snapshot = app_config.model_copy()
+        if sandbox_snapshot is not None:
+            app_snapshot = app_snapshot.model_copy(update={"sandbox": sandbox_snapshot})
+    elif sandbox_snapshot is not None:
+        base = peek_loaded_app_config(use_runtime_override=False)
+        if base is None:
+            try:
+                with defer_app_config_commit():
+                    base = load_app_config(use_runtime_override=False)
+            except FileNotFoundError:
+                base = None
+        if isinstance(base, AppConfig) and not _is_mock_object(base):
+            try:
+                app_snapshot = base.model_copy(deep=True).model_copy(update={"sandbox": sandbox_snapshot})
+            except Exception:
+                app_snapshot = base.model_copy(update={"sandbox": sandbox_snapshot})
+        else:
+            app_snapshot = AppConfig(sandbox=sandbox_snapshot)
+
+    return app_snapshot, sandbox_snapshot
+
+
+def _build_bound_construction_app_config(bound_token: _BindingToken | None) -> Any | None:
+    """Return the bind-time ``AppConfig`` snapshot pinned to the bound startup settings."""
+    if bound_token is None:
+        return None
+    if bound_token.app_config_snapshot is not None:
+        return bound_token.app_config_snapshot
+    if bound_token.sandbox_config_snapshot is not None:
+        from deerflow.config.app_config import AppConfig
+
+        return AppConfig(sandbox=bound_token.sandbox_config_snapshot)
+    return None
+
+
 def _bind_sandbox_config_with_ownership(
     sandbox_config: "SandboxConfig | Any",
     *,
     descriptor: SandboxProviderDescriptor | None = None,
+    app_config: Any | None = None,
     provisional_reuse: bool = False,
 ) -> tuple[EffectiveSandboxBindingSpec, bool]:
     """Validate and bind *sandbox_config*, returning ``(spec, installed_here)``.
@@ -444,9 +533,26 @@ def _bind_sandbox_config_with_ownership(
     candidate = resolve_and_validate_sandbox_config(sandbox_config, descriptor=descriptor)
     conflicting_active: EffectiveSandboxBindingSpec | None = None
     with _provider_lock:
+        if _active_sandbox_binding is not None:
+            if _active_sandbox_binding == candidate:
+                if _active_binding_token is not None:
+                    if provisional_reuse:
+                        _active_binding_token.pending_adopters += 1
+                    else:
+                        _active_binding_token.confirmed_adopters += 1
+                return _active_sandbox_binding, False
+            conflicting_active = _active_sandbox_binding
+    if conflicting_active is not None:
+        raise _build_binding_conflict_error(conflicting_active, candidate)
+
+    app_snapshot, sandbox_snapshot = _snapshot_bound_configs(sandbox_config, app_config)
+    with _provider_lock:
         if _active_sandbox_binding is None:
             _active_sandbox_binding = candidate
-            _active_binding_token = _BindingToken()
+            _active_binding_token = _BindingToken(
+                app_config_snapshot=app_snapshot,
+                sandbox_config_snapshot=sandbox_snapshot,
+            )
             _state_generation += 1
             return candidate, True
         if _active_sandbox_binding == candidate:
@@ -463,9 +569,8 @@ def _bind_sandbox_config_with_ownership(
 def _confirm_sandbox_binding_adoption(spec: EffectiveSandboxBindingSpec) -> None:
     """Promote a provisional binding reuse to a confirmed adoption (pure locked in-memory)."""
     with _provider_lock:
-        if _active_sandbox_binding is spec and _active_binding_token is not None:
-            if _active_binding_token.pending_adopters > 0:
-                _active_binding_token.pending_adopters -= 1
+        if _active_sandbox_binding is spec and _active_binding_token is not None and _active_binding_token.pending_adopters > 0:
+            _active_binding_token.pending_adopters -= 1
             _active_binding_token.confirmed_adopters += 1
 
 
@@ -587,13 +692,14 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
 
     Returns a cached singleton instance. When a startup sandbox binding is
     active (``get_active_sandbox_binding()``), cold start resolves the provider
-    class from that bound ``factory_path`` rather than re-reading a hot-reloaded
-    ``sandbox.use`` selector from ``config.yaml`` (existing built-in providers
-    still read their own settings from ``get_app_config()`` during lazy
-    construction). Direct unbound cold starts validate and bind
-    ``get_app_config().sandbox`` synchronously; async hosts (such as the Gateway
-    lifespan) pre-bind off the event loop at startup so serving requests never
-    trigger unbound validation on the event loop.
+    class from that bound ``factory_path`` and temporarily pins
+    ``get_app_config()`` to the bound startup configuration snapshot during
+    construction so neither hot-reloaded ``config.yaml`` edits nor ambient
+    ``push_current_app_config()`` overrides can drift the lazily constructed
+    provider away from the binding. Direct unbound cold starts validate and
+    bind ``get_app_config().sandbox`` synchronously; async hosts (such as the
+    Gateway lifespan) pre-bind off the event loop at startup so serving
+    requests never trigger unbound validation on the event loop.
 
     Use ``reset_sandbox_provider()`` to clear the cache and active binding, or
     ``shutdown_sandbox_provider()`` to properly shut down and clear both.
@@ -615,14 +721,28 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     # imports, and provider constructors are plugin code and must not run under
     # a non-reentrant lock. Construction may race another caller; reconcile
     # under the lock below.
+    unbound_app_snapshot: Any | None = None
+    unbound_sandbox_snapshot: Any | None = None
     if bound is not None:
         target_spec = bound
+        construction_app_config = _build_bound_construction_app_config(bound_token)
     else:
         config = get_app_config()
         target_spec = resolve_and_validate_sandbox_config(config.sandbox)
+        unbound_app_snapshot, unbound_sandbox_snapshot = _snapshot_bound_configs(config.sandbox, config)
+        construction_app_config = unbound_app_snapshot
     factory_path = target_spec.factory_path
     cls = resolve_class(factory_path, SandboxProvider)
-    provider = cls(**kwargs)
+    if construction_app_config is not None:
+        from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+
+        push_current_app_config(construction_app_config)
+        try:
+            provider = cls(**kwargs)
+        finally:
+            pop_current_app_config()
+    else:
+        provider = cls(**kwargs)
 
     orphan: SandboxProvider | None = None
     conflicting_active: EffectiveSandboxBindingSpec | None = None
@@ -653,7 +773,10 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
         else:
             if _active_sandbox_binding is None:
                 _active_sandbox_binding = target_spec
-                _active_binding_token = _BindingToken()
+                _active_binding_token = _BindingToken(
+                    app_config_snapshot=unbound_app_snapshot,
+                    sandbox_config_snapshot=unbound_sandbox_snapshot,
+                )
             _default_sandbox_provider = provider
             _default_sandbox_factory_path = factory_path
             _default_sandbox_provider_binding = _active_sandbox_binding

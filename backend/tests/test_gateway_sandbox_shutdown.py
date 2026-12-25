@@ -382,3 +382,74 @@ def test_shutdown_failure_preserves_app_state_sandbox_binding_for_retry(monkeypa
         assert "Failed to shut down sandbox provider" in caplog.text
 
     asyncio.run(scenario())
+
+
+def test_redis_cluster_warmup_cancellation_cleans_up_provider_and_binding(monkeypatch):
+    """Cancellation while Redis Cluster warmup builds the provider must still shut it down and clear the binding."""
+    from contextlib import nullcontext
+
+    from app.gateway.app import _runtime_with_mcp_pool_shutdown
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import sandbox_provider as registry
+
+    async def scenario():
+        events = []
+        pool = _runtime(monkeypatch, events)
+        computer_manager = SimpleNamespace(close_all=AsyncMock(return_value=0))
+        monkeypatch.setattr("deerflow.computer.get_computer_session_manager", lambda: computer_manager)
+
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        created = []
+
+        class _ClusterProvider(registry.SandboxProvider):
+            def __init__(self):
+                self.shutdown_calls = 0
+                created.append(self)
+                worker_started.set()
+                assert release_worker.wait(5.0)
+
+            def acquire(self, thread_id=None, *, user_id=None):
+                return "id"
+
+            def get(self, sandbox_id):
+                return None
+
+            def release(self, sandbox_id):
+                pass
+
+            def gateway_signal_handlers(self):
+                return nullcontext()
+
+            def shutdown(self):
+                self.shutdown_calls += 1
+
+        monkeypatch.setattr(registry, "resolve_class", lambda *_args: _ClusterProvider)
+        app = FastAPI()
+        config = AppConfig(
+            sandbox={"use": "aio", "ownership": {"type": "redis", "redis_mode": "cluster"}},
+            database={"backend": "memory"},
+        )
+        context = _runtime_with_mcp_pool_shutdown(app, config)
+        enter_task = asyncio.create_task(context.__aenter__())
+        try:
+            assert await asyncio.to_thread(worker_started.wait, 5.0)
+            enter_task.cancel()
+            await asyncio.sleep(0)
+            assert not enter_task.done(), "cancellation abandoned the in-flight provider warmup worker"
+            release_worker.set()
+            with pytest.raises(asyncio.CancelledError):
+                await enter_task
+        finally:
+            release_worker.set()
+            await asyncio.gather(enter_task, return_exceptions=True)
+
+        assert len(created) == 1
+        assert created[0].shutdown_calls == 1
+        assert registry.get_initialized_sandbox_provider() is None
+        assert registry.get_active_sandbox_binding() is None
+        assert app.state.sandbox_binding is None
+        pool.close_all.assert_not_awaited()
+        computer_manager.close_all.assert_not_awaited()
+
+    asyncio.run(scenario())

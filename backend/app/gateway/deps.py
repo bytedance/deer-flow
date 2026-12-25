@@ -462,6 +462,22 @@ if TYPE_CHECKING:
     from deerflow.sandbox.config_validation import EffectiveSandboxBindingSpec, SandboxConfigValidationError
 
 
+class _DeferredStartupExit(Exception):
+    """Carry a ``SystemExit`` cleanly across ``asyncio.to_thread()`` worker boundaries."""
+
+    def __init__(self, exit_exc: SystemExit) -> None:
+        super().__init__(str(exit_exc))
+        self.exit_exc = exit_exc
+
+
+def _validate_gateway_startup_gates(config: AppConfig) -> None:
+    """Run synchronous, side-effect-free Gateway startup gates against *config*."""
+    _enforce_postgres_for_multi_worker(config)
+    _validate_checkpoint_lease_storage(config)
+    _enforce_credentials_key(config)
+    _validate_agent_storage(config)
+
+
 @dataclass
 class _GatewaySandboxBindState:
     binding: EffectiveSandboxBindingSpec | None = None
@@ -469,6 +485,7 @@ class _GatewaySandboxBindState:
     adopted_here: bool = False
     completed: bool = False
     runtime_entered: bool = False
+    startup_gates_validated: bool = False
 
 
 def _format_sandbox_startup_exit(exc: SandboxConfigValidationError) -> SystemExit:
@@ -497,7 +514,7 @@ async def _load_and_bind_gateway_startup_config(
     mutated.
     """
     from deerflow.config.app_config import validate_app_config_before_commit
-    from deerflow.sandbox.config_validation import SandboxConfigValidationError
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError, _is_mock_object
     from deerflow.sandbox.sandbox_provider import (
         _bind_sandbox_config_with_ownership,
         _release_sandbox_binding_adoption,
@@ -510,9 +527,21 @@ async def _load_and_bind_gateway_startup_config(
 
         def _bind_candidate(cfg: Any) -> None:
             nonlocal bound_in_commit
+            # Validate pure Gateway startup gates (multi-worker Postgres,
+            # checkpoint lease storage, credentials key, agent storage) before
+            # committing AppConfig singletons, mutating shared capacity, or
+            # adopting/installing a sandbox binding. Skip for lightweight test
+            # stubs that omit full AppConfig sections.
+            if isinstance(cfg, AppConfig) and not _is_mock_object(cfg):
+                _validate_gateway_startup_gates(cfg)
+                state.startup_gates_validated = True
             bindable = extract_bindable_sandbox_config(cfg)
             if bindable is not None:
-                binding, installed_here = _bind_sandbox_config_with_ownership(bindable, provisional_reuse=True)
+                binding, installed_here = _bind_sandbox_config_with_ownership(
+                    bindable,
+                    app_config=cfg,
+                    provisional_reuse=True,
+                )
                 state.binding = binding
                 if installed_here:
                     state.installed_here = True
@@ -532,17 +561,22 @@ async def _load_and_bind_gateway_startup_config(
                 state.binding = None
                 _release_sandbox_binding_adoption(binding)
 
-        with validate_app_config_before_commit(_bind_candidate, on_commit_error=_rollback_uncommitted):
-            startup_config = load_config()
+        try:
+            with validate_app_config_before_commit(_bind_candidate, on_commit_error=_rollback_uncommitted):
+                startup_config = load_config()
 
-        if not bound_in_commit:
-            _bind_candidate(startup_config)
+            if not bound_in_commit:
+                _bind_candidate(startup_config)
+        except SystemExit as exc:
+            raise _DeferredStartupExit(exc) from None
 
         state.completed = True
         return startup_config
 
     try:
         startup_config = await await_drained(asyncio.to_thread(_run_load_and_bind))
+    except _DeferredStartupExit as exc:
+        raise exc.exit_exc from None
     except SandboxConfigValidationError as exc:
         raise _format_sandbox_startup_exit(exc) from None
 
@@ -555,6 +589,13 @@ async def _load_and_bind_gateway_startup_config(
     else:
         app.state.sandbox_binding = None
         app.state._sandbox_binding_source = None
+    if state.startup_gates_validated:
+        try:
+            app.state._startup_gates_validated_source = weakref.ref(startup_config)
+        except TypeError:
+            app.state._startup_gates_validated_source = None
+    else:
+        app.state._startup_gates_validated_source = None
     return startup_config
 
 
@@ -563,6 +604,7 @@ async def _bind_gateway_sandbox_config(
     startup_config: AppConfig,
     *,
     state: _GatewaySandboxBindState | None = None,
+    provisional_reuse: bool = False,
 ) -> tuple[EffectiveSandboxBindingSpec | None, bool]:
     """Validate and bind startup sandbox config off the event loop and record it on ``app.state``."""
     from deerflow.sandbox.config_validation import SandboxConfigValidationError
@@ -580,10 +622,16 @@ async def _bind_gateway_sandbox_config(
         return None, False
 
     def _run_bind() -> tuple[EffectiveSandboxBindingSpec, bool]:
-        binding, installed_here = _bind_sandbox_config_with_ownership(bindable)
+        binding, installed_here = _bind_sandbox_config_with_ownership(
+            bindable,
+            app_config=startup_config,
+            provisional_reuse=provisional_reuse,
+        )
         if state is not None:
             state.binding = binding
             state.installed_here = installed_here
+            if not installed_here and provisional_reuse:
+                state.adopted_here = True
         return binding, installed_here
 
     try:
@@ -614,14 +662,14 @@ async def _rollback_gateway_sandbox_bind(app: FastAPI, state: _GatewaySandboxBin
                 app.state.sandbox_binding = None
                 app.state._sandbox_binding_source = None
     elif state.adopted_here and state.binding is not None:
-        from deerflow.sandbox.sandbox_provider import _release_sandbox_binding_adoption, get_active_sandbox_binding
+        from deerflow.sandbox.sandbox_provider import _release_sandbox_binding_adoption
 
         binding = state.binding
         state.adopted_here = False
         try:
             await await_drained(asyncio.to_thread(_release_sandbox_binding_adoption, binding))
         finally:
-            if getattr(app.state, "sandbox_binding", None) is binding and get_active_sandbox_binding() is not binding:
+            if getattr(app.state, "sandbox_binding", None) is binding:
                 app.state.sandbox_binding = None
                 app.state._sandbox_binding_source = None
 
@@ -1097,15 +1145,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     # ------------------------------------------------------------------
     # Multi-worker safety gate: reject SQLite when GATEWAY_WORKERS > 1.
     # SQLite write-locks cannot support concurrent multi-process access.
+    # Skip re-running when `_load_and_bind_gateway_startup_config` already
+    # validated this exact startup_config so warnings are not emitted twice.
     # ------------------------------------------------------------------
-    _enforce_postgres_for_multi_worker(startup_config)
-    _validate_checkpoint_lease_storage(startup_config)
-    # Reject a malformed DEER_FLOW_CREDENTIALS_KEY, or a missing one where
-    # declared instances store credentials but cannot share the generated file.
-    _enforce_credentials_key(startup_config)
-    # Reject agent_storage.backend='db' on a non-durable database, and warn on
-    # node-divergent file storage under multi-worker Postgres.
-    _validate_agent_storage(startup_config)
+    validated_gates_ref = getattr(app.state, "_startup_gates_validated_source", None)
+    if validated_gates_ref is None or validated_gates_ref() is not startup_config:
+        _validate_gateway_startup_gates(startup_config)
 
     from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
 

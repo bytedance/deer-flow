@@ -792,6 +792,25 @@ _pending_commit_app_config: ContextVar[AppConfig | None] = ContextVar(
     "deerflow_pending_commit_app_config",
     default=None,
 )
+_app_config_skip_commit: ContextVar[bool] = ContextVar(
+    "deerflow_app_config_skip_commit",
+    default=False,
+)
+
+
+@contextmanager
+def defer_app_config_commit() -> Iterator[None]:
+    """Read ``AppConfig`` without publishing the cache or applying config singletons.
+
+    While active in the current context, a ``get_app_config()`` reload parses
+    ``config.yaml`` with ``apply_singletons=False`` and returns the candidate
+    ``AppConfig`` without mutating ``_app_config`` or any process singletons.
+    """
+    token = _app_config_skip_commit.set(True)
+    try:
+        yield
+    finally:
+        _app_config_skip_commit.reset(token)
 
 
 @contextmanager
@@ -822,6 +841,24 @@ def _get_config_mtime(config_path: Path) -> float | None:
         return config_path.stat().st_mtime
     except OSError:
         return None
+
+
+def _parse_app_config_without_commit(
+    config_path: str | None = None,
+    *,
+    extensions_source: ExtensionsConfig | None = None,
+) -> AppConfig:
+    """Parse ``config.yaml`` into a candidate ``AppConfig`` without mutating cache or singletons."""
+    resolved_path = AppConfig.resolve_config_path(config_path).absolute()
+    if extensions_source is None:
+        extensions_source = get_extensions_config()
+    raw, _signature = _read_config_with_signature(resolved_path)
+    return AppConfig._from_yaml_text(
+        raw.decode("utf-8"),
+        resolved_path,
+        extensions_source,
+        apply_singletons=False,
+    )
 
 
 def _load_and_cache_app_config(config_path: str | None = None, *, extensions_source: ExtensionsConfig | None = None) -> AppConfig:
@@ -921,18 +958,23 @@ def get_app_config(*, use_runtime_override: bool = True) -> AppConfig:
 
         should_reload = _app_config is None or _app_config_path != resolved_path or _app_config_signature != current_signature or current_extensions_source is not _app_config_extensions_source
         if should_reload:
-            if _app_config_path == resolved_path and _app_config_mtime is not None and current_mtime is not None and _app_config_mtime != current_mtime:
-                logger.info(
-                    "Config file has been modified (mtime: %s -> %s), reloading AppConfig",
-                    _app_config_mtime,
-                    current_mtime,
-                )
-            elif _app_config_path == resolved_path and _app_config_signature != current_signature:
-                logger.info("Config file content signature changed, reloading AppConfig")
-            elif _app_config_path == resolved_path:
-                logger.info("Extensions config changed, reloading AppConfig")
-            _load_and_cache_app_config(str(resolved_path), extensions_source=current_extensions_source)
-        config = _app_config
+            if _app_config_skip_commit.get():
+                config = _parse_app_config_without_commit(str(resolved_path), extensions_source=current_extensions_source)
+            else:
+                if _app_config_path == resolved_path and _app_config_mtime is not None and current_mtime is not None and _app_config_mtime != current_mtime:
+                    logger.info(
+                        "Config file has been modified (mtime: %s -> %s), reloading AppConfig",
+                        _app_config_mtime,
+                        current_mtime,
+                    )
+                elif _app_config_path == resolved_path and _app_config_signature != current_signature:
+                    logger.info("Config file content signature changed, reloading AppConfig")
+                elif _app_config_path == resolved_path:
+                    logger.info("Extensions config changed, reloading AppConfig")
+                _load_and_cache_app_config(str(resolved_path), extensions_source=current_extensions_source)
+                config = _app_config
+        else:
+            config = _app_config
     from deerflow.config.managed_models import merge_managed_models
 
     return merge_managed_models(config)

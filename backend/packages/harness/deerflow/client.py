@@ -329,7 +329,11 @@ class DeerFlowClient:
             _check_checkpoint_mode_compatible(cfg)
             bindable = extract_bindable_sandbox_config(cfg)
             if bindable is not None:
-                binding, installed_here = _bind_sandbox_config_with_ownership(bindable, provisional_reuse=True)
+                binding, installed_here = _bind_sandbox_config_with_ownership(
+                    bindable,
+                    app_config=cfg,
+                    provisional_reuse=True,
+                )
                 if installed_here:
                     if owned_binding is None:
                         owned_binding = binding

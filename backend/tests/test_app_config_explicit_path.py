@@ -1042,3 +1042,116 @@ def test_client_explicit_config_path_uses_reloaded_config_despite_runtime_overri
         assert ambient_binding.provider_id == "aio"
     finally:
         pop_current_app_config()
+
+
+def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and_disk_reload(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lazy provider construction must read the bound startup settings, not an active override or hot-reloaded file."""
+    import importlib
+    from unittest.mock import MagicMock
+
+    from deerflow.config.app_config import peek_current_app_config, pop_current_app_config, push_current_app_config
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_create_backend", lambda _self: MagicMock(list_running=lambda: []))
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
+
+    startup_cfg = isolated_project / "aio-startup.yaml"
+    _write_config(
+        startup_cfg,
+        model_name="startup-model",
+        sandbox={"use": "aio", "image": "startup:v1", "idle_timeout": 0},
+    )
+
+    aio_override = AppConfig(
+        sandbox={"use": "aio", "image": "ambient:v2", "idle_timeout": 0},
+        models=[{"name": "override-model", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+    )
+
+    # 1. With an AIO runtime override selecting ambient:v2, bind startup:v1 via explicit config_path
+    # and lazily construct the provider BEFORE popping the override.
+    push_current_app_config(aio_override)
+    try:
+        client1 = DeerFlowClient(config_path=str(startup_cfg))
+        assert client1._app_config.sandbox.image == "startup:v1"
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert provider._config["image"] == "startup:v1"
+        # Caller's runtime override must remain restored after construction.
+        assert peek_current_app_config() is aio_override
+    finally:
+        pop_current_app_config()
+
+    try:
+        # A second client using the original file reuses the exact same startup:v1 provider.
+        client2 = DeerFlowClient(config_path=str(startup_cfg))
+        assert client2._app_config.sandbox.image == "startup:v1"
+        assert sandbox_provider_module.get_sandbox_provider() is provider
+        assert provider._config["image"] == "startup:v1"
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # 2. Disk hot-reload before lazy construction must likewise stay pinned to the bound startup image.
+    DeerFlowClient(config_path=str(startup_cfg))
+    _write_config(
+        startup_cfg,
+        model_name="reloaded-model",
+        sandbox={"use": "aio", "image": "reloaded:v2", "idle_timeout": 0},
+    )
+    assert get_app_config().sandbox.image == "reloaded:v2"
+    try:
+        reloaded_provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(reloaded_provider, aio_mod.AioSandboxProvider)
+        assert reloaded_provider._config["image"] == "startup:v1"
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # 3. Direct public bind_sandbox_config() also pins construction settings at bind time
+    # — including non-sandbox fields from config.yaml on disk — without committing _app_config.
+    disk_cfg = isolated_project / "config.yaml"
+    _write_config(
+        disk_cfg,
+        model_name="disk-model",
+        sandbox={"use": "aio", "image": "disk-default:v0", "idle_timeout": 0},
+        skills={"container_path": "/custom/skills"},
+        subagent_runtime={"max_running": 50},
+    )
+    reset_app_config()
+    sandbox_provider_module.bind_sandbox_config(
+        {"use": "aio", "image": "direct-bound:v1", "idle_timeout": 0},
+    )
+    assert app_config_module._app_config is None
+    try:
+        direct_provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(direct_provider, aio_mod.AioSandboxProvider)
+        assert direct_provider._config["image"] == "direct-bound:v1"
+        assert direct_provider._config["skills_container_path"] == "/custom/skills"
+        assert direct_provider._config["required_shell_sessions"] == 50 + aio_mod._SHELL_SESSION_HEADROOM
+        assert app_config_module._app_config is None
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # 4. Direct bind_sandbox_config() must NOT swallow an invalid config.yaml on disk,
+    # while still tolerating an absent config.yaml cleanly.
+    disk_cfg.write_text("subagent_runtime:\n  max_running: not-an-int\n", encoding="utf-8")
+    reset_app_config()
+    with pytest.raises(Exception):
+        sandbox_provider_module.bind_sandbox_config(
+            {"use": "aio", "image": "direct-bound:v1", "idle_timeout": 0},
+        )
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+    disk_cfg.unlink()
+    sandbox_provider_module.bind_sandbox_config(
+        {"use": "aio", "image": "no-file:v1", "idle_timeout": 0},
+    )
+    try:
+        no_file_provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(no_file_provider, aio_mod.AioSandboxProvider)
+        assert no_file_provider._config["image"] == "no-file:v1"
+        assert app_config_module._app_config is None
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()

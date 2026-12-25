@@ -658,20 +658,24 @@ async def _runtime_with_mcp_pool_shutdown(
     bind_state: _GatewaySandboxBindState | None = None,
 ) -> AsyncGenerator[Callable[[], Awaitable[None]] | None, None]:
     """Bind startup sandbox config, then close MCP transports and initialized sandboxes on shutdown."""
+    from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
+
     signal_handlers = ExitStack()
     if bind_state is None:
         bind_state = _GatewaySandboxBindState()
     bind_state.runtime_entered = True
-    if bind_state.adopted_here and bind_state.binding is not None:
-        from deerflow.sandbox.sandbox_provider import _confirm_sandbox_binding_adoption
-
-        _confirm_sandbox_binding_adoption(bind_state.binding)
-        bind_state.adopted_here = False
+    runtime_started = False
+    had_provider_before_enter = get_initialized_sandbox_provider() is not None
     try:
         if bind_state.completed:
             sandbox_binding = bind_state.binding
         else:
-            sandbox_binding, _installed = await _bind_gateway_sandbox_config(app, startup_config, state=bind_state)
+            sandbox_binding, _installed = await _bind_gateway_sandbox_config(
+                app,
+                startup_config,
+                state=bind_state,
+                provisional_reuse=True,
+            )
         if sandbox_binding is not None:
             logger.info(
                 "Bound sandbox provider=%s factory=%s capabilities=(isolated_bash=%s, prewarm=%s, lark_cli=%s)",
@@ -687,16 +691,33 @@ async def _runtime_with_mcp_pool_shutdown(
             provider = await await_drained(asyncio.to_thread(get_sandbox_provider))
             signal_handlers.enter_context(provider.gateway_signal_handlers())
         async with langgraph_runtime(app, startup_config) as drain_runs:
+            if bind_state.adopted_here and bind_state.binding is not None:
+                from deerflow.sandbox.sandbox_provider import _confirm_sandbox_binding_adoption
+
+                _confirm_sandbox_binding_adoption(bind_state.binding)
+                bind_state.adopted_here = False
+            runtime_started = True
             yield drain_runs
     finally:
-        # Once startup binding succeeds (or runs with a lightweight test stub),
-        # this lifespan owns process-wide session and sandbox teardown via
-        # ``hold_sandbox_shutdown_ownership()``. When startup binding itself is
-        # rejected, skip shared session pools and provider shutdown so a
-        # pre-existing active host is neither disconnected nor clobbered.
-        should_shutdown = bind_state.completed or bind_state.installed_here
+        # Only close shared session pools and shut down a pre-existing host's
+        # sandbox provider once ``langgraph_runtime`` has actually started. If
+        # startup fails or is cancelled before yielding:
+        # - if this Gateway installed a brand-new binding AND constructed a
+        #   provider during this attempt (including Redis Cluster warmup
+        #   cancelled inside ``await_drained`` or pre-yield runtime hooks),
+        #   shut down that provider and clear the binding;
+        # - if this Gateway installed a binding without constructing a provider,
+        #   roll back the binding;
+        # - if this Gateway provisionally reused an existing binding, release
+        #   that adoption only so the running host keeps its provider, binding,
+        #   and shared sessions intact;
+        # - a rejected bind leaves everything untouched.
+        provider_built_during_attempt = bind_state.installed_here and not had_provider_before_enter and get_initialized_sandbox_provider() is not None
+        should_close_sessions = runtime_started
+        should_shutdown_sandbox = runtime_started or provider_built_during_attempt
+        should_rollback_binding = not should_shutdown_sandbox and (bind_state.installed_here or bind_state.adopted_here)
         try:
-            if should_shutdown:
+            if should_close_sessions:
                 # RunManager drains active graph tasks by the time langgraph_runtime exits.
                 # Those tasks can still acquire new MCP sessions during earlier
                 # shutdown hooks, so closing the pool inside the runtime leaves fresh
@@ -732,14 +753,16 @@ async def _runtime_with_mcp_pool_shutdown(
             # ``await_drained`` completes never leaves a stale state reference
             # while preserving retry state on shutdown failure.
             try:
-                if should_shutdown:
+                if should_shutdown_sandbox:
                     from deerflow.sandbox.sandbox_provider import shutdown_sandbox_provider
 
                     await await_drained(asyncio.to_thread(shutdown_sandbox_provider))
+                elif should_rollback_binding:
+                    await _rollback_gateway_sandbox_bind(app, bind_state)
             except Exception:
                 logger.exception("Failed to shut down sandbox provider")
             finally:
-                if should_shutdown:
+                if should_shutdown_sandbox:
                     from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
 
                     active = get_active_sandbox_binding()
@@ -1460,21 +1483,25 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # of failing the boot. Only an absent config.yaml is tolerated — create_app()
     # runs at import time, and lifespan still performs strict config loading
     # before serving.
-    try:
-        configured_plugins = get_app_config().plugins
-    except FileNotFoundError:
-        logger.debug("config.yaml not found while constructing Gateway app; loading no extensions for this app instance")
-        configured_plugins = []
+    with deerflow_app_config.defer_app_config_commit():
+        try:
+            # Read plugins and load extensions without publishing a reloaded
+            # AppConfig or applying its singletons before lifespan validates
+            # startup sandbox compatibility.
+            configured_plugins = get_app_config().plugins
+        except FileNotFoundError:
+            logger.debug("config.yaml not found while constructing Gateway app; loading no extensions for this app instance")
+            configured_plugins = []
 
-    try:
-        loaded_extensions, extension_diagnostics = load_extensions(configured_plugins)
-    except ExtensionLoadError:
-        # `required: true` makes the extension part of the startup contract.
-        # Booting without it would silently change configured behaviour.
-        raise
-    except Exception:
-        logger.exception("Extension loading failed; continuing with no extensions")
-        loaded_extensions, extension_diagnostics = EMPTY_EXTENSIONS, []
+        try:
+            loaded_extensions, extension_diagnostics = load_extensions(configured_plugins)
+        except ExtensionLoadError:
+            # `required: true` makes the extension part of the startup contract.
+            # Booting without it would silently change configured behaviour.
+            raise
+        except Exception:
+            logger.exception("Extension loading failed; continuing with no extensions")
+            loaded_extensions, extension_diagnostics = EMPTY_EXTENSIONS, []
     set_loaded_extensions(loaded_extensions)
     app.state.extensions = loaded_extensions
     app.state.extension_diagnostics = initialize_runtime_diagnostics(extension_diagnostics)

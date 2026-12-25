@@ -53,17 +53,15 @@ STARTUP_ONLY_FIELDS: dict[str, str] = {
         "Gateway startup, DeerFlowClient initialization, and unbound cold get_sandbox_provider() validate and bind one process-wide "
         "EffectiveSandboxBindingSpec (get_active_sandbox_binding()) alongside the cached provider singleton (_default_sandbox_provider); "
         "bare AppConfig.from_file() does not invoke the validator automatically. After hot-reloading config.yaml, "
-        "get_app_config().sandbox reflects disk state while the active binding, cold-start provider class (factory_path), and any "
-        "already-constructed provider singleton remain pinned to startup until process restart (existing built-in providers still "
-        "read their settings from get_app_config() if lazy construction happens after a disk edit)."
+        "get_app_config().sandbox reflects disk state while the active binding, lazy provider construction snapshot, and "
+        "provider singleton remain pinned to startup until process restart."
     ),
     "sandbox.auto_restart": "AioSandboxProvider captures its cached-container liveness setting when the provider starts.",
     "sandbox.options": (
         "resolve_and_validate_sandbox_config() validates and binds provider-specific sandbox.options once at Gateway startup, "
         "DeerFlowClient initialization, and unbound cold get_sandbox_provider() (bare AppConfig.from_file() does not invoke the validator automatically); "
         "after hot-reloading config.yaml, get_app_config().sandbox reflects disk state while the active binding (get_active_sandbox_binding()), "
-        "cold-start provider class, and any already-constructed provider singleton remain pinned until process restart (existing built-in providers "
-        "still read their settings from get_app_config() if lazy construction happens after a disk edit)."
+        "lazy provider construction snapshot, and provider singleton remain pinned until process restart."
     ),
     "skills.container_path": (
         "AioSandboxProvider and E2BSandboxProvider normalize and capture the skills mount root when their provider singleton starts; "
