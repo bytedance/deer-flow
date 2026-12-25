@@ -34,6 +34,8 @@ from deerflow_extension_api import (
     InvalidRunEvidenceCursor,
     MiddlewareContributor,
     MiddlewarePlacement,
+    ModelHeadersProvider,
+    ModelRequestView,
     Placement,
     RunEventPage,
     RunEventStoreRegistry,
@@ -92,6 +94,7 @@ def test_middleware_placement_defaults():
         RunEventView,
         RunPage,
         RunStatusView,
+        ModelRequestView,
     ],
 )
 def test_every_dataclass_is_frozen(cls):
@@ -101,7 +104,7 @@ def test_every_dataclass_is_frozen(cls):
 
 @pytest.mark.parametrize(
     "cls",
-    [HostPolicySnapshot, ExtensionRuntimeDeps, TaskInfo, SystemModelRequest, SystemModelResult],
+    [HostPolicySnapshot, ExtensionRuntimeDeps, TaskInfo, SystemModelRequest, SystemModelResult, ModelRequestView],
 )
 def test_additive_dataclasses_are_constructible_with_required_fields_only(cls):
     """Fields added later must carry defaults, or old extensions break on upgrade.
@@ -218,6 +221,7 @@ def _assert_protocol_has_defaults(protocol: type, *, expects_not_implemented: bo
         ExtensionRegistry,
         ExtensionService,
         MiddlewareContributor,
+        ModelHeadersProvider,
         RunEventStoreRegistry,
         RunEvidenceReader,
         TaskLifecycleContributor,
@@ -340,6 +344,8 @@ def test_gateway_contribution_points_are_part_of_the_public_surface():
         "RunEvidenceReader",
         "RunEventPage",
         "RunPage",
+        "ModelHeadersProvider",
+        "ModelRequestView",
     ):
         assert name in deerflow_extension_api.__all__
         assert hasattr(deerflow_extension_api, name)
@@ -459,7 +465,7 @@ def test_runtime_api_version_matches_the_installed_contract_package():
     """Every additive contract slice bumps both gates together."""
     from importlib.metadata import version
 
-    assert API_VERSION == "0.2.16"
+    assert API_VERSION == "0.2.17"
     assert API_VERSION == version("deerflow-extension-api")
 
 
@@ -488,13 +494,14 @@ def test_standalone_registry_gets_no_run_event_store_default():
 
 
 def test_lookup_preserves_structural_registries_without_inferring_support_from_legacy_hooks():
-    # Freeze the 0.2.14 surface independently of future changes to the protocol.
+    # Freeze the current surface independently of future changes to the protocol.
     methods = (
         "plugin",
         "knowledge_provider",
         "workspace_search",
         "run_event_store",
         "middlewares",
+        "model_headers",
         "task_lifecycle",
         "system_model_observer",
         "agent_assembly_observer",
