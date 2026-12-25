@@ -1637,7 +1637,7 @@ class TestClientMcpSelection:
         assert discovery_session.listed == [servers["main"]["url"]]
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("scenario", ["failed", "empty", "moved", "mixed", "moved-mixed", "partial", "excluded"])
+    @pytest.mark.parametrize("scenario", ["failed", "empty", "moved", "mixed", "moved-mixed", "partial", "excluded", "bad-personal"])
     def test_deployment_discovery_retries_only_missing_selected_servers(self, offline_client, catalog_turn, discovery_session, monkeypatch, scenario):
         from langchain_mcp_adapters import sessions
 
@@ -1651,8 +1651,10 @@ class TestClientMcpSelection:
         shared = {"type": "sse", "url": "https://shared.example", "tool_name_prefix": True, "capability": {"id": "shared"}}
         servers = {"personal_shared": shared}
         extra = {**shared, "url": "https://extra.example", "capability": {"id": "extra"}}
-        if scenario in {"partial", "excluded"}:
+        if scenario in {"partial", "excluded", "bad-personal"}:
             servers["extra"] = extra
+        if scenario == "bad-personal":
+            path.write_text("{", encoding="utf-8")
 
         def save():
             deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
@@ -1685,6 +1687,10 @@ class TestClientMcpSelection:
         assert len(failures) == int(scenario != "empty")
         discovery_session.listed.clear()
         graph = turn(chosen, companion=personal)
+        if scenario == "bad-personal":
+            assert graph is None and discovery_session.listed == [shared["url"]]
+            path.write_text("{}", encoding="utf-8")
+            graph = turn(chosen)
         assert graph is not None
         if scenario in {"empty", "excluded"}:
             assert first is graph and not discovery_session.listed

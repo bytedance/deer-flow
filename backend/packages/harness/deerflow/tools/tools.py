@@ -320,7 +320,16 @@ def get_available_tools(
 
                 shared_tools = []
                 if extensions_config.get_discoverable_mcp_servers():
-                    extensions_config, shared_tools = get_deployment_catalog(extensions_config)
+
+                    def retry_selection():
+                        if mcp_plugins is None:
+                            return None
+                        try:
+                            return resolve_mcp_selection(personal_owner, extensions_config, mcp_plugins).deployment_names
+                        except Exception:
+                            return resolve_mcp_selection(None, extensions_config, mcp_plugins).deployment_names
+
+                    extensions_config, shared_tools = get_deployment_catalog(extensions_config, retry_selection=retry_selection if mcp_discovery_status is not None else None)
                 personal_tools = []
                 personal_status: McpDiscoveryStatus = {}
                 try:

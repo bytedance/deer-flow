@@ -174,8 +174,9 @@ ambiguous deployment tool from that turn. The client pairs deployment
 tools with their published configuration and refreshes a cached graph when
 a selected deployment endpoint changes, even under the same name.
 If a selected deployment server fails discovery, the client can still use
-healthy tools on this turn. It retries missing groups on the next turn
-without rediscovering successful deployment servers. An unselected failure
+healthy tools on this turn. Later turns retry only missing shared servers
+in their current selection. Concurrent readers share the retry and can use
+healthy tools without waiting for it. An unselected failure
 does not prevent graph reuse. Selected personal connection changes and
 retries after incomplete discovery take effect on the next turn. A successful empty tool
 list and a connection omitted by policy both allow reuse. For privileged
@@ -591,7 +592,8 @@ recovers, an administrator can force that reload with the cache-reset endpoint
 (`POST /api/mcp/cache/reset`, described above) instead of editing the config or
 restarting the Gateway; a config change or restart also reloads it. A server
 that answers discovery without one of its configured raw tools is a
-configuration error instead: no MCP tools load until the names match.
+configuration error. This blocks initial discovery. During a selective
+retry, the embedded client keeps the previously available tools.
 
 For deployment-level HTTP/SSE servers with `task_toolsets`, discovery, ordinary
 tool calls, and background submit/status/cancel calls share the cached access

@@ -487,7 +487,8 @@ async def test_failed_discovery_publishes_siblings_without_caching_failure(disco
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selected_failures", [1, 2], ids=["one-failure", "two-failures"])
-async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures):
+@pytest.mark.parametrize("user_scoped", [True, False], ids=["user", "deployment"])
+async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures, user_scoped):
     """The shared session stays usable across failed discoveries and eventual recovery."""
     from collections import Counter, defaultdict
     from contextlib import asynccontextmanager
@@ -503,8 +504,8 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
     from deerflow.tools.mcp_metadata import is_mcp_tool
     from deerflow.tools.tools import get_available_tools
 
-    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}
-    servers = {"shared": _stdio("shared"), "selected": _stdio("selected", user_auth=auth), "other": _stdio("other", user_auth=auth)}
+    auth = {"user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}} if user_scoped else {}
+    servers = {"shared": _stdio("shared"), "selected": _stdio("selected", **auth), "other": _stdio("other", **auth)}
     _write_config(discovery_cache, servers)
     discoveries = Counter()
     injected_errors = Counter()
