@@ -1058,6 +1058,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return any(known is model for known in state.inner_budget_known_models)
         return self._inner_context_budget
 
+    @staticmethod
+    def _inner_trim_log_level(active_at_entry: Any, state: _ModelFallbackState) -> int:
+        if active_at_entry is not None and state.active is active_at_entry:
+            return logging.DEBUG
+        return logging.WARNING
+
     def _bind_active_fallback(self, request: ModelRequest, state: _ModelFallbackState) -> ModelRequest:
         """Rebind the request to the run's active fallback, when it has one."""
         if state.active is None:
@@ -1256,6 +1262,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         entry_request = request
         state = self._fallback_state(entry_request)
+        active_fallback_at_entry = state.active
         request = self._bind_active_fallback(entry_request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
@@ -1292,7 +1299,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         while True:
             budget_probe = None
             try:
-                with track_inner_budget_probe(override_budget=overflow_budget_override) as budget_probe:
+                trim_log_level = self._inner_trim_log_level(active_fallback_at_entry, state)
+                with track_inner_budget_probe(override_budget=overflow_budget_override, trim_log_level=trim_log_level) as budget_probe:
                     response = self._bounded_model_call_sync(request, handler)
                 self._record_inner_budget_probe(state, budget_probe)
                 _raise_for_empty_response(response)
@@ -1404,6 +1412,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         entry_request = request
         state = self._fallback_state(entry_request)
+        active_fallback_at_entry = state.active
         request = self._bind_active_fallback(entry_request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
@@ -1441,7 +1450,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             while True:
                 budget_probe = None
                 try:
-                    with track_inner_budget_probe(override_budget=overflow_budget_override) as budget_probe:
+                    trim_log_level = self._inner_trim_log_level(active_fallback_at_entry, state)
+                    with track_inner_budget_probe(override_budget=overflow_budget_override, trim_log_level=trim_log_level) as budget_probe:
                         response = await self._bounded_model_call(request, handler)
                     self._record_inner_budget_probe(state, budget_probe)
                     _raise_for_empty_response(response)

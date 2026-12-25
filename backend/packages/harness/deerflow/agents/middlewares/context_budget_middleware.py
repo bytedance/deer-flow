@@ -69,6 +69,7 @@ class InnerBudgetProbe:
     output_reserve_tokens: int | None = None
     token_counter: Callable[..., int] | None = None
     known_fallback_models: tuple[Any, ...] = ()
+    trim_log_level: int = logging.WARNING
 
 
 _ACTIVE_BUDGET_PROBE: ContextVar[InnerBudgetProbe | None] = ContextVar(
@@ -78,9 +79,9 @@ _ACTIVE_BUDGET_PROBE: ContextVar[InnerBudgetProbe | None] = ContextVar(
 
 
 @contextmanager
-def track_inner_budget_probe(override_budget: int | None = None) -> Iterator[InnerBudgetProbe]:
+def track_inner_budget_probe(override_budget: int | None = None, *, trim_log_level: int = logging.WARNING) -> Iterator[InnerBudgetProbe]:
     """Bind a fresh per-attempt probe for one outer-to-inner model call."""
-    probe = InnerBudgetProbe(override_budget=override_budget)
+    probe = InnerBudgetProbe(override_budget=override_budget, trim_log_level=trim_log_level)
     token = _ACTIVE_BUDGET_PROBE.set(probe)
     try:
         yield probe
@@ -196,6 +197,8 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
 
     def _bounded_request(self, request: ModelRequest, *, trim_log_level: int = logging.WARNING) -> ModelRequest:
         probe = _ACTIVE_BUDGET_PROBE.get()
+        if probe is not None:
+            trim_log_level = probe.trim_log_level
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list) or not messages:
             if probe is not None:
