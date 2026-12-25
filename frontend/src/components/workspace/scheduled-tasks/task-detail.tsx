@@ -543,21 +543,23 @@ export function TaskDetail({
         </Section>
       )}
 
-      <Section label={st.detail.stopsWhen}>
-        <p data-testid="scheduled-task-stops-when">
-          {stops.primary}
-          {stops.reached && (
-            <span className="ml-1.5 font-medium text-sky-700 dark:text-sky-400">
-              ✓ {stops.reached}
-            </span>
-          )}
-        </p>
-        {stops.secondary.map((line) => (
-          <p key={line} className="text-muted-foreground text-xs">
-            {line}
+      {!task.is_reminder && (
+        <Section label={st.detail.stopsWhen}>
+          <p data-testid="scheduled-task-stops-when">
+            {stops.primary}
+            {stops.reached && (
+              <span className="ml-1.5 font-medium text-sky-700 dark:text-sky-400">
+                ✓ {stops.reached}
+              </span>
+            )}
           </p>
-        ))}
-      </Section>
+          {stops.secondary.map((line) => (
+            <p key={line} className="text-muted-foreground text-xs">
+              {line}
+            </p>
+          ))}
+        </Section>
+      )}
 
       {task.goal_objective && (
         <Section

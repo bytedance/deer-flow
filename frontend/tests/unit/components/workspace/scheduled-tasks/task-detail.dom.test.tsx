@@ -174,6 +174,7 @@ describe("TaskDetail", () => {
     );
     await screen.findByText("No runs yet");
     expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+    expect(screen.queryByTestId("scheduled-task-stops-when")).toBeNull();
     expect(screen.queryByRole("button", { name: "Run once now" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("button", { name: "More actions" }), {
       key: "Enter",
