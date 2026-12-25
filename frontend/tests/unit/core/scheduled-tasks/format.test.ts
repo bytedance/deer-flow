@@ -32,6 +32,26 @@ describe("formatTaskTime", () => {
     ).toBe("明天 09:00");
   });
 
+  it("shares a formatter across a history page in one zone", () => {
+    const constructors = rs.spyOn(Intl, "DateTimeFormat");
+    try {
+      const options = { ...en, timeZone: "Asia/Kathmandu" };
+      for (let minute = 0; minute < 50; minute++) {
+        const iso = new Date(NOW.getTime() + minute * 60_000).toISOString();
+        const expected = new Date(Date.parse(iso) + 345 * 60_000)
+          .toISOString()
+          .slice(11, 16);
+        expect(formatTaskTime(iso, options)).toBe(`Today ${expected}`);
+      }
+      expect(constructors.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(formatTaskTime(NOW.toISOString(), { ...en, timeZone: "UTC" })).toBe(
+        "Today 04:00",
+      );
+    } finally {
+      constructors.mockRestore();
+    }
+  });
+
   it("uses today, yesterday, a weekday within the week, then a date", () => {
     const tz = { timeZone: "Asia/Shanghai" };
     expect(formatTaskTime("2026-10-06T07:30:00Z", { ...en, ...tz })).toBe(
