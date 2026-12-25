@@ -285,8 +285,8 @@ def _authorize_model_name(
     # being silently selected at runtime.
     try:
         decision = provider.authorize(AuthzRequest(principal=principal, resource="model", action="use", target=model_name))
-        if not isinstance(decision, AuthzDecision):
-            raise TypeError("AuthorizationProvider.authorize must return AuthzDecision")
+        if not isinstance(decision, AuthzDecision) or type(decision.allow) is not bool:
+            raise TypeError("AuthorizationProvider.authorize must return AuthzDecision with a bool allow")
         if decision.allow:
             return model_name
     except Exception:
@@ -315,7 +315,7 @@ def _authorize_model_name(
             continue  # already denied above
         try:
             cb_decision = provider.authorize(AuthzRequest(principal=principal, resource="model", action="use", target=candidate))
-            if isinstance(cb_decision, AuthzDecision) and cb_decision.allow:
+            if isinstance(cb_decision, AuthzDecision) and type(cb_decision.allow) is bool and cb_decision.allow:
                 logger.warning(
                     "Model '%s' is not authorized for the current role; fallback to '%s'.",
                     model_name,

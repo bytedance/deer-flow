@@ -692,6 +692,60 @@ def test_authorize_model_name_custom_provider_no_usable_fallback_fail_open(monke
     assert result == "gpt-4"
 
 
+@pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+@pytest.mark.parametrize("fail_closed", [True, False], ids=["fail-closed", "fail-open"])
+def test_authorize_model_name_malformed_allow_follows_fail_policy(monkeypatch, allow, fail_closed):
+    """A model:use verdict without a real bool allow carries no decision."""
+    from deerflow.agents.lead_agent.agent import _authorize_model_name
+
+    class _MalformedProvider:
+        name = "malformed"
+
+        def authorize(self, request):
+            return AuthzDecision(allow=allow)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return list(candidates)
+
+    app_config = _make_app_config(["gpt-4", "claude-3"])
+    app_config.authorization = AuthorizationConfig(enabled=True, fail_closed=fail_closed, default_role="user")
+    monkeypatch.setattr("deerflow.agents.lead_agent.agent.resolve_authorization_provider", lambda config: _MalformedProvider())
+    if fail_closed:
+        with pytest.raises(ValueError, match="No models are authorized"):
+            _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config)
+    else:
+        assert _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config) == "gpt-4"
+
+
+@pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+def test_authorize_model_name_malformed_fallback_allow_is_not_selected(monkeypatch, allow):
+    """A fallback candidate whose verdict has no bool allow must not be selected."""
+    from deerflow.agents.lead_agent.agent import _authorize_model_name
+
+    class _MalformedFallbackProvider:
+        name = "malformed-fallback"
+
+        def authorize(self, request):
+            if request.target == "claude-3":
+                return AuthzDecision(allow=allow)
+            return AuthzDecision(allow=False)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return list(candidates)
+
+    app_config = _make_app_config(["gpt-4", "claude-3"])
+    app_config.authorization = AuthorizationConfig(enabled=True, fail_closed=True, default_role="user")
+    monkeypatch.setattr("deerflow.agents.lead_agent.agent.resolve_authorization_provider", lambda config: _MalformedFallbackProvider())
+    with pytest.raises(ValueError, match="No models are authorized"):
+        _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config)
+
+
 # ── DeerFlowClient._ensure_agent path ─────────────────────────────────
 # Regression for willem-bd's Round 4 coverage observation: the embedded/library
 # lead-agent construction path (``DeerFlowClient._ensure_agent``) must enforce

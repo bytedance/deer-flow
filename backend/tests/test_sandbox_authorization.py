@@ -170,6 +170,58 @@ def test_authorize_sandbox_provider_error_fail_open(monkeypatch):
     authorize_sandbox_execution(context=_context(), app_config=app_config)  # must not raise
 
 
+@pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+@pytest.mark.parametrize("fail_closed", [True, False], ids=["fail-closed", "fail-open"])
+def test_authorize_sandbox_malformed_allow_follows_fail_policy(monkeypatch, allow, fail_closed):
+    """A verdict without a real bool allow carries no decision, so it follows the provider-error policy."""
+
+    class _MalformedProvider:
+        name = "malformed"
+
+        def authorize(self, request):
+            return AuthzDecision(allow=allow)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return list(candidates)
+
+    app_config = _make_app_config()
+    _enable_authz(app_config, fail_closed=fail_closed)
+    monkeypatch.setattr("deerflow.authz.sandbox_authz.resolve_authorization_provider", lambda config: _MalformedProvider())
+    if fail_closed:
+        with pytest.raises(SandboxAuthorizationError):
+            authorize_sandbox_execution(context=_context(), app_config=app_config)
+    else:
+        authorize_sandbox_execution(context=_context(), app_config=app_config)
+
+
+@pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+def test_authorize_sandbox_async_malformed_allow_follows_fail_policy(monkeypatch, allow):
+    """The async path applies the same rule to ``aauthorize`` verdicts."""
+    from deerflow.authz.principal import build_principal_from_context
+    from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async
+
+    class _MalformedProvider:
+        name = "malformed"
+
+        async def aauthorize(self, request):
+            return AuthzDecision(allow=allow)
+
+    app_config = _make_app_config()
+    _enable_authz(app_config, fail_closed=True)
+    provider = _MalformedProvider()
+    principal = build_principal_from_context(_context(), default_role="user")
+
+    async def _inputs(**_kwargs):
+        return provider, app_config.authorization, principal
+
+    monkeypatch.setattr("deerflow.authz.sandbox_authz._resolve_authorization_inputs_async", _inputs)
+    with pytest.raises(SandboxAuthorizationError):
+        asyncio.run(authorize_sandbox_execution_async(context=_context(), app_config=app_config))
+
+
 def test_authorize_sandbox_internal_caller_uses_default_role(monkeypatch):
     """Internal callers (system_role=None) fall under default_role."""
     provider = RbacAuthorizationProvider(
