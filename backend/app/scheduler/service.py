@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
+from app.channels.connection_identity import dingtalk_notice_binding, is_dingtalk_private_binding
 from app.channels.notification_groups import is_notification_group
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
 from deerflow.persistence.channel_connections.model import ChannelConnectionRow
@@ -30,9 +31,10 @@ from deerflow.runtime import ConflictError, RunRecord
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_INTERRUPTED, RUN_ERROR_LEASE_LOST, RUN_ERROR_PAUSED_WHILE_QUEUED, RUN_ERROR_QUEUE_TIMEOUT, RUN_ERROR_RESTARTED
 from deerflow.scheduler.runtime import ScheduledLaunchClaim
-from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at, validate_timezone
 from deerflow.scheduler.stop_rule import launch_prompt
 from deerflow.trace_context import ensure_trace_context
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import validate_thread_id
 
 logger = logging.getLogger(__name__)
@@ -163,6 +165,13 @@ def _idle_notice_key(task_id: str, anchor: str) -> str:
     return f"idle:{digest[:48]}"
 
 
+def _binding_payload(binding: ChannelConnectionRow) -> dict[str, Any]:
+    """Tie a DingTalk notice to the binding it was queued for; other providers add nothing."""
+    if binding.provider != "dingtalk":
+        return {}
+    return {"binding": dingtalk_notice_binding(connection_id=binding.id, updated_at=binding.updated_at, metadata=binding.metadata_json)}
+
+
 def _notice_payload(task, occurrence, event: str, reason: str | None, *, locale: str | None) -> dict[str, Any]:
     """Payload v2 of an IM notice (rendered by ``app.scheduler.notification_text``).
 
@@ -252,6 +261,10 @@ class ScheduledTaskService:
         self._lease_owner = f"{socket.gethostname()}:{uuid.uuid4().hex}"
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._shutdown_generation = 0
+        self._start_lock = asyncio.Lock()
+        self._cancelled_tasks: set[asyncio.Task] = set()
+        self._poller_drain_timeout_seconds = 5.0
         self._skip_next_lease_reconciliation = False
         self._install_finalization_observers()
 
@@ -373,12 +386,13 @@ class ScheduledTaskService:
             binding
             for binding in bindings
             if preferences.get(binding.provider, False)
+            and (binding.provider != "dingtalk" or is_dingtalk_private_binding(workspace_id=binding.workspace_id, metadata=binding.metadata_json))
             # QQ group member OpenIDs are not the C2C recipient namespace.
             and (binding.provider != "qq" or ((binding.metadata_json or {}).get("chat_type") == "c2c" and (binding.workspace_id or "").endswith(":c2c")))
         ]
         payload = _notice_payload(task, occurrence, event, reason, locale=await self._owner_locale(session, task.user_id))
         task_run_id = occurrence.id if occurrence is not None else _idle_notice_key(task.id, lifecycle_anchor(task, occurrence, now=now))
-        recipients = [(binding.provider, binding.external_account_id, payload) for binding in bindings]
+        recipients = [(binding.provider, binding.external_account_id, {**payload, **_binding_payload(binding)}) for binding in bindings]
         if group_connection_id:
             group_row = await session.scalar(select(ChannelConnectionRow).where(ChannelConnectionRow.id == group_connection_id))
             if group_row is None:
@@ -469,6 +483,27 @@ class ScheduledTaskService:
                 # failure (e.g. the candidate query) must not skip admission or
                 # queue draining for this poll.
                 logger.exception("Failed to reconcile terminal scheduled runs")
+            # A startup repair that failed once keeps its exact identity for a
+            # targeted retry. No later single-instance poll revisits an orphaned
+            # ``running`` occurrence, or a ``running`` once parent, otherwise.
+            try:
+                retried = await self._task_run_repo.retry_pending_startup_recovery(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d scheduled occurrence(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup scheduled occurrence recovery")
+            try:
+                retried = await self._task_repo.retry_pending_startup_once_tasks(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d stuck once task(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup once task reconciliation")
         try:
             await self._expire_waiting_runs(now=now)
         except Exception:
@@ -476,28 +511,65 @@ class ScheduledTaskService:
             # poll's due-task admission. Individual rows are also isolated by
             # expire_queued_runs; this guard covers the candidate query/session.
             logger.exception("Failed to expire queued scheduled runs")
+        if self._stop.is_set():
+            return
         await self._drain_queue(now=now)
+        if self._stop.is_set():
+            return
         # Admission and execution capacity are separate. Due occurrences are
         # persisted even when all execution slots are busy; claim_queued_run()
         # applies the global launch budget under the database lock.
-        claimed = await self._task_repo.claim_due_tasks(
-            now=now,
-            lease_owner=self._lease_owner,
-            lease_seconds=self._lease_seconds,
-            limit=self._max_concurrent_runs,
+        claim_task = asyncio.ensure_future(
+            self._task_repo.claim_due_tasks(
+                now=now,
+                lease_owner=self._lease_owner,
+                lease_seconds=self._lease_seconds,
+                limit=self._max_concurrent_runs,
+            )
         )
-        for task in claimed:
-            try:
-                await self.dispatch_task(task, now=now, trigger="scheduled")
-            except Exception:
-                # A per-record failure inside one task's dispatch must not abort
-                # the rest of this poll's claimed batch: every claimed task
-                # already holds a lease, and the next tick would skip them the
-                # same way. Claim-level store failures stay loud above the loop.
-                logger.exception(
-                    "Scheduled task %s: dispatch failed; continuing with the claimed batch",
-                    task.get("id"),
-                )
+        try:
+            claimed = await asyncio.shield(claim_task)
+        except asyncio.CancelledError:
+            # Drain an in-flight claim so a transaction that already committed
+            # is not abandoned mid-flight and its leases are released immediately.
+            while not claim_task.done():
+                try:
+                    await asyncio.wait({claim_task})
+                except asyncio.CancelledError:
+                    continue
+            if not claim_task.cancelled() and claim_task.exception() is None:
+                committed = claim_task.result()
+                if committed:
+                    await await_drained(self._release_unstarted_leases(committed))
+            raise
+        if not claimed:
+            return
+        remaining_index = 0
+        try:
+            for idx, task in enumerate(claimed):
+                if self._stop.is_set():
+                    break
+                remaining_index = idx + 1
+                try:
+                    await self.dispatch_task(task, now=now, trigger="scheduled")
+                except asyncio.CancelledError:
+                    # dispatch_task may have been cancelled before queuing its
+                    # occurrence and releasing the parent lease; include this
+                    # task in owner-checked cleanup (no-op if already released).
+                    remaining_index = idx
+                    raise
+                except Exception:
+                    # A per-record failure inside one task's dispatch must not abort
+                    # the rest of this poll's claimed batch: every claimed task
+                    # already holds a lease, and the next tick would skip them the
+                    # same way. Claim-level store failures stay loud above the loop.
+                    logger.exception(
+                        "Scheduled task %s: dispatch failed; continuing with the claimed batch",
+                        task.get("id"),
+                    )
+        finally:
+            if remaining_index < len(claimed):
+                await await_drained(self._release_unstarted_leases(claimed[remaining_index:]))
 
     @staticmethod
     def _is_overlap_conflict(exc: Exception) -> bool:
@@ -704,6 +776,16 @@ class ScheduledTaskService:
             expected_lease_owner=self._lease_owner if trigger == "scheduled" else None,
             status=status,
         )
+
+    async def _release_unstarted_leases(self, tasks: list[dict[str, Any]]) -> None:
+        for task in tasks:
+            try:
+                await self._release_admission_lease(task, trigger="scheduled")
+            except Exception:
+                logger.exception(
+                    "Scheduled task %s: failed to release unstarted dispatch lease during shutdown",
+                    task.get("id"),
+                )
 
     async def _attempt_queued_run(
         self,
@@ -986,7 +1068,8 @@ class ScheduledTaskService:
         if task.get("context_mode") == "fresh_thread_per_run":
             title = origin["task_title"][:80]
             if not _zone_is_placeholder(task):
-                title = f"{title} · {scheduled_for.astimezone(ZoneInfo(task['timezone'])):%m-%d %H:%M}"
+                zone = ZoneInfo(validate_timezone(task["timezone"]))
+                title = f"{title} · {scheduled_for.astimezone(zone):%m-%d %H:%M}"
             elif run_number is not None:
                 # No zone the reader would recognise: name the run, not a UTC time.
                 title = f"{title} · #{run_number}"
@@ -1073,6 +1156,8 @@ class ScheduledTaskService:
             created_after=now - timedelta(seconds=self._queue_timeout_seconds),
         )
         for queued in queued_rows:
+            if self._stop.is_set():
+                return
             try:
                 await self._drain_queued_run(queued, now=now)
             except Exception:
@@ -1257,7 +1342,7 @@ class ScheduledTaskService:
             if persisted_run is not None and persisted_run.status != record.status.value:
                 return
             candidate_bindings = [
-                (binding.provider, binding.external_account_id)
+                (binding.provider, binding.external_account_id, _binding_payload(binding))
                 for binding in await session.scalars(
                     select(ChannelConnectionRow).where(
                         ChannelConnectionRow.owner_user_id == user_id,
@@ -1267,6 +1352,7 @@ class ScheduledTaskService:
                 if binding.provider
                 and binding.external_account_id
                 and supports_proactive_notifications(binding.provider)
+                and (binding.provider != "dingtalk" or is_dingtalk_private_binding(workspace_id=binding.workspace_id, metadata=binding.metadata_json))
                 and (binding.provider != "qq" or ((binding.metadata_json or {}).get("chat_type") == "c2c" and (binding.workspace_id or "").endswith(":c2c")))
             ]
             candidate_group_provider: str | None = None
@@ -1335,7 +1421,7 @@ class ScheduledTaskService:
             )
             if not preferences.get(event, False):
                 return
-            recipients = [(provider, target, payload) for provider, target in candidate_bindings if preferences.get(provider, False)]
+            recipients = [(provider, target, {**payload, **binding_payload}) for provider, target, binding_payload in candidate_bindings if preferences.get(provider, False)]
             if group_connection_id and candidate_group_provider and preferences.get(candidate_group_provider, False):
                 recipients.append((candidate_group_provider, group_connection_id, {**payload, "target_type": "group"}))
             for provider, target, notice_payload in recipients:
@@ -1354,37 +1440,71 @@ class ScheduledTaskService:
                 )
 
     async def start(self) -> None:
-        if self._task is not None:
+        if self._task is not None and not self._task.done() and not self._stop.is_set():
             return
-        restart_error = _RESTART_RECOVERY_ERROR
-        if self._multi_instance:
-            await self._reconcile_active_state(now=datetime.now(UTC))
-            self._skip_next_lease_reconciliation = True
-        else:
-            # This destructive sweep is safe only while Gateway lifespan awaits
-            # start(): no request or poll admission can create a run owned by
-            # this process yet. Complete occurrence -> parent recovery before
-            # returning; moving either pass into run_once() can interrupt live
-            # work or race manual admission.
-            try:
-                stale = await self._task_run_repo.mark_stale_active_runs(error=restart_error)
-                if stale:
-                    logger.warning("Marked %d stale scheduled task run(s) as interrupted after restart", stale)
-            except Exception:
-                logger.exception("Failed to sweep stale scheduled task runs at startup")
-                raise
-            try:
-                # The run rows above are only half the story: a launched `once`
-                # task is parked in "running" until the (now dead) completion hook
-                # would have finalized it.
-                stuck = await self._task_repo.cancel_stuck_once_tasks(error=restart_error)
-                if stuck:
-                    logger.warning("Reconciled %d stuck once task(s) after restart", stuck)
-            except Exception:
-                logger.exception("Failed to reconcile stuck once tasks at startup")
-                raise
-        self._stop.clear()
-        self._task = asyncio.create_task(self._run_loop())
+        generation = self._shutdown_generation
+        async with self._start_lock:
+            if generation != self._shutdown_generation:
+                return
+            if self._task is not None:
+                if self._task.done():
+                    self._task = None
+                elif self._stop.is_set():
+                    # Bound the wait for a previous poller still unwinding after a
+                    # timed-out stop() so a wedged poller cannot hang lifespan
+                    # startup indefinitely while still upholding the no-two-pollers
+                    # invariant.
+                    prev_task = self._task
+                    done, _ = await asyncio.wait({prev_task}, timeout=self._poller_drain_timeout_seconds)
+                    if prev_task not in done:
+                        logger.error(
+                            "Cannot start ScheduledTaskService: previous poller did not finish stopping within %.2fs",
+                            self._poller_drain_timeout_seconds,
+                        )
+                        raise RuntimeError("cannot start ScheduledTaskService while previous poller is still stopping")
+                    if self._task is prev_task and prev_task.done():
+                        self._task = None
+                    if generation != self._shutdown_generation:
+                        return
+                else:
+                    return
+            restart_error = _RESTART_RECOVERY_ERROR
+            if self._multi_instance:
+                await self._reconcile_active_state(now=datetime.now(UTC))
+                if generation != self._shutdown_generation:
+                    return
+                self._skip_next_lease_reconciliation = True
+            else:
+                # This destructive sweep is safe only while Gateway lifespan awaits
+                # start(): no request or poll admission can create a run owned by
+                # this process yet. Complete occurrence -> parent recovery before
+                # returning; moving either pass into run_once() can interrupt live
+                # work or race manual admission.
+                try:
+                    stale = await self._task_run_repo.mark_stale_active_runs(error=restart_error)
+                    if stale:
+                        logger.warning("Marked %d stale scheduled task run(s) as interrupted after restart", stale)
+                except Exception:
+                    logger.exception("Failed to sweep stale scheduled task runs at startup")
+                    raise
+                if generation != self._shutdown_generation:
+                    return
+                try:
+                    # The run rows above are only half the story: a launched `once`
+                    # task is parked in "running" until the (now dead) completion hook
+                    # would have finalized it.
+                    stuck = await self._task_repo.cancel_stuck_once_tasks(error=restart_error)
+                    if stuck:
+                        logger.warning("Reconciled %d stuck once task(s) after restart", stuck)
+                except Exception:
+                    logger.exception("Failed to reconcile stuck once tasks at startup")
+                    raise
+                if generation != self._shutdown_generation:
+                    return
+            self._stop.clear()
+            task = asyncio.create_task(self._run_loop())
+            self._task = task
+            task.add_done_callback(self._on_poller_done)
 
     async def _reconcile_active_state(self, *, now: datetime) -> None:
         error = _LEASE_RECOVERY_ERROR
@@ -1410,11 +1530,31 @@ class ScheduledTaskService:
             logger.exception("Failed to reconcile once tasks with leases")
 
     async def stop(self) -> None:
-        if self._task is None:
-            return
+        self._shutdown_generation += 1
         self._stop.set()
-        await self._task
-        self._task = None
+        task = self._task
+        if task is None:
+            return
+        try:
+            if not task.done():
+                await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not task.done() and task not in self._cancelled_tasks:
+                self._cancelled_tasks.add(task)
+                task.cancel()
+            raise
+        finally:
+            if self._task is task and task.done():
+                self._task = None
+
+    def _on_poller_done(self, task: asyncio.Task) -> None:
+        self._cancelled_tasks.discard(task)
+        if self._task is task:
+            self._task = None
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("Scheduled task poller exited unexpectedly", exc_info=exc)
 
     async def _run_loop(self) -> None:
         while not self._stop.is_set():

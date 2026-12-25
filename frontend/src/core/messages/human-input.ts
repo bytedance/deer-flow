@@ -749,6 +749,7 @@ export function deriveHumanInputThreadState(
   messages: Message[],
   isVisibleMessage: (message: Message) => boolean = (message) =>
     message.additional_kwargs?.hide_from_ui !== true,
+  activeRequestId?: string,
 ): HumanInputThreadState {
   const answeredResponses = new Map<string, HumanInputResponse>();
   const seenRequests = new Map<string, HumanInputRequest>();
@@ -805,7 +806,11 @@ export function deriveHumanInputThreadState(
   const latestOpenRequestId =
     [...requestOrder]
       .reverse()
-      .find((requestId) => !answeredResponses.has(requestId)) ?? null;
+      .find(
+        (requestId) =>
+          (activeRequestId === undefined || requestId === activeRequestId) &&
+          !answeredResponses.has(requestId),
+      ) ?? null;
 
   return { answeredResponses, latestOpenRequestId };
 }
@@ -813,9 +818,10 @@ export function deriveHumanInputThreadState(
 export function hasOpenHumanInputRequest(
   messages: Message[],
   isVisibleMessage?: (message: Message) => boolean,
+  activeRequestId?: string,
 ) {
   return (
-    deriveHumanInputThreadState(messages, isVisibleMessage)
+    deriveHumanInputThreadState(messages, isVisibleMessage, activeRequestId)
       .latestOpenRequestId !== null
   );
 }

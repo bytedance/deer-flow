@@ -206,6 +206,10 @@ the last card is clipped and marked `... (truncated)`. A retry of a partially
 delivered answer resumes after the cards already sent, and a reply to any of the
 cards continues the conversation.
 
+Feishu cards show Markdown images with URL targets as links. Image examples
+inside code stay literal. A closing fence ends the example with either LF or
+CRLF line endings.
+
 Discord caps a message at 2,000 characters, so a longer answer is sent as
 several messages, split at line breaks where possible. When a split falls inside
 a code block, the message ends with closing backticks and the next one reopens
@@ -284,6 +288,13 @@ Feishu/Lark inbound resource streams are read with a 20,000,000-byte cap before
 they are persisted or synced into a non-local sandbox. Oversized resources and
 per-file path failures are surfaced as a failure placeholder in the message text
 without aborting later attachments in the same inbound message.
+
+Feishu labels a resource only as an image, so its stored name comes from the
+image signature in the bytes: a JPEG sent as `capture.png` or without a name is
+saved as `capture.jpg` or `feishu_<key>.jpg`, while a name whose extension
+already matches the bytes is kept as sent. `view_image` rejects an image whose
+extension disagrees with its contents. An image with no recognized signature
+and a non-image file keep the name Feishu sent.
 
 ```mermaid
 sequenceDiagram
@@ -894,11 +905,28 @@ but lost the claim adopts the winner's thread and deletes its own, empty one;
 ## Proactive notification settings
 
 The shared outbox sends scheduled result/lifecycle notices to bound private
-identities on WeCom, Feishu/Lark, WeChat and QQ. **Settings → Notifications → IM
+identities on WeCom, Feishu/Lark, WeChat, QQ and DingTalk (private chat only). **Settings → Notifications → IM
 notifications** lists connected, push-capable apps with the same per-provider
 control. The setting is durable and owner-scoped, and also works in local
 `DEER_FLOW_AUTH_DISABLED=1` mode. It does not disable chatting, disconnect an
 account or stop a scheduled task. Browser notifications have a separate switch.
+
+DingTalk starts with push off. In **Settings → Channels**, request a binding code
+and send `/connect <code>` in a private chat with the current robot. Use a new
+code for an older binding or after switching robots. Then enable DingTalk in
+**Settings → Notifications**. A running local bot or a group chat alone cannot
+receive these updates. The robot's `allowed_users` filter still applies. An
+account can complete `/connect` without being on that list; Settings then says
+the administrator restricts it and offers no notification switch.
+Ordinary task and goal notices also require the corresponding event switch.
+DeerFlow rechecks the owner's private binding and robot immediately before
+posting each notice. Every notice records the binding and robot it was queued
+for. Disconnecting or switching robots ends delivery of the notices already
+waiting, even if the same account is linked again. If the
+lookup is unavailable, delivery waits without consuming a send attempt.
+Once DingTalk responds, a client cleanup error cannot change the result.
+If the robot accepts a message but its acknowledgement is lost, the outbox
+may send the message again when it retries.
 
 Opting out stops new enqueueing and permanently closes pending/retrying notices
 for that owner/provider, including any selected group. Re-enabling does

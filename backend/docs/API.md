@@ -315,6 +315,20 @@ and one `files` part per file. Set `mode` to `queue`. The text may be empty
 when the message includes files. Upload limits and thread write permission
 apply.
 
+On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
+queued inputs stay available as `not_applied`. Answer the question, then retry
+or remove those inputs. Their text and staged attachments are retained.
+The same recovery applies if the thread is busy, an approval is pending,
+the selected tool approval mode is unavailable or the model is no longer
+configured. The input returns to `not_applied` only after every dispatch
+attempt is known to have failed before admission. An uncertain attempt
+stays `dispatching` so a retry can reconcile the original run.
+
+Managed worker threads use a task inbox for queued text. While the worker is
+waiting for clarification, those entries remain pending. Answer in the worker
+chat; the answer runs in its own turn before the inbox continues. A queued
+task update does not answer the question. Managed workers accept text only.
+
 The input receipt and `GET /api/threads/{thread_id}/inputs` show attachment
 names and sizes. Files become readable by the Agent when the queued message's
 run starts. An available filename is preserved. If a name is taken, the
@@ -331,6 +345,13 @@ attachments and reconcile partial transfers.
 #### Create Run
 
 Execute the agent with input.
+
+On a normal follow-up at the current thread head, the worker preserves completed
+tool results visible in thread state from the last batch, along with state
+updates from those tasks (such as viewed image metadata), even if the next
+checkpoint was never saved. Explicit input fields take precedence over recovered
+fields other than messages. Sending a message does not resume unfinished
+tools. Explicit checkpoint replay and approval resumes follow separate paths.
 
 ```http
 POST /api/langgraph/threads/{thread_id}/runs
@@ -388,8 +409,9 @@ with no `Retry-After`. The same shape on `/runs/wait` returns 200
 state. Retrying a finished run through `/runs/wait` also returns that durable
 status payload rather than the latest thread checkpoint: a later run on the
 same thread may have advanced the head, and `/wait` does not claim that head
-as this run's result. That status is the durable row after completion, not
-the hydrated record from admission time. The original creating `/wait` still
+as this run's result. Even if the event stream expires before the retry reads
+its first event, `/wait` returns the durable status after completion, not the
+status at admission time. The original creating `/wait` still
 reads the checkpoint identified by its worker, even if a later run finishes first.
 If that checkpoint is unavailable, it returns the run status and error.
 Retrying a finished run whose SSE log is gone emits a `gap` frame
@@ -485,6 +507,19 @@ normally. A run with work remaining at the limit ends with status `error` and
 error envelope use the name
 `GraphRecursionError`, and the message lists up to five outputs the run created
 but did not present.
+
+Clients polling `GET /api/threads/{thread_id}/runs/{run_id}`, the run list or
+its paginated form receive an `error` string when `status` is `error`. For
+`recursion_capped`, it explains the step limit, includes the effective limit
+when available and suggests continuing the conversation. Use `stop_reason`
+for programmatic handling. Other failures return a generic summary to keep
+exception details private. Non-error runs omit the field. The run messages
+endpoint returns conversation messages and does not carry stream error frames.
+
+`POST .../runs/wait` and `POST /api/runs/wait` also always return a non-empty
+`error` string when `status` is `error`: the recorded message when present, the
+step-limit explanation for `recursion_capped` records without one, or
+`"Run failed."` otherwise. `__error__.message` matches that `error` string.
 
 **Configurable Options:**
 - `model_name` (string): Override the default model
@@ -1518,6 +1553,8 @@ Automatic Office/PDF-to-Markdown conversion is disabled by default. To enable
 host-side parsing in a trusted deployment, set
 `uploads.auto_convert_documents: true` in `config.yaml`. See
 [document conversion configuration](FILE_UPLOAD.md#支持的文档格式).
+The same setting gates formats converted by an extension that registers a
+document converter.
 
 ```http
 POST /api/threads/{thread_id}/uploads
@@ -1555,9 +1592,13 @@ Content-Type: multipart/form-data
 
 **Supported Document Formats** (converted to Markdown only when automatic conversion is enabled):
 - PDF (`.pdf`)
-- PowerPoint (`.ppt`, `.pptx`)
+- PowerPoint (`.pptx`)
 - Excel (`.xls`, `.xlsx`)
-- Word (`.doc`, `.docx`)
+- Word (`.docx`)
+
+Legacy binary `.doc` / `.ppt` uploads are stored as original files but are not
+converted to Markdown. Convert them to `.docx` / `.pptx` first, or use a
+document-conversion extension.
 
 #### List Uploaded Files
 
@@ -1907,6 +1948,29 @@ GET    /api/threads/{thread_id}/scheduled-task-events?limit=50
 POST   /api/scheduled-tasks/preview-cron
 ```
 
+A signed-in system administrator can pass a single `owner_user_id` query parameter to the
+list, detail and pause endpoints. Use the local account UUID from `GET /api/v1/admin/users`.
+For example, `GET /api/scheduled-tasks?owner_user_id=<uuid>` lists that account's tasks.
+The administrator also needs the endpoint's usual route permission. Each explicit selection,
+including one naming the caller, returns only `id`, `title`, `status`, `next_run_at` and
+`active_run_status` per task. Omit the parameter for the usual personal response.
+Operators can inspect and pause a disabled user's tasks. Pausing uses the same queue
+cancellation and active-run conflict checks as a personal request. The task keeps
+its original execution owner.
+
+This permission spans accounts within one deployment. Personal access tokens, internal
+credentials, auth-disabled identities and ordinary users cannot select an owner.
+For personal tasks, a token needs both `schedules:read` and `threads:read` to list or
+inspect tasks, and both `schedules:write` and `threads:write` to pause one.
+An invalid or repeated selector returns 422. An unknown account or a task outside the
+selected account returns 404. An existing account with no tasks returns an empty list.
+Other operations in this router reject an explicit selector with 422.
+
+Keep `INFO` logging enabled in the Gateway to capture the audit trail for explicit
+owner selections. When a selection reaches the router, it logs the actor, operation,
+task ID, outcome, trace ID and the target UUID once validated. For a pause it also
+logs whether the mutation committed.
+
 **Task fields.** Create and PATCH accept `title`, `prompt`, `schedule_type`
 (`once` | `cron` | `interval`), `schedule_spec`, `timezone`, `context_mode`,
 `thread_id`, `assistant_id`, plus:
@@ -2071,8 +2135,9 @@ stripped from client-supplied messages and state updates.
 **IM notices ("scheduled task updates").** With `channel_connections.enabled`,
 each item of `GET /api/channels/providers` carries
 `proactive_notifications` (bool): whether scheduled-task updates are pushed to
-that app. Only providers with proactive push (WeCom, Feishu/Lark, WeChat and QQ private chat today) get notices; the
-others get none, and Settings says so. An occurrence sends at most one message,
+that app. WeCom, Feishu/Lark, WeChat, QQ private chat and opt-in DingTalk private
+chat support proactive push. Settings shows which apps support it.
+An occurrence queues at most one notice per target,
 in the owner's `locale` preference (see Account Preferences), else
 `channel_connections.notification_locale`. Notices carry no IDs and no links;
 see `backend/docs/CONFIGURATION.md` for the events and the merge rule.
@@ -2520,11 +2585,16 @@ Both require `X-Expected-User-Id` matching the authenticated viewer; a stale
 account returns 409. Session mutations retain normal CSRF protection. The local
 auth-disabled default identity is supported without creating an auth account.
 
-GET and PATCH return `{ "feishu": true, "wecom": true, "wechat": true, "qq": true }`
-with the owner's effective booleans. PATCH accepts only supplied provider fields,
-strict booleans or `null` (reset to enabled); other fields are rejected. Missing
-preferences preserve the existing connected-channel default. Browser notification
-preferences and chat connection state remain independent.
+With no overrides, GET and PATCH return `{ "feishu": true, "wecom": true, "wechat": true, "qq": true, "dingtalk": false }`.
+PATCH accepts strict booleans or `null` for known provider and event fields.
+Resetting DingTalk switches it off and cancels its pending notices. Other
+providers reset to on. Ordinary tasks and goals also require the matching
+event preference (`run_completed`, `run_failed` or `human_input_requested`),
+which defaults to off. For DingTalk, `GET /api/channels/providers` reports
+`private_notification_ready` separately from runtime connection status.
+`private_notification_restricted` is `true` when a private chat is linked but
+the robot's `allowed_users` excludes it.
+Browser notification preferences and chat connection state remain independent.
 
 Opt-out and cancellation of that owner's pending/sending outbox rows for the
 provider commit together; the internal terminal reason is `disabled_by_owner`.

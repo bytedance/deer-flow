@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from support.symlinks import symlink_or_skip
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "deploy_website.py"
@@ -43,7 +44,7 @@ BUILD_ID = "build-123"
 # --- package -------------------------------------------------------------------
 
 
-def _standalone(root: Path) -> Path:
+def _standalone(root: Path, *, with_links: bool = False) -> Path:
     build = root / "standalone-build"
     files = {
         "server.js": "require('next')",
@@ -56,15 +57,19 @@ def _standalone(root: Path) -> Path:
     for relative, text in files.items():
         (build / relative).parent.mkdir(parents=True, exist_ok=True)
         (build / relative).write_text(text, encoding="utf-8")
-    (build / "node_modules" / "linked-file.js").symlink_to(Path(".pnpm") / "real" / "index.js")
-    (build / "node_modules" / "linked-dir").symlink_to(Path(".pnpm") / "real", target_is_directory=True)
+    # Links are only needed by the link-preservation assertion; keep them
+    # opt-in so the missing-asset, release and rollback cases still run on
+    # hosts that cannot create symlinks (stock Windows without Developer Mode).
+    if with_links:
+        symlink_or_skip(build / "node_modules" / "linked-file.js", Path(".pnpm") / "real" / "index.js")
+        symlink_or_skip(build / "node_modules" / "linked-dir", Path(".pnpm") / "real", target_is_directory=True)
     return build
 
 
 def test_package_puts_the_build_under_standalone_and_keeps_links(tmp_path: Path) -> None:
     output = tmp_path / "site.zip"
 
-    deploy.package(_standalone(tmp_path), output)
+    deploy.package(_standalone(tmp_path, with_links=True), output)
 
     with zipfile.ZipFile(output) as archive:
         entries = {info.filename: info for info in archive.infolist()}
@@ -88,7 +93,7 @@ def test_package_puts_the_build_under_standalone_and_keeps_links(tmp_path: Path)
 def test_package_rejects_a_link_that_would_dangle_on_vefaas(tmp_path: Path, target: Path, message: str) -> None:
     build = _standalone(tmp_path)
     (tmp_path / "outside.js").write_text("x", encoding="utf-8")
-    (build / "node_modules" / "broken.js").symlink_to(target)
+    symlink_or_skip(build / "node_modules" / "broken.js", target)
 
     with pytest.raises(deploy.DeployError, match=message):
         deploy.package(build, tmp_path / "site.zip")

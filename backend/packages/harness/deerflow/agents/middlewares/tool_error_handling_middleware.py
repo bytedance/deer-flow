@@ -4,9 +4,10 @@ import asyncio
 import logging
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, override
 
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain.agents.middleware.types import ModelCallResult
@@ -117,7 +118,11 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     @staticmethod
     def _model_request(request: ModelRequest) -> ModelRequest:
         messages = [tool_result_for_model(message) if isinstance(message, ToolMessage) else message for message in request.messages]
-        if all(projected is original for projected, original in zip(messages, request.messages, strict=True)):
+        messages_changed = any(projected is not original for projected, original in zip(messages, request.messages, strict=True))
+        # With tools bound, add the contract from the first call: a system prompt
+        # that changes after the first tool result invalidates provider prefix
+        # caches and the signatures of earlier Anthropic thinking blocks.
+        if not messages_changed and not request.tools:
             return request
         system = request.system_message
         if system is None:
@@ -125,6 +130,8 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         elif not system.additional_kwargs.get(_TOOL_RESULT_CONTRACT_KEY):
             content = system.content + "\n\n" + _TOOL_RESULT_CONTRACT if isinstance(system.content, str) else [*system.content, {"type": "text", "text": _TOOL_RESULT_CONTRACT}]
             system = system.model_copy(update={"content": content, "additional_kwargs": {**system.additional_kwargs, _TOOL_RESULT_CONTRACT_KEY: True}})
+        elif not messages_changed:
+            return request
         return request.override(messages=messages, system_message=system)
 
     @override
@@ -254,10 +261,18 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             )
             existing = dict(message.additional_kwargs or {})
             existing[SKILL_CONTEXT_DENIED_KEY] = True
+            # The body was served even though activation was denied, so it still
+            # occupies the model's context and belongs to the skill bucket in the
+            # context-composition snapshot.
+            existing.update(provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"))
             message.additional_kwargs = existing
             return message
         existing = dict(message.additional_kwargs or {})
         existing[SKILL_CONTEXT_ENTRY_KEY] = dict(entry)
+        # Provenance tells the context-composition reader these tokens are a
+        # skill body, not ordinary tool output. The durable skill_context entry
+        # above is a separate, activation-scoped fact.
+        existing.update(provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"))
         args = request.tool_call.get("args") or {}
         usage = build_skill_usage(
             path,
@@ -290,6 +305,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             # skill evidence after checking the configured producer and path.
             existing = dict(message.additional_kwargs or {})
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
+            existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
@@ -348,6 +364,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             # skill evidence after checking the configured producer and path.
             existing = dict(message.additional_kwargs or {})
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
+            existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
@@ -422,6 +439,9 @@ def _build_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
+    primary_model_name: str | None = None,
+    inner_context_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
@@ -482,7 +502,14 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 
         tail.append(DanglingToolCallMiddleware())
-    tail.append(LLMErrorHandlingMiddleware(app_config=app_config))
+    tail.append(
+        LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name=primary_model_name,
+            fallback_models=model_fallbacks,
+            inner_context_budget=inner_context_budget,
+        )
+    )
 
     # ToolReceiptMiddleware is the outermost wrap_tool_call layer: Guardrail,
     # SandboxAudit, ReadBeforeWrite, and ToolProgress can all short-circuit a
@@ -626,6 +653,9 @@ def build_lead_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
+    primary_model_name: str | None = None,
+    inner_context_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
@@ -643,6 +673,9 @@ def build_lead_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        model_fallbacks=model_fallbacks,
+        primary_model_name=primary_model_name,
+        inner_context_budget=inner_context_budget,
     )
 
 
@@ -661,6 +694,7 @@ def build_subagent_runtime_middlewares(
     skill_authorization=None,
     extensions=None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
 ) -> list[AgentMiddleware]:
     """Middlewares shared by subagent runtime before subagent-only middlewares.
 
@@ -698,6 +732,9 @@ def build_subagent_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        model_fallbacks=model_fallbacks,
+        primary_model_name=model_name,
+        inner_context_budget=True,
     )
 
     # Enabled/configured skills are discoverable metadata, not authority over
@@ -901,7 +938,12 @@ def build_subagent_runtime_middlewares(
     # checkpoints are never written.
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else True))
+    middlewares.append(
+        ModelContentCompatibilityMiddleware(
+            supports_vision=model_config.supports_vision if model_config is not None else None,
+            fallback_models=model_fallbacks,
+        )
+    )
 
     # SubagentDateContextMiddleware (#4781) — inject framework-owned temporal
     # context before the first model call without registering the lead agent's
@@ -925,6 +967,19 @@ def build_subagent_runtime_middlewares(
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     middlewares.append(SystemMessageCoalescingMiddleware())
+
+    # Backstop for turns where compaction was skipped, disabled, or a fallback
+    # switches to a smaller-window model: enforce the active model's declared
+    # context window after deferred tools are filtered and system messages are
+    # coalesced.
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
 
     from deerflow_extension_api import AgentScope
 

@@ -151,7 +151,7 @@ describe("activity responses", () => {
   test("a truncated page invalidates even without listed threads", () => {
     const { queryClient, keys } = seededClient();
     apply(queryClient, { truncated: true });
-    expect(keys).toHaveLength(2);
+    expect(keys).toEqual([["coordination-tasks"], ...LIST_KEYS]);
   });
 
   test("an idle poll, interactive rows and an older read_version change nothing", () => {
@@ -226,4 +226,24 @@ describe("polling", () => {
     unsubscribe();
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
+});
+
+test("coordination worker activity invalidates the task cache without refreshing chats", () => {
+  const { queryClient, keys } = seededClient();
+  const outcome = apply(queryClient, {
+    threads: [
+      {
+        thread_id: "coord-worker-managed",
+        origin_kind: "extension",
+        status: "success",
+      },
+    ],
+  });
+  expect(outcome.threads).toBe(false);
+  expect(keys).toEqual([
+    ["coordination-tasks"],
+    ["thread", "coord-worker-managed"],
+    ["thread", "metadata", "coord-worker-managed"],
+    ["thread-messages", "coord-worker-managed"],
+  ]);
 });

@@ -26,6 +26,7 @@ from deerflow.sandbox.command_scope import (
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
 from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import slice_file_lines
 from deerflow.sandbox.recovery import SandboxFailureEvidence
 from deerflow.sandbox.remote_list_dir import (
@@ -136,6 +137,7 @@ class AioSandbox(Sandbox):
     #: the next — recorded bash evidence cannot prove a clean environment.
     persistent_shell_sessions = True
     artifact_root = "/mnt/user-data"
+    marks_read_failures = True
 
     supports_command_cancellation = True
 
@@ -421,13 +423,17 @@ class AioSandbox(Sandbox):
             "shell session not found",
         } or normalized.startswith(("session not found:", "shell session not found:"))
 
-    def _cleanup_bash_session_best_effort(self, client, session_id: str) -> None:
+    def _cleanup_bash_session_best_effort(self, client, session_id: str, *, may_be_running: bool = False) -> None:
         try:
-            client.bash.close_session(
+            result = client.bash.close_session(
                 session_id,
                 request_options=self._bounded_cleanup_request_options(),
             )
+            if getattr(result, "success", None) is False:
+                raise RuntimeError("AIO did not confirm bash session closure")
         except Exception as cleanup_error:
+            if may_be_running:
+                self._command_cleanup_failed = True
             logger.warning(
                 "Failed to release transient bash session %s: %s",
                 session_id,
@@ -1289,6 +1295,7 @@ class AioSandbox(Sandbox):
     def _run_owned_bash(self, command, env, timeout, scope):
         scope.check()
         session_id = self._create_bash_session(self._client)
+        completed = False
         started = time.monotonic()
         submitted = False
         stdout, stderr = [], []
@@ -1327,6 +1334,7 @@ class AioSandbox(Sandbox):
                 if scope.cancelled.is_set():
                     continue
                 if status != "running":
+                    completed = status in ("completed", "timed_out", "killed")
                     return self._render_bash_output("".join(stdout), "".join(stderr), command_info.exit_code, status, timeout)
                 if (data.stdout and data.offset is None) or (data.stderr and data.stderr_offset is None):
                     raise _UnknownCommandOutcome("AIO bash output position is unavailable")
@@ -1342,7 +1350,7 @@ class AioSandbox(Sandbox):
             notice = f"Error: {reason}; command outcome is unknown and was not retried."
             raise _UnknownCommandOutcome(f"{notice}\n{partial}" if partial else notice) from error
         finally:
-            self._cleanup_bash_session_best_effort(self._client, session_id)
+            self._cleanup_bash_session_best_effort(self._client, session_id, may_be_running=not completed)
 
     def _run_bash_exec(
         self,
@@ -1369,6 +1377,7 @@ class AioSandbox(Sandbox):
         ):
             for attempt in range(2):
                 session_id: str | None = None
+                completed = False
                 try:
                     if scope is not None:
                         return self._run_owned_bash(command, env, timeout, scope)
@@ -1389,6 +1398,9 @@ class AioSandbox(Sandbox):
                         request_options=self._command_request_options(timeout),
                     )
                     data = result.data if result else None
+                    status = getattr(data, "status", None)
+                    exit_code = getattr(data, "exit_code", None)
+                    completed = getattr(result, "success", None) is not False and (status in ("completed", "timed_out", "killed") or (status is None and exit_code is not None))
                     return self._render_bash_output(getattr(data, "stdout", None) or "", getattr(data, "stderr", None) or "", getattr(data, "exit_code", None), getattr(data, "status", None), timeout)
                 except _CommandFailure:
                     raise
@@ -1412,7 +1424,7 @@ class AioSandbox(Sandbox):
                     raise _CommandFailure(self._command_api_error(e)) from e
                 finally:
                     if session_id is not None:
-                        self._cleanup_bash_session_best_effort(self._client, session_id)
+                        self._cleanup_bash_session_best_effort(self._client, session_id, may_be_running=not completed)
             return "Error: bash.exec session disappeared after retry", None
 
     @_sdk_operation
@@ -1440,7 +1452,7 @@ class AioSandbox(Sandbox):
         Raises:
             OSError: If the file is larger than the download limit.
         """
-        unreadable = f"Error: file not found or unreadable: {path}"
+        unreadable = ReadFailureText(f"Error: file not found or unreadable: {path}")
         try:
             # /v1/file/read turns every line ending into "\n", so str_replace
             # wrote a CRLF file back as LF, and its line ranges also end at a
@@ -1465,7 +1477,7 @@ class AioSandbox(Sandbox):
                 return unreadable
             self._report_client_failure(e)
             logger.error("Failed to read file %r in sandbox: HTTP %s", path, e.status_code)
-            return f"Error: failed to read {path} (HTTP {e.status_code})"
+            return ReadFailureText(f"Error: failed to read {path} (HTTP {e.status_code})")
         except httpx.RemoteProtocolError as e:
             # The connection closed before a file response was received.
             self._report_client_failure(e)
@@ -1476,16 +1488,17 @@ class AioSandbox(Sandbox):
             return unreadable
         except OSError as e:
             if e.errno == errno.EFBIG:
-                # Raise instead of returning an error string: str_replace
-                # would replace text inside the string and write it over the
-                # file whenever old_str happens to occur in it.
+                # Raise instead of returning an error string: only a raised
+                # error makes the read-before-write gate block writes to this
+                # file. An "Error: ..." string is treated as uninspectable and
+                # fails open, so a write could replace the file unread.
                 raise OSError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
             logger.error(f"Failed to read file in sandbox: {e}")
-            return f"Error: {e}"
+            return ReadFailureText(f"Error: {e}")
         except Exception as e:
             self._report_client_failure(e)
             logger.error(f"Failed to read file in sandbox: {e}")
-            return f"Error: {e}"
+            return ReadFailureText(f"Error: {e}")
         if start_line is None and end_line is None:
             return content
         return slice_file_lines(content, start_line, end_line)

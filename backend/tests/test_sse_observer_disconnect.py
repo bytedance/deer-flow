@@ -17,7 +17,7 @@ import anyio
 import pytest
 
 from app.gateway.services import sse_consumer
-from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, DisconnectMode, RunRecord, RunStatus
+from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, DisconnectMode, RunRecord, RunStatus, StreamBridge
 
 
 def _running_record() -> RunRecord:
@@ -293,7 +293,7 @@ def test_creator_stream_close_after_orphan_recovery_end_does_not_cancel(monkeypa
     async def scenario():
         recorder = _CancelRecorder()
 
-        async def orphan_recovered(record, run_mgr, bridge):
+        async def orphan_recovered(record, run_mgr, bridge, *, check_missing_stream=False):
             return "recovered"
 
         monkeypatch.setattr(
@@ -323,6 +323,7 @@ def test_join_and_create_routes_apply_observer_vs_creator_disconnect_policies(mo
 
     class _MissingStreamBridge:
         supports_cross_process = False
+        is_replay_cursor = StreamBridge.is_replay_cursor
 
         def subscribe(self, run_id, last_event_id=None):
             return None

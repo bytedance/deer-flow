@@ -278,7 +278,7 @@ config.yaml:
 
 **Supported Providers**:
 - OpenAI (`langchain_openai:ChatOpenAI`)
-- Anthropic (`langchain_anthropic:ChatAnthropic`)
+- Anthropic (`deerflow.models.claude_provider:ClaudeChatModel`)
 - DeepSeek (`langchain_deepseek:ChatDeepSeek`)
 - Custom via LangChain integrations
 

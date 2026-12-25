@@ -51,12 +51,27 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   otherwise the export fails before it opens the output file. A string
   fallback would change the JSON type, and a plain float conversion would
   round silently.
+- **JSON export converts nested values with the same rules as top-level ones.**
+  `json.dumps` calls its `default` hook for values but never for object keys,
+  so a MAP key such as a date must be converted before serializing, or the
+  export fails with a `TypeError` traceback. Keys are compared as the JSON
+  text that is written, and two keys of one MAP that give the same text fail
+  the export, because the later entry would silently replace the earlier one.
+- **JSON export rejects MAPs whose key type fetchall() can merge.** The Python
+  client builds a `dict`, so UNION keys that DuckDB keeps apart (a DECIMAL
+  `1.50` and a DOUBLE `1.5`), TIMESTAMP_NS keys within a microsecond and TIMETZ
+  keys with the same UTC time can merge before row checks. The check reads
+  the result column types and fails before the output file is opened; the error
+  suggests `map_entries(<column>)` or a CAST of the keys.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.
-- **Route SQL errors, missing summary tables, and unsupported exports through
-  the CLI's `ValueError` handler** so callers get stderr and a non-zero exit.
-  Keep available-table diagnostics and validate extensions before creating
-  directories. The cache context closes the read-only connection on failure.
+- **A CSV that DuckDB rejects is rechecked by decoding its bytes as UTF-8.**
+  DuckDB's message differs between versions, and reading GBK or other legacy
+  encodings needs its `encodings` extension, which breaks offline CSV analysis.
+- **At the CLI boundary a `ValueError` becomes a short stderr message and a
+  non-zero exit.** Preserve the original SQL error if an aborted transaction
+  prevents column lookup. Reject unsupported extensions before creating
+  directories. The cache context closes the connection on failure.
 
 Query exports must reject destinations that refer to an input file, including symbolic and hard links, while allowing separate result files to be overwritten.
