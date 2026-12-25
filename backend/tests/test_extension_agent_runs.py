@@ -832,18 +832,18 @@ async def test_configuration_revision_is_private_scoped_and_detects_changes(host
     control, request, load_user = host
     app_config = {"models": [{"api_key": "secret", "name": "a"}]}
     agent_config = {"name": "reviewer", "model": "a"}
-    soul = Mock(return_value="review carefully")
+    agent = Mock(side_effect=lambda *a, **kw: SimpleNamespace(config=SimpleNamespace(model_dump=lambda **kw: agent_config), soul=soul))
+    soul = "review carefully"
     monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: SimpleNamespace(model_dump=lambda **kw: app_config))
     monkeypatch.setattr("deerflow.config.extensions_config.get_extensions_config", lambda: SimpleNamespace(model_dump=lambda **kw: {}))
-    monkeypatch.setattr("deerflow.config.agents_config.load_agent_config", lambda *a, **kw: SimpleNamespace(model_dump=lambda **kw: agent_config))
-    monkeypatch.setattr("deerflow.config.agents_config.load_agent_soul", soul)
+    monkeypatch.setattr("deerflow.config.agents_config.load_agent_definition", agent)
     runs = control.bind(request)
     before = await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
     assert len(before) == 64 and "secret" not in before
     assert before == await runs.configuration_revision(assistant_ids=["lead_agent", "reviewer"])
-    soul.return_value = "changed instructions"
+    soul = "changed instructions"
     assert before != await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
-    soul.return_value = "review carefully"
+    soul = "review carefully"
     agent_config["model"] = "b"
     assert before != await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
     load_user.return_value = None

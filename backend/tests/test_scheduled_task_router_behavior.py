@@ -1570,6 +1570,36 @@ def _when(body):
     return datetime.fromisoformat(body["next_run_at"].replace("Z", "+00:00"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_cron", "edit", "expected_hour"),
+    [
+        ("0 0 * * *", "unchanged", 0),
+        ("0  0 * * *", "unchanged", 0),
+        ("0 0 * * *", "clock", 1),
+        ("0  0 * * *", "clock", 1),
+        ("0 0 * * *", "zone", 15),
+        ("0  0 * * *", "zone", 15),
+        ("invalid", "clock", 1),
+    ],
+)
+async def test_cron_patch_before_due_poll(http, fixed_schedule_clock, stored_cron, edit, expected_hour):
+    due = datetime(2026, 10, 22, tzinfo=UTC)
+    await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": stored_cron}, next_run_at=due)
+    new_cron = "0 1 * * *" if edit == "clock" else "0 0 * * *"
+    body = {"title": "Renamed", "schedule_spec": {"cron": new_cron}, "timezone": "Asia/Tokyo" if edit == "zone" else "UTC"}
+
+    saved = await http.client.patch("/api/scheduled-tasks/task-l", json=body)
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) == due.replace(hour=expected_hour)
+    assert saved.json()["schedule_spec"]["cron"] == new_cron
+    claimed = await http.repo.claim_due_tasks(now=due, lease_owner="worker", lease_seconds=60, limit=1)
+    if edit == "unchanged":
+        assert [row["id"] for row in claimed] == ["task-l"]
+    else:
+        assert claimed == []
+
+
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}
 
 

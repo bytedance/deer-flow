@@ -319,6 +319,36 @@ namespace can still grant namespace-local capabilities: `unshare -Urn` enables
 raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
 namespace call `chroot`.
 
+## Kubernetes sandbox readiness
+
+To start checking the sandbox after one second and repeat every second, set
+these Helm values and use a Provisioner image that supports the settings.
+
+```yaml
+provisioner:
+  sandboxReadinessProbe:
+    initialDelaySeconds: 1
+    periodSeconds: 1
+```
+
+Each field defaults to 5 seconds. For a standalone Provisioner, set the
+corresponding environment variables on the Provisioner process.
+
+| Helm field under `provisioner.sandboxReadinessProbe` | Provisioner environment variable | Allowed integer seconds |
+| --- | --- | --- |
+| `initialDelaySeconds` | `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | 0 to 2147483647 |
+| `periodSeconds` | `SANDBOX_READINESS_PERIOD_SECONDS` | 1 to 2147483647 |
+
+The Gateway waits up to 60 seconds for the sandbox to become reachable,
+regardless of these settings. Leave enough time within that window for the
+container to start, the readiness probe to succeed, and the Kubernetes Service
+to begin routing traffic. If the wait times out, the Gateway initiates cleanup
+of the sandbox.
+
+Only new AIO sandbox Pods created by the updated Provisioner use these timings.
+The readiness probe still checks `/v1/sandbox` on the sandbox port. Existing Pods,
+liveness probes and the Provisioner's own health checks stay unchanged.
+
 ## Redis Cluster for shared sandbox ownership
 
 Gateways sharing AIO containers or E2B VMs can store ownership leases in Redis
