@@ -116,6 +116,15 @@ class _ServerToolCacheEntry:
     result: ServerDiscoveryResult = field(repr=False)
 
 
+_RetrySelection = Callable[["ExtensionsConfig"], frozenset[str] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _DiscoveryRetry:
+    failures: Mapping[str, object]
+    selection: _RetrySelection
+
+
 class _PublishedTools(list[BaseTool]):
     """Keep the source revision with the list even after cache replacement."""
 
@@ -489,6 +498,17 @@ def _binding_matches(
 
     binding = result.binding
     return pool is not None and result.pool is pool and binding is not None and binding.domain == "deployment" and binding.server_name == name and binding.fingerprint == fingerprint and pool._binding_is_current(binding)
+
+
+def _reusable_entries_locked(config: "ExtensionsConfig", revision: _AppliedMcpRevision, pool: "MCPSessionPool | None") -> dict[str, _ServerToolCacheEntry]:
+    return {
+        name: entry
+        for name in config.get_discoverable_mcp_servers()
+        if (entry := _server_tool_cache.get(name)) is not None
+        and revision.server_snapshots.get(name) == entry.snapshot
+        and revision.interceptors == entry.interceptors
+        and _binding_matches(entry.result, name, revision.stdio_connections.get(name), pool)
+    }
 
 
 def _evict_server_tool_entries_locked(revision: _AppliedMcpRevision, pool: "MCPSessionPool") -> None:
@@ -939,20 +959,21 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     return await _initialize_mcp_tools()
 
 
-async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None) -> list[BaseTool]:
+async def _initialize_mcp_tools(retry: _DiscoveryRetry | None = None) -> list[BaseTool]:
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _initializing_generation, _cache_generation, _mcp_config_snapshot, _initialized_without_config
     global _cache_reset_marker_signature, _applied_mcp_revision, _server_tool_cache
 
     failures: Mapping[str, object] = {}
+    pending: set[str] = set()
     while True:
         with _init_condition:
             if retry is not None:
                 if not isinstance(_mcp_tools_cache, _PublishedTools):
                     return []
                 failures = _mcp_tools_cache.failures
-                retry = {name: token for name, token in retry.items() if failures.get(name) is token}
-                if not retry:
+                pending = {name for name, token in retry.failures.items() if failures.get(name) is token}
+                if not pending:
                     return _mcp_tools_cache
             elif _cache_initialized:
                 logger.info("MCP tools already initialized")
@@ -1099,21 +1120,21 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None) -> li
                 # a claim can observe an interceptor edit after reconciliation,
                 # and a failed claim already advanced that baseline on retry.
                 if loaded_revision is not None:
-                    for name in loaded_config.get_discoverable_mcp_servers():
-                        entry = _server_tool_cache.get(name)
-                        if (
-                            entry is not None
-                            and loaded_revision.server_snapshots.get(name) == entry.snapshot
-                            and loaded_revision.interceptors == entry.interceptors
-                            and _binding_matches(entry.result, name, loaded_fingerprints.get(name), claimed_pool)
-                        ):
-                            reusable_entries[name] = entry
+                    reusable_entries = _reusable_entries_locked(loaded_config, loaded_revision, claimed_pool)
         finally:
             if retired_before_claim is not None:
                 retired_before_claim.close_all_sync()
 
         enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
-        missing_names = [name for name in enabled_names if name not in reusable_entries and (retry is None or name in retry)]
+        if retry is not None:
+            # Disabled duplicates and personal edits can change the selection
+            # while queued without changing the deployment revision.
+            selected = await asyncio.to_thread(retry.selection, loaded_config)
+            if selected is not None:
+                pending.intersection_update(selected)
+            if not pending:
+                return []
+        missing_names = [name for name in enabled_names if name not in reusable_entries and (retry is None or name in pending)]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:
             if missing_names:
@@ -1229,7 +1250,7 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None) -> li
             else:
                 _server_tool_cache = pending_entries
                 published = _PublishedTools(loaded_tools, loaded_config, candidate_groups)
-                untried = {name: token for name, token in failures.items() if name not in (retry or {})}
+                untried = {name: token for name, token in failures.items() if name not in pending}
                 published.failures = {name: untried.get(name, object()) for name in enabled_names if name not in candidate_groups}
                 _mcp_tools_cache = published
                 _cache_initialized = True
@@ -1265,7 +1286,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
     return _get_cached_mcp_tools()
 
 
-def _get_cached_mcp_tools(retry: Mapping[str, object] | None = None) -> list[BaseTool]:
+def _get_cached_mcp_tools(retry: _DiscoveryRetry | None = None) -> list[BaseTool]:
     while True:
         retired_pool = None
         waiting_generation = None
@@ -1341,7 +1362,21 @@ def _get_cached_mcp_tools(retry: Mapping[str, object] | None = None) -> list[Bas
                 return _mcp_tools_cache if _mcp_tools_cache is not None else []
 
 
-def get_deployment_catalog(config: "ExtensionsConfig", *, retry_selection: Callable[[], frozenset[str] | None] | None = None) -> tuple["ExtensionsConfig", list[BaseTool]]:
+def _retained_tools(config: "ExtensionsConfig") -> list[BaseTool]:
+    """Serve verified survivors of an interrupted retry without publishing a partial rebuild."""
+    from deerflow.mcp.session_pool import current_session_pool
+    from deerflow.mcp.tools import _flatten_server_tool_groups
+
+    revision = _derived_applied_revision(config)
+    with _init_lock:
+        if revision is None or revision != _applied_mcp_revision:
+            return []
+        entries = _reusable_entries_locked(config, revision, current_session_pool())
+        groups = {name: entry.result for name, entry in entries.items()}
+        return _PublishedTools(_flatten_server_tool_groups(groups.keys(), groups), config, groups)
+
+
+def get_deployment_catalog(config: "ExtensionsConfig", *, retry_selection: _RetrySelection | None = None) -> tuple["ExtensionsConfig", list[BaseTool]]:
     """Finish shared discovery before resolving the final installation IDs."""
     from deerflow.config.extensions_config import ExtensionsConfig
 
@@ -1351,14 +1386,16 @@ def get_deployment_catalog(config: "ExtensionsConfig", *, retry_selection: Calla
     tools = get_cached_mcp_tools()
     if isinstance(tools, _PublishedTools):
         if failures and retry_selection is not None:
-            selected = retry_selection()
+            selected = retry_selection(config)
             retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and tools.failures.get(name) is token}
             if retry:
-                tools = _get_cached_mcp_tools(retry)
+                tools = _get_cached_mcp_tools(_DiscoveryRetry(retry, retry_selection))
         try:
             config = ExtensionsConfig.from_file()
         except Exception:
             raise RuntimeError("Could not verify MCP deployment during assembly") from None
+        if not isinstance(tools, _PublishedTools):
+            tools = _retained_tools(config)
     return config, tools
 
 

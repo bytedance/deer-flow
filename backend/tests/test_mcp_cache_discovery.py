@@ -487,8 +487,8 @@ async def test_failed_discovery_publishes_siblings_without_caching_failure(disco
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selected_failures", [1, 2], ids=["one-failure", "two-failures"])
-@pytest.mark.parametrize("user_scoped", [True, False], ids=["user", "deployment"])
-async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures, user_scoped):
+@pytest.mark.parametrize("scenario", ["user", "deployment", "ambiguous", "personal-ambiguous", "unrelated", "rebound"])
+async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures, scenario):
     """The shared session stays usable across failed discoveries and eventual recovery."""
     from collections import Counter, defaultdict
     from contextlib import asynccontextmanager
@@ -501,10 +501,11 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
 
     from deerflow.capabilities.runtime import installation_id
     from deerflow.config.paths import Paths
+    from deerflow.mcp.user_config import user_mcp_config_path
     from deerflow.tools.mcp_metadata import is_mcp_tool
     from deerflow.tools.tools import get_available_tools
 
-    auth = {"user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}} if user_scoped else {}
+    auth = {"user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}} if scenario == "user" else {}
     servers = {"shared": _stdio("shared"), "selected": _stdio("selected", **auth), "other": _stdio("other", **auth)}
     _write_config(discovery_cache, servers)
     discoveries = Counter()
@@ -562,7 +563,7 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
 
     monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio_client)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(discovery_cache.parent))
-    monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", lambda owner: ExtensionsConfig())
+    monkeypatch.setattr("deerflow.mcp.user_config.get_paths", lambda: Paths(discovery_cache.parent))
 
     def assemble(*names):
         selected = [installation_id(name, servers[name]) for name in names]
@@ -601,11 +602,51 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
             assert _names(peer) == ["shared_read"] and complete is True
             await call_shared(peer[0])
         assert not retry.done()
+        waiter = None
+        ambiguous = scenario in {"ambiguous", "personal-ambiguous"}
+        if scenario == "deployment" or ambiguous:
+            queued = threading.Event()
+            wait = cache_module._wait_for_initialization
+
+            def observe_wait(*args):
+                queued.set()
+                return wait(*args)
+
+            monkeypatch.setattr(cache_module, "_wait_for_initialization", observe_wait)
+            waiter = start_assembly("shared", "other" if ambiguous else "selected")
+            assert await asyncio.to_thread(queued.wait, 5)
+        if ambiguous:
+            duplicate = _stdio("duplicate", enabled=False, capability={"id": installation_id("other", servers["other"])})
+            if scenario == "personal-ambiguous":
+                personal = user_mcp_config_path("alice")
+                personal.parent.mkdir(parents=True, exist_ok=True)
+                _write_config(personal, {"duplicate": duplicate})
+            else:
+                _write_config(discovery_cache, {**servers, "duplicate": duplicate})
+        elif scenario == "unrelated":
+            _write_config(discovery_cache, {**servers, "other": _stdio("other", description="edited")})
+        elif scenario == "rebound":
+            _write_config(discovery_cache, servers, tokens={"shared": "1" * 32})
         release.set()
 
         tools, complete = await asyncio.shield(retry)
+        if waiter is not None:
+            waiting_tools, waiting_complete = await asyncio.shield(waiter)
+            if ambiguous:
+                assert _names(waiting_tools) == ["shared_read"] and waiting_complete is True
+            else:
+                assert (waiting_tools, waiting_complete) == (tools, complete)
+            await call_shared(waiting_tools[0])
         assert discoveries == {"shared": 1, "selected": 2, "other": 1}
         assert injected_errors == {"selected": selected_failures, "other": 1}
+        if scenario in {"unrelated", "rebound"}:
+            assert complete is False
+            if scenario == "unrelated":
+                assert _names(tools) == ["shared_read"]
+                await call_shared(tools[0])
+            else:
+                assert tools == []
+            return
         if selected_failures == 2:
             assert _names(tools) == ["shared_read"] and complete is False
             await call_shared(tools[0])
@@ -615,7 +656,7 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
         assert _names(tools) == ["shared_read", "selected_read"] and complete is True
         await call_shared(tools[0])
         await tools[1].coroutine(deerflow_runtime=runtime)
-        assert len(calls["shared"]) == selected_failures + 2
+        assert len(calls["shared"]) == selected_failures + 2 + int(waiter is not None)
         assert len(calls["selected"]) == 1
         assert not calls["other"]
     finally:
@@ -623,7 +664,7 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
         release.set()
         await asyncio.gather(*workers, return_exceptions=True)
         await pool.close_all()
-    assert not server_errors
+        assert not server_errors
 
 
 @pytest.mark.asyncio

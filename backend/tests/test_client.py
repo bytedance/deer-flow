@@ -1654,7 +1654,7 @@ class TestClientMcpSelection:
         if scenario in {"partial", "excluded", "bad-personal"}:
             servers["extra"] = extra
         if scenario == "bad-personal":
-            path.write_text("{", encoding="utf-8")
+            path.write_text("{", encoding="utf-8", newline="\n")
 
         def save():
             deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
@@ -1689,7 +1689,7 @@ class TestClientMcpSelection:
         graph = turn(chosen, companion=personal)
         if scenario == "bad-personal":
             assert graph is None and discovery_session.listed == [shared["url"]]
-            path.write_text("{}", encoding="utf-8")
+            path.write_text("{}", encoding="utf-8", newline="\n")
             graph = turn(chosen)
         assert graph is not None
         if scenario in {"empty", "excluded"}:

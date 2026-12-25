@@ -175,8 +175,11 @@ tools with their published configuration and refreshes a cached graph when
 a selected deployment endpoint changes, even under the same name.
 If a selected deployment server fails discovery, the client can still use
 healthy tools on this turn. Later turns retry only missing shared servers
-in their current selection. Concurrent readers share the retry and can use
-healthy tools without waiting for it. An unselected failure
+in their current selection. Readers that saw the same failure share one
+retry. Readers that need only healthy servers can proceed immediately.
+After waiting, the client rechecks installation IDs before contacting a
+server. If a configuration edit interrupts the retry, the client keeps
+tools whose configuration and session bindings still match. An unselected failure
 does not prevent graph reuse. Selected personal connection changes and
 retries after incomplete discovery take effect on the next turn. A successful empty tool
 list and a connection omitted by policy both allow reuse. For privileged
