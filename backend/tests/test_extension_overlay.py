@@ -557,12 +557,18 @@ def test_failed_upgrade_restores_the_previous_install_and_manifest(overlay_env, 
     monkeypatch.setattr(overlay, "_write_manifest", real_write)
     assert (overlay_env / "manifest.json").read_text(encoding="utf-8") == before_manifest
     assert before_metadata.is_file()
+    # The failed version left nothing behind: only the previous one is installed.
+    assert not (overlay_env / "installs" / "deerflow-extension-demo" / "site-packages" / "deerflow_extension_demo-1.3.0.dist-info").exists()
     assert not list((overlay_env / "installs").glob(".deerflow-extension-demo.backup-*"))
     assert not list((overlay_env / ".staging").glob("ext-*"))
-    # The previous version still loads from the overlay.
+    # The previous version still loads from the overlay: the extension is
+    # imported from the restored directory and its install() runs.
     assert overlay.activate_overlay() == []
     _, diagnostics = load_extensions([])
     assert [d for d in diagnostics if d.level == "error"] == []
+    import deerflow_extension_demo
+
+    assert deerflow_extension_demo.CALLS == 1
 
 
 def test_overlay_activation_and_loader_merge(overlay_env, tmp_path, monkeypatch):
