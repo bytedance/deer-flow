@@ -817,7 +817,17 @@ def build_middlewares(
     # request copy only. Appended last so it sees the final message list; with
     # no declared context_window it passes through and the overflow recovery
     # in LLMErrorHandlingMiddleware still applies.
-    middlewares.append(ContextBudgetMiddleware.from_model_config(model_config))
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+
+    for middleware in middlewares:
+        if isinstance(middleware, LLMErrorHandlingMiddleware):
+            middleware.enable_inner_context_budget()
 
     # Inject custom middlewares before ClarificationMiddleware
     if custom_middlewares:
