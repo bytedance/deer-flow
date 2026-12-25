@@ -1,4 +1,4 @@
-"""In-memory RunEventStore. Used when run_events.backend=memory (default) and in tests.
+"""In-memory RunEventStore for explicit memory storage or a memory-only database.
 
 Thread-safe for single-process async usage (no threading locks needed
 since all mutations happen within the same event loop).

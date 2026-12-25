@@ -773,43 +773,31 @@ class _BoundAgentRuns:
                 await cancel_run(thread_id, run_id, request, wait=False, action="interrupt")
 
     async def wait(self, *, thread_id, run_id, timeout=60) -> AgentRun:
+        from app.gateway.deps import get_run_store
+
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 3600:
             raise AgentRunError(422, "Wait timeout must be between 0 and 3600 seconds")
         async with asyncio.timeout(timeout):
             delay = 0.25
             while True:
-                run = await self.get(thread_id=thread_id, run_id=run_id)
-                outcome = await self._committed_outcome(run)
-                if outcome is not None:
-                    return outcome
-                if run.status not in ("pending", "running"):
-                    delay = 0.25
+                # The worker stages pauses and terminal outcomes in memory before
+                # the run store releases the thread for resume or another start.
+                async with self._request("runs:read", thread_id) as request:
+                    row = await get_run_store(request).get(run_id, user_id=self._user_id)
+                    if row is None or row["thread_id"] != thread_id or row.get("operation_kind", "run") != "run":
+                        raise AgentRunError(404, f"Run {run_id} not found")
+                    if row["status"] not in ("pending", "running") and not await self._blocks_next_run(request, run_id):
+                        return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
 
-    async def _committed_outcome(self, run: AgentRun) -> AgentRun | None:
-        """Return the stored outcome of a run once its thread accepts another one.
+    async def _blocks_next_run(self, request: Request, run_id: str) -> bool:
+        """Whether this process still rejects a new run because of a stored outcome.
 
-        The worker stages the status before it stores the delivery receipt. Until
-        the durable row follows, the outcome can still change and the thread
-        rejects a new run. A scheduled goal blocks the thread until its cleanup
-        is done as well.
+        The worker finishes its cleanup, such as the finalization of a scheduled
+        goal, after the store commits the status.
         """
-        state = self._host.app.state
-        terminal = run.status not in ("pending", "running")
-        manager = getattr(state, "run_manager", None)
-        record = await manager.get(run.run_id, user_id=self._user_id) if manager is not None else None
-        if record is None:
-            return run if terminal else None
-        if record.finalizing or record.scheduled_goal_cleanup_pending:
-            return None
-        if terminal and record.status == run.status and record.terminal_status_persisted:
-            return run
-        if record.task is None or not record.task.done():
-            return None
-        # The worker exited without a confirmed commit. The write may still have
-        # succeeded, or recovery may have settled the run, so the row decides.
-        row = await state.run_store.get(run.run_id, user_id=self._user_id)
-        if row is None or row["thread_id"] != run.thread_id or row["status"] in ("pending", "running"):
-            return None
-        return AgentRun(run.thread_id, run.run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
+        from app.gateway.deps import get_run_manager
+
+        record = await get_run_manager(request).get(run_id, user_id=self._user_id)
+        return record is not None and (record.status in ("pending", "running") or record.finalizing or record.scheduled_goal_cleanup_pending)

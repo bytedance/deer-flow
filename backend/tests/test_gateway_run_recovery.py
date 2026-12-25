@@ -459,6 +459,44 @@ def _startup_config(backend: str):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("database", "backend", "volatile"),
+    [
+        ("sqlite", "memory", True),
+        ("memory", "db", True),
+        ("sqlite", "db", False),
+        ("sqlite", "jsonl", False),
+    ],
+)
+async def test_startup_warns_only_for_in_memory_chat_history(monkeypatch, tmp_path, caplog, database, backend, volatile):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.paths import Paths
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(str(tmp_path)))
+    config = AppConfig.model_validate(
+        {
+            "database": {"backend": database, "sqlite_dir": str(tmp_path / "db")},
+            "run_events": {"backend": backend},
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        }
+    )
+    app = FastAPI()
+    async with gateway_deps.langgraph_runtime(app, config):
+        assert isinstance(app.state.run_event_store, event_store_module.MemoryRunEventStore) is volatile
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "run_events.backend" in r.getMessage()]
+        if not volatile:
+            assert not warnings
+            return
+        assert len(warnings) == 1
+        assert f"run_events.backend={backend}" in warnings[0]
+        assert f"database.backend={database}" in warnings[0]
+        assert "chat history" in warnings[0]
+        assert "restart" in warnings[0]
+        assert "run_events.backend=db" in warnings[0]
+
+
+@pytest.mark.anyio
 async def test_startup_fails_for_unknown_backend(monkeypatch):
     from deerflow.extensions import EMPTY_EXTENSIONS
 

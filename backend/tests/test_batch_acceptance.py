@@ -43,8 +43,9 @@ async def env(monkeypatch, tmp_path):
     monkeypatch.setattr("deerflow.config.paths._paths", paths)
     paths.ensure_thread_dirs("thread-1", user_id="user-1")
     provider = LocalSandboxProvider()
-    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: provider)
+    # Import the consumer before patching its source so teardown restores the real provider.
     monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: provider)
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
     monkeypatch.setattr(batch_service, "resolve_subagent_model_name", lambda *args, **kwargs: "model-a")
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
@@ -77,13 +78,13 @@ async def env(monkeypatch, tmp_path):
         await close_engine()
 
 
-async def _submit(env, criteria=None):
+async def _submit(env, criteria=None, *, owner="user-1"):
     item = {"key": "one", "prompt": "Prepare the report"}
     if criteria is not None:
         item["acceptance_criteria"] = criteria
     return await env.service.submit(
         BatchSubmitRequest(
-            user_id="user-1",
+            user_id=owner or "default",
             thread_id="thread-1",
             run_id="run-1",
             tool_call_id="call-1",
@@ -93,7 +94,11 @@ async def _submit(env, criteria=None):
             items=[item],
             max_live_items=1,
             max_running_items=1,
-            execution_spec={"subagent_config": {"name": "general-purpose", "description": "Worker", "system_prompt": "Work carefully"}, "user_role": "member"},
+            execution_spec={
+                "subagent_config": {"name": "general-purpose", "description": "Worker", "system_prompt": "Work carefully"},
+                "user_role": "member",
+                **({"anonymous": True} if owner is None else {}),
+            },
         )
     )
 
@@ -101,6 +106,18 @@ async def _submit(env, criteria=None):
 async def _execute(env):
     await env.service.run_once(now=datetime.now(UTC))
     await asyncio.gather(*list(env.service._executions.values()))
+
+
+@pytest.mark.asyncio
+async def test_account_worker_cannot_resolve_an_anonymous_batch_as_default(env):
+    batch = await _submit(env, owner=None)
+    env.service._resolve_principal = AsyncMock()
+    for _ in range(env.service._config.max_attempts):
+        await _execute(env)
+    env.service._resolve_principal.assert_not_awaited()
+    assert not env.calls
+    item = (await env.repo.list_items(batch["id"], user_id="default"))[0]
+    assert item["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -473,7 +490,8 @@ async def test_only_effective_file_checks_request_sandbox_access(env, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allow", [True, False])
 @pytest.mark.parametrize("exists", [True, False])
-async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, allow, exists):
+@pytest.mark.parametrize("owner", ["user-1", "default", None])
+async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, allow, exists, owner):
     """A provider constructible only on a running event loop must not turn
     authorized metadata-only verdicts into UNVERIFIED (or leak them on deny):
     the admission decision rides into the worker, which never reconstructs it."""
@@ -485,6 +503,7 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
 
     provider_module = ModuleType("loop_affine_batch_test_provider")
     constructed_on = []
+    sandbox_callers = []
 
     class LoopAffineProvider:
         name = "loop-affine"
@@ -498,6 +517,8 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
 
         async def aauthorize(self, request):
             assert asyncio.get_running_loop() is self.loop
+            if request.resource == "sandbox":
+                sandbox_callers.append(request.principal.user_id)
             return AuthzDecision(allow=allow)
 
         def filter_resources(self, principal, resource_type, candidates):
@@ -526,17 +547,20 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
     set_app_config(config)
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
     env.service._app_config = config
+    storage = owner or "default"
+    env.paths.ensure_thread_dirs("thread-1", user_id=storage)
     if exists:
-        (env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.md").write_text("Actual report", encoding="utf-8")
+        (env.paths.sandbox_outputs_dir("thread-1", user_id=storage) / "report.md").write_text("Actual report", encoding="utf-8")
 
-    batch = await _submit(env, ["file:../outputs/report.md exists"])
+    batch = await _submit(env, ["file:../outputs/report.md exists"], owner=owner)
     await _execute(env)
-    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    item = (await env.repo.list_items(batch["id"], user_id=storage))[0]
     assert item["status"] == "succeeded"
     # The admission decision is constructed on the owning loop. (The local
     # provider's skills projection may also touch the provider; that existing
     # path swallows its own failures and is not the acceptance gate.)
     assert asyncio.get_running_loop() in constructed_on
+    assert sandbox_callers == [owner]
     if allow:
         leaf = item["acceptance_verdict"]["leaves"][0]
         assert (leaf["checked"], leaf["holds"]) == (True, exists)

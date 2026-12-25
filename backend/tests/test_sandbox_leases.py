@@ -978,12 +978,11 @@ def deferred_skill_runtime(monkeypatch):
     context[DEFERRED_SKILL_VIEW_KEY] = view
     runtime = SimpleNamespace(context=context, config={}, state={})
     monkeypatch.setattr(tools, "resolve_runtime_user_id", lambda _: "user-1")
-    token = tools._SANDBOX_AUTHORIZATION_CHECKED.set(True)
     manager = get_sandbox_lease_manager(provider)
     try:
-        yield tools, provider, manager, runtime, owner_id
+        with tools.sandbox_authorization_scope(runtime):
+            yield tools, provider, manager, runtime, owner_id
     finally:
-        tools._SANDBOX_AUTHORIZATION_CHECKED.reset(token)
         manager.release(owner_id)
         discard_sandbox_lease_manager(provider)
 

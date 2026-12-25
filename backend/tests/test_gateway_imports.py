@@ -58,6 +58,17 @@ def test_message_identity_imports_standalone() -> None:
     assert "message:x" in result.stdout
 
 
+def test_batch_acceptance_imports_before_runtime() -> None:
+    """A cold checklist import must not re-enter the verdict type through thread state."""
+    result = subprocess.run(
+        [sys.executable, "-c", "from deerflow.subagents.batch_acceptance import check_batch_acceptance"],
+        capture_output=True,
+        text=True,
+        env=_gateway_import_env(),
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_subagent_package_public_executor_exports_are_lazy_importable() -> None:
     """The package-level executor exports must not re-enter their own import."""
     result = subprocess.run(
