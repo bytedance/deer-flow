@@ -140,6 +140,12 @@ def _make_model_request(messages: list, runtime: MagicMock) -> MagicMock:
     return req
 
 
+def _model_hints(mw, runtime):
+    model = MagicMock(return_value=AIMessage(content="ok"))
+    mw.wrap_model_call(_make_model_request([], runtime), model)
+    return [m.content for m in model.call_args.args[0].messages if isinstance(m, HumanMessage) and m.name == "progress_hint"]
+
+
 def _make_mw(**kwargs) -> ToolProgressMiddleware:
     defaults = {
         "stagnation_threshold": 3,
@@ -254,7 +260,7 @@ def test_repeated_no_results_reaches_warned():
     assert state.consecutive_problems == 2
 
     # Hint should be queued
-    hints = mw._drain_pending(rt)
+    hints = _model_hints(mw, rt)
     assert len(hints) == 1
     assert "PROGRESS HINT" in hints[0]
 
@@ -434,10 +440,10 @@ def test_recoverable_error_re_injects_hint_past_escalation(error_type, action, h
 
     assert mw._phase_states["t1"]["web_search"].phase == "warned"
     # All hints from call 2 onward should have been queued (capped at _MAX_PENDING_PER_RUN=3).
-    # >= 2 proves that at least one hint was queued *inside* the escalation zone (calls 3+),
-    # not just the initial WARNED hint at call 2.
-    hints = mw._drain_pending(rt)
-    assert len(hints) >= 2
+    # Repeated warnings still occupy slots until injection deduplicates their text.
+    assert len(mw._pending[("t1", "r1")]) == 3
+    hints = _model_hints(mw, rt)
+    assert len(hints) == 1
     assert all("PROGRESS HINT" in hint and hint_text in hint for hint in hints)
     assert all("producer-only-" not in hint for hint in hints)
 
@@ -473,32 +479,92 @@ def test_auth_error_immediately_blocked():
 # Scenario 6: Valid result after problems resets to active
 
 
-def test_valid_result_after_problems_resets_to_active():
-    mw = _make_mw(stagnation_threshold=3, warn_escalation_count=5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+async def test_valid_result_after_problems_resets_to_active(asynchronous, recover):
+    mw = _make_mw()
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
-    good_msg = _make_tool_message("A" * 300)
 
-    def handler_error(_r):
-        return error_msg
+    async def finish(result):
+        if asynchronous:
+            await mw.awrap_tool_call(req, AsyncMock(return_value=result))
+        else:
+            mw.wrap_tool_call(req, lambda _: result)
 
-    def handler_good(_r):
-        return good_msg
-
-    mw.wrap_tool_call(req, handler_error)
-    mw.wrap_tool_call(req, handler_error)
-    mw.wrap_tool_call(req, handler_error)
-
-    state = mw._phase_states["t1"]["web_search"]
-    assert state.phase == "warned"
-
-    # Good result resets
-    mw.wrap_tool_call(req, handler_good)
+    for _ in range(3):
+        await finish(_make_error_message())
+    assert mw._phase_states["t1"]["web_search"].phase == "warned"
+    if recover:
+        await finish(_make_tool_message("New evidence from the latest census"))
 
     state = mw._phase_states["t1"]["web_search"]
-    assert state.phase == "active"
-    assert state.consecutive_problems == 0
+    assert (state.phase, state.consecutive_problems) == (("active", 0) if recover else ("warned", 3))
+    model = (AsyncMock if asynchronous else MagicMock)(return_value=AIMessage(content="ok"))
+    request = _make_model_request([], rt)
+    if asynchronous:
+        await mw.awrap_model_call(request, model)
+    else:
+        mw.wrap_model_call(request, model)
+    hints = [m.content for m in model.call_args.args[0].messages if m.name == "progress_hint"]
+    if recover:
+        assert hints == []
+    else:
+        assert len(hints) == 1 and "no results" in hints[0]
+
+
+def test_recovery_keeps_identical_hint_for_other_tool_and_frees_queue_slots():
+    mw = _make_mw(stagnation_threshold=1)
+    rt = _make_runtime()
+    search = _make_tool_request(runtime=rt)
+    other = _make_tool_request("other_search", runtime=rt)
+    for _ in range(2):
+        mw.wrap_tool_call(search, lambda _: _make_error_message())
+    mw.wrap_tool_call(other, lambda _: _make_error_message(tool_name="other_search"))
+    mw.wrap_tool_call(search, lambda _: _make_tool_message())
+    assert len(mw._pending[("t1", "r1")]) == 1
+    mw.wrap_tool_call(search, lambda _: _make_error_message(error_type="not_found"))
+
+    (hint,) = _model_hints(mw, rt)
+    assert hint.count("no results") == 1
+    assert "not found" in hint
+
+
+def test_recovery_only_discards_hints_for_its_own_run():
+    mw = _make_mw(stagnation_threshold=1)
+    first, second = _make_runtime(run_id="first"), _make_runtime(run_id="second")
+    for runtime in (first, second):
+        mw.wrap_tool_call(_make_tool_request(runtime=runtime), lambda _: _make_error_message())
+    mw.wrap_tool_call(_make_tool_request(runtime=second), lambda _: _make_tool_message())
+
+    assert _model_hints(mw, second) == []
+    assert len(_model_hints(mw, first)) == 1
+
+
+def test_recovery_while_warn_recorder_runs():
+    mw = _make_mw(stagnation_threshold=1)
+    rt = _make_runtime()
+    req = _make_tool_request(runtime=rt)
+    started, release = threading.Event(), threading.Event()
+
+    def record(*, action, **kwargs):
+        if action == "warn":
+            started.set()
+            release.wait(timeout=5)
+
+    rt.context["__run_journal"] = SimpleNamespace(record_middleware=record)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        warning = pool.submit(mw.wrap_tool_call, req, lambda _: _make_error_message())
+        try:
+            assert started.wait(timeout=5)
+            pool.submit(mw.wrap_tool_call, req, lambda _: _make_tool_message()).result(timeout=5)
+            assert not warning.done()
+        finally:
+            release.set()
+        warning.result(timeout=5)
+
+    assert _model_hints(mw, rt) == []
 
 
 # ---------------------------------------------------------------------------
@@ -637,9 +703,7 @@ def test_before_agent_clears_stale_pending():
     mw.wrap_tool_call(req, lambda r: error_msg)
     mw.wrap_tool_call(req, lambda r: error_msg)
 
-    mw._drain_pending(rt_run1)
-    # Re-queue manually to simulate pending state
-    mw._queue_assessment(rt_run1, "old hint")
+    assert mw._pending[("t1", "old-run")]
 
     # before_agent with new-run should clear the old-run's pending hints
     state_mock = MagicMock()
@@ -660,8 +724,7 @@ async def test_abefore_agent_clears_stale_pending():
 
     mw.wrap_tool_call(req, lambda r: error_msg)
     mw.wrap_tool_call(req, lambda r: error_msg)
-    mw._drain_pending(rt_run1)
-    mw._queue_assessment(rt_run1, "old hint")
+    assert mw._pending[("t1", "old-run")]
 
     state_mock = MagicMock()
     await mw.abefore_agent(state_mock, rt_run2)
@@ -675,16 +738,13 @@ def test_before_agent_preserves_current_run_hints():
     # Hints for the *current* run must not be evicted.
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
     rt = _make_runtime(thread_id="t1", run_id="current-run")
-    # _queue_assessment guards against phantom entries by checking _phase_states; seed the
-    # thread so the direct call below isn't silently dropped by the L1 guard.
-    mw._phase_states["t1"] = {}
-    mw._queue_assessment(rt, "current hint")
+    req = _make_tool_request(runtime=rt)
+    for _ in range(2):
+        mw.wrap_tool_call(req, lambda _: _make_error_message())
 
-    state_mock = MagicMock()
-    mw.before_agent(state_mock, rt)
+    mw.before_agent({}, rt)
 
-    preserved = mw._pending.get(("t1", "current-run"), [])
-    assert preserved == ["current hint"]
+    assert len(_model_hints(mw, rt)) == 1
 
 
 def test_before_agent_resets_blocked_states_for_new_run():
@@ -1014,7 +1074,7 @@ def test_partial_success_hint_is_specific_not_generic():
     mw.wrap_tool_call(req, handler)
     mw.wrap_tool_call(req, handler)
 
-    hints = mw._drain_pending(rt)
+    hints = _model_hints(mw, rt)
     assert len(hints) == 1
     assert "incomplete results" in hints[0].lower()
     assert "not producing new information" not in hints[0]
@@ -1046,7 +1106,7 @@ def test_jaccard_near_dup_hint_is_specific_and_actionable():
     mw.wrap_tool_call(req, handler)
     mw.wrap_tool_call(req, handler)
 
-    hints = mw._drain_pending(rt)
+    hints = _model_hints(mw, rt)
     assert len(hints) == 1
     hint = hints[0]
     # Must contain a specific near-dup message, not the generic fallback.
@@ -1064,7 +1124,7 @@ def test_no_hint_when_inject_assessment_disabled():
     mw.wrap_tool_call(req, lambda r: error_msg)
     mw.wrap_tool_call(req, lambda r: error_msg)
 
-    hints = mw._drain_pending(rt)
+    hints = _model_hints(mw, rt)
     assert hints == []
 
 
@@ -1078,26 +1138,12 @@ def test_inject_hints_deduplicates_identical_hints():
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5, inject_assessment=True)
     rt = _make_runtime()
 
-    # _queue_assessment guards against phantom entries; seed the thread so the direct
-    # calls below aren't dropped by the L1 guard.
-    mw._phase_states["t1"] = {}
-    # Manually queue two identical hints to simulate duplicates.
-    mw._queue_assessment(rt, "[PROGRESS HINT] same hint text")
-    mw._queue_assessment(rt, "[PROGRESS HINT] same hint text")
+    req = _make_tool_request(runtime=rt)
+    for _ in range(3):
+        mw.wrap_tool_call(req, lambda _: _make_error_message())
 
-    model_req = _make_model_request([], rt)
-    captured: list = []
-
-    def model_handler(r):
-        captured.extend(r.messages)
-        return MagicMock()
-
-    mw.wrap_model_call(model_req, model_handler)
-
-    hint_msgs = [m for m in captured if isinstance(m, HumanMessage)]
-    assert len(hint_msgs) == 1
-    # The single injected message must contain the hint exactly once.
-    assert hint_msgs[0].content.count("[PROGRESS HINT] same hint text") == 1
+    (hint,) = _model_hints(mw, rt)
+    assert hint.count("[PROGRESS HINT]") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1458,71 +1504,54 @@ async def test_awrap_tool_call_malformed_meta_passthrough():
     assert mw._phase_states.get("t1", {}).get("web_search") is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("failure", ["provider-error", "empty-response"])
-def test_hint_survives_a_failed_sync_model_call(failure):
-    """A call that raises or returns an empty stop response is retried by LLMErrorHandlingMiddleware through this wrap; the hint must still be sent."""
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
+@pytest.mark.parametrize("recover", [False, True])
+async def test_hint_survives_a_failed_model_call_only_until_recovery(asynchronous, failure, recover):
+    mw = _make_mw(stagnation_threshold=1)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
-    mw.wrap_tool_call(req, lambda r: error_msg)
-    mw.wrap_tool_call(req, lambda r: error_msg)
+    mw.wrap_tool_call(req, lambda _: _make_error_message())
+    other = _make_tool_request("lookup", runtime=rt)
+    mw.wrap_tool_call(other, lambda _: _make_error_message(tool_name="lookup", error_type="not_found"))
 
     model_req = _make_model_request([], rt)
-    sent: list = []
+    sent = []
 
     def flaky_handler(r):
-        sent.append(r.messages)
+        sent.append([m.content for m in r.messages if m.name == "progress_hint"])
         if len(sent) == 1:
+            if recover:
+                # A new warning before the retry must not revive the old one.
+                mw.wrap_tool_call(req, lambda _: _make_tool_message())
+                mw.wrap_tool_call(req, lambda _: _make_non_recoverable_error_message())
             if failure == "empty-response":
                 return AIMessage(content="", response_metadata={"finish_reason": "stop"})
             raise RuntimeError("503 Service Unavailable")
         return AIMessage(content="answer")
 
-    if failure == "empty-response":
-        mw.wrap_model_call(model_req, flaky_handler)
-    else:
-        with pytest.raises(RuntimeError):
-            mw.wrap_model_call(model_req, flaky_handler)
-    mw.wrap_model_call(model_req, flaky_handler)
-    mw.wrap_model_call(model_req, flaky_handler)
-
-    # The answered call spends the hint; a later call goes out without it.
-    assert [any(isinstance(m, HumanMessage) and "PROGRESS HINT" in m.content for m in messages) for messages in sent] == [True, True, False]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["provider-error", "empty-response"])
-async def test_hint_survives_a_failed_model_call(failure):
-    """A call that raises or returns an empty stop response is retried by LLMErrorHandlingMiddleware through this wrap; the hint must still be sent."""
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
-    mw.wrap_tool_call(req, lambda r: error_msg)
-    mw.wrap_tool_call(req, lambda r: error_msg)
-
-    model_req = _make_model_request([], rt)
-    sent: list = []
-
-    async def flaky_handler(r):
-        sent.append(r.messages)
-        if len(sent) == 1:
-            if failure == "empty-response":
-                return AIMessage(content="", response_metadata={"finish_reason": "stop"})
-            raise RuntimeError("503 Service Unavailable")
-        return AIMessage(content="answer")
+    async def call():
+        if asynchronous:
+            return await mw.awrap_model_call(model_req, AsyncMock(side_effect=flaky_handler))
+        return mw.wrap_model_call(model_req, flaky_handler)
 
     if failure == "empty-response":
-        await mw.awrap_model_call(model_req, flaky_handler)
+        assert (await call()).content == ""
     else:
-        with pytest.raises(RuntimeError):
-            await mw.awrap_model_call(model_req, flaky_handler)
-    await mw.awrap_model_call(model_req, flaky_handler)
-    await mw.awrap_model_call(model_req, flaky_handler)
+        with pytest.raises(RuntimeError, match="503"):
+            await call()
+    await call()
+    await call()
 
-    # The answered call spends the hint; a later call goes out without it.
-    assert [any(isinstance(m, HumanMessage) and "PROGRESS HINT" in m.content for m in messages) for messages in sent] == [True, True, False]
+    [first], [retry], last = sent
+    assert "no results" in first and "not found" in first
+    if recover:
+        assert "no results" not in retry
+        assert retry.index("not found") < retry.index("rate-limited")
+    else:
+        assert retry == first
+    assert last == []
 
 
 @pytest.mark.anyio
