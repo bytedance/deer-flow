@@ -2001,7 +2001,7 @@ def test_feishu_batches_top_level_file_messages_from_same_user(monkeypatch):
         assert inbound.thread_ts == "msg_file_1"
         assert inbound.topic_id == "msg_file_1"
         assert inbound.text == "[file]\n\n[file]"
-        assert inbound.files == [{"file_key": "file_a"}, {"file_key": "file_b"}]
+        assert inbound.files == [{"file_key": "file_a"}, {"file_key": "file_b", "message_id": "msg_file_2"}]
         assert inbound.metadata["message_id"] == "msg_file_1"
         assert inbound.metadata["topic_id"] == "msg_file_1"
         assert inbound.metadata["batched_message_ids"] == ["msg_file_1", "msg_file_2"]
@@ -2016,6 +2016,56 @@ def test_feishu_batches_top_level_file_messages_from_same_user(monkeypatch):
             ("msg_file_1", "OK"),
             ("msg_file_2", "OK"),
         ]
+
+    _run(go())
+
+
+def test_feishu_batched_files_download_through_their_own_messages(tmp_path, monkeypatch):
+    import lark_oapi as lark
+    from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+    from deerflow.config.paths import Paths
+
+    resources = {
+        "msg_1/resources/file_a": b"FIRST",
+        "msg_2/resources/file_b": b"SECOND",
+        "msg_3/resources/img_c": PNG_BYTES,
+    }
+
+    def transport(method, url, **kwargs):
+        if url.endswith("/tenant_access_token/internal"):
+            return SimpleNamespace(status_code=200, headers={}, content=b'{"code":0,"tenant_access_token":"test-token","expire":7200}')
+        content = resources.get(url.partition("/im/v1/messages/")[2])
+        if content is None:
+            # Feishu's answer when the key belongs to another message.
+            return SimpleNamespace(status_code=400, headers={"Content-Type": "application/json"}, content=b'{"code":234003,"msg":"File not in message."}')
+        return SimpleNamespace(status_code=200, headers={}, content=content)
+
+    async def go():
+        monkeypatch.setattr("app.channels.feishu.FEISHU_INBOUND_BATCH_WINDOW_SECONDS", 0.01)
+        monkeypatch.setattr("app.channels.feishu.time.time", lambda: 1_000.0)
+        monkeypatch.setattr("app.channels.feishu.get_paths", lambda: Paths(base_dir=tmp_path))
+        monkeypatch.setattr("app.channels.feishu.get_sandbox_provider", lambda: MagicMock(uses_thread_data_mounts=True))
+        monkeypatch.setattr("lark_oapi.core.http.transport.requests.request", transport)
+        bus = MessageBus()
+        channel = FeishuChannel(bus, {"app_id": "test", "app_secret": "test"})
+        channel._api_client = lark.Client.builder().app_id("cli_batched_files").app_secret("test").build()
+        channel._GetMessageResourceRequest = GetMessageResourceRequest
+        channel._main_loop = asyncio.get_running_loop()
+        channel._add_reaction = AsyncMock()
+        channel._ensure_running_card_started = MagicMock()
+
+        for message_id, content in (("msg_1", {"file_key": "file_a"}), ("msg_2", {"file_key": "file_b"}), ("msg_3", {"image_key": "img_c"})):
+            event = _make_file_event("", message_id=message_id)
+            event.event.message.content = json.dumps(content)
+            channel._on_message(event)
+        inbound = await asyncio.wait_for(bus.get_inbound(), timeout=0.5)
+        received = await channel.receive_file(inbound, "thread-1", user_id="ou-user")
+
+        names = ["feishu_file_a.bin", "feishu_file_b.bin", "feishu_img_c.png"]
+        assert received.text.split("\n\n") == [f"/mnt/user-data/uploads/{name}" for name in names]
+        uploads = tmp_path / "users" / "ou-user" / "threads" / "thread-1" / "user-data" / "uploads"
+        assert [(uploads / name).read_bytes() for name in names] == [b"FIRST", b"SECOND", PNG_BYTES]
 
     _run(go())
 

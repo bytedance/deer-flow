@@ -59,6 +59,10 @@ Feishu desktop posts can include a caption and files. Commands use the caption,
 and a command that starts a chat turn, such as `/goal <condition>`, passes the
 files to that turn.
 
+Files and images sent without a caption arrive as separate Feishu messages.
+DeerFlow joins those that one person sends in quick succession into one turn and
+downloads each of them.
+
 Links and code blocks in a Feishu rich-text post reach the agent as Markdown: a
 link as `[text](url)`, or the bare URL when its text is the URL, and a code block
 as a fenced block tagged with its language.

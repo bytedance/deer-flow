@@ -965,11 +965,13 @@ class FeishuChannel(Channel):
 
         downloaded: list[tuple[str, str]] = []
         for file in files:
+            # A file batched from a later message carries that message's ID.
+            message_id = file.get("message_id") or msg.thread_ts
             if file.get("image_key"):
-                virtual_path = await self._receive_single_file(msg.thread_ts, file["image_key"], "image", thread_id, user_id=user_id)
+                virtual_path = await self._receive_single_file(message_id, file["image_key"], "image", thread_id, user_id=user_id)
                 downloaded.append(("[image]", virtual_path))
             elif file.get("file_key"):
-                virtual_path = await self._receive_single_file(msg.thread_ts, file["file_key"], "file", thread_id, user_id=user_id)
+                virtual_path = await self._receive_single_file(message_id, file["file_key"], "file", thread_id, user_id=user_id)
                 downloaded.append(("[file]", virtual_path))
 
         # Top-level post attachments append their ``[file]`` placeholders
@@ -2057,7 +2059,8 @@ class FeishuChannel(Channel):
                     batch["message_ids"].append(msg_id)
                     batch["text_parts"].append(inbound.text)
                     batched_inbound.text = "\n\n".join(part for part in batch["text_parts"] if part)
-                    batched_inbound.files.extend(inbound.files)
+                    # Feishu serves a resource only through the message that carried it.
+                    batched_inbound.files.extend({**file, "message_id": msg_id} for file in inbound.files)
                     batched_inbound.metadata["batched_message_ids"] = list(batch["message_ids"])
                     logger.info(
                         "[Feishu] batched inbound file message: chat_id=%s user_id=%s anchor=%s msg_id=%s files=%d",
