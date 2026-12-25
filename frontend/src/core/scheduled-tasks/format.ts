@@ -50,7 +50,7 @@ let lastZoneFormat:
   | undefined;
 
 function zonedParts(date: Date, timeZone: string): ZonedParts {
-  if (!lastZoneFormat || lastZoneFormat.zone !== timeZone) {
+  if (lastZoneFormat?.zone !== timeZone) {
     lastZoneFormat = {
       zone: timeZone,
       formatter: new Intl.DateTimeFormat("en-US", {
