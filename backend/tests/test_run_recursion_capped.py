@@ -68,7 +68,8 @@ async def _run_at_limit(tmp_path: Path, *, with_goal: bool, checkpoint_mode: Che
     bridge = SimpleNamespace(publish=publish, publish_end=lambda run_id: asyncio.sleep(0), cleanup=lambda run_id, delay=0: asyncio.sleep(0))
     saver = InMemorySaver()
     events = MemoryRunEventStore()
-    manager = RunManager(store=MemoryRunStore())
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
     paths = Paths(base_dir=tmp_path)
     token = set_current_user(SimpleNamespace(id="recursion-cap-user", role="admin"))
     try:
@@ -121,6 +122,8 @@ async def _run_at_limit(tmp_path: Path, *, with_goal: bool, checkpoint_mode: Che
     run_end = [event for event in recorded if event["event_type"] == "run.end"]
     return {
         "record": record,
+        "store": store,
+        "manager": manager,
         "exit_calls": exit_calls,
         "graph_outcomes": [event["event_type"] for event in recorded if event["event_type"] in {"run.end", "run.error"}],
         "run_end_status": run_end[0]["metadata"]["status"] if run_end else None,
@@ -163,6 +166,31 @@ async def test_recursion_cap_reports_a_plain_stop_with_unpresented_outputs(tmp_p
     assert result["deliveries"][0]["produced_paths"] == produced
     assert result["deliveries"][0]["satisfied"] is False
     assert result["deliveries"][0]["enforcement"] == "advisory"
+
+
+@pytest.mark.asyncio
+async def test_polling_reports_step_limit_before_and_after_manager_restart(tmp_path):
+    import httpx
+    from _router_auth_helpers import make_authed_test_app
+
+    from app.gateway.routers import thread_runs
+
+    result = await _run_at_limit(tmp_path, with_goal=False)
+    record = result["record"]
+    app = make_authed_test_app(user_factory=lambda: SimpleNamespace(id=record.user_id, system_role="user"))
+    app.include_router(thread_runs.router)
+    url = f"/api/threads/{record.thread_id}/runs"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for manager in (result["manager"], RunManager(store=result["store"])):
+            app.state.run_manager = manager
+            detail = (await client.get(f"{url}/{record.run_id}")).raise_for_status().json()
+            (listed,) = (await client.get(url)).raise_for_status().json()
+            (paged,) = (await client.get(f"{url}/page")).raise_for_status().json()["data"]
+            for run in (detail, listed, paged):
+                assert (run["status"], run["stop_reason"]) == ("error", "recursion_capped")
+                assert "step limit" in run["error"]
+                assert "recursion_limit=6" in run["error"]
+                assert "/mnt/" not in run["error"]
 
 
 @pytest.mark.asyncio

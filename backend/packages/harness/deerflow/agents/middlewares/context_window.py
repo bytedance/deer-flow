@@ -11,10 +11,12 @@ Nothing here mutates the messages it receives; callers pass request copies.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
-from deerflow_extension_api import read_provenance
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
@@ -37,6 +39,7 @@ _REQUESTED_SPLIT_RE = re.compile(r"\((\d+) in the messages, (\d+) in the complet
 _REQUESTED_OUTPUT_RE = re.compile(r"requested (\d+) output tokens and your prompt contains at least (\d+) input tokens", re.IGNORECASE)
 _MESSAGES_RESULTED_RE = re.compile(r"your messages resulted in (\d+) tokens", re.IGNORECASE)
 _OVERFLOW_KEEP_RATIO = 0.6
+_TOOL_RESULT_IMAGES_ID_PREFIX = "tool-result-images:"
 
 
 def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
@@ -49,6 +52,20 @@ def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
     return None
 
 
+def _parse_provider_usage_with_bound(exc: BaseException, detail: str) -> tuple[int | None, int | None, bool]:
+    text = f"{detail} {exc}"
+    match = _REQUESTED_SPLIT_RE.search(text)
+    if match is not None:
+        return int(match.group(1)), int(match.group(2)), False
+    match = _REQUESTED_OUTPUT_RE.search(text)
+    if match is not None:
+        return int(match.group(2)), int(match.group(1)), True
+    match = _MESSAGES_RESULTED_RE.search(text)
+    if match is not None:
+        return int(match.group(1)), None, False
+    return None, None, False
+
+
 def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, int | None]:
     """Return the prompt and completion token counts a rejection reports, if any.
 
@@ -58,20 +75,114 @@ def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, i
     older wording is "your messages resulted in P tokens". These are the
     provider's own token counts.
     """
-    text = f"{detail} {exc}"
-    match = _REQUESTED_SPLIT_RE.search(text)
-    if match is not None:
-        return int(match.group(1)), int(match.group(2))
-    match = _REQUESTED_OUTPUT_RE.search(text)
-    if match is not None:
-        return int(match.group(2)), int(match.group(1))
-    match = _MESSAGES_RESULTED_RE.search(text)
-    if match is not None:
-        return int(match.group(1)), None
-    return None, None
+    prompt, completion, _ = _parse_provider_usage_with_bound(exc, detail)
+    return prompt, completion
 
 
-def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int, *, output_reserve_tokens: int | None = None) -> int:
+@dataclass(frozen=True, slots=True)
+class OverflowTargetPlan:
+    """Overflow retry targets in the units of ``current_tokens``."""
+
+    primary_target: int
+    used_heuristic: bool
+    hard_input_limit: int | None
+
+
+def count_tool_tokens(tools: list[Any]) -> int:
+    """Estimate tool-schema tokens, falling back to 0 for non-JSON-serializable entries."""
+    if not tools:
+        return 0
+    try:
+        return count_tokens_approximately([], tools=tools)
+    except (TypeError, ValueError):
+        return 0
+
+
+def overflow_token_counter(counter: Callable[..., int] | None) -> Callable[..., int]:
+    """Return a monotonic counter for overflow retries.
+
+    LangChain's ``use_usage_metadata_scaling=True`` rescales the whole surviving
+    list against the last ``AIMessage``'s prior ``total_tokens``; dropping old
+    history shrinks that message's prefix and can jump the scale factor up to
+    1.25x, making the trimmed list count higher than the rejected list. Because
+    ``plan_overflow_target`` already calibrates against the provider's reported
+    prompt tokens, overflow recovery uses unscaled ``count_tokens_approximately``
+    when the guard uses the built-in scaled counter while preserving any custom
+    injected counter.
+    """
+    if counter is None or _is_builtin_scaled_counter(counter):
+        return count_tokens_approximately
+    return counter
+
+
+def plan_overflow_target(
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    *,
+    output_reserve_tokens: int | None = None,
+) -> OverflowTargetPlan:
+    """Compute the primary and hard-ceiling overflow retry targets.
+
+    When the provider states a concrete limit that tightens below
+    ``current_tokens``, ``primary_target`` tracks the 90%-margin target (after
+    reserving completion tokens and scaling by any reported prompt count),
+    ``used_heuristic`` is ``False``, and ``hard_input_limit`` records the
+    corresponding unmargined input ceiling in ``current_tokens`` units so a
+    minimum-history retry blocked only by the safety margin can still proceed
+    when it demonstrably fits. When the limit is absent or does not tighten
+    below ``current_tokens``, ``primary_target`` keeps the original 60% of
+    ``current_tokens`` and ``used_heuristic`` is ``True``.
+    """
+    heuristic_target = max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
+    limit = parse_provider_limit(exc, detail)
+    if limit is None:
+        return OverflowTargetPlan(
+            primary_target=heuristic_target,
+            used_heuristic=True,
+            hard_input_limit=None,
+        )
+    reported_prompt, reported_completion, prompt_is_lower_bound = _parse_provider_usage_with_bound(exc, detail)
+    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and not isinstance(value, bool) and value > 0]
+    max_reserve = max(reserves) if reserves else 0
+    allowed = int(limit * 0.9)
+    if reserves:
+        allowed = min(allowed, limit - max_reserve)
+    if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
+        scaled_allowed = current_tokens * allowed // reported_prompt
+        # A lower-bound prompt report ("at least P tokens") can tighten the
+        # target when P > current_tokens, but never justifies scaling it up.
+        allowed = min(allowed, scaled_allowed) if prompt_is_lower_bound else scaled_allowed
+    # A provider may report only a lower bound on the prompt size.
+    if allowed >= current_tokens:
+        return OverflowTargetPlan(
+            primary_target=heuristic_target,
+            used_heuristic=True,
+            hard_input_limit=None,
+        )
+
+    hard_provider = (limit - max_reserve) if reserves else (limit - 1)
+    if hard_provider <= 0:
+        hard_input_limit = 0
+    elif reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
+        scaled_hard = current_tokens * hard_provider // reported_prompt
+        hard_input_limit = min(hard_provider, scaled_hard) if prompt_is_lower_bound else scaled_hard
+    else:
+        hard_input_limit = hard_provider
+    return OverflowTargetPlan(
+        primary_target=max(1, allowed),
+        used_heuristic=False,
+        hard_input_limit=hard_input_limit,
+    )
+
+
+def overflow_target_tokens(
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    *,
+    output_reserve_tokens: int | None = None,
+) -> int:
     """Estimate the input budget to trim toward after a provider overflow.
 
     The result is in the units of ``current_tokens`` (the approximate count of
@@ -87,27 +198,52 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     prompt count when available. If the resulting budget would still fit the
     rejected request, use the same 60% target as for an unknown limit.
     """
-    limit = parse_provider_limit(exc, detail)
-    if limit is None:
-        return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
-    reported_prompt, reported_completion = parse_provider_usage(exc, detail)
-    reserves = [value for value in (output_reserve_tokens, reported_completion) if isinstance(value, int) and value > 0]
-    allowed = int(limit * 0.9)
-    if reserves:
-        allowed = min(allowed, limit - max(reserves))
-    if reported_prompt is not None and reported_prompt > 0 and current_tokens > 0:
-        allowed = current_tokens * allowed // reported_prompt
-    # A provider may report only a lower bound on the prompt size.
-    if allowed >= current_tokens:
-        return max(1, int(current_tokens * _OVERFLOW_KEEP_RATIO))
-    return max(1, allowed)
+    return plan_overflow_target(
+        exc,
+        detail,
+        current_tokens,
+        output_reserve_tokens=output_reserve_tokens,
+    ).primary_target
+
+
+def _has_dict_entries(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and any(isinstance(item, dict) for item in value)
+
+
+def _has_tool_calls(message: Any) -> bool:
+    """Return True when an AIMessage carries any tool-call payload.
+
+    Checks structured ``tool_calls``, ``invalid_tool_calls``, and the raw
+    provider payload in ``additional_kwargs["tool_calls"]`` on the message
+    itself so ``message_units`` keeps it grouped with following tool results.
+    """
+    if not isinstance(message, AIMessage):
+        return False
+    if _has_dict_entries(getattr(message, "tool_calls", None)) or _has_dict_entries(getattr(message, "invalid_tool_calls", None)):
+        return True
+    additional_kwargs = getattr(message, "additional_kwargs", None)
+    return isinstance(additional_kwargs, Mapping) and _has_dict_entries(additional_kwargs.get("tool_calls"))
+
+
+def _is_tool_result_images_message(message: object) -> bool:
+    """Return True for a hidden user message carrying relocated tool screenshots."""
+    if not isinstance(message, HumanMessage) or _is_caller_input(message):
+        return False
+    provenance = read_provenance(message)
+    if provenance is not None:
+        return provenance.content_kind == ContentKind.IMAGE_PAYLOAD and provenance.producer_kind == "tool_result"
+    message_id = getattr(message, "id", None)
+    return isinstance(message_id, str) and message_id.startswith(_TOOL_RESULT_IMAGES_ID_PREFIX) and bool(message.additional_kwargs.get("hide_from_ui"))
 
 
 def message_units(messages: list[Any]) -> list[list[Any]]:
     """Group an assistant tool-call message with the tool results answering it.
 
     Dropping one half of the pair leaves a request the provider (or the model
-    adapter) rejects on malformed history, so the pair moves as one unit.
+    adapter) rejects on malformed history, so the pair moves as one unit. Any
+    relocated ``tool-result-images:`` user message emitted right after a run of
+    tool results stays in the same unit so dropping an old exchange removes its
+    images too.
     """
     units: list[list[Any]] = []
     index = 0
@@ -115,10 +251,18 @@ def message_units(messages: list[Any]) -> list[list[Any]]:
         message = messages[index]
         unit = [message]
         index += 1
-        if isinstance(message, AIMessage) and getattr(message, "tool_calls", None):
+        if _has_tool_calls(message):
+            saw_tool_result = False
             while index < len(messages) and isinstance(messages[index], ToolMessage):
                 unit.append(messages[index])
+                saw_tool_result = True
                 index += 1
+            if saw_tool_result and index < len(messages) and _is_tool_result_images_message(messages[index]):
+                unit.append(messages[index])
+                index += 1
+        elif isinstance(message, ToolMessage) and index < len(messages) and _is_tool_result_images_message(messages[index]):
+            unit.append(messages[index])
+            index += 1
         units.append(unit)
     return units
 
@@ -182,7 +326,7 @@ def _active_turn_start(messages: list[Any]) -> int:
     start = next((i for i in reversed(range(len(messages))) if _is_caller_input(messages[i])), None)
     if start is None:
         start = next(
-            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage) and messages[i].name not in _SYNTHETIC_HINT_MESSAGE_NAMES),
+            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage) and messages[i].name not in _SYNTHETIC_HINT_MESSAGE_NAMES and not _is_tool_result_images_message(messages[i])),
             None,
         )
     if start is None:
@@ -208,11 +352,109 @@ def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
     """Keep injected context and the same reconstructable durable tail as compaction."""
     pinned = {id(message) for message in durable_context_messages_to_rescue(history, later=protected)}
     for message in history:
-        if not isinstance(message, HumanMessage) or _is_caller_input(message) or is_durable_context_data(message):
+        if not isinstance(message, HumanMessage) or _is_caller_input(message) or is_durable_context_data(message) or _is_tool_result_images_message(message):
             continue
         if read_provenance(message) is not None or is_dynamic_context_reminder(message) or message.name == "summary" or message.additional_kwargs.get("deerflow_tool_receipt_context") is True:
             pinned.add(id(message))
     return pinned
+
+
+def _partition_messages(messages: list[Any]) -> tuple[list[Any], list[Any], list[Any], set[int]] | None:
+    if not isinstance(messages, list) or len(messages) < 2:
+        return None
+    head_end = 0
+    while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
+        head_end += 1
+    tail_start = _active_turn_start(messages)
+    if tail_start <= head_end:
+        return None
+    head = list(messages[:head_end])
+    protected = list(messages[tail_start:])
+    history = list(messages[head_end:tail_start])
+    pinned = _pinned_context_ids(history, protected)
+    return head, history, protected, pinned
+
+
+def _is_builtin_scaled_counter(counter: Callable[..., int]) -> bool:
+    # A partial subclass can override __call__ and count in different units.
+    return type(counter) is partial and counter.func is count_tokens_approximately and not counter.args and counter.keywords == {"use_usage_metadata_scaling": True}
+
+
+def _trim_partition_to_budget(
+    messages: list[Any],
+    partition: tuple[list[Any], list[Any], list[Any], set[int]],
+    undroppable_tokens: int,
+    *,
+    target_tokens: int,
+    digest_tool_outputs: bool = True,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> list[Any] | None:
+    if undroppable_tokens > target_tokens:
+        return None
+    head, history, protected, pinned = partition
+
+    if digest_tool_outputs:
+        digested = _digest_oldest_tool_outputs(
+            head + history + protected,
+            protected_start=len(head) + len(history),
+            target_tokens=target_tokens,
+            token_counter=token_counter,
+        )
+        if digested is not None:
+            head = digested[: len(head)]
+            history = digested[len(head) : len(head) + len(history)]
+            protected = digested[len(head) + len(history) :]
+
+    units = message_units(history)
+
+    def _surviving(dropped: set[int]) -> list:
+        return head + [message for index, unit in enumerate(units) if index not in dropped for message in unit] + protected
+
+    total = token_counter(head + history + protected)
+    raw = None
+    last_report = None
+    raw_budget = target_tokens
+    dropped: set[int] = set()
+    for index, unit in enumerate(units):
+        if total <= target_tokens:
+            break
+        if len(unit) == 1 and id(unit[0]) in pinned:
+            continue
+        dropped.add(index)
+        # LangChain rounds each message separately before applying any scaling.
+        if token_counter is count_tokens_approximately:
+            total -= count_tokens_approximately(unit)
+            continue
+        if raw is not None:
+            raw -= count_tokens_approximately(unit)
+            if unit[0] is last_report:
+                raw_budget = target_tokens
+            if raw > raw_budget:
+                continue
+        # Always check the first drop directly. A one-unit trim needs no extra
+        # pass, and custom counters always get the complete surviving history.
+        remaining = _surviving(dropped)
+        total = token_counter(remaining)
+        if total <= target_tokens:
+            break
+        if len(dropped) == 1 and _is_builtin_scaled_counter(token_counter):
+            # LangChain's usage scaling only increases the raw estimate.
+            raw = count_tokens_approximately(remaining)
+            for message in reversed(remaining):
+                if isinstance(message, AIMessage) and message.usage_metadata and isinstance(message.usage_metadata.get("total_tokens"), int):
+                    last_report = message
+                    break
+        if raw is not None and total > raw:
+            # For T = ceil(raw * scale), (T - 1) / raw is a lower bound on
+            # scale. While the same usage report survives, dropping earlier
+            # units only shrinks its prefix, so the scale cannot decrease.
+            # Skip only definite misses and recheck every possible fit above.
+            raw_budget = target_tokens * raw // (total - 1)
+    trimmed = _surviving(dropped)
+    if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
+        return None
+    # A Responses API continuation would restore the untrimmed history on the server.
+    return [without_response_chain_id(message) for message in trimmed]
 
 
 def trim_messages_to_budget(
@@ -232,59 +474,110 @@ def trim_messages_to_budget(
     droppable), so callers surface or retry instead of sending a request they
     know will fail.
     """
-    if not isinstance(messages, list) or len(messages) < 2:
+    partition = _partition_messages(messages)
+    if partition is None:
         return None
-    head_end = 0
-    while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
-        head_end += 1
-    tail_start = _active_turn_start(messages)
-    if tail_start <= head_end:
-        return None
-    head = list(messages[:head_end])
-    protected = list(messages[tail_start:])
-    history = list(messages[head_end:tail_start])
-    pinned = _pinned_context_ids(history, protected)
+    head, history, protected, pinned = partition
     # Count the whole undroppable sequence as one list so a usage_metadata-scaled
     # counter applies the same factor here as in the guard's whole-list check.
     undroppable = head + [message for message in history if id(message) in pinned] + protected
-    if token_counter(undroppable) > target_tokens:
+    return _trim_partition_to_budget(
+        messages,
+        partition,
+        token_counter(undroppable),
+        target_tokens=target_tokens,
+        digest_tool_outputs=digest_tool_outputs,
+        token_counter=token_counter,
+    )
+
+
+def trim_messages_for_overflow(
+    messages: list[Any],
+    *,
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    fixed_overhead_tokens: int = 0,
+    output_reserve_tokens: int | None = None,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> tuple[list[Any], int] | None:
+    """Trim ``messages`` for one bounded overflow retry and return ``(trimmed, total_budget)``.
+
+    1. Try the primary target first (the provider's 90%-margin target for a
+       tightening numeric limit, or the original 60% of total when using the
+       heuristic).
+    2. Under the heuristic, when fixed overhead or protected content makes 60%
+       of the total unattainable, scale only the reducible conversation tokens
+       above ``fixed_overhead_tokens``.
+    3. If neither target fits, drop removable history down to the undroppable
+       floor when that strictly shrinks the request and — for a numeric
+       provider limit — demonstrably fits ``hard_input_limit`` after accounting
+       for output reserve and token-count scaling.
+    """
+    if not isinstance(messages, list) or current_tokens <= 0:
+        return None
+    overhead = max(0, fixed_overhead_tokens)
+    current_message_tokens = current_tokens - overhead
+    if current_message_tokens <= 0:
         return None
 
-    if digest_tool_outputs:
-        digested = _digest_oldest_tool_outputs(
-            head + history + protected,
-            protected_start=len(head) + len(history),
-            target_tokens=target_tokens,
+    partition = _partition_messages(messages)
+    if partition is None:
+        return None
+    head, history, protected, pinned = partition
+    undroppable = head + [message for message in history if id(message) in pinned] + protected
+    min_messages = token_counter(undroppable)
+    if min_messages >= current_message_tokens:
+        return None
+
+    plan = plan_overflow_target(
+        exc,
+        detail,
+        current_tokens,
+        output_reserve_tokens=output_reserve_tokens,
+    )
+    if not plan.used_heuristic and (plan.hard_input_limit is None or plan.hard_input_limit <= 0):
+        return None
+
+    def _try_total_target(target_total: int) -> tuple[list[Any], int] | None:
+        effective_total = min(target_total, current_tokens - 1)
+        if not plan.used_heuristic and (plan.hard_input_limit is None or effective_total > plan.hard_input_limit):
+            return None
+        target_messages = effective_total - overhead
+        if target_messages <= 0 or target_messages < min_messages:
+            return None
+        trimmed = _trim_partition_to_budget(
+            messages,
+            partition,
+            min_messages,
+            target_tokens=target_messages,
             token_counter=token_counter,
         )
-        if digested is not None:
-            head = digested[: len(head)]
-            history = digested[len(head) : len(head) + len(history)]
-            protected = digested[len(head) + len(history) :]
+        if trimmed is None:
+            return None
+        if token_counter(trimmed) + overhead >= current_tokens:
+            return None
+        return trimmed, effective_total
 
-    units = message_units(history)
+    primary = _try_total_target(plan.primary_target)
+    if primary is not None:
+        return primary
 
-    def _surviving(dropped: set[int]) -> list:
-        return head + [message for index, unit in enumerate(units) if index not in dropped for message in unit] + protected
+    if plan.used_heuristic:
+        reduced_messages = max(1, int(current_message_tokens * _OVERFLOW_KEEP_RATIO))
+        if reduced_messages >= current_message_tokens:
+            reduced_messages = current_message_tokens - 1
+        if reduced_messages > 0:
+            reduced = _try_total_target(overhead + reduced_messages)
+            if reduced is not None:
+                return reduced
 
-    # Recount the whole surviving list after each drop. A usage_metadata-scaled
-    # counter is not additive over slices, so summing per-unit counts (or
-    # subtracting a dropped unit's slice) would undercount and let an oversized
-    # request slip through the loop's break condition.
-    total = token_counter(_surviving(set()))
-    dropped: set[int] = set()
-    for index, unit in enumerate(units):
-        if total <= target_tokens:
-            break
-        if len(unit) == 1 and id(unit[0]) in pinned:
-            continue
-        dropped.add(index)
-        total = token_counter(_surviving(dropped))
-    trimmed = _surviving(dropped)
-    if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
+    if min_messages <= 0:
         return None
-    # A Responses API continuation would restore the untrimmed history on the server.
-    return [without_response_chain_id(message) for message in trimmed]
+    min_total = overhead + min_messages
+    if not plan.used_heuristic and (plan.hard_input_limit is None or min_total > plan.hard_input_limit):
+        return None
+    return _try_total_target(min_total)
 
 
 def replace_request_messages(request: Any, messages: list[Any]) -> Any | None:

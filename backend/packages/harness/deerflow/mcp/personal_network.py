@@ -1,27 +1,20 @@
 """Destination-pinned HTTP transport; personal MCP connections require public network addresses."""
 
 import asyncio
-import ipaddress
 import ssl
 from collections.abc import Callable
 
 import httpx
 
-from deerflow.community.url_safety import resolve_host_addresses, validate_public_http_url
+from deerflow.community.url_safety import resolve_host_addresses, resolve_public_http_addresses
 
 
 def _public_addresses(url: httpx.URL) -> list[str]:
-    addresses = []
-
-    def resolve(host):
-        candidates = resolve_host_addresses(host)
-        addresses.extend(str(address) for address in candidates)
-        return candidates
-
-    if validate_public_http_url(str(url), action="connect to", resolver=resolve):
-        raise ValueError("Personal MCP connections require a public HTTP(S) endpoint")
-    # Literal IP URLs are validated without calling the resolver.
-    return list(dict.fromkeys(addresses)) if addresses else [str(ipaddress.ip_address(url.host))]
+    try:
+        addresses = resolve_public_http_addresses(str(url), action="connect to", resolver=resolve_host_addresses)
+    except ValueError as exc:
+        raise ValueError("Personal MCP connections require a public HTTP(S) endpoint") from exc
+    return list(dict.fromkeys(str(address) for address in addresses))
 
 
 class DestinationPinnedTransport(httpx.AsyncBaseTransport):

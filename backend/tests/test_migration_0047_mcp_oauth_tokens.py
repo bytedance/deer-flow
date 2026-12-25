@@ -21,8 +21,9 @@ from deerflow.persistence.mcp_oauth_tokens import McpOAuthTokenRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
 REVISION = "0047_mcp_oauth_tokens"
-HEAD = "0069_batch_dependency_state"
-PARENT_THREAD_REVISION = "0068_coordination_parent_thread"
+HEAD = "0070_batch_dependency_state"
+BATCH_RECOVERY_REVISION = "0069_batch_recovery"
+COORDINATION_PARENT_THREAD_REVISION = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISION = "0067_batch_item_provider_backoff"
 COORD_TASK_LIST_INDEX_REVISION = "0066_coord_task_list_index"
 BATCH_ITEM_RETRY_REVISION = "0065_batch_item_retry_generation"
@@ -57,11 +58,13 @@ pytestmark = pytest.mark.asyncio
 
 async def test_0047_remains_in_the_single_migration_chain(monkeypatch):
     script = ScriptDirectory(str(bootstrap._MIGRATIONS_DIR))
+    assert script.get_heads() == [HEAD]
     assert script.get_current_head() == HEAD
     monkeypatch.setattr(bootstrap, "_HEAD_REVISION", None)
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == PARENT_THREAD_REVISION
-    assert script.get_revision(PARENT_THREAD_REVISION).down_revision == PROVIDER_BACKOFF_REVISION
+    assert script.get_revision(HEAD).down_revision == BATCH_RECOVERY_REVISION
+    assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_PARENT_THREAD_REVISION
+    assert script.get_revision(COORDINATION_PARENT_THREAD_REVISION).down_revision == PROVIDER_BACKOFF_REVISION
     assert script.get_revision(PROVIDER_BACKOFF_REVISION).down_revision == COORD_TASK_LIST_INDEX_REVISION
     assert script.get_revision(COORD_TASK_LIST_INDEX_REVISION).down_revision == BATCH_ITEM_RETRY_REVISION
     assert script.get_revision(BATCH_ITEM_RETRY_REVISION).down_revision == COORDINATION_CHANNEL_ORIGIN_REVISION

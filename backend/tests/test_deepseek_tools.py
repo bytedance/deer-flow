@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
@@ -16,6 +16,7 @@ from pydantic import SecretStr
 
 from deerflow.agents.middlewares.pii_redaction_middleware import PiiRedactionMiddleware, redact_text
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.agents.middlewares.tool_result_sanitization_middleware import ToolResultSanitizationMiddleware
 from deerflow.config.app_config import AppConfig
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
@@ -83,6 +84,14 @@ def provider(monkeypatch):
     monkeypatch.setattr(module, "get_app_config", config)
     state.tool = resolve_variable("deerflow.community.deepseek.tools:web_search_tool", BaseTool)
     return state
+
+
+async def _invoke_tool_call(provider, query: str = "test") -> ToolMessage:
+    call = ToolCall(type="tool_call", name="web_search", id="search-1", args={"query": query})
+    message = await provider.tool.ainvoke(call)
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == call["id"]
+    return normalize_tool_message(message)
 
 
 def test_provider_entry_preserves_the_web_search_interface(provider):
@@ -253,10 +262,13 @@ async def test_empty_search_is_reported(provider, rows):
 
 
 @pytest.mark.asyncio
-async def test_missing_key_and_empty_query_do_not_create_clients(provider):
+@pytest.mark.parametrize(("query", "error"), [("test", "not configured"), (" ", "empty")], ids=["missing-key", "empty-query"])
+async def test_missing_key_and_empty_query_do_not_create_clients(provider, query, error):
     provider.extras.clear()
-    assert "not configured" in json.loads(await provider.tool.ainvoke({"query": "test"}))["error"]
-    assert "empty" in json.loads(await provider.tool.ainvoke({"query": " "}))["error"]
+    message = await _invoke_tool_call(provider, query)
+    assert message.artifact is None
+    assert error in json.loads(message.content)["error"]
+    assert await provider.tool.ainvoke({"query": query}) == message.content
     assert provider.clients == []
 
 
@@ -304,32 +316,69 @@ async def test_numeric_settings_accept_environment_strings(provider):
 
 
 @pytest.mark.asyncio
-async def test_http_and_embedded_errors_do_not_leak_provider_details(provider, caplog):
-    async def unauthorized(request):
-        return httpx.Response(401, text="secret test-key private-query", request=request)
+@pytest.mark.parametrize(
+    ("status_code", "category"),
+    [(302, "unknown"), (401, "auth"), (403, "auth"), (404, "not_found"), (408, "transient"), (429, "rate_limited"), (500, "internal"), (503, "transient")],
+)
+async def test_http_errors_report_only_provider_status(provider, status_code, category, caplog):
+    async def failed(request):
+        return httpx.Response(status_code, text="secret test-key private-query")
 
-    provider.response = unauthorized
-    result = json.loads(await provider.tool.ainvoke({"query": "private-query"}))
-    assert result["error"] == "DeepSeek search API error: HTTP 401"
-    provider.response = {"error": {"message": "secret test-key"}, "usage": {}}
-    assert "generation failed" in json.loads(await provider.tool.ainvoke({"query": "test"}))["error"]
-    assert "secret" not in caplog.text
-    assert "test-key" not in caplog.text
+    provider.response = failed
+    message = await _invoke_tool_call(provider, "private-query")
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", category)
+    assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
+    assert json.loads(message.content) == {"error": f"DeepSeek search API error: HTTP {status_code}", "query": "private-query"}
+    (request,) = provider.requests
+    assert (request.method, request.url.path) == ("POST", "/chat/completions")
+    assert await provider.tool.ainvoke({"query": "private-query"}) == message.content
+    assert len(provider.requests) == 2
+    assert all(client.is_closed for client in provider.clients)
+    assert "secret" not in repr(message) + caplog.text
+    assert "test-key" not in repr(message) + caplog.text
     assert "private-query" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_embedded_error_does_not_supply_http_status(provider, caplog):
+    provider.response = {"error": {"message": "secret test-key HTTP 429", "code": 429}, "usage": {}}
+    message = await _invoke_tool_call(provider)
+    assert "generation failed" in json.loads(message.content)["error"]
+    assert message.artifact is None
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+    assert "secret" not in repr(message) + caplog.text
+    assert "test-key" not in repr(message) + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_answer_mentioning_http_error_is_successful(provider):
+    provider.response = _completion(content="HTTP 429")
+    message = await _invoke_tool_call(provider)
+    assert json.loads(message.content)["answer"] == "HTTP 429"
+    assert message.artifact is None
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "success"
 
 
 @pytest.mark.asyncio
 async def test_transport_timeout_and_invalid_json(provider):
     provider.response = httpx.ReadTimeout("secret test-key")
-    assert "timed out" in json.loads(await provider.tool.ainvoke({"query": "test"}))["error"]
+    message = await _invoke_tool_call(provider)
+    assert "timed out" in json.loads(message.content)["error"]
+    assert message.artifact is None
     provider.response = httpx.ConnectError("secret test-key")
-    assert json.loads(await provider.tool.ainvoke({"query": "test"}))["error"] == "DeepSeek search request failed"
+    message = await _invoke_tool_call(provider)
+    assert json.loads(message.content)["error"] == "DeepSeek search request failed"
+    assert message.artifact is None
 
     async def html(request):
         return httpx.Response(200, text="<html>Error</html>")
 
     provider.response = html
-    assert "unexpected response format" in json.loads(await provider.tool.ainvoke({"query": "test"}))["error"]
+    message = await _invoke_tool_call(provider)
+    assert "unexpected response format" in json.loads(message.content)["error"]
+    assert message.artifact is None
     assert all(client.is_closed for client in provider.clients)
 
 

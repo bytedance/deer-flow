@@ -58,7 +58,25 @@ error even when the referenced sandbox is cached.
 Local workspaces use the dedicated file tools. Switch to an isolated sandbox
 provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
-warning.
+warning. The Python sandbox catalog also recognizes the 8 built-in short IDs
+(`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`)
+alongside canonical `pkg.mod:Class` paths; however, the standard Docker Compose
+launcher (`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts
+(such as `scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm,
+`lark-cli` sandbox detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet), so keep full
+`pkg.mod:Class` values in `config.yaml` when using those features. Blank, unknown, or malformed
+`sandbox.use` values — as well as any class path inside the
+`deerflow.sandbox.local` namespace — fail closed and keep Bash disabled. Unregistered external `pkg.mod:Class` providers
+can set a boolean `supports_isolated_bash` class attribute on their
+`SandboxProvider` subclass to declare whether Bash is isolated; because
+capability checks do not import modules on the event loop, this declaration
+takes effect once the provider's module is loaded or the provider is
+initialized (before first load, or without an explicit declaration, unregistered
+providers log a one-time transitional warning and remain temporarily allowed).
+Changing `sandbox.use` requires restarting the Gateway so the active provider
+instance and capability checks remain consistent.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
@@ -301,6 +319,36 @@ namespace can still grant namespace-local capabilities: `unshare -Urn` enables
 raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
 namespace call `chroot`.
 
+## Kubernetes sandbox readiness
+
+To start checking the sandbox after one second and repeat every second, set
+these Helm values and use a Provisioner image that supports the settings.
+
+```yaml
+provisioner:
+  sandboxReadinessProbe:
+    initialDelaySeconds: 1
+    periodSeconds: 1
+```
+
+Each field defaults to 5 seconds. For a standalone Provisioner, set the
+corresponding environment variables on the Provisioner process.
+
+| Helm field under `provisioner.sandboxReadinessProbe` | Provisioner environment variable | Allowed integer seconds |
+| --- | --- | --- |
+| `initialDelaySeconds` | `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | 0 to 2147483647 |
+| `periodSeconds` | `SANDBOX_READINESS_PERIOD_SECONDS` | 1 to 2147483647 |
+
+The Gateway waits up to 60 seconds for the sandbox to become reachable,
+regardless of these settings. Leave enough time within that window for the
+container to start, the readiness probe to succeed, and the Kubernetes Service
+to begin routing traffic. If the wait times out, the Gateway initiates cleanup
+of the sandbox.
+
+Only new AIO sandbox Pods created by the updated Provisioner use these timings.
+The readiness probe still checks `/v1/sandbox` on the sandbox port. Existing Pods,
+liveness probes and the Provisioner's own health checks stay unchanged.
+
 ## Redis Cluster for shared sandbox ownership
 
 Gateways sharing AIO containers or E2B VMs can store ownership leases in Redis
@@ -358,7 +406,8 @@ successful empty or partial searches. Binary files and files that disappear
 during scanning remain excluded.
 
 AIO sandboxes recycle after an uncertain implicit-shell outcome or session
-creation; a confirmed `hard_timeout` remains eligible for warm reuse. The Gateway
+creation, or when a Bash command's termination and session closure are both
+unconfirmed. Confirmed terminal commands remain eligible for warm reuse. The Gateway
 waits for all execution and upload holders to finish, including command-session
 cleanup. An in-flight session creation alone does not trigger recycling or
 interrupt a concurrent run. Before recycling, the Gateway records the container ID or Pod UID under
@@ -594,6 +643,8 @@ Concurrent reads and writes to the same file share a gate across synchronous and
 
 The built-in `grep` tool searches either one text file or all matching text files below a directory, so an agent can search an uploaded document directly without first broadening the request to the entire uploads directory.
 On the local sandbox, `grep(literal=True)` also searches long lines in minified text or single-line JSON, within the existing file-size limit. Case-insensitive literal matching avoids repeated-prefix rescans while preserving Unicode case behavior. Regex searches retain their long-line safety guard. Matched lines show `/mnt/...` virtual paths where `write_file` stored host paths in a code file, spelled as stored and before the line is shortened; the pattern still matches the stored text.
+
+Local regex searches in uploads and workspaces report skipped lines over 2,000 characters, even when shorter lines match. Narrow truncated searches first. For a plain keyword, retry with `literal=True` in the same turn, keeping the path, file filter and case setting. If the retry includes long lines and finishes without truncation or skipped files, it confirms coverage for that search only. Zero matches also show the file and line counts. For a regex, search for a fixed term and verify the original condition on the candidate lines.
 
 Across sandbox providers, returned previews show only the beginning of each matched line (200 characters by default), so a match later in a long line may not appear in the preview. Use the reported path and line number to inspect the source. The `truncated` flag concerns match-count limits, not preview length.
 E2B's `glob` filter preserves spaces, quotes, and dollar signs in filename patterns, while wildcard matching and root-relative directory scoping remain unchanged.

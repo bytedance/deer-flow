@@ -210,7 +210,13 @@ class ThreadUploadIngestionService:
         self._uploads_dir = await run_file_io(uploads.ensure_uploads_dir, self._thread_id, user_id=self._user_id)
         listing = await run_file_io(uploads.list_files_in_dir, self._uploads_dir)
         self._seen_filenames.update(entry["filename"] for entry in listing["files"])
-        sandbox_provider = uploads.get_sandbox_provider()
+        try:
+            sandbox_provider = uploads.get_sandbox_provider()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to initialize sandbox provider during upload")
+            raise HTTPException(status_code=500, detail="Failed to initialize sandbox provider") from exc
         if not uploads._uses_thread_data_mounts(sandbox_provider):
 
             async def acquire_lease() -> None:

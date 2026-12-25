@@ -21,6 +21,11 @@ rs.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(galleryMock.search),
 }));
 rs.mock("@/core/extensions/hooks", () => ({
+  useExtensionCatalog: () => ({
+    data: registry,
+    isPending: false,
+    isError: false,
+  }),
   useFrontendExtensions: () => ({
     data: galleryMock.loaded,
     isPending: galleryMock.pending,
@@ -33,9 +38,39 @@ rs.mock("@/core/i18n/hooks", () => ({
 }));
 
 import { ExtensionGallery } from "@/components/workspace/capabilities/extension-gallery";
-import { extensionCatalog } from "@/core/extensions/catalog";
+import { parseRegistry, extensionCatalog } from "@/core/extensions/catalog";
 import { enUS } from "@/core/i18n/locales/en-US";
 
+const team = {
+  title: "Agent teams",
+  description: "Team demo",
+  usage: [1, 2, 3].map((i) => ({ title: "Step " + i, description: "Go" })),
+};
+const registry = parseRegistry({
+  schema_version: 1,
+  entries: (
+    [
+      ["agent-teams", "community.agent-teams", "orchestration", team],
+      [
+        "retrieval",
+        "example.retrieval",
+        "examples",
+        { ...team, title: "Local retrieval example" },
+      ],
+      ["sample", "catalog/sample", "knowledge", { ...team, title: "Sample" }],
+    ] as const
+  ).map(([name, namespace, category, en]) => ({
+    kind: "extension",
+    id: "deer-flow/deerflow-extension-" + name,
+    namespace,
+    category,
+    distribution: { type: "pypi", package: "deerflow-extension-" + name },
+    repository_url:
+      "https://github.com/deer-flow/deerflow-extension-" + name + "#readme",
+    locales: { en },
+  })),
+});
+const productionCount = extensionCatalog.length + registry.length - 2;
 const copy = enUS.extensions;
 
 function contribution(overrides: Record<string, unknown>) {
@@ -60,20 +95,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("extension detail", () => {
-  it("shows package-owned usage and omits unspecified requirements", () => {
-    galleryMock.search = "tab=extensions&extension=community.report-sections";
-    render(<ExtensionGallery />);
-    expect(
-      screen.getByRole("heading", { name: "Assemble and download" }),
-    ).toBeTruthy();
-    expect(
-      screen.queryByRole("heading", { name: "Before you start" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("heading", { name: "Workspace pages" }),
-    ).toBeNull();
-  });
-
   it("renders a backend extension's own documentation without a frontend module", () => {
     galleryMock.search = "tab=extensions&extension=company.helper";
     galleryMock.loaded = [
@@ -132,12 +153,13 @@ describe("extension detail", () => {
     render(<ExtensionGallery />);
     expect(
       screen
-        .getByRole("link", { name: "Open Agent teams" })
+        .getByRole("link", { name: "Open Loaded title" })
         .getAttribute("href"),
     ).toBe("/workspace/extensions/community.agent-teams/custom-team-page");
-    expect(
-      within(screen.getAllByRole("list")[0]!).getAllByRole("listitem"),
-    ).toHaveLength(3);
+    expect(screen.getByText("Loaded description")).toBeTruthy();
+    expect(screen.getByText(copy.detail.registryMatchHint)).toBeTruthy();
+    expect(screen.getByRole("link", { name: team.title })).toBeTruthy();
+    expect(screen.queryByText("Step 1")).toBeNull();
   });
 
   it.each([
@@ -177,17 +199,17 @@ describe("extension detail", () => {
             }),
           ];
     render(<ExtensionGallery />);
-    expect(screen.queryByRole("link", { name: "Open Agent teams" })).toBeNull();
+    expect(
+      screen.queryByRole("link", { name: "Open Loaded title" }),
+    ).toBeNull();
   });
 
   it("shows identity, catalog status and the guide for a catalog entry", () => {
     galleryMock.search = "tab=extensions&extension=community.agent-teams";
     render(<ExtensionGallery />);
 
-    expect(
-      screen.getByRole("heading", { name: copy.catalog.agentTeams.title }),
-    ).toBeTruthy();
-    expect(screen.getByText(copy.catalog.agentTeams.description)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: team.title })).toBeTruthy();
+    expect(screen.getByText(team.description)).toBeTruthy();
     expect(screen.getByText("deerflow-extension-agent-teams")).toBeTruthy();
     expect(screen.getByRole("button", { name: copy.all })).toBeTruthy();
     fireEvent.click(screen.getByText(copy.detail.technicalDetails));
@@ -265,6 +287,24 @@ describe("extension detail", () => {
 });
 
 describe("extension directory", () => {
+  it.each(["deerflow-extension-agent-teams", "Agent teams"])(
+    "finds the installed plugin by Registry metadata %s without relabeling it",
+    (query) => {
+      galleryMock.search = "tab=extensions";
+      galleryMock.loaded = [
+        contribution({
+          namespace: "community.agent-teams",
+          title: "Team Expenses",
+        }),
+      ];
+      render(<ExtensionGallery query={query} />);
+      const cards = screen.getAllByRole("article");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.textContent).toContain("Team Expenses");
+      expect(cards[0]!.textContent).not.toContain("Agent teams");
+    },
+  );
+
   it("groups catalog entries by scenario and collapses developer examples by default", () => {
     galleryMock.search = "tab=extensions";
     render(<ExtensionGallery />);
@@ -277,17 +317,10 @@ describe("extension directory", () => {
     expect(
       screen.queryByRole("heading", { name: copy.directory.installedTitle }),
     ).toBeNull();
-    // 16 production catalog entries visible; 3 developer examples start collapsed.
-    const productionCount = extensionCatalog.filter(
-      (item) =>
-        item.key !== "example" &&
-        item.key !== "retrieval" &&
-        item.key !== "knowledge",
-    ).length;
     expect(screen.getAllByRole("article")).toHaveLength(productionCount);
     expect(
       screen.getAllByRole("button", {
-        name: copy.view(copy.catalog.agentTeams.title),
+        name: copy.view(team.title),
       }),
     ).toHaveLength(1);
 
@@ -298,7 +331,7 @@ describe("extension directory", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getAllByRole("article")).toHaveLength(
-      extensionCatalog.length,
+      extensionCatalog.length + registry.length,
     );
   });
 
@@ -311,6 +344,12 @@ describe("extension directory", () => {
       }),
       contribution({
         namespace: "community.agent-teams",
+        title: team.title,
+        documentation: {
+          id: "community.agent-teams",
+          category: "orchestration",
+          locales: { en: team },
+        },
         settings: { enabled: true },
         extension: {
           apiVersion: 1,
@@ -341,20 +380,18 @@ describe("extension directory", () => {
     expect(installedCards).toHaveLength(3);
     // Ordered: failed -> enabled -> disabled.
     expect(installedCards[0]!.textContent).toContain("Broken internal plugin");
-    expect(installedCards[1]!.textContent).toContain(
-      copy.catalog.agentTeams.title,
-    );
+    expect(installedCards[1]!.textContent).toContain(team.title);
     expect(installedCards[2]!.textContent).toContain(
       copy.catalog.bookmarks.title,
     );
     expect(
       within(installedCards[1]!)
-        .getByRole("link", { name: copy.open(copy.catalog.agentTeams.title) })
+        .getByRole("link", { name: copy.open(team.title) })
         .getAttribute("href"),
     ).toBe("/workspace/extensions/community.agent-teams/teams");
     expect(
       screen.getAllByRole("button", {
-        name: copy.view(copy.catalog.agentTeams.title),
+        name: copy.view(team.title),
       }),
     ).toHaveLength(1);
 
@@ -362,9 +399,7 @@ describe("extension directory", () => {
     const catalogSection = screen
       .getByRole("heading", { name: copy.directory.catalogTitle })
       .closest("section")!;
-    expect(
-      within(catalogSection).queryByText(copy.catalog.agentTeams.title),
-    ).toBeNull();
+    expect(within(catalogSection).queryByText(team.title)).toBeNull();
     expect(
       within(catalogSection).queryByText(copy.catalog.bookmarks.title),
     ).toBeNull();
@@ -387,8 +422,8 @@ describe("extension directory", () => {
     });
     expect(initialToggle.getAttribute("aria-expanded")).toBe("false");
 
-    rerender(<ExtensionGallery query="sample documents" />);
-    expect(screen.getByText(copy.catalog.knowledge.title)).toBeTruthy();
+    rerender(<ExtensionGallery query="Extension development example" />);
+    expect(screen.getByText(copy.catalog.example.title)).toBeTruthy();
     expect(
       screen.getByRole("heading", { name: copy.directory.examplesTitle }),
     ).toBeTruthy();
@@ -404,12 +439,12 @@ describe("extension directory", () => {
       name: new RegExp(copy.directory.examplesTitle),
     });
     expect(restoredCollapsed.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByText(copy.catalog.knowledge.title)).toBeNull();
+    expect(screen.queryByText(copy.catalog.example.title)).toBeNull();
 
     // Manually expanding before searching preserves the expanded state after clearing.
     fireEvent.click(restoredCollapsed);
     expect(restoredCollapsed.getAttribute("aria-expanded")).toBe("true");
-    rerender(<ExtensionGallery query="sample documents" />);
+    rerender(<ExtensionGallery query="Extension development example" />);
     expect(
       screen.queryByRole("button", {
         name: new RegExp(copy.directory.examplesTitle),
@@ -420,7 +455,7 @@ describe("extension directory", () => {
       name: new RegExp(copy.directory.examplesTitle),
     });
     expect(restoredExpanded.getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByText(copy.catalog.knowledge.title)).toBeTruthy();
+    expect(screen.getByText(copy.catalog.example.title)).toBeTruthy();
   });
 
   it.each(["pending", "error"] as const)(
@@ -505,7 +540,7 @@ describe("extension directory", () => {
       ).toBeTruthy();
       expect(
         within(installedSection).queryByRole("link", {
-          name: copy.open(copy.catalog.agentTeams.title),
+          name: copy.open(team.title),
         }),
       ).toBeNull();
     },
@@ -516,6 +551,11 @@ describe("extension directory", () => {
     galleryMock.loaded = [
       contribution({
         namespace: "example.retrieval",
+        documentation: {
+          id: "example.retrieval",
+          category: "examples",
+          locales: { en: { ...team, title: "Local retrieval example" } },
+        },
         settings: { enabled: true },
       }),
     ];
@@ -529,7 +569,7 @@ describe("extension directory", () => {
       .getByRole("heading", { name: copy.directory.installedTitle })
       .closest("section")!;
     expect(
-      within(installedSection).getByText(copy.catalog.retrieval.title),
+      within(installedSection).getByText("Local retrieval example"),
     ).toBeTruthy();
     // Remaining uninstalled examples stay accessible under a non-interactive heading while the Examples pill is active.
     expect(screen.getByText(copy.catalog.example.title)).toBeTruthy();
@@ -575,7 +615,7 @@ describe("extension directory", () => {
       }),
     );
     expect(
-      within(emptySection).getByText(copy.catalog.retrieval.title),
+      within(emptySection).getByText("Local retrieval example"),
     ).toBeTruthy();
   });
 });

@@ -38,7 +38,7 @@ export default defineConfig({
 
   webServer: [
     {
-      command: `uv run python scripts/run_replay_gateway.py --port ${gatewayPort} --cors ${frontendUrl} ${channelCatalog ? "--channel-catalog" : "--workspace-search"}`,
+      command: `uv run python scripts/run_replay_gateway.py --port ${gatewayPort} --cors ${frontendUrl} ${channelCatalog ? "--channel-catalog" : ""}`,
       cwd: "../backend",
       url: `${gatewayUrl}/health`,
       reuseExistingServer: !channelCatalog && !process.env.CI,

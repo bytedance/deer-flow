@@ -400,6 +400,7 @@ def test_store_factory_follows_agent_storage_backend(tmp_path):
         agent_storage=SimpleNamespace(backend="db"),
         database=SimpleNamespace(
             backend="sqlite",
+            sqlite_synchronous=None,
             app_sync_sqlalchemy_url=f"sqlite:///{tmp_path}/factory.db",
         ),
     )

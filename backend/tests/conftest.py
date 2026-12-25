@@ -128,6 +128,22 @@ def provisioner_module():
             sys.modules[spec.name] = previous_module
 
 
+@pytest.fixture
+def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Keep each test's extensions file and last-known-good cache together."""
+    from deerflow.config.extensions_config import reset_extensions_config
+
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    # Restoring the environment alone leaves the last loaded middleware cached.
+    reset_extensions_config()
+    try:
+        yield path
+    finally:
+        reset_extensions_config()
+
+
 # ---------------------------------------------------------------------------
 # Auto-set user context for every test unless marked no_auto_user
 # ---------------------------------------------------------------------------
@@ -277,6 +293,28 @@ def load_document_converter():
 
     yield load
     reset_loaded_extensions()
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """A POSIX file transport standing in for a remote snapshot sandbox.
+
+    Shared by the snapshot protocol suite and the extension agent-run suite,
+    so it lives here instead of either module importing the other's fixtures
+    (which breaks collection under --import-mode=importlib).
+    """
+    import subprocess
+
+    root = tmp_path / "remote"
+    root.mkdir()
+
+    def command(script, **kwargs):
+        # The transport is replaced, not the script executed in the sandbox.
+        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return SimpleNamespace(artifact_root=str(root), execute_command=command)
 
 
 @pytest.fixture(scope="session")

@@ -2,11 +2,13 @@ import { run } from "@mdx-js/mdx";
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { compileMdx } from "nextra/compile";
-import { type ComponentProps, type ReactNode } from "react";
+import { cloneElement, type ComponentProps, type ReactNode } from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 
 const mocks = rs.hoisted(() => ({
   frontMatter: {} as Record<string, unknown>,
+  zhFrontMatter: undefined as Record<string, unknown> | undefined,
+  queryLang: undefined as string | undefined,
   body: "",
   localeCookie: undefined as string | undefined,
   pathname: "/blog/releases/2_0_rc",
@@ -25,6 +27,8 @@ rs.mock("next/headers", () => ({
 
 rs.mock("next/navigation", () => ({
   usePathname: () => mocks.pathname,
+  useSearchParams: () =>
+    new URLSearchParams(mocks.queryLang ? { lang: mocks.queryLang } : {}),
   useRouter: () => ({ push: mocks.push, refresh: mocks.refresh }),
 }));
 
@@ -49,7 +53,15 @@ rs.mock("nextra/page-map", () => ({
             frontMatter: mocks.frontMatter,
           },
         ]
-      : [],
+      : mocks.zhFrontMatter
+        ? [
+            {
+              name: "notes",
+              route: "/zh/posts/notes",
+              frontMatter: mocks.zhFrontMatter,
+            },
+          ]
+        : [],
 }));
 
 rs.mock("@/mdx-components", () => ({
@@ -86,13 +98,26 @@ rs.mock("nextra-theme-docs", () => ({
     navbar,
     footer,
     children,
+    pageMap,
   }: {
     navbar?: ReactNode;
     footer?: ReactNode;
     children?: ReactNode;
+    pageMap?: Array<{
+      children?: Array<{ name?: string; route?: string; href?: string }>;
+    }>;
   }) => (
     <>
       {navbar}
+      <aside>
+        {pageMap
+          ?.flatMap((item) => item.children ?? [])
+          .map((item) => (
+            <a key={item.route} href={item.href ?? item.route}>
+              {item.name}
+            </a>
+          ))}
+      </aside>
       {children}
       {footer}
     </>
@@ -107,6 +132,8 @@ import { remarkBlogByline } from "@/core/blog/remark-byline.cjs";
 
 beforeEach(() => {
   mocks.frontMatter = {};
+  mocks.zhFrontMatter = undefined;
+  mocks.queryLang = undefined;
   mocks.body = "## Notes";
   mocks.localeCookie = undefined;
   mocks.pathname = "/blog/releases/2_0_rc";
@@ -372,4 +399,30 @@ describe("BlogLayout language attributes", () => {
       expect(screen.getByRole("heading", { name: "Community" })).toBeTruthy();
     },
   );
+});
+
+describe("Blog recent posts language", () => {
+  it("updates the recent title when the article language changes on the same route", async () => {
+    mocks.frontMatter = { title: "English Notes" };
+    mocks.zhFrontMatter = { title: "中文笔记" };
+    mocks.localeCookie = "zh-CN";
+    mocks.queryLang = "en";
+    const element = await BlogLayout({ children: <main>Article</main> });
+    const { rerender } = render(element);
+    expect(screen.getByRole("link", { name: "English Notes" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "中文笔记" })).toBeNull();
+    mocks.queryLang = "zh";
+    rerender(cloneElement(element));
+    expect(screen.getByRole("link", { name: "中文笔记" })).toBeTruthy();
+  });
+
+  it("uses the site locale without a valid article language and keeps single-language posts", async () => {
+    mocks.frontMatter = { title: "English Notes" };
+    mocks.localeCookie = "zh-CN";
+    mocks.queryLang = "invalid";
+    const element = await BlogLayout({ children: <main>Article</main> });
+    render(element);
+    const post = screen.getByRole("link", { name: "English Notes" });
+    expect(post.getAttribute("href")).toBe("/blog/notes");
+  });
 });

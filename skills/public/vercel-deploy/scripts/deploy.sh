@@ -21,11 +21,132 @@ detect_framework() {
         return
     fi
 
-    local content=$(cat "$pkg_json")
+    local raw="" build_script="" parsed py_bin="" nl=$'\n'
+    local vite_build_re='(^|[[:space:];&|])vite[[:space:]]+build([[:space:];&|]|$)'
+    local rr_build_re='(^|[[:space:];&|])react-router[[:space:]]+build([[:space:];&|]|$)'
+    local sanity_build_re='(^|[[:space:];&|])sanity[[:space:]]+build([[:space:];&|]|$)'
+    local sb_build_re='(^|[[:space:];&|])(storybook[[:space:]]+build|build-storybook)([[:space:];&|]|$)'
 
-    # Helper to check if a package exists in dependencies or devDependencies
+    if command -v python3 >/dev/null 2>&1; then
+        py_bin="python3"
+    elif command -v python >/dev/null 2>&1; then
+        py_bin="python"
+    fi
+    if [ -n "$py_bin" ]; then
+        raw="$("$py_bin" -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8-sig") as f:
+        d = json.load(f)
+except Exception:
+    print("B:")
+    sys.exit(0)
+if isinstance(d, dict):
+    s = d.get("scripts")
+    b = s.get("build") if isinstance(s, dict) else ""
+    print("B:" + (b.replace("\r", " ").replace("\n", " ").lower() if isinstance(b, str) else ""))
+    for k in ("dependencies", "devDependencies"):
+        sec = d.get(k)
+        if isinstance(sec, dict):
+            for p in sec:
+                if isinstance(p, str) and "\n" not in p and "\r" not in p:
+                    print("D:" + p)
+else:
+    print("B:")
+' "$pkg_json" 2>/dev/null || true)"
+    fi
+    if [[ "$raw" != B:* ]] && command -v awk >/dev/null 2>&1; then
+        raw="$(LC_ALL=C awk '
+        function hex4(s,    j, k, c, v) {
+            if (length(s) < 4) return -1
+            v = 0
+            for (j = 1; j <= 4; j++) {
+                c = tolower(substr(s, j, 1))
+                k = index("0123456789abcdef", c)
+                if (k == 0) return -1
+                v = v * 16 + k - 1
+            }
+            return v
+        }
+        function uchr(v) {
+            if (v <= 0 || v == 10 || v == 13) return " "
+            if (v < 128) return sprintf("%c", v)
+            if (v < 2048) return sprintf("%c%c", 192 + int(v / 64), 128 + (v % 64))
+            return sprintf("%c%c%c", 224 + int(v / 4096), 128 + (int(v / 64) % 64), 128 + (v % 64))
+        }
+        {
+            line = $0
+            if (NR == 1 && substr(line, 1, 3) == sprintf("%c%c%c", 239, 187, 191)) line = substr(line, 4)
+            n = length(line)
+            for (i = 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (in_str) {
+                    if (esc) {
+                        esc = 0
+                        if (c == "u") {
+                            v = hex4(substr(line, i + 1, 4))
+                            if (v >= 0) { tok = tok uchr(v); i += 4; continue }
+                        }
+                        if (c == "n" || c == "r" || c == "t") tok = tok " "
+                        else if (c == "b" || c == "f") continue
+                        else tok = tok c
+                    } else if (c == "\\") {
+                        esc = 1
+                    } else if (c == "\"") {
+                        in_str = 0
+                        if (want_build) { build = tolower(tok); want_build = 0; have_str = 0 }
+                        else have_str = 1
+                    } else {
+                        tok = tok c
+                    }
+                    continue
+                }
+                if (c == " " || c == "\t" || c == "\r") continue
+                if (c == "\"") {
+                    in_str = 1; tok = ""; have_str = 0
+                } else if (c == ":") {
+                    want_build = 0
+                    if (have_str && arr == 0) {
+                        if (depth == 1) section = tok
+                        else if (depth == 2 && (section == "dependencies" || section == "devDependencies")) deps[++nd] = tok
+                        else if (depth == 2 && section == "scripts" && tok == "build") want_build = 1
+                    }
+                    have_str = 0
+                } else {
+                    want_build = 0
+                    if (c == "{") depth++
+                    else if (c == "}") {
+                        if (depth == 2 && arr == 0) section = ""
+                        if (depth > 0) depth--
+                    } else if (c == "[") arr++
+                    else if (c == "]" && arr > 0) arr--
+                    have_str = 0
+                }
+            }
+        }
+        END {
+            print "B:" build
+            for (j = 1; j <= nd; j++) print "D:" deps[j]
+        }
+        ' "$pkg_json" 2>/dev/null || true)"
+    fi
+    if [[ "$raw" != B:* ]]; then
+        echo "Error: cannot parse $pkg_json because python3 and awk are unavailable." >&2
+        return 1
+    fi
+    build_script="${raw%%"$nl"*}"
+    build_script="${build_script#B:}"
+    parsed="${nl}${raw}${nl}"
+
+    # Helper to check if any listed package exists in dependencies or devDependencies.
     has_dep() {
-        echo "$content" | grep -q "\"$1\""
+        local target
+        for target in "$@"; do
+            case "$parsed" in
+                *"${nl}D:${target}${nl}"*) return 0 ;;
+            esac
+        done
+        return 1
     }
 
     # Order matters - check more specific frameworks first
@@ -39,20 +160,31 @@ detect_framework() {
     # Gatsby
     if has_dep "gatsby"; then echo "gatsby"; return; fi
 
+    # Hydrogen (Shopify) - check before Remix / React Router, which Hydrogen builds on
+    if has_dep "@shopify/hydrogen"; then echo "hydrogen"; return; fi
+
     # Remix
-    if has_dep "@remix-run/"; then echo "remix"; return; fi
+    if has_dep "remix" "@remix-run/dev" "@remix-run/react" "@remix-run/node" "@remix-run/serve" \
+        "@remix-run/vercel" "@remix-run/cloudflare" "@remix-run/cloudflare-pages" \
+        "@remix-run/cloudflare-workers" "@remix-run/deno" "@remix-run/express" \
+        "@remix-run/netlify" "@remix-run/architect"; then
+        echo "remix"
+        return
+    fi
 
     # React Router (v7 framework mode)
-    if has_dep "@react-router/"; then echo "react-router"; return; fi
+    if has_dep "@react-router/dev" "@react-router/serve" "@react-router/node" \
+        "@react-router/cloudflare" "@react-router/architect" "@react-router/express" \
+        || [[ "$build_script" =~ $rr_build_re ]]; then
+        echo "react-router"
+        return
+    fi
 
     # TanStack Start
     if has_dep "@tanstack/start"; then echo "tanstack-start"; return; fi
 
     # Astro
     if has_dep "astro"; then echo "astro"; return; fi
-
-    # Hydrogen (Shopify)
-    if has_dep "@shopify/hydrogen"; then echo "hydrogen"; return; fi
 
     # SvelteKit
     if has_dep "@sveltejs/kit"; then echo "sveltekit-1"; return; fi
@@ -79,7 +211,10 @@ detect_framework() {
     if has_dep "@docusaurus/core"; then echo "docusaurus-2"; return; fi
 
     # RedwoodJS
-    if has_dep "@redwoodjs/"; then echo "redwoodjs"; return; fi
+    if has_dep "@redwoodjs/core" "@redwoodjs/web" "@redwoodjs/api" "@redwoodjs/cli" "@redwoodjs/vite"; then
+        echo "redwoodjs"
+        return
+    fi
 
     # Hexo
     if has_dep "hexo"; then echo "hexo"; return; fi
@@ -98,13 +233,13 @@ detect_framework() {
     if has_dep "react-scripts"; then echo "create-react-app"; return; fi
 
     # Ember
-    if has_dep "ember-cli" || has_dep "ember-source"; then echo "ember"; return; fi
+    if has_dep "ember-cli" "ember-source"; then echo "ember"; return; fi
 
     # Dojo
     if has_dep "@dojo/framework"; then echo "dojo"; return; fi
 
     # Polymer
-    if has_dep "@polymer/"; then echo "polymer"; return; fi
+    if has_dep "@polymer/polymer" "@polymer/cli" "polymer-cli"; then echo "polymer"; return; fi
 
     # Preact
     if has_dep "preact"; then echo "preact"; return; fi
@@ -123,10 +258,27 @@ detect_framework() {
 
     # Sanity
     if has_dep "sanity"; then echo "sanity-v3"; return; fi
-    if has_dep "@sanity/"; then echo "sanity"; return; fi
+    if [[ "$build_script" =~ $sanity_build_re ]] \
+        || { ! [[ "$build_script" =~ $vite_build_re ]] && has_dep "@sanity/core" "@sanity/cli"; }; then
+        echo "sanity"
+        return
+    fi
 
     # Storybook
-    if has_dep "@storybook/"; then echo "storybook"; return; fi
+    if ! [[ "$build_script" =~ $vite_build_re ]] \
+        && [[ -z "$build_script" || "$build_script" =~ $sb_build_re ]] \
+        && has_dep \
+        "storybook" "@storybook/cli" "@storybook/react" "@storybook/react-vite" \
+        "@storybook/react-webpack5" "@storybook/vue3" "@storybook/vue3-vite" \
+        "@storybook/angular" "@storybook/svelte" "@storybook/svelte-vite" \
+        "@storybook/sveltekit" "@storybook/nextjs" "@storybook/nextjs-vite" \
+        "@storybook/html" "@storybook/html-vite" "@storybook/web-components" \
+        "@storybook/web-components-vite" "@storybook/preact" "@storybook/preact-vite" \
+        "@storybook/ember" "@storybook/server-webpack5" "@storybook/builder-vite" \
+        "@storybook/builder-webpack5"; then
+        echo "storybook"
+        return
+    fi
 
     # NestJS
     if has_dep "@nestjs/core"; then echo "nestjs"; return; fi
@@ -206,7 +358,9 @@ elif [ -d "$INPUT_PATH" ]; then
     PROJECT_PATH=$(cd "$INPUT_PATH" && pwd)
 
     # Detect framework from package.json
-    FRAMEWORK=$(detect_framework "$PROJECT_PATH/package.json")
+    if ! FRAMEWORK=$(detect_framework "$PROJECT_PATH/package.json"); then
+        exit 1
+    fi
 
     # Stage a copy so the rename below never changes the user's project. An
     # intermediate archive instead of a pipe keeps a failed read fatal under

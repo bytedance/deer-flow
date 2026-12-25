@@ -8,6 +8,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from deerflow.config.database_config import SqliteSynchronous
 from deerflow.config.mcp_agent_auth_config import StoredMcpAgentGrant
 from deerflow.persistence.agents.sql import get_sync_sessionmaker
 from deerflow.persistence.mcp_agent_grants import McpAgentGrantStore
@@ -15,8 +16,8 @@ from deerflow.persistence.mcp_agent_grants.model import McpAgentGrantRow
 
 
 class SqlMcpAgentGrantStore(McpAgentGrantStore):
-    def __init__(self, url: str) -> None:
-        self._Session = get_sync_sessionmaker(url)
+    def __init__(self, url: str, *, sqlite_synchronous: SqliteSynchronous | None = None) -> None:
+        self._Session = get_sync_sessionmaker(url, sqlite_synchronous=sqlite_synchronous)
 
     def get(self, binding_id: str) -> StoredMcpAgentGrant | None:
         with self._Session() as session:
