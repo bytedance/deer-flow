@@ -1,11 +1,8 @@
 """ACP (Agent Client Protocol) agent configuration loaded from config.yaml."""
 
-import logging
-from collections.abc import Mapping
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
-from pydantic import BaseModel, Field
-
-logger = logging.getLogger(__name__)
+from deerflow.config._boolean_guards import reject_boolean
 
 
 class ACPAgentConfig(BaseModel):
@@ -13,7 +10,7 @@ class ACPAgentConfig(BaseModel):
 
     command: str = Field(description="Command to launch the ACP agent subprocess")
     args: list[str] = Field(default_factory=list, description="Additional command arguments")
-    env: dict[str, str] = Field(default_factory=dict, description="Environment variables to inject into the agent subprocess. Values starting with $ are resolved from host environment variables.")
+    env: dict[str, str] = Field(default_factory=dict, description="Environment variables to inject into the agent subprocess. Values starting with $ are resolved from host environment variables when config is loaded.")
     description: str = Field(description="Description of the agent's capabilities (shown in tool description)")
     model: str | None = Field(default=None, description="Model hint passed to the agent (optional)")
     auto_approve_permissions: bool = Field(
@@ -24,28 +21,18 @@ class ACPAgentConfig(BaseModel):
             "are denied — the agent must be configured to operate without requesting permissions."
         ),
     )
+    timeout_seconds: int = Field(
+        default=1800,
+        ge=1,
+        description=(
+            "Shared time budget in seconds for initialization, session creation, and prompt during one "
+            "invoke_acp_agent call, starting after the subprocess is launched. On timeout, the invocation "
+            "is aborted and the subprocess is terminated. Workspace/MCP preparation and subprocess cleanup "
+            "are outside this budget. Mirrors subagents.timeout_seconds (default: 1800 = 30 minutes)."
+        ),
+    )
 
-
-_acp_agents: dict[str, ACPAgentConfig] = {}
-
-
-def get_acp_agents() -> dict[str, ACPAgentConfig]:
-    """Get the currently configured ACP agents.
-
-    Returns:
-        Mapping of agent name -> ACPAgentConfig.  Empty dict if no ACP agents are configured.
-    """
-    return _acp_agents
-
-
-def load_acp_config_from_dict(config_dict: Mapping[str, Mapping[str, object]] | None) -> None:
-    """Load ACP agent configuration from a dictionary (typically from config.yaml).
-
-    Args:
-        config_dict: Mapping of agent name -> config fields.
-    """
-    global _acp_agents
-    if config_dict is None:
-        config_dict = {}
-    _acp_agents = {name: ACPAgentConfig(**cfg) for name, cfg in config_dict.items()}
-    logger.info("ACP config loaded: %d agent(s): %s", len(_acp_agents), list(_acp_agents.keys()))
+    @field_validator("timeout_seconds", mode="before")
+    @classmethod
+    def _reject_boolean_timeout(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")

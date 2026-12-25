@@ -5,17 +5,34 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import platform
 import re
+import stat
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 
 import httpx
 
-from app.channels.base import Channel
-from app.channels.commands import KNOWN_CHANNEL_COMMANDS
-from app.channels.message_bus import InboundMessage, InboundMessageType, MessageBus, OutboundMessage, ResolvedAttachment
+from app.channels.allowed_users import parse_allowed_users, parse_string_or_int_user_id
+from app.channels.base import Channel, ChannelStopTimeout, abort_connection_transport, shutdown_private_loop
+from app.channels.commands import is_known_channel_command, strip_leading_mentions
+from app.channels.connection_identity import attach_connection_identity
+from app.channels.message_bus import InboundMessage, InboundMessageType, InboundReservation, MessageBus, OutboundMessage, ResolvedAttachment
+from app.channels.sandbox_files import sync_file_to_thread_sandbox
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
+from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+from deerflow.uploads.manager import (
+    UnsafeUploadPathError,
+    apply_upload_sandbox_permits,
+    claim_unique_filename,
+    normalize_filename,
+    write_upload_file_no_symlink,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +40,36 @@ DINGTALK_API_BASE = "https://api.dingtalk.com"
 
 _TOKEN_REFRESH_MARGIN_SECONDS = 300
 
+# stop() budget for the dingtalk-stream thread: ask its private loop to close
+# the socket (bounded by the close timeout) and stop, then join the thread.
+DINGTALK_STOP_TIMEOUT_SECONDS = 5
+DINGTALK_STREAM_CLOSE_TIMEOUT_SECONDS = 2
+# Deadline for the Stream ticket request (the SDK's own has none).
+DINGTALK_STREAM_TICKET_TIMEOUT_SECONDS = 30
+# Retry pacing copied from DingTalkStreamClient.start() (dingtalk-stream 0.24).
+_DINGTALK_STREAM_RETRY_SECONDS = 10
+_DINGTALK_STREAM_ERROR_RETRY_SECONDS = 3
+
 _CONVERSATION_TYPE_P2P = "1"
 _CONVERSATION_TYPE_GROUP = "2"
 
 _MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024
+
+# Inbound attachments are buffered in memory before being persisted and synced
+# into the sandbox, so bound them. DingTalk chats accept far larger files than
+# an agent can usefully read; oversized ones surface as a failed-load marker.
+_MAX_INBOUND_FILE_SIZE_BYTES = 50 * 1024 * 1024
+
+
+async def _open_http_client(*, timeout: httpx.Timeout | float) -> httpx.AsyncClient:
+    """Build an ``httpx.AsyncClient`` after loading the CA bundle off the loop.
+
+    Loading TLS trust before creating the client keeps CA-bundle filesystem I/O
+    off the shared event loop without risking an unclosed HTTP client if the
+    caller is cancelled mid-setup.
+    """
+    verify = await asyncio.to_thread(httpx.create_ssl_context)
+    return httpx.AsyncClient(timeout=timeout, verify=verify)
 
 
 def _normalize_conversation_type(raw: Any) -> str:
@@ -42,40 +85,67 @@ def _normalize_conversation_type(raw: Any) -> str:
     return _CONVERSATION_TYPE_P2P
 
 
-def _normalize_allowed_users(allowed_users: Any) -> set[str]:
-    if allowed_users is None:
-        return set()
-    if isinstance(allowed_users, str):
-        values = [allowed_users]
-    elif isinstance(allowed_users, (list, tuple, set)):
-        values = allowed_users
-    else:
-        logger.warning(
-            "DingTalk allowed_users should be a list of user IDs; treating %s as one string value",
-            type(allowed_users).__name__,
-        )
-        values = [allowed_users]
-    return {str(uid) for uid in values if str(uid)}
+def _parse_allowed_users(allowed_users: Any) -> frozenset[str] | None:
+    """Parse DingTalk staff IDs with the shared fail-closed allowlist semantics.
+
+    Staff IDs are often all digits, so integer entries are accepted as text.
+    """
+    return parse_allowed_users(
+        allowed_users,
+        parse_user_id=parse_string_or_int_user_id,
+        logger=logger,
+        channel_name="DingTalk",
+        expected_id="a DingTalk staff ID (senderStaffId)",
+        valid_id_name="staff ID",
+        warn_on_scalar_separators=True,
+    )
 
 
 def _is_dingtalk_command(text: str) -> bool:
-    if not text.startswith("/"):
-        return False
-    return text.split(maxsplit=1)[0].lower() in KNOWN_CHANNEL_COMMANDS
+    return is_known_channel_command(text)
+
+
+def _display_filename(filename: str) -> str:
+    """Collapse whitespace and cap length for embedding a filename in message text.
+
+    ``fileName`` is webhook-supplied data: embedded raw in a failed-load marker,
+    a newline could forge a standalone ``/mnt/user-data/uploads/...`` line and an
+    over-long name would bloat the message text.
+    """
+    return re.sub(r"\s+", " ", filename).strip()[:80]
 
 
 def _extract_text_from_rich_text(rich_text_list: list) -> str:
     parts: list[str] = []
     for item in rich_text_list:
-        if isinstance(item, dict) and "text" in item:
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
             parts.append(item["text"])
     return " ".join(parts)
 
 
 _FENCED_CODE_BLOCK_RE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+# Match complete backtick runs of equal length so shorter runs stay inside the code.
+_INLINE_CODE_RE = re.compile(r"(?<!`)(?P<delimiter>`+)(?!`)(?P<code>[^\n]+?)(?<!`)(?P=delimiter)(?!`)")
 _HORIZONTAL_RULE_RE = re.compile(r"^-{3,}$", re.MULTILINE)
-_TABLE_SEPARATOR_RE = re.compile(r"^\|[-:| ]+\|$", re.MULTILINE)
+_TABLE_SEPARATOR_RE = re.compile(r"^\|[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|$", re.MULTILINE)
+
+
+def _split_markdown_table_row(row: str) -> list[str]:
+    """Split at unescaped pipes, preserving the original cell text."""
+    row = row.strip()
+    cells = []
+    start = 0
+    # Consume backslash escapes in pairs so only an unescaped pipe ends a cell.
+    for match in re.finditer(r"\\.|[|]", row):
+        if match[0] == "|":
+            cells.append(row[start : match.start()])
+            start = match.end()
+    cells.append(row[start:])
+    if cells and cells[0] == "":
+        cells.pop(0)
+    if cells and cells[-1] == "":
+        cells.pop()
+    return [cell.strip() for cell in cells]
 
 
 def _convert_markdown_table(text: str) -> str:
@@ -87,10 +157,14 @@ def _convert_markdown_table(text: str) -> str:
         line = lines[i]
         # Detect table: header row followed by separator row
         if i + 1 < len(lines) and line.strip().startswith("|") and _TABLE_SEPARATOR_RE.match(lines[i + 1].strip()):
-            headers = [h.strip() for h in line.strip().strip("|").split("|")]
+            headers = _split_markdown_table_row(line)
+            if len(headers) != len(_split_markdown_table_row(lines[i + 1])):
+                result.append(line)
+                i += 1
+                continue
             i += 2  # skip header + separator
             while i < len(lines) and lines[i].strip().startswith("|"):
-                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                cells = _split_markdown_table_row(lines[i])
                 for h, c in zip(headers, cells):
                     result.append(f"> **{h}**: {c}")
                 result.append("")
@@ -99,6 +173,30 @@ def _convert_markdown_table(text: str) -> str:
             result.append(line)
             i += 1
     return "\n".join(result)
+
+
+def _robot_send_rejection(data: object, *, user_id: str | None = None) -> str | None:
+    """Return why an HTTP 200 robot send response means "not delivered", else ``None``.
+
+    DingTalk answers 200 for app-level errors (no ``processQueryKey``) and, on
+    P2P ``batchSend``, for a recipient it rejected or flow-controlled. Pass
+    ``user_id`` for P2P sends. An absent or ``null`` recipient list means no
+    rejected recipients. The reason names the field only, never the body.
+    """
+    process_key = data.get("processQueryKey") if isinstance(data, dict) else None
+    if not isinstance(process_key, str) or not process_key.strip():
+        return "response has no processQueryKey"
+    if user_id is None:
+        return None
+    for field in ("invalidStaffIdList", "flowControlledStaffIdList"):
+        failed = data.get(field)
+        if failed is None:
+            continue
+        if not isinstance(failed, list):
+            return f"response has a malformed {field}"
+        if user_id in failed:
+            return f"recipient is in {field}"
+    return None
 
 
 def _adapt_markdown_for_dingtalk(text: str) -> str:
@@ -111,8 +209,15 @@ def _adapt_markdown_for_dingtalk(text: str) -> str:
         quoted_lines = "\n".join(f"> {line}" for line in code.split("\n"))
         return f"{prefix}{quoted_lines}\n"
 
+    def _inline_code_to_bold(match: re.Match) -> str:
+        code = match.group("code")
+        # CommonMark drops one padding space from each end of a nonblank span.
+        if code.startswith(" ") and code.endswith(" ") and code.strip(" "):
+            code = code[1:-1]
+        return f"**{code}**"
+
     text = _FENCED_CODE_BLOCK_RE.sub(_code_block_to_quote, text)
-    text = _INLINE_CODE_RE.sub(r"**\1**", text)
+    text = _INLINE_CODE_RE.sub(_inline_code_to_bold, text)
     text = _convert_markdown_table(text)
     text = _HORIZONTAL_RULE_RE.sub("───────────", text)
     return text
@@ -127,17 +232,28 @@ class DingTalkChannel(Channel):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._client_id: str = ""
         self._client_secret: str = ""
-        self._allowed_users: set[str] = _normalize_allowed_users(config.get("allowed_users"))
+        self._allowed_users: frozenset[str] | None = _parse_allowed_users(config.get("allowed_users"))
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
         self._card_template_id: str = config.get("card_template_id", "")
         self._card_track_ids: dict[str, str] = {}
         self._dingtalk_client: Any = None
+        # The SDK thread's private loop and client, published under _stream_lock
+        # once constructed so stop() can shut them down from the Gateway loop.
         self._stream_client: Any = None
+        self._stream_loop: asyncio.AbstractEventLoop | None = None
+        self._stream_lock = threading.Lock()
         self._incoming_messages: dict[str, Any] = {}
         self._incoming_messages_lock = threading.Lock()
-        self._card_repliers: dict[str, Any] = {}
+        # Serialize inbound-file writes into the uploads directory to avoid
+        # racing writers clobbering one another (mirrors FeishuChannel).
+        self._file_write_lock = threading.Lock()
+        # Strong references to the per-message stream handler tasks. asyncio only
+        # keeps a weak reference to a task once it awaits, so a dropped
+        # ``create_task`` result can be garbage-collected mid-execution and its
+        # exception never observed; the done callback keeps the set bounded.
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def supports_streaming(self) -> bool:
@@ -167,6 +283,7 @@ class DingTalkChannel(Channel):
         if self._card_template_id:
             logger.info("[DingTalk] AI Card mode enabled (template=%s)", self._card_template_id)
 
+        self._open_threadsafe_future_intake()
         self._running = True
         self.bus.subscribe_outbound(self._on_outbound)
 
@@ -181,25 +298,62 @@ class DingTalkChannel(Channel):
     async def stop(self) -> None:
         self._running = False
         self.bus.unsubscribe_outbound(self._on_outbound)
-
-        stream_client = self._stream_client
-        if stream_client is not None:
-            try:
-                if hasattr(stream_client, "disconnect"):
-                    stream_client.disconnect()
-            except Exception:
-                logger.debug("[DingTalk] error disconnecting stream client", exc_info=True)
+        # Signal the SDK thread first so its loop winds down while the
+        # Gateway-side drain below runs.
+        self._request_stream_shutdown()
+        await self._close_and_drain_threadsafe_futures()
 
         self._dingtalk_client = None
-        self._stream_client = None
         with self._incoming_messages_lock:
             self._incoming_messages.clear()
-        self._card_repliers.clear()
         self._card_track_ids.clear()
         if self._thread:
-            self._thread.join(timeout=5)
-            self._thread = None
+            # The thread exits once its loop has stopped; keep the join off the
+            # event loop because a wedged SDK call can still use up the budget.
+            thread = self._thread
+            await asyncio.to_thread(thread.join, timeout=DINGTALK_STOP_TIMEOUT_SECONDS)
+            if thread.is_alive():
+                raise ChannelStopTimeout("DingTalk SDK thread is still running after stop timeout")
+            if self._thread is thread:
+                self._thread = None
+        with self._stream_lock:
+            self._stream_loop = None
+            self._stream_client = None
         logger.info("DingTalk channel stopped")
+
+    def _request_stream_shutdown(self) -> None:
+        """Ask the SDK thread to close its socket and stop its loop (non-blocking)."""
+        with self._stream_lock:
+            loop = self._stream_loop
+            client = self._stream_client
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._begin_stream_shutdown, loop, client)
+        except RuntimeError:
+            # The loop closed between the snapshot and the call: the thread is
+            # already on its way out and the join below observes that.
+            logger.debug("[DingTalk] stream loop already closed before shutdown could be scheduled")
+
+    def _begin_stream_shutdown(self, loop: asyncio.AbstractEventLoop, client: Any) -> None:
+        loop.create_task(self._shutdown_stream(loop, client))
+
+    async def _shutdown_stream(self, loop: asyncio.AbstractEventLoop, client: Any) -> None:
+        """Runs on the SDK loop: close the live websocket, then stop the loop."""
+        try:
+            websocket = getattr(client, "websocket", None) if client is not None else None
+            if websocket is not None:
+                try:
+                    await asyncio.wait_for(websocket.close(), timeout=DINGTALK_STREAM_CLOSE_TIMEOUT_SECONDS)
+                except Exception:
+                    logger.debug("[DingTalk] stream close did not complete cleanly", exc_info=True)
+                if abort_connection_transport(websocket):
+                    logger.warning("[DingTalk] stream close handshake did not finish within %ss; transport aborted", DINGTALK_STREAM_CLOSE_TIMEOUT_SECONDS)
+                    await asyncio.sleep(0)  # let connection_lost run before the loop stops
+        except asyncio.CancelledError:
+            # The thread is already draining this loop; leave it to that.
+            raise
+        loop.stop()
 
     def _resolve_routing(self, msg: OutboundMessage) -> tuple[str, str, str]:
         """Return (conversation_type, sender_staff_id, conversation_id).
@@ -239,40 +393,25 @@ class DingTalkChannel(Channel):
                 logger.warning("[DingTalk] card stream failed, falling back to sampleMarkdown")
                 if msg.is_final:
                     self._card_track_ids.pop(source_key, None)
-                    self._card_repliers.pop(out_track_id, None)
                     await self._send_markdown_fallback(robot_code, conversation_type, sender_staff_id, conversation_id, msg.text)
                     return
             if msg.is_final:
                 self._card_track_ids.pop(source_key, None)
-                self._card_repliers.pop(out_track_id, None)
             return
 
-        # Non-card mode: send sampleMarkdown with retry
-        last_exc: Exception | None = None
-        for attempt in range(_max_retries):
-            try:
-                if conversation_type == _CONVERSATION_TYPE_GROUP:
-                    await self._send_group_message(robot_code, conversation_id, msg.text, at_user_ids=[sender_staff_id] if sender_staff_id else None)
-                else:
-                    await self._send_p2p_message(robot_code, sender_staff_id, msg.text)
-                return
-            except Exception as exc:
-                last_exc = exc
-                if attempt < _max_retries - 1:
-                    delay = 2**attempt
-                    logger.warning(
-                        "[DingTalk] send failed (attempt %d/%d), retrying in %ds: %s",
-                        attempt + 1,
-                        _max_retries,
-                        delay,
-                        exc,
-                    )
-                    await asyncio.sleep(delay)
+        async def send_markdown() -> None:
+            if conversation_type == _CONVERSATION_TYPE_GROUP:
+                await self._send_group_message(robot_code, conversation_id, msg.text, at_user_ids=[sender_staff_id] if sender_staff_id else None)
+            else:
+                await self._send_p2p_message(robot_code, sender_staff_id, msg.text)
 
-        logger.error("[DingTalk] send failed after %d attempts: %s", _max_retries, last_exc)
-        if last_exc is None:
-            raise RuntimeError("DingTalk send failed without an exception from any attempt")
-        raise last_exc
+        # Non-card mode: send sampleMarkdown with retry
+        await self._send_with_retry(
+            send_markdown,
+            max_retries=_max_retries,
+            log_prefix="[DingTalk]",
+        )
+        return
 
     async def _send_markdown_fallback(
         self,
@@ -318,7 +457,7 @@ class DingTalkChannel(Channel):
                 )
 
             token = await self._get_access_token()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
                 if conversation_type == _CONVERSATION_TYPE_GROUP:
                     response = await client.post(
                         f"{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
@@ -342,6 +481,13 @@ class DingTalkChannel(Channel):
                         },
                     )
                 response.raise_for_status()
+                rejection = _robot_send_rejection(
+                    response.json(),
+                    user_id=None if conversation_type == _CONVERSATION_TYPE_GROUP else sender_staff_id,
+                )
+                if rejection:
+                    logger.warning("[DingTalk] file not delivered for %s: %s", attachment.filename, rejection)
+                    return False
 
             logger.info("[DingTalk] file sent: %s", attachment.filename)
             return True
@@ -352,22 +498,138 @@ class DingTalkChannel(Channel):
     # -- stream client (runs in dedicated thread) --------------------------
 
     def _run_stream(self, client_id: str, client_secret: str) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         try:
             import dingtalk_stream
 
             credential = dingtalk_stream.Credential(client_id, client_secret)
             client = dingtalk_stream.DingTalkStreamClient(credential)
-            self._stream_client = client
             client.register_callback_handler(
                 dingtalk_stream.chatbot.ChatbotMessage.TOPIC,
                 _DingTalkMessageHandler(self),
             )
-            client.start_forever()
+            with self._stream_lock:
+                if not self._running:
+                    # stop() ran before the client existed: never dial.
+                    return
+                self._stream_loop = loop
+                self._stream_client = client
+            loop.run_until_complete(self._serve_stream(client))
         except Exception:
             if self._running:
                 logger.exception("DingTalk Stream Push error")
+            else:
+                logger.debug("[DingTalk] stream loop exited after stop", exc_info=True)
+            self._running = False
         finally:
-            self._stream_client = None
+            with self._stream_lock:
+                if self._stream_loop is loop:
+                    self._stream_loop = None
+                    self._stream_client = None
+            shutdown_private_loop(loop)
+
+    async def _serve_stream(self, client: Any) -> None:
+        """Run dingtalk-stream's connection loop so ``stop()`` can end it.
+
+        Mirrors ``DingTalkStreamClient.start()`` (dingtalk-stream 0.24): open a
+        connection ticket, hold the websocket, hand each frame to the SDK's
+        ``background_task``, and retry after 10s on a lost connection or 3s on
+        anything else. The SDK's own loop is ``while True`` and also catches
+        ``CancelledError``, so it can only be left by killing the thread; this
+        copy re-checks ``_running`` before every dial and fetches the ticket
+        asynchronously with a deadline so ``stop()`` can cancel it.
+        """
+        import websockets
+
+        client.pre_start()
+        while self._running:
+            try:
+                connection = await self._open_stream_connection(client)
+                if not self._running:
+                    break
+                if not connection:
+                    logger.error("[DingTalk] open connection failed")
+                    await asyncio.sleep(_DINGTALK_STREAM_RETRY_SECONDS)
+                    continue
+                # The ticket in ``connection`` is a credential; log the endpoint only.
+                logger.info("[DingTalk] stream endpoint is %s", connection.get("endpoint"))
+                uri = f"{connection['endpoint']}?ticket={quote_plus(connection['ticket'])}"
+                async with websockets.connect(uri) as websocket:
+                    client.websocket = websocket
+                    keepalive = asyncio.create_task(client.keepalive(websocket))
+                    try:
+                        async for raw_message in websocket:
+                            task = asyncio.create_task(client.background_task(json.loads(raw_message)))
+                            self._background_tasks.add(task)
+                            task.add_done_callback(self._background_tasks.discard)
+                            task.add_done_callback(self._log_task_error)
+                    finally:
+                        keepalive.cancel()
+            except websockets.exceptions.ConnectionClosedError as exc:
+                if not self._running:
+                    break
+                logger.error("[DingTalk] stream connection lost: %s", exc)
+                await asyncio.sleep(_DINGTALK_STREAM_RETRY_SECONDS)
+            except Exception:
+                if not self._running:
+                    break
+                logger.exception("[DingTalk] stream error")
+                await asyncio.sleep(_DINGTALK_STREAM_ERROR_RETRY_SECONDS)
+
+    @staticmethod
+    def _log_task_error(task: asyncio.Task[Any]) -> None:
+        """Retrieve and log failures from per-message stream tasks."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("[DingTalk] stream message task failed: %s", exc, exc_info=exc)
+
+    async def _open_stream_connection(self, client: Any) -> dict[str, Any] | None:
+        """Fetch a Stream ticket: ``DingTalkStreamClient.open_connection()`` with a deadline.
+
+        The SDK's version calls ``requests.post`` with no timeout, so a stalled
+        ticket endpoint pins whichever thread runs it (and, from an executor,
+        Gateway process exit, which joins executor workers). This sends the same
+        request through ``httpx`` on the stream loop under
+        ``DINGTALK_STREAM_TICKET_TIMEOUT_SECONDS``, so ``stop()`` cancels it like
+        any other task. Returns ``None`` on failure like the SDK does.
+        """
+        from dingtalk_stream.version import VERSION_STRING
+
+        topics: list[dict[str, str]] = []
+        if getattr(client, "_is_event_required", False):
+            topics.append({"type": "EVENT", "topic": "*"})
+        for topic in client.callback_handler_map:
+            topics.append({"type": "CALLBACK", "topic": topic})
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"DingTalkStream/1.0 SDK/{VERSION_STRING} Python/{platform.python_version()} (+https://github.com/open-dingtalk/dingtalk-stream-sdk-python)",
+        }
+        body = {
+            "clientId": client.credential.client_id,
+            "clientSecret": client.credential.client_secret,
+            "subscriptions": topics,
+            "ua": f"dingtalk-sdk-python/v{VERSION_STRING}-union",
+            "localIp": client.get_host_ip(),
+        }
+        try:
+            async with await _open_http_client(timeout=DINGTALK_STREAM_TICKET_TIMEOUT_SECONDS) as http:
+                response = await http.post(client.OPEN_CONNECTION_API, headers=headers, json=body)
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            logger.error("[DingTalk] open connection failed: HTTP %s", exc.response.status_code)
+            return None
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.error("[DingTalk] open connection failed: %s", type(exc).__name__)
+            return None
+        if not isinstance(payload, dict) or not payload.get("endpoint") or not payload.get("ticket"):
+            logger.error("[DingTalk] open connection returned no endpoint/ticket")
+            return None
+        return payload
 
     def _on_chatbot_message(self, message: Any) -> None:
         if not self._running:
@@ -379,26 +641,61 @@ class DingTalkChannel(Channel):
             msg_id = message.message_id or ""
             sender_nick = message.sender_nick or ""
 
-            if self._allowed_users and sender_staff_id not in self._allowed_users:
+            text = self._extract_text(message)
+            files = self._extract_files(message)
+            if not text and not files:
+                logger.info("[DingTalk] empty message with no files, ignoring")
+                return
+
+            connect_code = self._pending_connect_code(text)
+            if connect_code:
+                if self._main_loop and self._main_loop.is_running():
+                    scheduled = self._submit_threadsafe_coroutine(
+                        self._bind_connection_from_connect_code(
+                            conversation_type=conversation_type,
+                            sender_staff_id=sender_staff_id,
+                            sender_nick=sender_nick,
+                            conversation_id=conversation_id,
+                            message_id=msg_id,
+                            code=connect_code,
+                        ),
+                        self._main_loop,
+                        name="bind_connection",
+                        msg_id=msg_id,
+                    )
+                    if not scheduled:
+                        logger.info("[DingTalk] main loop stopped before channel connection bind could be scheduled")
+                else:
+                    logger.warning("[DingTalk] main loop not running, cannot bind channel connection")
+                return
+
+            if self._allowed_users is not None and sender_staff_id not in self._allowed_users:
                 logger.debug("[DingTalk] ignoring message from non-allowed user: %s", sender_staff_id)
                 return
 
-            text = self._extract_text(message)
-            if not text:
-                logger.info("[DingTalk] empty text, ignoring message")
-                return
-
+            # Log only metadata (length, not content) so message text never reaches
+            # INFO logs, and only after the allowed_users gate so blocked senders are
+            # not logged at all.
             logger.info(
-                "[DingTalk] parsed message: conv_type=%s, msg_id=%s, sender=%s(%s), text=%r",
+                "[DingTalk] parsed message: conv_type=%s, msg_id=%s, sender=%s(%s), text_len=%d, files=%d",
                 conversation_type,
                 msg_id,
                 sender_staff_id,
                 sender_nick,
-                text[:100],
+                len(text or ""),
+                len(files),
             )
 
-            if _is_dingtalk_command(text):
+            # DingTalk group chats often deliver "@bot /new" with the mention left
+            # in the text (Slack/Discord strip their own bot mention upstream).
+            # Skip a leading mention only for the command path so ordinary chat
+            # keeps @mentions intact for the agent; the stripped form also flows
+            # into the inbound so ChannelManager._handle_command parses the bare
+            # command. Mirrors FeishuChannel.
+            command_text = strip_leading_mentions(text)
+            if _is_dingtalk_command(command_text):
                 msg_type = InboundMessageType.COMMAND
+                text = command_text
             else:
                 msg_type = InboundMessageType.CHAT
 
@@ -409,12 +706,26 @@ class DingTalkChannel(Channel):
             # chat_id uses conversation_id for groups, sender_staff_id for P2P
             chat_id = conversation_id if conversation_type == _CONVERSATION_TYPE_GROUP else sender_staff_id
 
+            # An empty chat_id does not identify a conversation, and ChannelStore keys on it:
+            # a P2P message with no sender keys to the literal "dingtalk:", so every such
+            # message from every user shares one thread and one history. Mirrors the guard the
+            # WeChat channel already applies (wechat.py, `if not chat_id: return`) and the one
+            # this file's own bind path applies before persisting a connection.
+            if not chat_id:
+                logger.warning(
+                    "[DingTalk] ignoring message with no conversation identity: conv_type=%s, msg_id=%s",
+                    conversation_type,
+                    msg_id,
+                )
+                return
+
             inbound = self._make_inbound(
                 chat_id=chat_id,
                 user_id=sender_staff_id,
                 text=text,
                 msg_type=msg_type,
                 thread_ts=msg_id,
+                files=files,
                 metadata={
                     "conversation_type": conversation_type,
                     "conversation_id": conversation_id,
@@ -425,18 +736,24 @@ class DingTalkChannel(Channel):
             )
             inbound.topic_id = topic_id
 
-            if self._card_template_id:
-                source_key = self._make_card_source_key(inbound)
-                with self._incoming_messages_lock:
-                    self._incoming_messages[source_key] = message
-
             if self._main_loop and self._main_loop.is_running():
+                reservation = self._reserve_inbound(inbound)
+                if reservation is None:
+                    return
+                if self._card_template_id:
+                    source_key = self._make_card_source_key(inbound)
+                    with self._incoming_messages_lock:
+                        self._incoming_messages[source_key] = message
                 logger.info("[DingTalk] publishing inbound message to bus (type=%s, msg_id=%s)", msg_type.value, msg_id)
-                fut = asyncio.run_coroutine_threadsafe(
-                    self._prepare_inbound(chat_id, inbound),
+                scheduled = self._submit_threadsafe_coroutine(
+                    self._prepare_inbound(chat_id, inbound, reservation=reservation),
                     self._main_loop,
+                    name="prepare_inbound",
+                    msg_id=msg_id,
+                    reservation=reservation,
                 )
-                fut.add_done_callback(lambda f, mid=msg_id: self._log_future_error(f, "prepare_inbound", mid))
+                if not scheduled:
+                    logger.info("[DingTalk] main loop stopped before reserved inbound could be scheduled")
             else:
                 logger.warning("[DingTalk] main loop not running, cannot publish inbound message")
         except Exception:
@@ -451,11 +768,340 @@ class DingTalkChannel(Channel):
             return _extract_text_from_rich_text(message.rich_text_content.rich_text_list).strip()
         return ""
 
-    async def _prepare_inbound(self, chat_id: str, inbound: InboundMessage) -> None:
-        # Running reply must finish before publish_inbound so AI card tracks are
-        # registered before the manager emits streaming outbounds.
-        await self._send_running_reply(chat_id, inbound)
-        await self.bus.publish_inbound(inbound)
+    # -- inbound: file attachments -----------------------------------------
+
+    @staticmethod
+    def _extract_files(message: Any) -> list[dict[str, Any]]:
+        """Extract inbound file/image descriptors from a DingTalk message.
+
+        Returns a list of dicts shaped for ``InboundMessage.files``; each carries
+        ``type`` (``"image"`` or ``"file"``), ``download_code``, and ``filename``.
+
+        Images arrive as ``picture`` messages (a single ``downloadCode``) or as
+        inline images inside a ``richText`` message. Documents arrive as ``file``
+        messages, which ``dingtalk_stream.ChatbotMessage.from_dict`` does not
+        parse — the descriptor (``downloadCode`` / ``fileName``) is read from the
+        raw callback payload stashed on the message as ``_df_raw_data`` by
+        ``_DingTalkMessageHandler.process``.
+        """
+        msg_type = getattr(message, "message_type", None)
+        files: list[dict[str, Any]] = []
+
+        if msg_type == "picture":
+            image_content = getattr(message, "image_content", None)
+            code = getattr(image_content, "download_code", None)
+            if code:
+                files.append({"type": "image", "download_code": code, "filename": "image.png"})
+        elif msg_type == "richText":
+            try:
+                codes = message.get_image_list() or []
+            except Exception:
+                # Log rather than swallow: without this, a richText message whose
+                # SDK image parse fails looks identical to one that simply has no
+                # inline images, which is hard to diagnose if the SDK shape changes.
+                logger.warning("[DingTalk] failed to read inline images from richText message", exc_info=True)
+                codes = []
+            for idx, code in enumerate(codes):
+                if code:
+                    files.append({"type": "image", "download_code": code, "filename": f"image_{idx}.png"})
+        elif msg_type == "file":
+            raw = getattr(message, "_df_raw_data", None)
+            content = raw.get("content") if isinstance(raw, dict) else None
+            if isinstance(content, dict):
+                code = content.get("downloadCode")
+                if code:
+                    filename = content.get("fileName") or "file.bin"
+                    files.append({"type": "file", "download_code": code, "filename": filename})
+
+        return files
+
+    async def receive_file(self, msg: InboundMessage, thread_id: str, *, user_id: str | None = None) -> InboundMessage:
+        """Download inbound DingTalk files into the thread uploads directory.
+
+        Mirrors :meth:`FeishuChannel.receive_file`: each descriptor in
+        ``msg.files`` is downloaded by its ``downloadCode``, persisted under the
+        thread's uploads bucket, synced into a non-local sandbox, and its sandbox
+        virtual path is prepended to ``msg.text`` so downstream models can read
+        the file by path. Descriptors are then cleared so the generic
+        URL-based ``_ingest_inbound_files`` pass does not try to re-fetch them
+        (DingTalk files are downloaded by code, not by URL).
+
+        An attachment that fails to download contributes a short
+        ``[failed to load ...]`` marker instead of a path, so the agent can tell
+        the user something was sent but could not be read rather than silently
+        ignoring it.
+        """
+        if not msg.files:
+            return msg
+
+        virtual_paths: list[str] = []
+        failures: list[str] = []
+        for f in msg.files:
+            if not isinstance(f, dict):
+                continue
+            download_code = f.get("download_code")
+            if not download_code:
+                continue
+            file_type = "image" if f.get("type") == "image" else "file"
+            filename = f.get("filename") if isinstance(f.get("filename"), str) else ""
+            # Per-attachment isolation: the manager awaits receive_file without a
+            # try, so anything escaping here would kill the chat turn with no
+            # reply — the silent-drop failure mode this feature exists to fix.
+            try:
+                virtual_path = await self._receive_single_file(download_code, file_type, filename, thread_id, user_id=user_id)
+            except Exception:
+                logger.exception("[DingTalk] unexpected error receiving inbound %s", file_type)
+                virtual_path = ""
+            if virtual_path:
+                virtual_paths.append(virtual_path)
+            else:
+                display = _display_filename(filename)
+                failures.append(f"[failed to load {file_type}: {display}]" if display else f"[failed to load {file_type}]")
+
+        prefix_lines = virtual_paths + failures
+        if prefix_lines:
+            block = "\n".join(prefix_lines)
+            msg.text = f"{block}\n\n{msg.text}".strip() if msg.text else block
+
+        msg.files = []
+        return msg
+
+    async def _receive_single_file(
+        self,
+        download_code: str,
+        file_type: str,
+        filename: str,
+        thread_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> str:
+        """Download one file by ``downloadCode`` and persist it into uploads.
+
+        Returns the sandbox virtual path on success, or ``""`` on failure.
+        """
+        content = await self._download_by_code(download_code)
+        if not content:
+            # Neutral on purpose: None covers several reasons (non-200
+            # download exchange, missing downloadUrl, oversize abort,
+            # transport failure), each already logged with its accurate
+            # reason inside _download_by_code — the empty-bytes case lands
+            # here too. Logging here keeps the skip observable at the
+            # receive level instead of vanishing silently (the wechat
+            # channel's callers and the manager reader use the same shape).
+            logger.warning("[DingTalk] inbound file download returned no content, skipping: file=%s", filename or "(unnamed)")
+            return ""
+
+        paths = get_paths()
+        effective_user_id = user_id or get_effective_user_id()
+
+        default_ext = "png" if file_type == "image" else "bin"
+        # ``download_code`` is attacker-controllable webhook data, so restrict it to
+        # a safe character set before embedding it in the fallback name. This keeps
+        # the fallback safe by construction instead of relying on a later write
+        # failure to reject a name that escaped the uploads directory.
+        code_token = re.sub(r"[^A-Za-z0-9_-]", "", download_code)[-12:] or "attachment"
+        fallback_name = f"dingtalk_{code_token}.{default_ext}"
+        # normalize_filename strips directory components and rejects traversal
+        # patterns ("..", backslash paths, over-long names); fall back to the
+        # sanitized generated name if the platform-supplied filename is rejected.
+        try:
+            safe_filename = normalize_filename(filename or fallback_name)
+        except ValueError:
+            safe_filename = fallback_name
+
+        def _persist() -> Path:
+            # Directory prep, the uniqueness claim, and the write are blocking
+            # filesystem IO — the whole sequence stays off the event loop.
+            # Exclusive creation also protects against publishers outside this
+            # channel instance's lock.
+            paths.ensure_thread_dirs(thread_id, user_id=effective_user_id)
+            uploads_dir = paths.sandbox_uploads_dir(thread_id, user_id=effective_user_id).resolve()
+            with self._file_write_lock:
+                seen = {entry.name for entry in uploads_dir.iterdir()}
+                while True:
+                    unique_name = claim_unique_filename(safe_filename, seen)
+                    try:
+                        return write_upload_file_no_symlink(uploads_dir, unique_name, content, exclusive=True)
+                    except FileExistsError:
+                        continue
+
+        try:
+            resolved_target = await asyncio.to_thread(_persist)
+            # Root-written uploads are 0o600, which the non-root sandbox cannot
+            # read on a bind-mounted thread dir; grant group/other read like the
+            # channel manager's inbound-file path and the HTTP upload route.
+            await asyncio.to_thread(apply_upload_sandbox_permits, resolved_target, stat.S_IRGRP | stat.S_IROTH)
+        except (OSError, UnsafeUploadPathError):
+            logger.exception("[DingTalk] failed to persist downloaded file: %s", safe_filename)
+            return ""
+
+        virtual_path = f"{VIRTUAL_PATH_PREFIX}/uploads/{resolved_target.name}"
+
+        try:
+            sandbox_provider = await asyncio.to_thread(get_sandbox_provider)
+            synced = await sync_file_to_thread_sandbox(
+                sandbox_provider,
+                thread_id=thread_id,
+                user_id=effective_user_id,
+                virtual_path=virtual_path,
+                content=content,
+                owner_prefix="dingtalk-upload",
+                release_on_last=True,
+            )
+            if not synced:
+                # Mirror Feishu: the agent's non-local sandbox cannot see this
+                # file, so returning the virtual path would hand the model a
+                # path that reads as nothing — surface a failed-load marker.
+                logger.warning("[DingTalk] sandbox not found after acquire, dropping attachment: %s", virtual_path)
+                return ""
+        except Exception:
+            # Same failure mode as the sandbox-is-None branch: the bytes never
+            # reached the agent's sandbox, so the virtual path would read as
+            # nothing. Mirror Feishu and surface a failed-load marker.
+            logger.exception("[DingTalk] failed to sync downloaded file into non-local sandbox: %s", virtual_path)
+            return ""
+
+        return virtual_path
+
+    async def _download_by_code(self, download_code: str) -> bytes | None:
+        """Exchange a DingTalk ``downloadCode`` for the raw file bytes.
+
+        Two steps per the DingTalk robot OpenAPI:
+        1. ``POST /v1.0/robot/messageFiles/download`` -> ``{downloadUrl}``
+        2. ``GET downloadUrl`` -> binary content
+        """
+        try:
+            # Token acquisition stays inside the try: the manager awaits
+            # receive_file without a try, so a token failure escaping here would
+            # abort the whole chat turn instead of degrading to a failed-load marker.
+            token = await self._get_access_token()
+            async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
+                response = await client.post(
+                    f"{DINGTALK_API_BASE}/v1.0/robot/messageFiles/download",
+                    headers={
+                        "x-acs-dingtalk-access-token": token,
+                        "Content-Type": "application/json",
+                    },
+                    json={"downloadCode": download_code, "robotCode": self._client_id},
+                )
+                if response.status_code != 200:
+                    logger.warning("[DingTalk] messageFiles/download failed: status=%d, body=%s", response.status_code, response.text[:300])
+                    return None
+                download_url = response.json().get("downloadUrl")
+                if not download_url:
+                    logger.warning("[DingTalk] messageFiles/download returned no downloadUrl")
+                    return None
+
+                # Stream with a size cap: the bytes are buffered in memory before
+                # being persisted, so an oversized attachment must be refused
+                # before it is fully read, not after.
+                chunks: list[bytes] = []
+                total = 0
+                async with client.stream("GET", download_url, follow_redirects=True) as file_response:
+                    file_response.raise_for_status()
+                    async for chunk in file_response.aiter_bytes():
+                        total += len(chunk)
+                        if total > _MAX_INBOUND_FILE_SIZE_BYTES:
+                            logger.warning("[DingTalk] inbound file exceeds %d bytes, dropping", _MAX_INBOUND_FILE_SIZE_BYTES)
+                            return None
+                        chunks.append(chunk)
+                return b"".join(chunks)
+        except (httpx.HTTPError, ValueError):
+            logger.exception("[DingTalk] failed to download file by code")
+            return None
+
+    async def _prepare_inbound(
+        self,
+        chat_id: str,
+        inbound: InboundMessage,
+        *,
+        reservation: InboundReservation | None = None,
+    ) -> None:
+        try:
+            inbound = await self._attach_connection_identity(inbound)
+            # Running reply must finish before commit so AI card tracks are
+            # registered before the manager emits streaming outbounds.
+            await self._send_running_reply(chat_id, inbound)
+            if reservation is None:
+                await self.bus.publish_inbound(inbound)
+            else:
+                self._commit_reserved_inbound(reservation, inbound)
+        finally:
+            if reservation is not None:
+                reservation.release()
+
+    @staticmethod
+    def _connection_workspace_id(conversation_type: str, conversation_id: str) -> str | None:
+        if conversation_type == _CONVERSATION_TYPE_GROUP and conversation_id:
+            return conversation_id
+        return None
+
+    async def _attach_connection_identity(self, inbound: InboundMessage) -> InboundMessage:
+        conversation_type = str(inbound.metadata.get("conversation_type") or _CONVERSATION_TYPE_P2P)
+        conversation_id = str(inbound.metadata.get("conversation_id") or "")
+        return await attach_connection_identity(
+            inbound,
+            repo=self._connection_repo,
+            provider="dingtalk",
+            workspace_id=self._connection_workspace_id(conversation_type, conversation_id),
+            fallback_without_workspace=True,
+        )
+
+    async def _bind_connection_from_connect_code(
+        self,
+        *,
+        conversation_type: str,
+        sender_staff_id: str,
+        sender_nick: str,
+        conversation_id: str,
+        message_id: str,
+        code: str,
+    ) -> bool:
+        if self._connection_repo is None or not code:
+            return False
+
+        if not sender_staff_id:
+            await self._send_connection_reply(
+                conversation_type,
+                sender_staff_id,
+                conversation_id,
+                await self._connect_reply_text("incomplete"),
+            )
+            return True
+
+        confirmation = await self._connection_repo.confirm_binding(
+            provider="dingtalk",
+            state=code,
+            external_account_id=sender_staff_id,
+            external_account_name=sender_nick or None,
+            workspace_id=self._connection_workspace_id(conversation_type, conversation_id),
+            platform_event_id=f"{conversation_id}:{message_id}" if message_id else None,
+            metadata={
+                "conversation_type": conversation_type,
+                "conversation_id": conversation_id,
+            },
+        )
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._send_connection_reply(conversation_type, sender_staff_id, conversation_id, text)
+        return True
+
+    async def _send_connection_reply(
+        self,
+        conversation_type: str,
+        sender_staff_id: str,
+        conversation_id: str,
+        text: str,
+    ) -> None:
+        robot_code = self._client_id
+        if conversation_type == _CONVERSATION_TYPE_GROUP:
+            if conversation_id:
+                await self._send_text_message_to_group(robot_code, conversation_id, text)
+            return
+        if sender_staff_id:
+            await self._send_text_message_to_user(robot_code, sender_staff_id, text)
 
     async def _send_running_reply(self, chat_id: str, inbound: InboundMessage) -> None:
         conversation_type = inbound.metadata.get("conversation_type", _CONVERSATION_TYPE_P2P)
@@ -494,7 +1140,7 @@ class DingTalkChannel(Channel):
         async with self._token_lock:
             if self._cached_token and time.monotonic() < self._token_expires_at:
                 return self._cached_token
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(10.0)) as client:
                 response = await client.post(
                     f"{DINGTALK_API_BASE}/v1.0/oauth2/accessToken",
                     json={"appKey": self._client_id, "appSecret": self._client_secret},  # DingTalk API field names
@@ -510,14 +1156,20 @@ class DingTalkChannel(Channel):
                     raise ValueError("DingTalk access token response did not contain a usable accessToken")
 
                 raw_expires_in = data.get("expireIn", 7200)
+                now = time.monotonic()
                 try:
                     expires_in = int(raw_expires_in)
-                except (TypeError, ValueError):
+                    # A lifetime within the refresh margin is already stale.
+                    if expires_in <= _TOKEN_REFRESH_MARGIN_SECONDS:
+                        raise ValueError
+                    expires_at = now + expires_in - _TOKEN_REFRESH_MARGIN_SECONDS
+                except (TypeError, ValueError, OverflowError):
                     logger.warning("[DingTalk] invalid expireIn value %r, using default 7200s", raw_expires_in)
                     expires_in = 7200
+                    expires_at = now + expires_in - _TOKEN_REFRESH_MARGIN_SECONDS
 
                 self._cached_token = access_token.strip()
-                self._token_expires_at = time.monotonic() + expires_in - _TOKEN_REFRESH_MARGIN_SECONDS
+                self._token_expires_at = expires_at
                 return self._cached_token
 
     @staticmethod
@@ -529,7 +1181,7 @@ class DingTalkChannel(Channel):
 
     async def _send_text_message_to_user(self, robot_code: str, user_id: str, text: str) -> None:
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend",
                 headers=self._api_headers(token),
@@ -541,10 +1193,13 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
+            rejection = _robot_send_rejection(response.json(), user_id=user_id)
+            if rejection:
+                raise RuntimeError(f"DingTalk P2P text not delivered: {rejection}")
 
     async def _send_text_message_to_group(self, robot_code: str, conversation_id: str, text: str) -> None:
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
                 headers=self._api_headers(token),
@@ -556,11 +1211,14 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
+            rejection = _robot_send_rejection(response.json())
+            if rejection:
+                raise RuntimeError(f"DingTalk group text not delivered: {rejection}")
 
     async def _send_p2p_message(self, robot_code: str, user_id: str, text: str) -> None:
         text = _adapt_markdown_for_dingtalk(text)
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend",
                 headers=self._api_headers(token),
@@ -572,11 +1230,10 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
-            data = response.json()
-            if data.get("processQueryKey"):
-                logger.info("[DingTalk] P2P message sent to user=%s", user_id)
-            else:
-                logger.warning("[DingTalk] P2P send response: %s", data)
+            rejection = _robot_send_rejection(response.json(), user_id=user_id)
+            if rejection:
+                raise RuntimeError(f"DingTalk P2P reply not delivered: {rejection}")
+            logger.info("[DingTalk] P2P message sent to user=%s", user_id)
 
     async def _send_group_message(
         self,
@@ -591,7 +1248,7 @@ class DingTalkChannel(Channel):
         text = _adapt_markdown_for_dingtalk(text)
         token = await self._get_access_token()
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
                 headers=self._api_headers(token),
@@ -603,11 +1260,10 @@ class DingTalkChannel(Channel):
                 },
             )
             response.raise_for_status()
-            data = response.json()
-            if data.get("processQueryKey"):
-                logger.info("[DingTalk] group message sent to conversation=%s", conversation_id)
-            else:
-                logger.warning("[DingTalk] group send response: %s", data)
+            rejection = _robot_send_rejection(response.json())
+            if rejection:
+                raise RuntimeError(f"DingTalk group reply not delivered: {rejection}")
+            logger.info("[DingTalk] group message sent to conversation=%s", conversation_id)
 
     # -- AI Card streaming helpers -------------------------------------------
 
@@ -630,27 +1286,41 @@ class DingTalkChannel(Channel):
             logger.warning("[DingTalk] SDK client or chatbot_message unavailable, skipping AI card")
             return None
 
+        out_track_id = uuid.uuid4().hex
         try:
-            from dingtalk_stream.card_replier import AICardReplier
-        except ImportError:
-            logger.warning("[DingTalk] dingtalk-stream card_replier not available")
-            return None
-
-        try:
-            replier = AICardReplier(self._dingtalk_client, chatbot_message)
-            card_instance_id = await replier.async_create_and_deliver_card(
-                card_template_id=self._card_template_id,
-                card_data={"content": initial_text},
-            )
-            if not card_instance_id:
-                return None
-
-            self._card_repliers[card_instance_id] = replier
-            logger.info("[DingTalk] AI card created: outTrackId=%s", card_instance_id)
-            return card_instance_id
+            await self._card_request("POST", "/v1.0/card/instances/createAndDeliver", self._card_create_body(out_track_id, chatbot_message, initial_text))
         except Exception:
             logger.exception("[DingTalk] failed to create AI card")
             return None
+
+        logger.info("[DingTalk] AI card created: outTrackId=%s", out_track_id)
+        return out_track_id
+
+    def _card_create_body(self, out_track_id: str, chatbot_message: Any, initial_text: str) -> dict[str, Any]:
+        """The ``createAndDeliver`` body dingtalk-stream's ``AICardReplier`` sends."""
+        body: dict[str, Any] = {
+            "cardTemplateId": self._card_template_id,
+            "outTrackId": out_track_id,
+            "cardData": {"cardParamMap": {"content": initial_text}},
+            "callbackType": "STREAM",
+            "imGroupOpenSpaceModel": {"supportForward": True},
+            "imRobotOpenSpaceModel": {"supportForward": True},
+        }
+        hosting_context = getattr(chatbot_message, "hosting_context", None)
+        conversation_type = str(chatbot_message.conversation_type)
+        if conversation_type == _CONVERSATION_TYPE_GROUP:
+            body["openSpaceId"] = f"dtv1.card//IM_GROUP.{chatbot_message.conversation_id}"
+            deliver_model: dict[str, Any] = {"robotCode": self._client_id}
+            body["imGroupOpenDeliverModel"] = deliver_model
+        elif conversation_type == _CONVERSATION_TYPE_P2P:
+            body["openSpaceId"] = f"dtv1.card//IM_ROBOT.{chatbot_message.sender_staff_id}"
+            deliver_model = {"spaceType": "IM_ROBOT"}
+            body["imRobotOpenDeliverModel"] = deliver_model
+        else:
+            return body
+        if hosting_context is not None:
+            deliver_model["extension"] = {"hostingRepliedContext": json.dumps({"userId": hosting_context.user_id})}
+        return body
 
     async def _stream_update_card(
         self,
@@ -660,18 +1330,34 @@ class DingTalkChannel(Channel):
         is_finalize: bool = False,
         is_error: bool = False,
     ) -> None:
-        replier = self._card_repliers.get(out_track_id)
-        if not replier:
-            raise RuntimeError(f"No AICardReplier found for track ID {out_track_id}")
-
-        await replier.async_streaming(
-            card_instance_id=out_track_id,
-            content_key="content",
-            content_value=content,
-            append=False,
-            finished=is_finalize,
-            failed=is_error,
+        await self._card_request(
+            "PUT",
+            "/v1.0/card/streaming",
+            {
+                "outTrackId": out_track_id,
+                "guid": str(uuid.uuid4()),
+                "key": "content",
+                "content": content,
+                "isFull": True,
+                "isFinalize": is_finalize,
+                "isError": is_error,
+            },
         )
+
+    async def _card_request(self, method: str, path: str, body: dict[str, Any]) -> None:
+        """Send an AI card request with the channel token; raise if it fails.
+
+        dingtalk-stream's ``AICardReplier`` logs a failed card request and
+        returns as if it succeeded; its create call even returns the card ID.
+        Neither the running reply's text fallback nor the sampleMarkdown
+        fallback in ``send`` could then run, so the reply was lost.
+        """
+        token = await self._get_access_token()
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
+            response = await client.request(method, f"{DINGTALK_API_BASE}{path}", headers=self._api_headers(token), json=body)
+            if response.is_error:
+                logger.warning("[DingTalk] card request %s %s returned %s: %s", method, path, response.status_code, response.text[:500])
+            response.raise_for_status()
 
     # -- media upload --------------------------------------------------------
 
@@ -679,11 +1365,12 @@ class DingTalkChannel(Channel):
         try:
             file_bytes = await asyncio.to_thread(Path(file_path).read_bytes)
             token = await self._get_access_token()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(60.0)) as client:
                 response = await client.post(
                     f"{DINGTALK_API_BASE}/v1.0/files/upload",
                     headers={"x-acs-dingtalk-access-token": token},
-                    files={"file": ("upload", file_bytes)},
+                    # Explicit content type avoids mimetypes.init() statting /etc/mime.types on the event loop.
+                    files={"file": ("upload", file_bytes, "application/octet-stream")},
                     data={"type": media_type},
                 )
                 response.raise_for_status()
@@ -699,15 +1386,6 @@ class DingTalkChannel(Channel):
         except (httpx.HTTPError, OSError):
             logger.exception("[DingTalk] failed to upload media: %s", file_path)
             return None
-
-    @staticmethod
-    def _log_future_error(fut: Any, name: str, msg_id: str) -> None:
-        try:
-            exc = fut.exception()
-            if exc:
-                logger.error("[DingTalk] %s failed for msg_id=%s: %s", name, msg_id, exc)
-        except (asyncio.CancelledError, asyncio.InvalidStateError):
-            pass
 
 
 class _DingTalkMessageHandler:
@@ -736,5 +1414,9 @@ class _DingTalkMessageHandler:
         import dingtalk_stream
 
         incoming_message = dingtalk_stream.ChatbotMessage.from_dict(callback.data)
+        # Stash the raw callback payload: dingtalk_stream does not parse ``file``
+        # (document) messages, so DingTalkChannel._extract_files reads the file
+        # descriptor (downloadCode / fileName) from it.
+        incoming_message._df_raw_data = callback.data
         self._channel._on_chatbot_message(incoming_message)
         return dingtalk_stream.AckMessage.STATUS_OK, "OK"

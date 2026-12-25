@@ -13,15 +13,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from support.detectors.blocking_io import BlockingIOProbe, detect_blocking_io
 
 # Make 'app' and 'deerflow' importable from any working directory
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-
-_BACKEND_ROOT = Path(__file__).resolve().parents[1]
-_blocking_io_probe = BlockingIOProbe(_BACKEND_ROOT)
-_BLOCKING_IO_DETECTOR_ATTR = "_blocking_io_detector"
 
 # Break the circular import chain that exists in production code:
 #   deerflow.subagents.__init__
@@ -45,6 +40,68 @@ _executor_mock.get_background_task_result = MagicMock()
 sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
+@pytest.fixture
+def run_lease_clock(monkeypatch):
+    """Control run and lease timestamps without changing SQLite or PostgreSQL server time."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from deerflow.persistence.run import model as run_model
+    from deerflow.persistence.run import sql as run_sql
+    from deerflow.runtime.runs import manager as run_manager
+    from deerflow.runtime.runs.store import memory
+    from deerflow.utils import time as runtime_time
+
+    class ClockType(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, datetime)
+
+    # Preserve ordinary datetimes when serializing rows and binding SQL values.
+    class Clock(datetime, metaclass=ClockType):
+        current = datetime.now(UTC)
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.replace(tzinfo=None) if tz is None else cls.current.astimezone(tz)
+
+        @classmethod
+        def track_loop(cls):
+            # Opt in only for deadline tests. Real time keeps ticking so a stalled
+            # worker still times out, even when the test stops advancing the clock.
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            start = cls.current
+            monkeypatch.setattr(loop, "time", lambda: real_time() + (cls.current - start).total_seconds())
+
+        @classmethod
+        async def advance_past(cls, deadline):
+            cls.current = deadline + timedelta(milliseconds=50)
+            # Queue behind all timers due at the original deadline.
+            elapsed = asyncio.Event()
+            asyncio.get_running_loop().call_later(0, elapsed.set)
+            await elapsed.wait()
+
+    for module in (run_manager, memory, run_model, run_sql, runtime_time):
+        monkeypatch.setattr(module, "datetime", Clock)
+    return Clock
+
+
+@pytest.fixture
+def set_launch_db_time(monkeypatch):
+    """Advance the database clock for launch leases independently of the poll timestamp."""
+    from datetime import timedelta
+
+    from sqlalchemy import literal
+
+    from deerflow.persistence.scheduled_task_runs import sql
+
+    def set_time(now):
+        monkeypatch.setattr(sql, "_launch_lease_time", lambda session, *, seconds_from_now=0: literal(now + timedelta(seconds=seconds_from_now)))
+
+    return set_time
+
+
 @pytest.fixture()
 def provisioner_module():
     """Load docker/provisioner/app.py as an importable test module.
@@ -59,94 +116,32 @@ def provisioner_module():
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.fixture()
-def blocking_io_detector():
-    """Fail a focused test if blocking calls run on the event loop thread."""
-    with detect_blocking_io(fail_on_exit=True) as detector:
-        yield detector
-
-
-def pytest_addoption(parser: pytest.Parser) -> None:
-    group = parser.getgroup("blocking-io")
-    group.addoption(
-        "--detect-blocking-io",
-        action="store_true",
-        default=False,
-        help="Collect blocking calls made while an asyncio event loop is running and report a summary.",
-    )
-    group.addoption(
-        "--detect-blocking-io-fail",
-        action="store_true",
-        default=False,
-        help="Set a failing exit status when --detect-blocking-io records violations.",
-    )
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line("markers", "no_blocking_io_probe: skip the optional blocking IO probe")
-
-
-def pytest_sessionstart(session: pytest.Session) -> None:
-    if _blocking_io_probe_enabled(session.config):
-        _blocking_io_probe.clear()
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_call(item: pytest.Item):
-    if not _blocking_io_probe_enabled(item.config) or _blocking_io_probe_skipped(item):
-        yield
-        return
-
-    detector = detect_blocking_io(fail_on_exit=False, stack_limit=18)
-    detector.__enter__()
-    setattr(item, _BLOCKING_IO_DETECTOR_ATTR, detector)
-    yield
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_teardown(item: pytest.Item):
-    yield
-
-    detector = getattr(item, _BLOCKING_IO_DETECTOR_ATTR, None)
-    if detector is None:
-        return
-
+    previous_module = sys.modules.get(spec.name)
+    sys.modules[spec.name] = module
     try:
-        detector.__exit__(None, None, None)
-        _blocking_io_probe.record(item.nodeid, detector.violations)
+        spec.loader.exec_module(module)
+        yield module
     finally:
-        delattr(item, _BLOCKING_IO_DETECTOR_ATTR)
+        if previous_module is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = previous_module
 
 
-def pytest_sessionfinish(session: pytest.Session) -> None:
-    if _blocking_io_fail_enabled(session.config) and _blocking_io_probe.violation_count and session.exitstatus == pytest.ExitCode.OK:
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+@pytest.fixture
+def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Keep each test's extensions file and last-known-good cache together."""
+    from deerflow.config.extensions_config import reset_extensions_config
 
-
-def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
-    if not _blocking_io_probe_enabled(terminalreporter.config):
-        return
-
-    header, *details = _blocking_io_probe.format_summary().splitlines()
-    terminalreporter.write_sep("=", header)
-    for line in details:
-        terminalreporter.write_line(line)
-
-
-def _blocking_io_probe_enabled(config: pytest.Config) -> bool:
-    return bool(config.getoption("--detect-blocking-io") or config.getoption("--detect-blocking-io-fail"))
-
-
-def _blocking_io_fail_enabled(config: pytest.Config) -> bool:
-    return bool(config.getoption("--detect-blocking-io-fail"))
-
-
-def _blocking_io_probe_skipped(item: pytest.Item) -> bool:
-    return item.path.name == "test_blocking_io_detector.py" or item.get_closest_marker("no_blocking_io_probe") is not None
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    # Restoring the environment alone leaves the last loaded middleware cached.
+    reset_extensions_config()
+    try:
+        yield path
+    finally:
+        reset_extensions_config()
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +157,22 @@ def _blocking_io_probe_skipped(item: pytest.Item) -> bool:
 
 
 @pytest.fixture(autouse=True)
+def _reset_sandbox_authz_config_state():
+    """Reset the process-global authorization-config flag between tests.
+
+    Several suites exercise the real ``safe_app_config()`` with an
+    authorization-enabled config, while config-less suites rely on its no-op
+    branch. Reset the flag for every test so collection order and pytest shard
+    ordering cannot leak authorization state across modules.
+    """
+    from deerflow.authz import sandbox_authz
+
+    sandbox_authz._authorization_config_loaded = False
+    yield
+    sandbox_authz._authorization_config_loaded = False
+
+
+@pytest.fixture(autouse=True)
 def _reset_skill_storage_singleton():
     """Reset the SkillStorage singleton between tests to prevent cross-test contamination."""
     try:
@@ -174,6 +185,68 @@ def _reset_skill_storage_singleton():
         yield
     finally:
         reset_skill_storage()
+
+
+@pytest.fixture(autouse=True)
+def _reset_frozen_checkpoint_channel_mode(monkeypatch):
+    """Reset the process-global frozen checkpoint channel mode between tests.
+
+    Production treats ``checkpoint_channel_mode`` (and the delta
+    ``snapshot_frequency`` frozen alongside it) as restart-required: the
+    first client/app freezes it for the process. The test suite builds many
+    clients and apps with different modes in one process, so the freeze must
+    not leak across tests. Mirrors the per-test ``monkeypatch.setattr``
+    resets already used in test_client.py / test_lead_agent_model_resolution.py.
+    """
+    from deerflow.runtime import checkpoint_mode
+
+    monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
+    monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_snapshot_frequency", None)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_title_config_singleton():
+    """Reset ``_title_config`` to its pristine default after every test.
+
+    ``AppConfig.from_file()`` writes the on-disk ``title`` block into the
+    module-level singleton (``config/app_config.py`` calls
+    ``load_title_config_from_dict``). Any test that loads the real
+    ``config.yaml`` therefore leaves the singleton in a state that
+    ``test_title_middleware_core_logic.py`` does not expect; that suite
+    relies on the pristine ``TitleConfig()`` default (``enabled=True``).
+    We restore the default after every test so test files stay
+    independent regardless of order.
+    """
+    try:
+        from deerflow.config.title_config import reset_title_config
+    except ImportError:
+        yield
+        return
+
+    try:
+        yield
+    finally:
+        reset_title_config()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_trace_context():
+    """Give every test an unbound request trace context.
+
+    Entry points bind a trace id unconditionally, and ``ensure_trace_id()``
+    binds one for the remainder of whatever context it is called in. pytest
+    runs the whole session in a single context, so without this reset one
+    test's trace would leak into the next and quietly satisfy assertions
+    about ids the test under exercise never bound.
+    """
+    from deerflow.trace_context import bind_trace_id, reset_trace_id
+
+    token = bind_trace_id(None)
+    try:
+        yield
+    finally:
+        reset_trace_id(token)
 
 
 @pytest.fixture(autouse=True)
@@ -203,3 +276,88 @@ def _auto_user_context(request):
         yield
     finally:
         reset_current_user(token)
+
+
+@pytest.fixture
+def load_document_converter():
+    """Install one extension document converter as the process's loaded extensions."""
+    from deerflow_extension_api import DocumentConverterRegistry, require_capability
+
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    def load(convert, suffixes=(".hwp",), name="demo") -> None:
+        registry = ExtensionRegistry()
+        with registry.attributed_to("ext-a"):
+            require_capability(registry, DocumentConverterRegistry).document_converter(name, suffixes, convert)
+        set_loaded_extensions(registry.build())
+
+    yield load
+    reset_loaded_extensions()
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """A POSIX file transport standing in for a remote snapshot sandbox.
+
+    Shared by the snapshot protocol suite and the extension agent-run suite,
+    so it lives here instead of either module importing the other's fixtures
+    (which breaks collection under --import-mode=importlib).
+    """
+    import subprocess
+
+    root = tmp_path / "remote"
+    root.mkdir()
+
+    def command(script, **kwargs):
+        # The transport is replaced, not the script executed in the sandbox.
+        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return SimpleNamespace(artifact_root=str(root), execute_command=command)
+
+
+@pytest.fixture(scope="session")
+def ci_pytest_markers() -> dict[str, str]:
+    """Check the expanded selectors, including targets that share Make variables."""
+    import shlex
+    import shutil
+    import subprocess
+
+    if not shutil.which("make"):
+        pytest.skip("checking expanded test targets requires make")
+    backend = Path(__file__).resolve().parents[1]
+    markers = {}
+    for target in ("test-shard", "test-shard-durations", "test-shard-manifest", "test-shard-sample", "test-benchmark", "test-bundled-extensions"):
+        output = subprocess.check_output(["make", "-n", target], cwd=backend, text=True)
+        (command,) = [line for line in output.splitlines() if "uv run pytest" in line]
+        args = shlex.split(command)
+        assert args.count("-m") == 1, target
+        markers[target] = args[args.index("-m") + 1]
+        if target.startswith("test-shard"):
+            assert markers[target] == markers["test-shard"], target
+    return markers
+
+
+@pytest.fixture(scope="session")
+def ci_marked_modules() -> dict[str, set[str]]:
+    """Discover both CI selections in one pass per pytest session."""
+    import ast
+    import unicodedata
+
+    tests_dir = Path(__file__).resolve().parent
+    marked = {"benchmark": set(), "bundled_extension": set()}
+    for path in tests_dir.rglob("test_*.py"):
+        source = path.read_text(encoding="utf-8")
+        # CI can run the checks in separate processes. Skip parsing non-candidates
+        # in each one, accounting for Python's NFKC normalization of identifiers.
+        if "pytestmark" not in unicodedata.normalize("NFKC", source):
+            continue
+        for node in ast.parse(source, filename=str(path)).body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
+                # Check only the pytestmark value so marker names in unrelated strings don't count.
+                value = ast.dump(node.value)
+                for marker, modules in marked.items():
+                    if marker in value:
+                        modules.add(path.relative_to(tests_dir).as_posix())
+    return marked

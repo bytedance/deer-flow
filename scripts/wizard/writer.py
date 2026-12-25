@@ -12,6 +12,16 @@ from typing import Any
 
 import yaml
 
+CHANNEL_CONNECTION_PROVIDERS: tuple[str, ...] = (
+    "telegram",
+    "slack",
+    "discord",
+    "feishu",
+    "dingtalk",
+    "wechat",
+    "wecom",
+)
+
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -143,12 +153,24 @@ def _make_model_config_name(model_name: str) -> str:
 
     Replaces path separators and dots with hyphens so the result is a clean
     YAML-friendly identifier (e.g. "google/gemini-2.5-pro" → "gemini-2-5-pro",
-    "gpt-5.4" → "gpt-5-4", "deepseek-chat" → "deepseek-chat").
+    "gpt-5.4" → "gpt-5-4", "deepseek-v4-pro" → "deepseek-v4-pro").
     """
     # Take only the last path component for namespaced models (e.g. "org/model-name")
     base = model_name.split("/")[-1]
     # Replace dots with hyphens so "gpt-5.4" → "gpt-5-4"
     return base.replace(".", "-")
+
+
+def _build_channel_connections_config(enabled_providers: list[str]) -> dict[str, Any]:
+    selected = set(enabled_providers)
+    unknown = selected.difference(CHANNEL_CONNECTION_PROVIDERS)
+    if unknown:
+        raise ValueError(f"Unknown channel connection provider(s): {', '.join(sorted(unknown))}")
+
+    return {
+        "enabled": bool(selected),
+        **{provider: {"enabled": provider in selected} for provider in CHANNEL_CONNECTION_PROVIDERS},
+    }
 
 
 def build_minimal_config(
@@ -167,9 +189,10 @@ def build_minimal_config(
     web_fetch_tool_name: str = "web_fetch",
     web_fetch_extra_config: dict | None = None,
     sandbox_use: str = "deerflow.sandbox.local:LocalSandboxProvider",
-    allow_host_bash: bool = False,
+    sandbox_env_vars: list[str] | tuple[str, ...] | None = None,
     include_bash_tool: bool = False,
     include_write_tools: bool = True,
+    channel_connection_providers: list[str] | None = None,
     config_version: int = 5,
     base_config: dict[str, Any] | None = None,
 ) -> str:
@@ -187,8 +210,8 @@ def build_minimal_config(
     if env_var:
         model_entry[api_key_field] = f"${env_var}"
     extra_model_fields = dict(extra_model_config or {})
-    if "base_url" in extra_model_fields and not base_url:
-        base_url = extra_model_fields.pop("base_url")
+    configured_base_url = extra_model_fields.pop("base_url", None)
+    base_url = base_url or configured_base_url
     if base_url:
         model_entry["base_url"] = base_url
     if extra_model_fields:
@@ -208,17 +231,22 @@ def build_minimal_config(
         web_fetch_use=web_fetch_use,
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
-        include_bash_tool=include_bash_tool,
+        include_bash_tool=include_bash_tool and not sandbox_use.endswith(":LocalSandboxProvider"),
         include_write_tools=include_write_tools,
     )
     data["tools"] = tools
     sandbox_config = deepcopy(data.get("sandbox") if isinstance(data.get("sandbox"), dict) else {})
     sandbox_config["use"] = sandbox_use
-    if sandbox_use == "deerflow.sandbox.local:LocalSandboxProvider":
-        sandbox_config["allow_host_bash"] = allow_host_bash
-    else:
-        sandbox_config.pop("allow_host_bash", None)
+    sandbox_config.pop("allow_host_bash", None)
+    if sandbox_env_vars:
+        existing_env = sandbox_config.get("environment")
+        sandbox_env = dict(existing_env) if isinstance(existing_env, dict) else {}
+        for var_name in sandbox_env_vars:
+            sandbox_env[var_name] = f"${var_name}"
+        sandbox_config["environment"] = sandbox_env
     data["sandbox"] = sandbox_config
+    if channel_connection_providers is not None:
+        data["channel_connections"] = _build_channel_connections_config(channel_connection_providers)
 
     header = (
         f"# DeerFlow Configuration\n"
@@ -247,9 +275,10 @@ def write_config_yaml(
     web_fetch_tool_name: str = "web_fetch",
     web_fetch_extra_config: dict | None = None,
     sandbox_use: str = "deerflow.sandbox.local:LocalSandboxProvider",
-    allow_host_bash: bool = False,
+    sandbox_env_vars: list[str] | tuple[str, ...] | None = None,
     include_bash_tool: bool = False,
     include_write_tools: bool = True,
+    channel_connection_providers: list[str] | None = None,
 ) -> None:
     """Write (or overwrite) config.yaml with a minimal working configuration."""
     # Read config_version from config.example.yaml if present
@@ -281,9 +310,10 @@ def write_config_yaml(
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
         sandbox_use=sandbox_use,
-        allow_host_bash=allow_host_bash,
+        sandbox_env_vars=sandbox_env_vars,
         include_bash_tool=include_bash_tool,
         include_write_tools=include_write_tools,
+        channel_connection_providers=channel_connection_providers,
         config_version=config_version,
         base_config=example_defaults,
     )

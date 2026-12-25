@@ -1,0 +1,772 @@
+"""Browser-facing APIs for user-owned IM channel bindings."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import secrets
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+
+from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelDefinition, get_channel_definition
+from app.channels.runtime_config_store import (
+    RuntimeConfigStore,
+    apply_runtime_connection_config,
+    merge_runtime_channel_configs,
+    resolve_runtime_config_store,
+)
+from app.channels.wechat_qr_login import QRLoginError, WechatQRLogin
+from app.gateway.deps import require_admin_user
+from app.gateway.persistent_writes import run_drained_write
+from deerflow.config.channel_connections_config import BindingCodeChannelConnectionConfig, ChannelConnectionsConfig
+from deerflow.config.deployment_config import multi_instance_declaration
+from deerflow.persistence.channel_connections import ChannelConnectionRepository
+from deerflow.persistence.engine import get_session_factory
+from deerflow.utils.file_io import await_drained
+
+router = APIRouter(prefix="/api/channels", tags=["channel-connections"])
+logger = logging.getLogger(__name__)
+
+_STATE_TTL_SECONDS = 600
+_MAX_PENDING_CONNECT_CODES_PER_PROVIDER = 5
+_MASKED_CREDENTIAL_VALUE = "********"
+_ADMIN_REQUIRED_DETAIL = "Admin privileges required to manage channel runtime credentials."
+
+
+class ChannelCredentialFieldResponse(BaseModel):
+    name: str
+    label: str
+    type: str = "text"
+    required: bool = True
+
+
+class ChannelProviderResponse(BaseModel):
+    provider: str
+    display_name: str
+    enabled: bool
+    configured: bool
+    connectable: bool
+    personal_binding_enabled: bool
+    unavailable_reason: str | None = None
+    auth_mode: str
+    setup_mode: Literal["credentials", "wechat_qr"] = "credentials"
+    connection_status: str
+    credential_fields: list[ChannelCredentialFieldResponse] = Field(default_factory=list)
+    credential_values: dict[str, str] = Field(default_factory=dict)
+    # Whether scheduled-task updates can be pushed to this app (the provider
+    # implements proactive push); Settings labels each provider card with it.
+    proactive_notifications: bool = False
+    proactive_group_notifications: bool = False
+
+
+class ChannelProvidersResponse(BaseModel):
+    enabled: bool
+    providers: list[ChannelProviderResponse]
+
+
+class ChannelConnectionResponse(BaseModel):
+    id: str
+    provider: str
+    status: str
+    external_account_id: str | None = None
+    external_account_name: str | None = None
+    workspace_id: str | None = None
+    workspace_name: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChannelConnectionsResponse(BaseModel):
+    connections: list[ChannelConnectionResponse]
+
+
+class ChannelConnectResponse(BaseModel):
+    provider: str
+    mode: str
+    url: str | None = None
+    code: str
+    attempt_id: str
+    instruction: str
+    expires_in: int
+
+
+class ChannelConnectStatusResponse(BaseModel):
+    connection_id: str | None
+
+
+class ChannelConnectRequest(BaseModel):
+    group_name: str | None = Field(default=None, max_length=256)
+
+
+class WechatQRLoginResponse(BaseModel):
+    id: str
+    status: Literal["pending", "scanned", "verification_required", "confirmed", "expired", "failed"]
+    qrcode_content: str
+    expires_in: int
+    provider: ChannelProviderResponse | None = None
+    error: Literal["network", "invalid_response", "verification_rejected", "verification_blocked", "already_bound"] | None = None
+
+
+class WechatQRLoginPollRequest(BaseModel):
+    verify_code: str | None = Field(default=None, pattern=r"^[0-9]{1,16}$")
+
+
+class ChannelRuntimeConfigRequest(BaseModel):
+    values: dict[str, str] = Field(default_factory=dict)
+
+
+def _get_user_id(request: Request) -> str:
+    user = getattr(request.state, "user", None)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return str(user.id)
+
+
+def _get_app_config():
+    """The live app config. It stats and hashes the config files, so async callers run it through ``asyncio.to_thread``."""
+    from deerflow.config.app_config import get_app_config
+
+    return get_app_config()
+
+
+async def _get_runtime_config_store(request: Request) -> RuntimeConfigStore:
+    """The runtime config store, resolved once per process; every call on it blocks, so offload them."""
+    store = getattr(request.app.state, "channel_runtime_config_store", None)
+    if store is not None:
+        return store
+    # Resolving reads the config, paths and the JSON store's file from disk;
+    # keep it off the event loop. The database store holds no state of its own.
+    app_config = await asyncio.to_thread(_get_app_config)
+    store = await asyncio.to_thread(resolve_runtime_config_store, app_config, cipher=getattr(request.app.state, "credentials_cipher", None))
+    request.app.state.channel_runtime_config_store = store
+    return store
+
+
+async def _get_channel_connections_config(request: Request) -> ChannelConnectionsConfig:
+    # Re-read on every request, never cached on app.state: another Gateway
+    # instance may have saved the runtime config (e.g. the Telegram username)
+    # since the last one.
+    config = getattr(request.app.state, "channel_connections_config", None)
+    if not isinstance(config, ChannelConnectionsConfig):
+        config = (await asyncio.to_thread(_get_app_config)).channel_connections
+    if not (config.enabled and config.telegram.enabled):
+        # Only the Telegram deep-link username comes from the runtime store.
+        return config
+    return await asyncio.to_thread(apply_runtime_connection_config, config, store=await _get_runtime_config_store(request))
+
+
+async def _get_channels_config(request: Request) -> dict[str, Any]:
+    """``channels.*`` from config.yaml with the runtime config overlaid, read fresh for every request."""
+    return await _load_channels_config(request, await _get_channel_connections_config(request))
+
+
+async def _load_channels_config(request: Request, config: ChannelConnectionsConfig) -> dict[str, Any]:
+    app_config = await asyncio.to_thread(_get_app_config)
+    extra = app_config.model_extra or {}
+    channels_config = extra.get("channels")
+    result = dict(channels_config) if isinstance(channels_config, dict) else {}
+    await asyncio.to_thread(merge_runtime_channel_configs, result, config, store=await _get_runtime_config_store(request))
+    return result
+
+
+def _get_repository(request: Request, config: ChannelConnectionsConfig) -> ChannelConnectionRepository:
+    repo = getattr(request.app.state, "channel_connection_repo", None)
+    if isinstance(repo, ChannelConnectionRepository):
+        return repo
+
+    sf = get_session_factory()
+    if sf is None:
+        raise HTTPException(status_code=503, detail="Channel connection persistence is not available")
+
+    # The lifespan loads the DEER_FLOW_CREDENTIALS_KEY cipher off the event loop.
+    repo = ChannelConnectionRepository(sf, cipher=getattr(request.app.state, "credentials_cipher", None))
+    request.app.state.channel_connection_repo = repo
+    return repo
+
+
+def _binding_definition(provider: str) -> ChannelDefinition:
+    definition = get_channel_definition(provider)
+    if definition is None or definition.bind_mode is None:
+        raise HTTPException(status_code=404, detail="Unknown channel provider")
+    return definition
+
+
+def _provider_config(config: ChannelConnectionsConfig, provider: str) -> BindingCodeChannelConnectionConfig:
+    _binding_definition(provider)
+    return config.provider_config(provider)
+
+
+def _runtime_channel_configured(provider: str, channels_config: dict[str, Any]) -> bool:
+    runtime_config = channels_config.get(provider)
+    if not isinstance(runtime_config, dict) or not runtime_config.get("enabled", False):
+        return False
+    return all(str(runtime_config.get(field.name) or "").strip() for field in _binding_definition(provider).credential_fields if field.transport_required)
+
+
+def _runtime_unavailable_reason(provider: str) -> str:
+    return f"Enter the required {_binding_definition(provider).display_name} credentials to connect this channel."
+
+
+def _runtime_not_running_reason(provider: str) -> str:
+    return f"{_binding_definition(provider).display_name} channel is configured but is not running. Check the credentials and service logs."
+
+
+def _runtime_channel_running(provider: str) -> bool | None:
+    try:
+        from app.channels.service import get_channel_service
+    except Exception:
+        logger.debug("Unable to inspect channel service status", exc_info=True)
+        return None
+
+    service = get_channel_service()
+    if service is None:
+        return None
+    try:
+        status = service.get_status()
+    except Exception:
+        logger.debug("Unable to read channel service status", exc_info=True)
+        return None
+
+    if not status.get("service_running"):
+        return False
+    channel_status = status.get("channels", {}).get(provider)
+    if not isinstance(channel_status, dict):
+        return None
+    return bool(channel_status.get("running"))
+
+
+async def _ensure_runtime_channel_ready_if_available(
+    provider: str,
+    channels_config: dict[str, Any],
+) -> bool | None:
+    runtime_config = channels_config.get(provider)
+    if not isinstance(runtime_config, dict) or not runtime_config.get("enabled", False):
+        return None
+
+    try:
+        from app.channels.service import get_channel_service
+    except Exception:
+        logger.debug("Unable to import channel service for readiness reconciliation", exc_info=True)
+        return None
+
+    service = get_channel_service()
+    if service is None:
+        return None
+
+    ensure_channel_ready = getattr(service, "ensure_channel_ready", None)
+    if ensure_channel_ready is None:
+        return None
+
+    try:
+        return await ensure_channel_ready(provider, runtime_config)
+    except Exception:
+        logger.exception("Failed to reconcile runtime channel readiness")
+        return False
+
+
+def _provider_unavailable_reason(
+    config: ChannelConnectionsConfig,
+    channels_config: dict[str, Any],
+    provider: str,
+) -> str | None:
+    provider_config = _provider_config(config, provider)
+    if not provider_config.enabled:
+        return None
+    if not provider_config.configured:
+        return _runtime_unavailable_reason(provider)
+    if not _runtime_channel_configured(provider, channels_config):
+        return _runtime_unavailable_reason(provider)
+    if _runtime_channel_running(provider) is False:
+        return _runtime_not_running_reason(provider)
+    return None
+
+
+def _provider_status(
+    config: ChannelConnectionsConfig,
+    channels_config: dict[str, Any],
+    provider: str,
+) -> tuple[dict[str, bool], str | None]:
+    declared = config.provider_status(provider)
+    unavailable_reason = _provider_unavailable_reason(config, channels_config, provider)
+    configured = declared["configured"] and _runtime_channel_configured(provider, channels_config)
+    return {"enabled": declared["enabled"], "configured": configured}, unavailable_reason
+
+
+def _new_binding_code() -> str:
+    return secrets.token_urlsafe(16)
+
+
+async def _create_state(
+    repo: ChannelConnectionRepository,
+    *,
+    owner_user_id: str,
+    provider: str,
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    now = datetime.now(UTC)
+    state = _new_binding_code()
+    # Atomic delete-expired + count + insert so concurrent connect POSTs from one
+    # owner cannot each see count < cap and all insert past the cap.
+    inserted = await repo.create_oauth_state_within_cap(
+        owner_user_id=owner_user_id,
+        provider=provider,
+        state=state,
+        expires_at=now + timedelta(seconds=_STATE_TTL_SECONDS),
+        max_pending=_MAX_PENDING_CONNECT_CODES_PER_PROVIDER,
+        now=now,
+        metadata=metadata,
+    )
+    if not inserted:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many pending channel connection codes. Wait for existing codes to expire or use one of them.",
+        )
+    return state
+
+
+def _connect_instruction(provider: str, code: str) -> str:
+    definition = _binding_definition(provider)
+    command = "/start" if definition.bind_mode == "deep_link" else "/connect"
+    return f"Send {command} {code} to the DeerFlow {definition.display_name} bot."
+
+
+def _connect_url(config: ChannelConnectionsConfig, provider: str, code: str) -> str | None:
+    _binding_definition(provider)
+    if provider == "telegram":
+        return f"https://t.me/{config.telegram.bot_username}?start={code}"
+    return None
+
+
+def _credential_fields(provider: str) -> list[ChannelCredentialFieldResponse]:
+    return [ChannelCredentialFieldResponse(name=field.name, label=field.label, type="password" if field.secret else "text") for field in _binding_definition(provider).credential_fields]
+
+
+def _credential_values(provider: str, channels_config: dict[str, Any]) -> dict[str, str]:
+    runtime_config = channels_config.get(provider)
+    if not isinstance(runtime_config, dict):
+        return {}
+
+    values: dict[str, str] = {}
+    for field in _credential_fields(provider):
+        value = str(runtime_config.get(field.name) or "").strip()
+        if not value:
+            continue
+        values[field.name] = _MASKED_CREDENTIAL_VALUE if field.type == "password" else value
+    return values
+
+
+def _provider_response(
+    config: ChannelConnectionsConfig,
+    channels_config: dict[str, Any],
+    provider: str,
+    binding_statuses: Sequence[str] = (),
+) -> ChannelProviderResponse:
+    from app.gateway.auth_disabled import is_auth_disabled
+
+    definition = _binding_definition(provider)
+    personal_binding_enabled = not is_auth_disabled()
+    status, unavailable_reason = _provider_status(config, channels_config, provider)
+    connectable = status["enabled"] and status["configured"] and unavailable_reason is None
+    connection_status = binding_statuses[0] if binding_statuses else "not_connected"
+    if unavailable_reason is not None:
+        if connection_status == "connected":
+            connection_status = "not_connected"
+    elif "connected" in binding_statuses or (not personal_binding_enabled and connectable):
+        # Any active workspace keeps this provider connected. Local mode routes
+        # directly to the default user as soon as the runtime is ready.
+        connection_status = "connected"
+    credential_values = _credential_values(provider, channels_config)
+    if provider == "telegram" and not credential_values.get("bot_username"):
+        bot_username = str(config.telegram.bot_username or "").strip()
+        if bot_username:
+            credential_values["bot_username"] = bot_username
+    return ChannelProviderResponse(
+        provider=provider,
+        display_name=definition.display_name,
+        enabled=status["enabled"],
+        configured=status["configured"],
+        connectable=connectable,
+        personal_binding_enabled=personal_binding_enabled,
+        unavailable_reason=unavailable_reason,
+        auth_mode=definition.bind_mode,
+        setup_mode=definition.setup_mode,
+        connection_status=connection_status,
+        credential_fields=_credential_fields(provider),
+        credential_values=credential_values,
+        proactive_notifications=definition.proactive_notifications,
+        proactive_group_notifications=definition.proactive_group_notifications,
+    )
+
+
+def _required_runtime_values(
+    provider: str,
+    values: dict[str, str],
+    existing_config: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    fields = _credential_fields(provider)
+    cleaned: dict[str, str] = {}
+    missing: list[str] = []
+    existing_config = existing_config or {}
+    for field in fields:
+        raw_value = values.get(field.name, "")
+        if field.type == "password" and raw_value == _MASKED_CREDENTIAL_VALUE:
+            existing_value = str(existing_config.get(field.name) or "").strip()
+            if existing_value:
+                cleaned[field.name] = existing_value
+                continue
+        value = raw_value.strip() if isinstance(raw_value, str) else str(raw_value or "").strip()
+        if field.required and not value:
+            missing.append(field.label)
+        cleaned[field.name] = value
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Missing required channel configuration: {', '.join(missing)}")
+    return cleaned
+
+
+async def _restart_runtime_channel_if_available(provider: str, runtime_config: dict[str, Any]) -> bool | None:
+    try:
+        from app.channels.service import get_channel_service
+    except Exception:
+        logger.exception("Failed to import channel service while configuring a runtime channel")
+        return None
+
+    service = get_channel_service()
+    if service is None:
+        return None
+    return await service.configure_channel(provider, runtime_config)
+
+
+async def _sync_runtime_channel_after_removal(provider: str, channels_config: dict[str, Any]) -> bool | None:
+    try:
+        from app.channels.service import get_channel_service
+    except Exception:
+        logger.exception("Failed to import channel service while disconnecting a runtime channel")
+        return None
+
+    service = get_channel_service()
+    if service is None:
+        return None
+
+    runtime_config = channels_config.get(provider)
+    if isinstance(runtime_config, dict) and runtime_config.get("enabled", False):
+        return await service.configure_channel(provider, runtime_config)
+    return await service.remove_channel(provider)
+
+
+@router.get("/providers", response_model=ChannelProvidersResponse)
+async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
+    config = await _get_channel_connections_config(request)
+    channels_config = await _get_channels_config(request)
+    repo = None
+    if config.enabled:
+        try:
+            repo = _get_repository(request, config)
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+    owner_user_id = _get_user_id(request)
+    connections = await repo.list_connections(owner_user_id) if repo is not None else []
+    # list_connections returns newest first, including the most recent inactive status.
+    binding_statuses: dict[str, list[str]] = {}
+    for connection in connections:
+        binding_statuses.setdefault(connection["provider"], []).append(connection["status"])
+
+    enabled_providers = [provider for provider, definition in CHANNEL_DEFINITIONS.items() if definition.bind_mode is not None and config.provider_config(provider).enabled]
+    # Readiness reconciliation is independent per provider; run it
+    # concurrently so one slow channel restart does not serialize the
+    # whole /providers response.
+    await asyncio.gather(
+        *(_ensure_runtime_channel_ready_if_available(provider, channels_config) for provider in enabled_providers if _runtime_channel_configured(provider, channels_config)),
+    )
+
+    providers: list[ChannelProviderResponse] = []
+    for provider in enabled_providers:
+        providers.append(_provider_response(config, channels_config, provider, binding_statuses.get(provider, ())))
+    return ChannelProvidersResponse(enabled=config.enabled, providers=providers)
+
+
+@router.get("/connections", response_model=ChannelConnectionsResponse)
+async def get_channel_connections(request: Request) -> ChannelConnectionsResponse:
+    config = await _get_channel_connections_config(request)
+    if not config.enabled:
+        return ChannelConnectionsResponse(connections=[])
+    repo = _get_repository(request, config)
+    rows = await repo.list_connections(_get_user_id(request))
+    connections = []
+    for row in rows:
+        if row.get("provider") == "wechat":
+            # Old bindings stored this private routing token in metadata. New
+            # workers keep it encrypted; never return legacy tokens to browsers.
+            row = {**row, "metadata": {key: value for key, value in (row.get("metadata") or {}).items() if key != "context_token"}}
+        connections.append(ChannelConnectionResponse(**row))
+    return ChannelConnectionsResponse(connections=connections)
+
+
+@router.delete("/connections/{connection_id}", status_code=204)
+async def disconnect_channel_connection(connection_id: str, request: Request) -> Response:
+    config = await _get_channel_connections_config(request)
+    if not config.enabled:
+        raise HTTPException(status_code=400, detail="Channel connections are disabled")
+
+    repo = _get_repository(request, config)
+    disconnected = await repo.disconnect_connection(
+        connection_id=connection_id,
+        owner_user_id=_get_user_id(request),
+    )
+    if not disconnected:
+        raise HTTPException(status_code=404, detail="Channel connection not found")
+    return Response(status_code=204)
+
+
+@router.delete("/{provider}/runtime-config", response_model=ChannelProviderResponse)
+async def disconnect_channel_provider_runtime(provider: str, request: Request) -> ChannelProviderResponse:
+    await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+    if provider == "wechat":
+        async with _get_wechat_qr_login(request).mutation():
+            return await _disconnect_channel_provider_runtime(provider, request)
+    return await _disconnect_channel_provider_runtime(provider, request)
+
+
+async def _disconnect_channel_provider_runtime(provider: str, request: Request) -> ChannelProviderResponse:
+    config = await _get_channel_connections_config(request)
+    if not config.enabled:
+        raise HTTPException(status_code=400, detail="Channel connections are disabled")
+
+    provider_config = _provider_config(config, provider)
+    if not provider_config.enabled:
+        raise HTTPException(status_code=400, detail="Channel provider is not enabled")
+
+    try:
+        repo = _get_repository(request, config)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        repo = None
+
+    current_channels_config = await _get_channels_config(request)
+    candidate_channels_config = dict(current_channels_config)
+    candidate_channels_config.pop(provider, None)
+
+    stopped = await _sync_runtime_channel_after_removal(provider, candidate_channels_config)
+    if stopped is False:
+        display_name = _binding_definition(provider).display_name
+        raise HTTPException(status_code=400, detail=f"Failed to stop {display_name} channel. Try again.")
+
+    # Revoke the DB connection rows before committing the store/cache so a repo
+    # failure cannot leave the store and cache saying "disconnected" while the
+    # DB still holds "connected" rows that a later re-configure would silently
+    # reactivate.
+    if repo is not None:
+        await repo.disconnect_provider_connections(provider=provider)
+
+    live_channels_config = await _commit_runtime_channel_config(request, provider, None)
+
+    return _provider_response(config, live_channels_config, provider)
+
+
+@router.post("/{provider}/connect", response_model=ChannelConnectResponse)
+async def connect_channel_provider(provider: str, request: Request, response: Response, body: ChannelConnectRequest | None = None) -> ChannelConnectResponse:
+    config = await _get_channel_connections_config(request)
+    channels_config = await _get_channels_config(request)
+    if not config.enabled:
+        raise HTTPException(status_code=400, detail="Channel connections are disabled")
+
+    provider_config = _provider_config(config, provider)
+    if provider_config.enabled and _runtime_channel_configured(provider, channels_config):
+        await _ensure_runtime_channel_ready_if_available(provider, channels_config)
+
+    status, unavailable_reason = _provider_status(config, channels_config, provider)
+    if not status["enabled"]:
+        raise HTTPException(status_code=400, detail="Channel provider is not enabled")
+    if unavailable_reason:
+        raise HTTPException(status_code=400, detail=unavailable_reason)
+    if not status["configured"]:
+        raise HTTPException(status_code=400, detail="Channel provider is not configured")
+
+    repo = _get_repository(request, config)
+    group_name = body.group_name.strip() if body and body.group_name else ""
+    definition = _binding_definition(provider)
+    if group_name and not definition.proactive_group_notifications:
+        raise HTTPException(status_code=422, detail="This channel does not support notification group names.")
+    code = await _create_state(
+        repo,
+        owner_user_id=_get_user_id(request),
+        provider=provider,
+        metadata={"notification_group_name": group_name} if group_name else None,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return ChannelConnectResponse(
+        provider=provider,
+        mode=definition.bind_mode,
+        url=_connect_url(config, provider, code),
+        code=code,
+        attempt_id=repo.hash_state(code),
+        instruction=_connect_instruction(provider, code),
+        expires_in=_STATE_TTL_SECONDS,
+    )
+
+
+@router.get("/{provider}/connect/{attempt_id}", response_model=ChannelConnectStatusResponse)
+async def get_channel_connect_status(provider: str, attempt_id: str, request: Request, response: Response) -> ChannelConnectStatusResponse:
+    owner_user_id = _get_user_id(request)
+    config = await _get_channel_connections_config(request)
+    response.headers["Cache-Control"] = "no-store"
+    if not config.enabled:
+        return ChannelConnectStatusResponse(connection_id=None)
+    repo = _get_repository(request, config)
+    connection_id = await repo.get_binding_connection_id(owner_user_id=owner_user_id, provider=provider, attempt_id=attempt_id)
+    return ChannelConnectStatusResponse(connection_id=connection_id)
+
+
+@router.post("/{provider}/runtime-config", response_model=ChannelProviderResponse)
+async def configure_channel_provider_runtime(
+    provider: str,
+    body: ChannelRuntimeConfigRequest,
+    request: Request,
+) -> ChannelProviderResponse:
+    await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+    if provider == "wechat":
+        async with _get_wechat_qr_login(request).mutation():
+            return await _configure_channel_provider_runtime(provider, body, request)
+    return await _configure_channel_provider_runtime(provider, body, request)
+
+
+async def _configure_channel_provider_runtime(provider: str, body: ChannelRuntimeConfigRequest, request: Request) -> ChannelProviderResponse:
+    config = await _get_channel_connections_config(request)
+    if not config.enabled:
+        raise HTTPException(status_code=400, detail="Channel connections are disabled")
+
+    provider_config = _provider_config(config, provider)
+    if not provider_config.enabled:
+        raise HTTPException(status_code=400, detail="Channel provider is not enabled")
+
+    channels_config = await _get_channels_config(request)
+    existing = channels_config.get(provider)
+    runtime_config = dict(existing) if isinstance(existing, dict) else {}
+    values = _required_runtime_values(provider, body.values, runtime_config)
+    runtime_config["enabled"] = True
+
+    # Persist the allowlisted form values, including the Telegram deep-link username.
+    runtime_config.update(values)
+
+    return await _apply_runtime_channel_config(request, config, provider, runtime_config)
+
+
+async def _commit_runtime_channel_config(
+    request: Request,
+    provider: str,
+    runtime_config: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Persist one runtime config change, owned across cancellation, and return the config as now stored.
+
+    The write bumps the provider's version in a database store, which is how
+    the instance holding the provider's leader lease learns about it.
+    """
+
+    async def _commit() -> dict[str, Any]:
+        store = await _get_runtime_config_store(request)
+        if runtime_config is None:
+            await run_drained_write("Disconnect channel runtime config", store.set_provider_disconnected, (), provider)
+        else:
+            await run_drained_write("Save channel runtime config", store.set_provider_config, (), provider, runtime_config)
+        # Read back, so the response also reflects sibling providers saved
+        # meanwhile (on this or another instance).
+        return await _get_channels_config(request)
+
+    return await await_drained(_commit())
+
+
+async def _apply_runtime_channel_config(request: Request, config: ChannelConnectionsConfig, provider: str, runtime_config: dict[str, Any]) -> ChannelProviderResponse:
+    # Refuse before starting anything: a transport started on credentials the
+    # store then cannot persist would run on settings nobody can see.
+    if not (await _get_runtime_config_store(request)).can_store_credentials:
+        raise HTTPException(
+            status_code=503,
+            detail="Channel credentials cannot be stored: the credentials encryption key (DEER_FLOW_CREDENTIALS_KEY) is unavailable. Check the Gateway logs, or configure the channel in config.yaml.",
+        )
+    started = await _restart_runtime_channel_if_available(provider, runtime_config)
+    if started is False:
+        display_name = _binding_definition(provider).display_name
+        raise HTTPException(status_code=400, detail=f"Failed to start {display_name} channel. Check the values and try again.")
+
+    live_channels_config = await _commit_runtime_channel_config(request, provider, runtime_config)
+
+    return _provider_response(config, live_channels_config, provider)
+
+
+def _get_wechat_qr_login(request: Request) -> WechatQRLogin:
+    manager = getattr(request.app.state, "wechat_qr_login", None)
+    if manager is None:
+        manager = WechatQRLogin()
+        request.app.state.wechat_qr_login = manager
+    return manager
+
+
+async def _require_wechat_qr_login(request: Request) -> ChannelConnectionsConfig:
+    await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+    config = await _get_channel_connections_config(request)
+    if not config.enabled or not config.wechat.enabled:
+        raise HTTPException(status_code=400, detail="WeChat channel connections are disabled")
+    # QR sessions and mutation locks live in one process. Reject every QR route
+    # before session access when requests could land on different workers.
+    # WEB_CONCURRENCY is Uvicorn's fallback when no worker count is supplied.
+    # A blank value means "unset", as the compose command's ${GATEWAY_WORKERS:-1} treats it.
+    try:
+        workers = int(os.environ.get("GATEWAY_WORKERS") or os.environ.get("WEB_CONCURRENCY") or "1")
+    except ValueError:
+        workers = 0
+    # Kubernetes replicas run one worker each; they declare their peers instead.
+    if workers != 1 or multi_instance_declaration(await asyncio.to_thread(_get_app_config)) is not None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "WeChat QR login requires a single Gateway worker. Set GATEWAY_WORKERS=1 (or WEB_CONCURRENCY=1 when using Uvicorn directly), "
+                "run one Gateway instance without deployment.multi_instance / DEER_FLOW_MULTI_INSTANCE, or enter a bot token manually."
+            ),
+        )
+    return config
+
+
+@router.post("/wechat/qr-login", response_model=WechatQRLoginResponse)
+async def start_wechat_qr_login(request: Request, response: Response) -> dict[str, Any]:
+    await _require_wechat_qr_login(request)
+    channels = await _get_channels_config(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await _get_wechat_qr_login(request).start(str(_get_user_id(request)), channels.get("wechat") or {})
+    except QRLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.post("/wechat/qr-login/{session_id}/poll", response_model=WechatQRLoginResponse)
+async def poll_wechat_qr_login(session_id: str, request: Request, response: Response, body: WechatQRLoginPollRequest | None = None) -> dict[str, Any]:
+    config = await _require_wechat_qr_login(request)
+    response.headers["Cache-Control"] = "no-store"
+
+    async def apply(credentials: dict[str, str]) -> dict[str, Any]:
+        channels = await _get_channels_config(request)
+        runtime_config = dict(channels.get("wechat") or {})
+        runtime_config.update(credentials)
+        runtime_config["enabled"] = True
+        provider = await _apply_runtime_channel_config(request, config, "wechat", runtime_config)
+        return provider.model_dump()
+
+    try:
+        return await _get_wechat_qr_login(request).poll(str(_get_user_id(request)), session_id, apply, verify_code=body.verify_code if body else None)
+    except QRLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.delete("/wechat/qr-login/{session_id}", status_code=204)
+async def cancel_wechat_qr_login(session_id: str, request: Request) -> Response:
+    await _require_wechat_qr_login(request)
+    try:
+        await _get_wechat_qr_login(request).cancel(str(_get_user_id(request)), session_id)
+    except QRLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})

@@ -1,22 +1,29 @@
-import { Layout } from "nextra-theme-docs";
+import "katex/dist/katex.min.css";
 
+import { BlogLayoutClient } from "@/components/landing/blog-layout-client";
 import { Footer } from "@/components/landing/footer";
 import { Header } from "@/components/landing/header";
-import { getBlogIndexData } from "@/core/blog";
+import { getBlogIndexData, getPreferredBlogLang } from "@/core/blog";
+import { detectLocaleServer } from "@/core/i18n/server";
 import "nextra-theme-docs/style.css";
 
 export default async function BlogLayout({ children }) {
-  const { pageMap } = await getBlogIndexData();
+  const [locale, en, zh] = await Promise.all([
+    detectLocaleServer(),
+    getBlogIndexData("en"),
+    getBlogIndexData("zh"),
+  ]);
 
   return (
-    <Layout
-      navbar={<Header className="relative max-w-full px-10" homeURL="/" />}
-      pageMap={pageMap}
-      sidebar={{ defaultOpen: true }}
-      docsRepositoryBase="https://github.com/bytedance/deerflow/tree/main/frontend/src/content"
-      footer={<Footer />}
+    <BlogLayoutClient
+      navbar={
+        <Header className="relative max-w-full" homeURL="/" locale={locale} />
+      }
+      pageMaps={{ en: en.pageMap, zh: zh.pageMap }}
+      fallbackLang={getPreferredBlogLang(locale) ?? "en"}
+      footer={<Footer locale={locale} />}
     >
       {children}
-    </Layout>
+    </BlogLayoutClient>
   );
 }

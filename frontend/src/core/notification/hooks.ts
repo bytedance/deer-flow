@@ -24,7 +24,7 @@ export function useNotification(): UseNotificationReturn {
     useState<NotificationPermission>("default");
   const [isSupported, setIsSupported] = useState(false);
 
-  const lastNotificationTime = useRef<Date>(new Date());
+  const lastNotificationTime = useRef<number | null>(null);
 
   useEffect(() => {
     // Check if browser supports Notification API
@@ -60,21 +60,39 @@ export function useNotification(): UseNotificationReturn {
         return;
       }
 
-      if (
-        new Date().getTime() - lastNotificationTime.current.getTime() <
-        1000
-      ) {
-        console.warn("Notification sent too soon");
-        return;
+      const currentPermission = Notification.permission;
+      if (currentPermission !== permission) {
+        setPermission(currentPermission);
       }
-      lastNotificationTime.current = new Date();
 
-      if (permission !== "granted") {
+      if (currentPermission !== "granted") {
         console.warn("Notification permission not granted");
         return;
       }
 
-      const notification = new Notification(title, options);
+      const now = Date.now();
+      if (
+        lastNotificationTime.current !== null &&
+        now - lastNotificationTime.current < 1000
+      ) {
+        console.warn("Notification sent too soon");
+        return;
+      }
+
+      let notification: Notification;
+      try {
+        notification = new Notification(title, options);
+      } catch (error) {
+        // Chrome for Android exposes the API and grants permission, but only
+        // a service worker can create a notification there, so the
+        // constructor throws. The chat pages call this from a run's
+        // completion callback, where a throw turns the finished run into a
+        // stream error.
+        console.warn("Notification could not be created:", error);
+        return;
+      }
+      // Only a notification that was created starts the rate limit.
+      lastNotificationTime.current = now;
 
       // Optional: Add event listeners
       notification.onclick = () => {

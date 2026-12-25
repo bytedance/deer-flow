@@ -3,7 +3,7 @@ title: 运维与排障
 description: 本页面涵盖运行 DeerFlow 应用的操作信息：日志记录、常见问题和维护任务。
 ---
 
-import { Callout, Cards } from "nextra/components";
+import { Callout } from "nextra/components";
 
 # 运维与排障
 
@@ -34,25 +34,35 @@ log_level: debug # debug | info | warning | error
 
 ## 健康检查
 
-DeerFlow 暴露健康检查端点：
+通过工作区使用的 nginx 地址和端口检查 Gateway（下例使用默认值）。在宿主机上运行这些命令可检查本地进程或 Docker Compose 部署。
 
 ```bash
-# Gateway 健康状态
-curl http://localhost:8001/health
+# Gateway 进程是否响应？
+curl -i http://localhost:2026/health
 
-# 通过 nginx 完整代理链验证
-curl http://localhost:2026/api/models
+# 处理运行请求所需的依赖是否就绪？
+curl -i http://localhost:2026/health/ready
 ```
 
-## 配置升级
+如果存活检查返回 200、就绪检查返回 503，请查看就绪检查的响应，定位出错的依赖。
 
-当 `config.yaml` schema 更新时（由 `config_version` 字段标识），运行：
+## 升级已有的代码仓库
 
-```bash
-make config-upgrade
-```
+保留现有的 `config.yaml`、`.env` 和 `extensions_config.json`，不要再次运行
+`make config`。先停止当前使用的运行模式，拉取更新，再用原模式启动：
 
-这将 `config.example.yaml` 中的新字段合并到你现有的 `config.yaml` 中，而不覆盖你的自定义内容。
+| 当前模式 | 停止命令 | 拉取更新并重启 |
+| --- | --- | --- |
+| 本地开发 | `make stop` | `git pull --ff-only && make dev` |
+| 本地生产 | `make stop` | `git pull --ff-only && make start` |
+| Docker 开发 | `make docker-stop` | `git pull --ff-only && make docker-start` |
+| Docker 生产 | `make down` | `git pull --ff-only && make up` |
+
+不需要在每次 `git pull` 后运行 `make docker-init`，它只用于首次准备 sandbox 镜像。
+如果新版本需要新增配置字段，请在重启前运行 `make config-upgrade`；该命令会保留已有值，
+并在修改前生成 `config.yaml.bak`。注意 `make config-upgrade` 会直接复用宿主机后端环境
+（`uv run --no-sync`），因此仅使用 Docker 部署、本地尚未创建 `backend/.venv` 的仓库，
+请先执行一次 `cd backend && uv sync --locked` 再运行 `make config-upgrade`。
 
 ## 常见问题
 
@@ -81,16 +91,34 @@ grep -i "error\|apikey\|unauthorized" logs/gateway.log | tail -20
 
 **诊断**：
 
-```bash
-# 检查线程用户数据目录是否存在且可写
-ls -la backend/.deer-flow/threads/
-```
+在实际运行目录下检查会话的 `user-data/` 是否存在且可写。按用户隔离的会话位于 `users/<user-id>/threads/<thread-id>/`，旧版会话位于 `threads/<thread-id>/`。
 
 **解决**：
 
-1. 确保 `backend/.deer-flow/` 对运行 DeerFlow 的进程可写。
-2. 在 Docker 部署中，验证卷挂载路径正确（`DEER_FLOW_ROOT` 设置为绝对路径）。
+1. 确保运行目录对 DeerFlow 进程可写。本地启动默认使用仓库的 `backend/.deer-flow/`。
+2. 在 Docker Compose 部署中，按[部署指南](/docs/application/deployment-guide#数据持久化)核对宿主机挂载路径。
 3. 如果使用基于容器的沙箱，确认 Docker 已运行并且容器镜像已拉取。
+
+---
+
+### SQLite 报 `database is locked`
+
+**症状**：Docker 或团队部署中，多个用户同时使用时出现 `sqlite3.OperationalError: database is locked`。
+
+**原因**：SQLite 支持并发读取，但同一时间只有一个写入者。DeerFlow 的检查点写入和应用写入会共享同一个 SQLite 数据库文件，多用户并发时可能竞争文件锁。
+
+**解决**：生产环境或多用户部署切换到 Postgres：
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+SQLite 应只用于本地开发、单用户部署或短期评估环境。
 
 ---
 
@@ -142,14 +170,13 @@ grep -i "mcp\|timeout" logs/gateway.log | tail -20
 
 ## 数据备份
 
-DeerFlow 将持久化数据存储在：
+根据你启用的存储后端备份：
 
-- **线程数据**：`backend/.deer-flow/threads/` — 每个线程的上传文件、输出和工作区文件
-- **检查点**：取决于检查点器配置（SQLite：`backend/.deer-flow/checkpoints.db`，Redis：外部存储）
-- **记忆**：`backend/.deer-flow/memory.json`（以及 `agents/*/memory.json`）
-- **自定义 Agent 配置**：`backend/agents/*/config.yaml`
-
-对于生产部署，定期备份这些目录。Docker 部署中，确保这些目录绑定挂载到持久卷，而不是容器内部。
+- 完整的运行目录，包含会话工作区、上传文件、产出物和以文件保存的记忆。Docker Compose 部署的宿主机路径见[部署指南](/docs/application/deployment-guide#数据持久化)。
+- `${database.sqlite_dir}/deerflow.db`：当使用 `database.backend: sqlite` 时备份，默认路径为 `.deer-flow/data/deerflow.db`。
+- Postgres 数据库备份：当使用 `database.backend: postgres` 时定期导出。
+- 旧的 `checkpointer.connection_string` 文件：如果你的部署仍配置独立 `checkpointer`。
+- `backend/agents/*/config.yaml`：自定义 Agent 配置。
 
 ## 停止和重启服务
 

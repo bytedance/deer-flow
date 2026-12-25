@@ -1,95 +1,296 @@
 "use client";
 
-import { ChevronRightIcon } from "lucide-react";
+import { GitHubLogoIcon } from "@radix-ui/react-icons";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  BookOpen,
+  GitFork,
+  Terminal,
+} from "lucide-react";
 import Link from "next/link";
+import { type SVGProps, useEffect, useState } from "react";
 
-import { Button } from "@/components/ui/button";
-import { FlickeringGrid } from "@/components/ui/flickering-grid";
-import Galaxy from "@/components/ui/galaxy";
-import { WordRotate } from "@/components/ui/word-rotate";
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
-export function Hero({ className }: { className?: string }) {
+import { ArchitectureDiagram } from "./architecture-diagram";
+import { LANDING_CONTAINER } from "./section";
+
+export type HeroLocale = "en-US" | "zh-CN";
+
+export type HeroProps = {
+  className?: string;
+  locale?: HeroLocale;
+};
+
+type GitHubStats = {
+  stars: number | null;
+  forks: number | null;
+};
+
+type HeroCopy = {
+  eyebrow: string;
+  description: string;
+  partnership: string;
+  starsLabel: string;
+  forksLabel: string;
+  getStarted: string;
+  quickStart: string;
+  docs: string;
+  openSource: string;
+};
+
+const HERO_COPY: Record<HeroLocale, HeroCopy> = {
+  "en-US": {
+    eyebrow: "OPEN-SOURCE AGENT HARNESS · V2",
+    description:
+      "Orchestrate multi-LLM routing, thread-isolated sandboxes, persistent memory, parallel subagents, progressive skills, and MCP tools in one extensible LangGraph runtime.",
+    partnership: "In partnership with",
+    starsLabel: "Stars",
+    forksLabel: "Forks",
+    getStarted: "Get Started",
+    quickStart: "Quick Start",
+    docs: "Docs",
+    openSource: "Open Source",
+  },
+  "zh-CN": {
+    eyebrow: "开源智能体引擎 · V2",
+    description:
+      "在一个可扩展的 LangGraph 运行时中统一编排多模型路由、线程隔离沙箱、长期记忆、并行子智能体、渐进式技能与 MCP 工具。",
+    partnership: "技术合作",
+    starsLabel: "Stars",
+    forksLabel: "Forks",
+    getStarted: "立即开始",
+    quickStart: "快速上手",
+    docs: "文档",
+    openSource: "开源仓库",
+  },
+};
+
+const HERO_PILL =
+  "group focus-visible:ring-ring/50 inline-flex h-9 shrink-0 items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-panel)] px-3.5 text-xs font-medium whitespace-nowrap text-[var(--df-text-soft)] transition-colors duration-150 hover:border-[var(--df-accent)] hover:text-[var(--df-ink)] focus-visible:ring-2 focus-visible:outline-none";
+
+const HERO_PILL_COUNT =
+  "font-mono font-semibold text-[var(--df-ink)] tabular-nums transition-colors group-hover:text-[var(--df-accent)]";
+
+function isValidCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function formatMetricCount(value: number): string {
+  if (value >= 1000) {
+    const truncated = Math.floor(value / 100) / 10;
+    const formatted = Number.isInteger(truncated)
+      ? String(truncated)
+      : truncated.toFixed(1);
+    return `${formatted}K+`;
+  }
+  return String(value);
+}
+
+export function Hero({ className, locale = "en-US" }: HeroProps) {
+  const copy = HERO_COPY[locale];
+  const docsLang = locale === "zh-CN" ? "zh" : "en";
+  const [stats, setStats] = useState<GitHubStats>({
+    stars: null,
+    forks: null,
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch("/github-stars", { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok || response.status === 204) return;
+        const data = (await response.json()) as {
+          stars?: unknown;
+          forks?: unknown;
+        };
+        if (controller.signal.aborted) return;
+        const stars = isValidCount(data.stars) ? data.stars : null;
+        const forks = isValidCount(data.forks) ? data.forks : null;
+        if (stars !== null || forks !== null) {
+          setStats({ stars, forks });
+        }
+      })
+      .catch(() => {
+        // Hide the optional metrics strip when the endpoint is unavailable.
+      });
+    return () => controller.abort();
+  }, []);
+
+  const hasMetrics = stats.stars !== null || stats.forks !== null;
+  const isStaticWebsite = env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true";
+
   return (
-    <div
+    <section
       className={cn(
-        "flex size-full flex-col items-center justify-center",
+        "relative flex w-full flex-col justify-center overflow-x-clip bg-[var(--df-bg)] pt-[calc(var(--df-header-height,100px)+2.5rem)] pb-16 text-[var(--df-ink)] sm:pb-24",
         className,
       )}
     >
-      <div className="absolute inset-0 z-0 bg-black/40">
-        <Galaxy
-          mouseRepulsion={false}
-          starSpeed={0.2}
-          density={0.6}
-          glowIntensity={0.35}
-          twinkleIntensity={0.3}
-          speed={0.5}
-        />
-      </div>
-      <FlickeringGrid
-        className="absolute inset-0 z-0 translate-y-8 mask-[url(/images/deer.svg)] mask-size-[100vw] mask-center mask-no-repeat md:mask-size-[72vh]"
-        squareSize={4}
-        gridGap={4}
-        color={"white"}
-        maxOpacity={0.3}
-        flickerChance={0.25}
+      {/* Subtle 24px architectural dot-matrix canvas with soft radial fade */}
+      <div
+        aria-hidden="true"
+        className="landing-dot-bg pointer-events-none absolute inset-0 z-0 [background-image:radial-gradient(var(--df-dot,rgba(22,22,20,0.11))_1px,transparent_1px)] [mask-image:radial-gradient(ellipse_78%_72%_at_50%_42%,#000_45%,transparent_100%)] [background-size:24px_24px]"
       />
-      <div className="container-md relative z-10 mx-auto flex h-screen flex-col items-center justify-center">
-        <h1 className="flex items-center gap-2 text-4xl font-bold md:text-6xl">
-          <WordRotate
-            words={[
-              "Deep Research",
-              "Collect Data",
-              "Analyze Data",
-              "Generate Webpages",
-              "Vibe Coding",
-              "Generate Slides",
-              "Generate Images",
-              "Generate Podcasts",
-              "Generate Videos",
-              "Generate Songs",
-              "Organize Emails",
-              "Do Anything",
-              "Learn Anything",
-            ]}
-          />{" "}
-          <div>with DeerFlow</div>
-        </h1>
-        {env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY && (
-          <a
-            href="https://byteplus.com"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <div className="mt-4 flex size-fit items-center rounded-lg border border-white px-3 text-center text-shadow-sm">
-              <span>In partnership with</span>&nbsp;
-              <BytePlusIcon className="h-4" />
+
+      <div className={cn(LANDING_CONTAINER, "relative z-10")}>
+        <div className="grid grid-cols-1 items-center gap-12 xl:grid-cols-[minmax(0,6fr)_minmax(0,7fr)]">
+          {/* Left column: editorial positioning, entry CTAs, live repo stats */}
+          <div className="flex max-w-2xl min-w-0 flex-col items-start text-left xl:max-w-none">
+            <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-[var(--df-border)] bg-[var(--df-panel)] px-3 py-1 font-mono text-[11px] font-medium tracking-[0.14em] text-[var(--df-text-soft)] uppercase shadow-[0_1px_2px_var(--df-shadow)]">
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-[var(--df-accent)]"
+              />
+              <span className="truncate">{copy.eyebrow}</span>
             </div>
-          </a>
-        )}
-        <p className="text-muted-foreground mt-8 scale-105 text-center text-2xl text-shadow-sm">
-          An open-source SuperAgent harness that researches, codes, and creates.
-          With
-          <br />
-          the help of sandboxes, memories, tools, skills and subagents, it
-          handles
-          <br />
-          different levels of tasks that could take minutes to hours.
-        </p>
-        <Link href="/workspace">
-          <Button className="size-lg mt-8 scale-108" size="lg">
-            <span className="text-md">Get Started with 2.0</span>
-            <ChevronRightIcon className="size-4" />
-          </Button>
-        </Link>
+
+            <h1
+              className={cn(
+                "font-landing-serif mt-5 text-[2.4rem] font-medium tracking-[-0.02em] text-[var(--df-ink)] sm:text-[3.1rem] xl:text-[3.65rem]",
+                locale === "zh-CN"
+                  ? "leading-[1.16]"
+                  : "leading-[1.06] text-balance",
+              )}
+            >
+              {locale === "zh-CN" ? (
+                <>
+                  <span>DeerFlow：</span>
+                  <span className="inline-block text-[var(--df-accent)]">
+                    开源超级智能体引擎
+                  </span>
+                </>
+              ) : (
+                <>
+                  DeerFlow: Open-Source{" "}
+                  <em className="text-[var(--df-accent)] italic">SuperAgent</em>{" "}
+                  Harness.
+                </>
+              )}
+            </h1>
+
+            <p className="mt-5 max-w-xl text-sm leading-6 text-[var(--df-muted-fg)] sm:text-base sm:leading-7">
+              {copy.description}
+            </p>
+
+            {/* Action cluster: distinctive rounded-full primary CTA + calm secondary links */}
+            <div className="mt-8 grid w-full grid-cols-2 gap-3 sm:flex sm:flex-wrap sm:items-center">
+              <Link
+                href="/workspace"
+                className="focus-visible:ring-ring/50 col-span-2 inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-[var(--df-cta)] px-5 text-sm font-medium whitespace-nowrap text-[var(--df-cta-fg)] shadow-[0_6px_18px_-6px_color-mix(in_srgb,var(--df-cta)_65%,transparent)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[var(--df-cta-hover)] focus-visible:ring-2 focus-visible:outline-none sm:px-6"
+              >
+                <span>{copy.getStarted}</span>
+                <ArrowRight className="size-4 shrink-0" aria-hidden="true" />
+              </Link>
+
+              <Link
+                href={`/${docsLang}/docs/application/quick-start`}
+                className="focus-visible:ring-ring/50 inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-[var(--df-border-strong)] bg-[var(--df-panel)]/90 px-4 text-sm font-medium whitespace-nowrap text-[var(--df-ink)] transition-colors duration-150 hover:border-[var(--df-accent)] hover:bg-[var(--df-accent-soft,rgba(28,93,74,0.09))] hover:text-[var(--df-accent)] focus-visible:ring-2 focus-visible:outline-none sm:px-5"
+              >
+                <Terminal className="size-4 shrink-0" aria-hidden="true" />
+                <span>{copy.quickStart}</span>
+              </Link>
+
+              <Link
+                href={`/${docsLang}/docs`}
+                className="focus-visible:ring-ring/50 inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-[var(--df-border-strong)] bg-[var(--df-panel)]/90 px-4 text-sm font-medium whitespace-nowrap text-[var(--df-ink)] transition-colors duration-150 hover:border-[var(--df-accent)] hover:bg-[var(--df-accent-soft,rgba(28,93,74,0.09))] hover:text-[var(--df-accent)] focus-visible:ring-2 focus-visible:outline-none sm:px-5"
+              >
+                <BookOpen className="size-4 shrink-0" aria-hidden="true" />
+                <span>{copy.docs}</span>
+              </Link>
+            </div>
+
+            {/* Repository links, live GitHub stats & optional partnership */}
+            <div className="mt-8 flex w-full flex-wrap items-center gap-2.5 border-t border-[var(--df-border)] pt-6">
+              {hasMetrics ? (
+                <div
+                  data-testid="hero-github-metrics"
+                  className="flex flex-wrap items-center gap-2.5"
+                >
+                  {stats.stars !== null && (
+                    <a
+                      href="https://github.com/bytedance/deer-flow"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`${stats.stars.toLocaleString("en-US")} GitHub stars`}
+                      className={HERO_PILL}
+                    >
+                      <GitHubLogoIcon
+                        className="size-3.5 shrink-0 text-[var(--df-ink)]"
+                        aria-hidden="true"
+                      />
+                      <span className={HERO_PILL_COUNT}>
+                        {formatMetricCount(stats.stars)}
+                      </span>
+                      <span>{copy.starsLabel}</span>
+                    </a>
+                  )}
+
+                  {stats.forks !== null && (
+                    <a
+                      href="https://github.com/bytedance/deer-flow/forks"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`${stats.forks.toLocaleString("en-US")} forks`}
+                      className={HERO_PILL}
+                    >
+                      <GitFork
+                        className="size-3.5 shrink-0 text-[var(--df-accent)]"
+                        aria-hidden="true"
+                      />
+                      <span className={HERO_PILL_COUNT}>
+                        {formatMetricCount(stats.forks)}
+                      </span>
+                      <span>{copy.forksLabel}</span>
+                    </a>
+                  )}
+                </div>
+              ) : (
+                <a
+                  href="https://github.com/bytedance/deer-flow"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={HERO_PILL}
+                >
+                  <GitHubLogoIcon
+                    className="size-3.5 shrink-0 text-[var(--df-ink)]"
+                    aria-hidden="true"
+                  />
+                  <span>{copy.openSource}</span>
+                </a>
+              )}
+
+              {isStaticWebsite && (
+                <a
+                  href="https://byteplus.com"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={HERO_PILL}
+                >
+                  <span>{copy.partnership}</span>
+                  <BytePlusIcon className="h-3.5 w-auto shrink-0 text-[var(--df-ink)]" />
+                  <ArrowUpRight
+                    className="size-3.5 shrink-0 opacity-70"
+                    aria-hidden="true"
+                  />
+                </a>
+              )}
+            </div>
+          </div>
+
+          {/* Right column: Interactive 3-tier Agent Harness Blueprint */}
+          <div className="w-full min-w-0">
+            <ArchitectureDiagram locale={locale} />
+          </div>
+        </div>
       </div>
-    </div>
+    </section>
   );
 }
 
-function BytePlusIcon(props: React.SVGProps<SVGSVGElement>) {
+function BytePlusIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg
       width={80}
@@ -97,6 +298,7 @@ function BytePlusIcon(props: React.SVGProps<SVGSVGElement>) {
       viewBox="0 0 120 24"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
+      aria-label="BytePlus"
       {...props}
     >
       <path

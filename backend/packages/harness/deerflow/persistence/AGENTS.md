@@ -1,0 +1,111 @@
+# Persistence (`deerflow/persistence/`)
+
+SQL storage for runs, threads, schedules, MCP tasks, batches and extension
+leases on SQLite/PostgreSQL. Models define schema and statuses.
+Follow [migrations](migrations/AGENTS.md) for schema changes. See
+[thread lifecycle](../../../../docs/THREAD_LIFECYCLE.md),
+[MCP control leases](../../../../docs/mcp-control-leases.md),
+[multi-instance settings](../../../../docs/CONFIGURATION.md).
+
+## Verify
+
+```bash
+cd backend
+python -m pytest tests -q -k "persistence or repository or scheduled_task or lease or mcp_task or thread_meta"
+make test-blocking-io
+```
+
+Set `TEST_POSTGRES_URI` for PostgreSQL tests. Verify query, lock and JSON predicate
+changes on both dialects.
+
+## Both dialects
+
+- **Every JSON-writing engine uses `dumps_json_safe`.** PostgreSQL `jsonb` rejects
+  `NaN` and `Infinity`; SQLite accepts them.
+- **JSON filters agree in memory and both databases.** Distinguish missing from
+  null and booleans from integers. JSON integers may exceed 64 bits; never cast
+  stored numbers to bounded types for comparison.
+- **`BEGIN IMMEDIATE` locks the whole SQLite database for writes.** Do slow work
+  before you open the transaction, and lock only to revalidate and publish.
+  Otherwise unrelated writers fail with `database is locked`.
+- **`FOR UPDATE SKIP LOCKED` does not serialize SQLite readers.** A claim on
+  SQLite reserves the writer before it selects.
+- **Managed subagent updates lock before reading `updated_at`.** Peer registry
+  caches depend on each committed update advancing that timestamp.
+- **A create-or-update by unique key must survive two first writers.** Both can
+  miss the SELECT. Use the dialect's `on_conflict_do_update`, or roll back and
+  retry the select-then-write.
+- **Every engine, sync or async, applies `database.postgres_schema` (as
+  `search_path`) and `database.sqlite_synchronous`.** An omission is silent. The
+  skill journal stays `FULL`.
+- **URL normalization never drops an authentication or TLS requirement.** A
+  conflicting or unsupported option is an error.
+- **Create the database only on SQLSTATE `3D000`.** A missing relation, column or
+  role also reads as "does not exist", and a `CREATE DATABASE` retry would hide
+  it.
+
+## Bootstrap locks
+
+- **Poll `pg_try_advisory_lock`.** Blocking acquisition can hit the statement
+  timeout while a peer migrates, preventing startup.
+- **Hold the bootstrap lock until the migration thread and unlock finish.**
+  Drain both through cancellation to prevent overlapping migrations or a pooled
+  session retaining the lock.
+
+## Managed subagent file creation
+
+Stage and fsync complete definitions before publishing them. The RLock is local
+to one process, so create claims the destination with `os.link` and maps only
+`FileExistsError` to a name conflict. Updates retain `os.replace`. Discard staging
+with best-effort cleanup, preserving the original publication outcome.
+
+## Leases, claims and terminal writes
+
+- **A scan selects candidates; it grants nothing.** After you take the row locks,
+  check status and lease expiry again. The row can have been requeued and
+  reclaimed while recovery waited, also by the same process.
+  Late launch writes require the `attempt_count` generation from `claim_queued_run`.
+- **Check expiry against the database clock after the lock wait.** The
+  transaction-start time is already stale. A lease that expires exactly at scan
+  time is still live.
+- **An owned run write requires the owner and a live lease.** This covers terminal
+  writes and `merge_owned_metadata`. Take the change clock before the run row lock;
+  the documented lock order has no exception.
+- **A heartbeat store declares the owner-fenced keywords explicitly.** A method
+  that accepts `**kwargs` gives no atomic guarantee, so the manager skips the
+  call and reports it. An unsupported owned call fails closed.
+- **These fences are scoped guards.** They cannot tell a deleted and recreated
+  run with the same ID, owner and outcome from the original.
+- **An `ExecutionFence` is data, not authority.** The Gateway binds it to the
+  current plugin and user. When the extension generation is stale, a fenced
+  cancel never falls back to a local cancel.
+- **Conservative batches persist dispatch intent before launch, fenced by the
+  live claim.** Expiry recovery must compare the observed marker before requeue.
+- **Batch polls lock only parents with work they can advance or recover.**
+  Unknown outcomes and their dependents stay idle. Committed recovery advances
+  the parent timestamp for clients.
+- **Lease renewal changes the expiry only.** It must not touch `updated_at` or
+  overwrite a cancellation that arrived in between.
+
+## Scheduled tasks and MCP tasks
+
+- **Reactivate tasks only through `ScheduledTaskRepository.update`** so every
+  path checks the end condition.
+- **At most one active occurrence exists per task**, enforced by a unique index.
+  The queue survives a restart, and only a lease-fenced launch calls the Gateway.
+- **Recovery never takes over a live run.** It finalizes an occurrence whose
+  durable run row is already terminal, and it returns expired launch claims to
+  the queue.
+- **Late launch reconciliation keeps a terminal occurrence terminal** when a
+  newer occurrence owns the active slot; attach only `run_id`/`started_at`,
+  since reviving would violate the one-active index.
+- **The scheduler is single-instance by default.** Multi-instance mode needs
+  shared PostgreSQL and the settings that startup validates.
+- **Run-history filters are occurrence states**, not task states. Apply the
+  owner check before reading history and the predicates before pagination.
+- **A claimed MCP notification always carries a dispatch event.** A pending
+  snapshot whose condition resolved before delivery is consumed at claim time.
+- **The database is the source of truth for durable MCP tasks.** The agent only
+  submits. The remote handle and the polling stay out of the agent loop.
+- **A paused batch is reconciled but not advanced.** Lease recovery includes a
+  paused parent with expired items, and skips promotion and claiming.

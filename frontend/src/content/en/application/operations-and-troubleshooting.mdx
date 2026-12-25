@@ -3,7 +3,7 @@ title: Operations and Troubleshooting
 description: This page covers day-to-day operational tasks and solutions to common problems when running DeerFlow App.
 ---
 
-import { Callout, Cards } from "nextra/components";
+import { Callout } from "nextra/components";
 
 # Operations and Troubleshooting
 
@@ -33,29 +33,38 @@ log_level: debug # debug | info | warning | error
 
 ## Health checks
 
-Verify each service is responding:
+Use the nginx address and port for your workspace (shown here with the defaults). These checks work from the host with local processes and Docker Compose.
 
 ```bash
-# Gateway health
-curl http://localhost:8001/health
+# Is the Gateway process responding?
+curl -i http://localhost:2026/health
 
-# Through nginx (verifies full proxy chain)
-curl http://localhost:2026/api/models
+# Are the dependencies needed to serve runs ready?
+curl -i http://localhost:2026/health/ready
 ```
 
-## Config upgrade
+If liveness returns 200 but readiness returns 503, inspect the readiness response for the failing dependency.
 
-When you pull a new version of DeerFlow, the `config_version` in `config.example.yaml` may be higher than your `config.yaml`. To merge new fields without losing your customizations:
+## Upgrading an existing checkout
 
-```bash
-make config-upgrade
-```
+Keep your existing `config.yaml`, `.env`, and `extensions_config.json`; do not
+run `make config` again. Stop the mode you currently use, pull the update, then
+start the same mode again:
 
-Check the current version in your config:
+| Current mode | Stop | Pull and restart |
+| --- | --- | --- |
+| Local development | `make stop` | `git pull --ff-only && make dev` |
+| Local production | `make stop` | `git pull --ff-only && make start` |
+| Docker development | `make docker-stop` | `git pull --ff-only && make docker-start` |
+| Docker production | `make down` | `git pull --ff-only && make up` |
 
-```bash
-grep config_version config.yaml
-```
+Do not run `make docker-init` after every `git pull`; it is for first-time
+sandbox image setup. If the new version needs configuration fields, run
+`make config-upgrade` before restarting. It preserves existing values and writes
+`config.yaml.bak` before changing the file. Note that `make config-upgrade`
+runs against the host backend environment (`uv run --no-sync`), so on a
+Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked`
+once before `make config-upgrade`.
 
 ## Common problems
 
@@ -99,9 +108,28 @@ Or set it in your `.env` file at the repo root.
 
 If file tools (`read_file`, `ls`, `bash`) fail with permission or path errors:
 
-1. For `LocalSandboxProvider`: check that `allow_host_bash` is set correctly and that the agent has read/write access to the thread data directory.
+1. For `LocalSandboxProvider`, check that the file tools can access the thread data directory. Switch to an isolated provider if you need Bash.
 2. For container sandboxes: verify Docker (or Apple Container) is running and the sandbox image is accessible.
 3. For K8s Provisioner: check that the provisioner service is healthy (`curl http://localhost:8002/health`) and that the K8s cluster is reachable.
+
+---
+
+### SQLite reports `database is locked`
+
+This usually means SQLite is handling concurrent writes from multiple users or long-running agent runs. SQLite supports concurrent reads, but only one writer can hold the database lock at a time. In DeerFlow, checkpoint writes and application writes share the same SQLite database file.
+
+For production or multi-user deployments, switch to Postgres:
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+SQLite should be kept for local development, single-user deployments, or short-lived evaluation environments.
 
 ---
 
@@ -136,23 +164,12 @@ If MCP tools appear in `extensions_config.json` but are not available in the age
 
 ## Data backup
 
-Thread data and memory are stored under `backend/.deer-flow/`:
+Back up the storage backends you use:
 
-```
-backend/.deer-flow/
-  memory.json           # global agent memory
-  agents/               # per-agent memory
-  threads/              # thread working directories
-    {thread_id}/
-      user-data/
-        uploads/
-        outputs/
-  checkpoints.db        # SQLite checkpoints (if configured)
-```
-
-Back up this entire directory to preserve conversation history, artifacts, and learned memory.
-
-In Docker deployments, the bind-mounted host path (`$DEER_FLOW_ROOT/backend/.deer-flow/`) is the source of truth — back up the host path.
+- The full runtime directory for thread workspaces, uploads, artifacts, and file-backed memory. For Docker Compose, use the host path listed in the [deployment guide](/docs/application/deployment-guide#data-persistence).
+- `${database.sqlite_dir}/deerflow.db` when using `database.backend: sqlite` (default: `.deer-flow/data/deerflow.db`).
+- Regular database dumps when using `database.backend: postgres`.
+- The legacy `checkpointer.connection_string` file if your deployment still configures a standalone `checkpointer`.
 
 ## Restarting services
 

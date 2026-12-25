@@ -6,8 +6,8 @@ from langchain_core.messages import ToolMessage
 from langgraph.config import get_config
 from langgraph.types import Command
 
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, get_paths
+from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 
 OUTPUTS_VIRTUAL_PREFIX = f"{VIRTUAL_PATH_PREFIX}/outputs"
@@ -66,11 +66,17 @@ def _normalize_presented_filepath(
 
     if stripped == virtual_prefix or stripped.startswith(virtual_prefix + "/"):
         try:
-            actual_path = get_paths().resolve_virtual_path(thread_id, filepath, user_id=get_effective_user_id())
+            actual_path = get_paths().resolve_virtual_path(thread_id, filepath, user_id=resolve_runtime_user_id(runtime))
         except TypeError:
             actual_path = get_paths().resolve_virtual_path(thread_id, filepath)
     else:
-        actual_path = Path(filepath).expanduser().resolve()
+        candidate = Path(filepath).expanduser()
+        # A resumed tool call can carry a host path rooted at the old outputs directory.
+        root_length = len(Path(outputs_path).parts)
+        stored_root = Path(*candidate.parts[:root_length])
+        if stored_root.parent.parent.name == thread_id and current_thread_file_path(str(stored_root), "outputs") == str(Path(outputs_path)):
+            candidate = Path(outputs_path, *candidate.parts[root_length:])
+        actual_path = candidate.resolve()
 
     try:
         relative_path = actual_path.relative_to(outputs_dir)

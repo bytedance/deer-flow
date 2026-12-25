@@ -12,12 +12,13 @@ Covers:
 import pytest
 
 from deerflow.config.subagents_config import (
+    DEFAULT_MAX_TOTAL_SUBAGENTS_PER_RUN,
     SubagentOverrideConfig,
     SubagentsAppConfig,
+    default_subagent_token_budget,
     get_subagents_app_config,
     load_subagents_config_from_dict,
 )
-from deerflow.subagents.config import SubagentConfig
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -97,32 +98,96 @@ class TestSubagentOverrideConfig:
 class TestSubagentsAppConfigDefaults:
     def test_default_timeout(self):
         config = SubagentsAppConfig()
-        assert config.timeout_seconds == 900
+        assert config.timeout_seconds == 1800
 
     def test_default_max_turns_override_is_none(self):
         config = SubagentsAppConfig()
         assert config.max_turns is None
+
+    def test_default_max_total_per_run(self):
+        config = SubagentsAppConfig()
+        assert config.max_total_per_run == DEFAULT_MAX_TOTAL_SUBAGENTS_PER_RUN
 
     def test_default_agents_empty(self):
         config = SubagentsAppConfig()
         assert config.agents == {}
 
     def test_custom_global_runtime_overrides(self):
-        config = SubagentsAppConfig(timeout_seconds=1800, max_turns=120)
+        config = SubagentsAppConfig(timeout_seconds=1800, max_turns=120, max_total_per_run=8)
         assert config.timeout_seconds == 1800
         assert config.max_turns == 120
+        assert config.max_total_per_run == 8
 
     def test_rejects_zero_timeout(self):
         with pytest.raises(ValueError):
             SubagentsAppConfig(timeout_seconds=0)
         with pytest.raises(ValueError):
             SubagentsAppConfig(max_turns=0)
+        with pytest.raises(ValueError):
+            SubagentsAppConfig(max_total_per_run=0)
 
     def test_rejects_negative_timeout(self):
         with pytest.raises(ValueError):
             SubagentsAppConfig(timeout_seconds=-60)
         with pytest.raises(ValueError):
             SubagentsAppConfig(max_turns=-60)
+        with pytest.raises(ValueError):
+            SubagentsAppConfig(max_total_per_run=-1)
+
+    def test_rejects_above_max_total_per_run(self):
+        with pytest.raises(ValueError):
+            SubagentsAppConfig(max_total_per_run=51)
+
+    def test_default_token_budget_coupled_to_summarization_switch(self):
+        """The token-budget backstop engages by default (#3857 point 4). Its
+        ``max_tokens`` ceiling is coupled to whether subagent summarization is
+        on (#3875 Phase 3 review): 1M when compaction runs, 2M otherwise —
+        because Phase 2 acknowledged legitimate deep-research runs can exceed
+        1M without compaction, so tightening to 1M unconditionally would
+        prematurely cap summarization-off deployments."""
+        # Default (no summarization): 2M — preserves Phase 2 headroom.
+        budget_off = default_subagent_token_budget(summarization_enabled=False)
+        assert budget_off.enabled is True
+        assert budget_off.max_tokens == 2_000_000
+        assert budget_off.warn_threshold == 0.7
+        # Summarization on: 1M — compaction justifies the tighter ceiling.
+        budget_on = default_subagent_token_budget(summarization_enabled=True)
+        assert budget_on.max_tokens == 1_000_000
+        # The AppConfig model-level default cannot read summarization.enabled,
+        # so it falls back to the no-compaction 2M; the builder recomputes via
+        # get_token_budget_for(summarization_enabled=...).
+        config = SubagentsAppConfig()
+        assert config.token_budget.max_tokens == 2_000_000
+        assert config.token_budget.enabled is True
+
+    def test_get_token_budget_for_couples_default_to_summarization(self):
+        """``get_token_budget_for`` must re-couple the DEFAULT ceiling to the
+        summarization switch, but a user-set budget (global or per-agent) must
+        always win regardless of the switch (#3875 Phase 3 review)."""
+        # Default global budget → re-coupled.
+        config = SubagentsAppConfig()
+        assert config.get_token_budget_for("general-purpose", summarization_enabled=True).max_tokens == 1_000_000
+        assert config.get_token_budget_for("general-purpose", summarization_enabled=False).max_tokens == 2_000_000
+
+    def test_get_token_budget_for_respects_explicit_global(self):
+        """A user-set global ``token_budget`` is respected as-is — the
+        summarization coupling only affects the default."""
+        from deerflow.config.token_budget_config import TokenBudgetConfig
+
+        config = SubagentsAppConfig(token_budget=TokenBudgetConfig(enabled=True, max_tokens=500_000))
+        # Explicit global wins for an agent with no per-agent override.
+        assert config.get_token_budget_for("general-purpose", summarization_enabled=True).max_tokens == 500_000
+        assert config.get_token_budget_for("general-purpose", summarization_enabled=False).max_tokens == 500_000
+
+    def test_get_token_budget_for_respects_per_agent_override(self):
+        """A per-agent ``token_budget`` override wins over both the default and
+        the summarization coupling."""
+        from deerflow.config.token_budget_config import TokenBudgetConfig
+
+        config = SubagentsAppConfig(
+            agents={"bash": SubagentOverrideConfig(token_budget=TokenBudgetConfig(enabled=True, max_tokens=300_000))},
+        )
+        assert config.get_token_budget_for("bash", summarization_enabled=True).max_tokens == 300_000
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +346,7 @@ class TestLoadSubagentsConfig:
     def test_load_empty_dict_uses_defaults(self):
         load_subagents_config_from_dict({})
         cfg = get_subagents_app_config()
-        assert cfg.timeout_seconds == 900
+        assert cfg.timeout_seconds == 1800
         assert cfg.max_turns is None
         assert cfg.agents == {}
 
@@ -319,13 +384,30 @@ class TestRegistryGetSubagentConfig:
         assert get_subagent_config("general-purpose") is not None
         assert get_subagent_config("bash") is not None
 
-    def test_default_timeout_preserved_when_no_config(self):
+    def test_explicit_global_timeout_propagates_to_general_purpose(self):
+        """An explicit global timeout (here the non-default 900) propagates to a
+        built-in agent, while max_turns still comes from the builtin def (150).
+        """
         from deerflow.subagents.registry import get_subagent_config
 
         _reset_subagents_config(timeout_seconds=900)
         config = get_subagent_config("general-purpose")
         assert config.timeout_seconds == 900
-        assert config.max_turns == 100
+        assert config.max_turns == 150
+
+    def test_builtin_defaults_have_research_headroom(self):
+        """Out-of-box defaults (no config.yaml subagents section) must give
+        general-purpose enough turns/time for deep research, which previously
+        failed with GraphRecursionError at the old max_turns=100 limit.
+        """
+        from deerflow.subagents.registry import get_subagent_config
+
+        load_subagents_config_from_dict({})  # no subagents config -> model defaults
+        config = get_subagent_config("general-purpose")
+        assert config.max_turns == 150
+        assert config.timeout_seconds == 1800
+        # Pin bash too so the config.example.yaml "bash=60" doc cannot drift.
+        assert get_subagent_config("bash").max_turns == 60
 
     def test_global_timeout_override_applied(self):
         from deerflow.subagents.registry import get_subagent_config
@@ -536,37 +618,36 @@ class TestRegistryListSubagents:
 
 
 class TestPollingTimeoutCalculation:
-    """Verify the formula (timeout_seconds + 60) // 5 is correct for various inputs."""
+    """Verify the main-wait budget also covers the queue wait before admission.
+
+    The execution timeout starts at admission, and the capacity controller
+    bounds queue wait separately; the poller must allow for both stages or it
+    reports ``polling_timed_out`` for an execution that is still queued.
+    """
 
     @pytest.mark.parametrize(
         "timeout_seconds, expected_max_polls",
         [
-            (900, 192),  # default 15 min → (900+60)//5 = 192
-            (300, 72),  # 5 min → (300+60)//5 = 72
-            (1800, 372),  # 30 min → (1800+60)//5 = 372
-            (60, 24),  # 1 min → (60+60)//5 = 24
-            (1, 12),  # minimum → (1+60)//5 = 12
+            (900, 252),  # (300+900+60)//5 = 252
+            (300, 132),  # (300+300+60)//5 = 132
+            (1800, 432),  # (300+1800+60)//5 = 432
+            (60, 84),  # (300+60+60)//5 = 84
+            (1, 72),  # minimum → (300+1+60)//5 = 72
         ],
     )
-    def test_polling_timeout_formula(self, timeout_seconds: int, expected_max_polls: int):
-        dummy_config = SubagentConfig(
-            name="test",
-            description="test",
-            system_prompt="test",
-            timeout_seconds=timeout_seconds,
-        )
-        max_poll_count = (dummy_config.timeout_seconds + 60) // 5
-        assert max_poll_count == expected_max_polls
+    def test_polling_timeout_formula(self, timeout_seconds: int, expected_max_polls: int, monkeypatch):
+        import importlib
 
-    def test_polling_timeout_exceeds_execution_timeout(self):
-        """Safety-net polling window must always be longer than the execution timeout."""
+        task_tool = importlib.import_module("deerflow.tools.builtins.task_tool")
+        monkeypatch.setattr(task_tool, "configured_subagent_queue_timeout_seconds", lambda: 300)
+        assert task_tool._main_wait_poll_budget(timeout_seconds) == expected_max_polls
+
+    def test_polling_timeout_exceeds_execution_and_queue_timeout(self, monkeypatch):
+        """The safety-net window must outlast queue wait plus execution time."""
+        import importlib
+
+        task_tool = importlib.import_module("deerflow.tools.builtins.task_tool")
+        monkeypatch.setattr(task_tool, "configured_subagent_queue_timeout_seconds", lambda: 300)
         for timeout_seconds in [60, 300, 900, 1800]:
-            dummy_config = SubagentConfig(
-                name="test",
-                description="test",
-                system_prompt="test",
-                timeout_seconds=timeout_seconds,
-            )
-            max_poll_count = (dummy_config.timeout_seconds + 60) // 5
-            polling_window_seconds = max_poll_count * 5
-            assert polling_window_seconds > timeout_seconds
+            polling_window_seconds = task_tool._main_wait_poll_budget(timeout_seconds) * 5
+            assert polling_window_seconds > 300 + timeout_seconds

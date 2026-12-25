@@ -17,6 +17,9 @@ shim required.
 
 from __future__ import annotations
 
+import errno
+import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,7 +27,9 @@ from unittest.mock import patch
 import pytest
 
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+from deerflow.sandbox.search import truncate_line
 
 
 def _build_config(skills_dir: Path) -> SimpleNamespace:
@@ -70,8 +75,12 @@ def provider(isolated_paths, tmp_path):
 
 
 def test_acquire_with_thread_id_returns_per_thread_id(provider):
-    sandbox_id = provider.acquire("alpha")
-    assert sandbox_id == "local:alpha"
+    sandbox_id = provider.acquire("alpha", user_id="default")
+    assert sandbox_id == "local:default:alpha"
+
+
+def test_acquire_with_thread_id_uses_uniform_user_scoped_id(provider):
+    assert provider.acquire("alpha", user_id="alice") == "local:alice:alpha"
 
 
 def test_acquire_without_thread_id_remains_legacy_local_id(provider):
@@ -88,6 +97,54 @@ def test_write_then_read_via_public_api_with_virtual_path(provider):
     virtual = "/mnt/user-data/workspace/hello.txt"
     sbx.write_file(virtual, "hi there")
     assert sbx.read_file(virtual) == "hi there"
+
+
+def test_read_file_rejects_a_file_above_the_download_limit(provider, monkeypatch):
+    """An unbounded full read could exhaust the Gateway; the gate needs EFBIG."""
+    import deerflow.sandbox.local.local_sandbox as local_module
+
+    monkeypatch.setattr(local_module, "DEFAULT_DOWNLOAD_LIMIT", 64)
+    sbx = provider.get(provider.acquire("alpha"))
+    virtual = "/mnt/user-data/workspace/big.log"
+    at_limit = "é" * 32
+    sbx.write_file(virtual, at_limit)
+    assert sbx.read_file(virtual) == at_limit
+    assert sbx.read_file(virtual, start_line=1, end_line=1) == at_limit
+
+    sbx.write_file(virtual, at_limit + "x")
+    # Both a full and a ranged read are bounded, like the remote providers.
+    for kwargs in ({}, {"start_line": 1, "end_line": 1}):
+        with pytest.raises(OSError) as raised:
+            sbx.read_file(virtual, **kwargs)
+        assert raised.value.errno == errno.EFBIG
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [{}, {"start_line": 2, "end_line": 2}, {"end_line": 1}],
+    ids=["full", "range-past-limit", "range-before-limit"],
+)
+def test_read_file_rejects_growth_after_size_check(provider, monkeypatch, bounds):
+    import deerflow.sandbox.local.local_sandbox as local_module
+
+    monkeypatch.setattr(local_module, "DEFAULT_DOWNLOAD_LIMIT", 64)
+    sbx = provider.get(provider.acquire("alpha"))
+    virtual = "/mnt/user-data/workspace/growing.log"
+    sbx.write_file(virtual, "log\n" + "x" * 60)
+
+    @contextmanager
+    def open_growing_file(path, *args, **kwargs):
+        with open(path, *args, **kwargs) as stream:
+            # Simulate a writer appending after the size check with a reader open.
+            with open(path, "ab") as writer:
+                writer.write(b"x")
+            yield stream
+
+    monkeypatch.setattr(local_module, "open", open_growing_file, raising=False)
+    with pytest.raises(OSError) as raised:
+        sbx.read_file(virtual, **bounds)
+    assert raised.value.errno == errno.EFBIG
+    assert raised.value.filename == virtual
 
 
 def test_list_dir_via_public_api_with_virtual_path(provider):
@@ -124,6 +181,73 @@ def test_grep_with_virtual_path(provider):
     assert matches[0].path.endswith("/mnt/user-data/workspace/findme.txt")
 
 
+def _host_dir(sbx, container_path: str) -> str:
+    return os.path.realpath(next(m.local_path for m in sbx.path_mappings if m.container_path == container_path))
+
+
+def test_grep_lines_show_virtual_paths_that_write_file_stored_as_host_paths(provider):
+    sbx = provider.get(provider.acquire("alpha"))
+    host_workspace = _host_dir(sbx, "/mnt/user-data/workspace")
+    sbx.write_file("/mnt/user-data/workspace/run.py", 'DATA = "/mnt/user-data/workspace/data.csv"\n')
+    # Pin the scenario: a code file stores the host path on disk.
+    assert host_workspace in (Path(host_workspace) / "run.py").read_text()
+
+    # A fresh sandbox over the same mounts stands in for a Gateway restart or an
+    # LRU eviction, which forgets which files write_file wrote.
+    restarted = LocalSandbox(sbx.id, path_mappings=sbx.path_mappings)
+    for sandbox in (sbx, restarted):
+        matches, _ = sandbox.grep("/mnt/user-data/workspace", "DATA =")
+        assert [(m.path, m.line) for m in matches] == [("/mnt/user-data/workspace/run.py", 'DATA = "/mnt/user-data/workspace/data.csv"')]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="filenames with ':' and a symlink fixture need POSIX")
+def test_grep_lines_keep_filenames_that_the_path_scanner_cuts_at_punctuation(provider):
+    sbx = provider.get(provider.acquire("alpha"))
+    host_workspace = Path(_host_dir(sbx, "/mnt/user-data/workspace"))
+    (host_workspace / "data").mkdir()
+    (host_workspace / "cache:old.txt").write_text("old")
+    (host_workspace / "report(1).txt").write_text("report")
+    # Unrelated links at the prefixes the output scanner stops at.
+    (host_workspace / "cache").symlink_to("data")
+    (host_workspace / "report").symlink_to("data")
+    sbx.write_file("/mnt/user-data/workspace/run.py", 'OLD = "/mnt/user-data/workspace/cache:old.txt"\n')
+    # Pin the scenario: the stored script names the existing file.
+    assert f'"{host_workspace}/cache:old.txt"' in (host_workspace / "run.py").read_text()
+    (host_workspace / "notes.sh").write_text(f"cat {host_workspace}/report(1).txt\n")
+
+    old, _ = sbx.grep("/mnt/user-data/workspace", "OLD =")
+    report, _ = sbx.grep("/mnt/user-data/workspace", "cat ")
+
+    assert [m.line for m in old] == ['OLD = "/mnt/user-data/workspace/cache:old.txt"']
+    assert [m.line for m in report] == ["cat /mnt/user-data/workspace/report(1).txt"]
+
+
+def test_grep_line_is_shortened_after_host_paths_become_virtual(provider):
+    sbx = provider.get(provider.acquire("alpha"))
+    host_workspace = _host_dir(sbx, "/mnt/user-data/workspace")
+    # The host path straddles the summary cut; shortening first would keep a
+    # fragment of it that no longer matches a mount.
+    shown = f'{"#" * 150} "/mnt/user-data/workspace/data.csv" {"y" * 60}'
+    sbx.write_file("/mnt/user-data/workspace/long.py", shown + "\n")
+    assert host_workspace in (Path(host_workspace) / "long.py").read_text()
+
+    matches, _ = sbx.grep("/mnt/user-data/workspace", "data.csv", literal=True)
+
+    assert [m.line for m in matches] == [truncate_line(shown)]
+
+
+def test_grep_lines_under_skill_category_mounts_show_virtual_paths(provider):
+    sbx = provider.get(provider.acquire("alpha"))
+    host_workspace = _host_dir(sbx, "/mnt/user-data/workspace")
+    skill_dir = Path(_host_dir(sbx, "/mnt/skills/public")) / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(f"input: {host_workspace}/data.csv\n")
+
+    matches, _ = sbx.grep("/mnt/skills", "input:")
+
+    assert [(m.path, m.line) for m in matches] == [("/mnt/skills/public/demo/SKILL.md", "input: /mnt/user-data/workspace/data.csv")]
+
+
 def test_execute_command_lists_aggregate_user_data_root(provider):
     """``ls /mnt/user-data`` (the parent prefix itself) must list the three
     subdirs — matching the AIO container's natural filesystem view."""
@@ -137,6 +261,95 @@ def test_execute_command_lists_aggregate_user_data_root(provider):
     assert "workspace" in output
     assert "uploads" in output
     assert "outputs" in output
+
+
+@pytest.mark.parametrize("path", ["/mnt/user-data", "/mnt/user-data/"])
+def test_ls_tool_lists_aggregate_user_data_root(provider, path):
+    """The tool layer lists the root the provider maps, but only its three
+    allowed dirs: files and directories planted directly under it stay hidden."""
+    from deerflow.config.paths import get_paths
+    from deerflow.sandbox.tools import ls_tool
+
+    sandbox_id = provider.acquire("alpha", user_id="alice")
+    sbx = provider.get(sandbox_id)
+    sbx.write_file("/mnt/user-data/uploads/report.txt", "ready")
+    paths = get_paths()
+    user_data = paths.sandbox_user_data_dir("alpha", user_id="alice")
+    (user_data / "private.txt").write_text("PROVIDER_SECRET", encoding="utf-8")
+    (user_data / "extra").mkdir()
+    runtime = SimpleNamespace(
+        state={
+            "sandbox": {"sandbox_id": sandbox_id},
+            "thread_data": {
+                "workspace_path": str(paths.sandbox_work_dir("alpha", user_id="alice")),
+                "uploads_path": str(paths.sandbox_uploads_dir("alpha", user_id="alice")),
+                "outputs_path": str(paths.sandbox_outputs_dir("alpha", user_id="alice")),
+            },
+        },
+        context={"thread_id": "alpha", "user_id": "alice"},
+    )
+
+    with patch("deerflow.sandbox.tools.ensure_sandbox_initialized", return_value=sbx):
+        result = ls_tool.func(runtime=runtime, description="list user data", path=path)
+
+    for name in ("workspace", "uploads", "outputs"):
+        assert f"/mnt/user-data/{name}" in result
+    assert "/mnt/user-data/uploads/report.txt" in result
+    assert "private.txt" not in result
+    assert "extra" not in result
+    assert str(paths.base_dir) not in result
+
+
+def test_list_dir_on_user_data_root_does_not_duplicate_subdir_mounts(provider):
+    """Regression: ``list_dir``'s virtual sub-directory overlay must not
+    double-list a mount that the underlying scan already found.
+
+    The overlay compared a bare child name (e.g. "workspace") against
+    ``existing_dirs``, which holds full container paths (e.g.
+    "/mnt/user-data/workspace") -- so the containment guard never matched and
+    each of workspace/uploads/outputs (real nested subdirectories the plain
+    scan already discovers) was appended a second time.
+    """
+    sandbox_id = provider.acquire("alpha")
+    sbx = provider.get(sandbox_id)
+    # Touch all three subdirs so they materialise on disk and are found by the
+    # underlying (non-overlay) directory scan.
+    sbx.write_file("/mnt/user-data/workspace/.keep", "")
+    sbx.write_file("/mnt/user-data/uploads/.keep", "")
+    sbx.write_file("/mnt/user-data/outputs/.keep", "")
+
+    entries = sbx.list_dir("/mnt/user-data")
+
+    for subdir in ("workspace", "uploads", "outputs"):
+        matches = [e for e in entries if e.rstrip("/") == f"/mnt/user-data/{subdir}"]
+        assert len(matches) == 1, f"{subdir} listed {len(matches)} time(s), expected exactly 1: {entries}"
+
+
+def test_list_dir_on_skills_root_lists_category_mounts(provider):
+    """Regression: with the default (non-policy-scoped) mount layout there is
+    no mapping for the aggregate ``/mnt/skills`` root itself — only the four
+    category mounts (public/custom/legacy/integrations), each pointing at its
+    own host directory. The root must still be listable: the virtual
+    sub-directory overlay in ``list_dir`` exists exactly so the agent can
+    discover the categories via ``ls /mnt/skills``, but the host ``list_dir``
+    on the unmapped root raised ``FileNotFoundError`` before the overlay ran.
+    """
+    sandbox_id = provider.acquire("alpha")
+    sbx = provider.get(sandbox_id)
+
+    # Pin the scenario: the default category layout, no aggregate root mapping.
+    mounted = {m.container_path for m in sbx.path_mappings}
+    assert "/mnt/skills" not in mounted
+    assert mounted >= {"/mnt/skills/public", "/mnt/skills/custom", "/mnt/skills/legacy", "/mnt/skills/integrations"}
+
+    entries = sbx.list_dir("/mnt/skills")
+
+    assert entries == [
+        "/mnt/skills/custom/",
+        "/mnt/skills/integrations/",
+        "/mnt/skills/legacy/",
+        "/mnt/skills/public/",
+    ]
 
 
 def test_update_file_with_virtual_path_for_remote_sync_scenario(provider):
@@ -180,6 +393,21 @@ def test_per_thread_user_data_mapping_isolated(provider, isolated_paths):
         sbx_b.read_file("/mnt/user-data/workspace/secret.txt")
 
 
+def test_same_thread_different_users_are_isolated(provider):
+    """Channel/user-scoped mounts must not reuse another user's local mapping."""
+    sid_alice = provider.acquire("alpha", user_id="alice")
+    sid_bob = provider.acquire("alpha", user_id="bob")
+    assert sid_alice != sid_bob
+
+    sbx_alice = provider.get(sid_alice)
+    sbx_bob = provider.get(sid_bob)
+    assert sbx_alice is not sbx_bob
+
+    sbx_alice.write_file("/mnt/user-data/outputs/report.md", "alice-only")
+    with pytest.raises(FileNotFoundError):
+        sbx_bob.read_file("/mnt/user-data/outputs/report.md")
+
+
 def test_agent_written_paths_per_thread_isolation(provider):
     """``_agent_written_paths`` tracks files this sandbox wrote so reverse-resolve
     runs on read. The set must not leak across threads."""
@@ -203,7 +431,7 @@ def test_get_returns_cached_instance_for_known_id(provider):
 
 
 def test_get_unknown_id_returns_none(provider):
-    assert provider.get("local:nonexistent") is None
+    assert provider.get("local:default:nonexistent") is None
 
 
 def test_release_is_noop_keeps_instance_available(provider):
@@ -228,19 +456,19 @@ def test_reset_clears_both_generic_and_per_thread_caches(provider):
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# 4. is_local_sandbox detects both legacy and per-thread ids
+# 4. is_local_sandbox detects both generic and per-thread ids
 # ──────────────────────────────────────────────────────────────────────────
 
 
-def test_is_local_sandbox_accepts_both_id_formats():
+def test_is_local_sandbox_accepts_generic_and_per_thread_id_formats():
     from deerflow.sandbox.tools import is_local_sandbox
 
-    legacy = SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}, context={})
-    per_thread = SimpleNamespace(state={"sandbox": {"sandbox_id": "local:alpha"}}, context={})
+    generic = SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}, context={})
+    per_thread = SimpleNamespace(state={"sandbox": {"sandbox_id": "local:default:alpha"}}, context={})
     foreign = SimpleNamespace(state={"sandbox": {"sandbox_id": "aio-12345"}}, context={})
     unset = SimpleNamespace(state={}, context={})
 
-    assert is_local_sandbox(legacy) is True
+    assert is_local_sandbox(generic) is True
     assert is_local_sandbox(per_thread) is True
     assert is_local_sandbox(foreign) is False
     assert is_local_sandbox(unset) is False
@@ -277,7 +505,7 @@ def test_concurrent_acquire_same_thread_yields_single_instance(provider):
 
     def racer():
         barrier.wait()
-        sid = provider.acquire("alpha")
+        sid = provider.acquire("alpha", user_id="default")
         with results_lock:
             results.append(sid)
 
@@ -292,7 +520,7 @@ def test_concurrent_acquire_same_thread_yields_single_instance(provider):
     assert len(set(results)) == 1, f"Racers saw different ids: {results}"
     # …and the cache must hold exactly one instance for ``alpha``.
     assert len(provider._thread_sandboxes) == 1
-    assert "alpha" in provider._thread_sandboxes
+    assert ("default", "alpha") in provider._thread_sandboxes
 
 
 def test_concurrent_acquire_distinct_threads_yields_distinct_instances(provider):
@@ -305,7 +533,7 @@ def test_concurrent_acquire_distinct_threads_yields_distinct_instances(provider)
 
     def racer(name: str):
         barrier.wait()
-        sid = provider.acquire(name)
+        sid = provider.acquire(name, user_id="default")
         with lock:
             sids[name] = sid
 
@@ -315,8 +543,8 @@ def test_concurrent_acquire_distinct_threads_yields_distinct_instances(provider)
     for t in threads:
         t.join()
 
-    assert set(sids.values()) == {f"local:t{i}" for i in range(6)}
-    assert set(provider._thread_sandboxes.keys()) == {f"t{i}" for i in range(6)}
+    assert set(sids.values()) == {f"local:default:t{i}" for i in range(6)}
+    assert set(provider._thread_sandboxes.keys()) == {("default", f"t{i}") for i in range(6)}
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -336,12 +564,12 @@ def test_thread_sandbox_cache_is_bounded(isolated_paths, tmp_path):
         provider = LocalSandboxProvider(max_cached_threads=3)
 
     for i in range(5):
-        provider.acquire(f"t{i}")
+        provider.acquire(f"t{i}", user_id="default")
 
     # Only the 3 most-recent thread_ids should be retained.
-    assert set(provider._thread_sandboxes.keys()) == {"t2", "t3", "t4"}
-    assert provider.get("local:t0") is None
-    assert provider.get("local:t4") is not None
+    assert set(provider._thread_sandboxes.keys()) == {("default", "t2"), ("default", "t3"), ("default", "t4")}
+    assert provider.get("local:default:t0") is None
+    assert provider.get("local:default:t4") is not None
 
 
 def test_lru_promotes_recently_used_thread(isolated_paths, tmp_path):
@@ -355,12 +583,12 @@ def test_lru_promotes_recently_used_thread(isolated_paths, tmp_path):
         provider = LocalSandboxProvider(max_cached_threads=3)
 
     for name in ["a", "b", "c"]:
-        provider.acquire(name)
+        provider.acquire(name, user_id="default")
     # Touch "a" via ``get`` so it becomes most-recently used.
-    provider.get("local:a")
+    provider.get("local:default:a")
     # Adding a fourth thread should evict "b" (the new LRU), not "a".
-    provider.acquire("d")
+    provider.acquire("d", user_id="default")
 
-    assert "a" in provider._thread_sandboxes
-    assert "b" not in provider._thread_sandboxes
-    assert {"a", "c", "d"} == set(provider._thread_sandboxes.keys())
+    assert ("default", "a") in provider._thread_sandboxes
+    assert ("default", "b") not in provider._thread_sandboxes
+    assert {("default", "a"), ("default", "c"), ("default", "d")} == set(provider._thread_sandboxes.keys())
