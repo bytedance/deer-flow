@@ -9,9 +9,14 @@ be unit-tested without the executor/graph.
 
 from __future__ import annotations
 
+import json
+from copy import deepcopy
+
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from deerflow.subagents.step_events import (
+    _SUBAGENT_ARGS_MAX_DEPTH,
     SUBAGENT_EVENT_CATEGORY,
     SUBAGENT_STEP_MAX_CHARS,
     build_subagent_step,
@@ -20,6 +25,13 @@ from deerflow.subagents.step_events import (
     subagent_run_event,
     truncate_step_text,
 )
+
+
+def _nested(depth: int):
+    value = ["leaf"]
+    for _ in range(depth):
+        value = [value]
+    return value
 
 
 def test_ai_message_becomes_ai_step_with_tool_calls():
@@ -196,6 +208,87 @@ def test_ai_step_keeps_small_tool_call_args_structured():
     call = step["tool_calls"][0]
     assert call["args"] == {"query": "deerflow"}
     assert "args_truncated" not in call
+
+
+@pytest.mark.parametrize("depth", [600, 1200, 20000])
+def test_deep_tool_call_args_are_bounded_and_survive_persistence_encoders(depth):
+    # Regression for #7716/#7717: json.dumps in _bounded_tool_call (and later the
+    # default memory event store's deepcopy / the DB store's json encoder) raised
+    # RecursionError on model-authored args nested past the interpreter limit,
+    # failing the whole run. Bounding before encoding keeps the step encodable.
+    message = {
+        "type": "ai",
+        "content": "running",
+        "tool_calls": [{"name": "t", "args": {"p": _nested(depth)}, "id": "c1", "type": "tool_call"}],
+    }
+
+    step = build_subagent_step(message, task_id="t", message_index=1)
+
+    args = step["tool_calls"][0]["args"]
+    # Stays structured (the depth cap, not the character cap, binds here) and is
+    # accepted by every encoder on the persistence path.
+    assert isinstance(args, dict)
+    json.dumps(args, default=str, ensure_ascii=False)
+    deepcopy(args)
+
+    levels = 0
+    node = args["p"]
+    while isinstance(node, list):
+        levels += 1
+        node = node[0]
+    assert levels <= _SUBAGENT_ARGS_MAX_DEPTH
+    # The truncation marker is for oversized *character* payloads; depth bounding
+    # produces a structured value instead of a string preview.
+    assert "args_truncated" not in step["tool_calls"][0]
+
+
+def test_cyclic_tool_call_args_terminate_with_null_and_stay_encodable():
+    cyclic = {}
+    cyclic["self"] = cyclic
+    message = {
+        "type": "ai",
+        "content": "running",
+        "tool_calls": [{"name": "t", "args": cyclic, "id": "c1", "type": "tool_call"}],
+    }
+
+    step = build_subagent_step(message, task_id="t", message_index=1)
+
+    args = step["tool_calls"][0]["args"]
+    assert args == {"self": None}
+    encoded = json.dumps(args, default=str, ensure_ascii=False)
+    assert encoded == '{"self": null}'
+    # The memory event store deep-copies content; a cycle must not survive.
+    assert deepcopy(args) == args
+
+
+def test_shallow_tool_call_args_below_depth_cap_are_not_copied():
+    args = {"p": _nested(10)}
+    message = {
+        "type": "ai",
+        "content": "running",
+        "tool_calls": [{"name": "t", "args": args, "id": "c1", "type": "tool_call"}],
+    }
+
+    step = build_subagent_step(message, task_id="t", message_index=1)
+
+    # Ordinary payloads keep the original object — no reallocation on the hot path.
+    assert step["tool_calls"][0]["args"] is args
+
+
+def test_shared_non_ancestral_subtree_is_duplicated_not_treated_as_cycle():
+    # A subtree referenced by two siblings is shared, not cyclic: the DFS active
+    # set must drop an id when its frame pops, or the second reference is wrongly
+    # truncated to None. Guards the frame-pop discard in the depth/cycle probe.
+    from deerflow.subagents.step_events import _bounded_args_copy, _exceeds_args_depth_or_cycle
+
+    shared = {"k": 1}
+    args = {"a": shared, "b": shared}
+
+    assert _exceeds_args_depth_or_cycle(args) is False
+    copied = _bounded_args_copy(args)
+    assert copied == {"a": {"k": 1}, "b": {"k": 1}}
+    # Two independent copies, preserving the pre-existing duplicate semantics.
+    assert copied["a"] is not copied["b"]
 
 
 def test_capture_new_step_messages_captures_full_multi_tool_tail():

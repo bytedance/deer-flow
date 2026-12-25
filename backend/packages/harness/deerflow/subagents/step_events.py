@@ -19,6 +19,7 @@ the streaming and persistence call sites share one definition of a "step".
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -37,6 +38,17 @@ from .status_contract import normalize_token_usage
 #: run-event row and the streamed frame. It only affects display/storage — the
 #: subagent's own LLM context is bounded separately by ToolOutputBudgetMiddleware.
 SUBAGENT_STEP_MAX_CHARS = 8192
+
+#: Maximum nesting kept inside a persisted tool-call ``args`` value.
+#:
+#: The step payload is both JSON-encoded (``json.dumps`` fails near ~9,900
+#: levels) and, for the default memory event store, deep-copied (``copy.deepcopy``
+#: fails near ~490 levels, well before the JSON guard). A model-authored arg can
+#: nest arbitrarily deep — see issue #7716 — so bounding it here, before either
+#: encoder runs, keeps the default store writable. 256 leaves a wide margin under
+#: the deepcopy ceiling once the surrounding step/event wrapper frames are added.
+#: Containers below this depth, including normal args, are returned untouched.
+_SUBAGENT_ARGS_MAX_DEPTH = 256
 
 #: ``RunEvent.category`` for persisted subagent steps. A dedicated category (not
 #: ``"message"``) keeps these events out of ``list_messages`` (the thread message
@@ -139,6 +151,79 @@ def truncate_step_text(text: str, max_chars: int) -> tuple[str, bool]:
     return text, False
 
 
+def _is_container(obj: Any) -> bool:
+    return isinstance(obj, (dict, list))
+
+
+def _coerce_leaf(obj: Any) -> Any:
+    """Reduce a non-container value to one ``json.dumps(default=str)`` would accept."""
+    if obj is None or isinstance(obj, (str, bool, int, float)):
+        return obj
+    return str(obj)
+
+
+def _exceeds_args_depth_or_cycle(args: Any, max_depth: int = _SUBAGENT_ARGS_MAX_DEPTH) -> bool:
+    """Return whether *args* contains a cycle or nests deeper than ``max_depth``.
+
+    Walks containers only, with an explicit stack so a pathological value cannot
+    raise ``RecursionError``. Each frame holds its source object alive, so an
+    object id in ``active`` can never be reused by a freed container (no ABA).
+    """
+    if not _is_container(args):
+        return False
+    iterator = iter(args.items()) if isinstance(args, dict) else enumerate(args)
+    stack: list[tuple[Any, Iterator[tuple[Any, Any]]]] = [(args, iterator)]
+    active = {id(args)}
+    while stack:
+        _, children = stack[-1]
+        for _, child in children:
+            if not _is_container(child):
+                continue
+            if id(child) in active or len(stack) >= max_depth:
+                return True
+            child_iter = iter(child.items()) if isinstance(child, dict) else enumerate(child)
+            active.add(id(child))
+            stack.append((child, child_iter))
+            break
+        else:
+            source, _ = stack.pop()
+            active.discard(id(source))
+    return False
+
+
+def _bounded_args_copy(args: Any, max_depth: int = _SUBAGENT_ARGS_MAX_DEPTH) -> Any:
+    """Copy *args* on an explicit stack, replacing cycles/over-deep nodes with ``None``.
+
+    The result is plain JSON data, bounded to ``max_depth`` container levels, so
+    both ``json.dumps`` and the memory event store's ``deepcopy`` accept it.
+    """
+    if not _is_container(args):
+        return _coerce_leaf(args)
+    root: Any = {} if isinstance(args, dict) else [None] * len(args)
+    iterator = iter(args.items()) if isinstance(args, dict) else enumerate(args)
+    stack: list[tuple[Any, Iterator[tuple[Any, Any]], Any]] = [(root, iterator, args)]
+    active = {id(args)}
+    while stack:
+        container, children, source = stack[-1]
+        for key, child in children:
+            if _is_container(child):
+                if id(child) in active or len(stack) >= max_depth:
+                    container[key] = None
+                else:
+                    copy: Any = {} if isinstance(child, dict) else [None] * len(child)
+                    container[key] = copy
+                    child_iter = iter(child.items()) if isinstance(child, dict) else enumerate(child)
+                    active.add(id(child))
+                    stack.append((copy, child_iter, child))
+                    break
+            else:
+                container[key] = _coerce_leaf(child)
+        else:
+            stack.pop()
+            active.discard(id(source))
+    return root
+
+
 def _bounded_tool_call(call: dict[str, Any], max_chars: int) -> dict[str, Any]:
     """Return ``{name, args}`` for a captured tool call, capping large args (#3779).
 
@@ -148,10 +233,20 @@ def _bounded_tool_call(call: dict[str, Any], max_chars: int) -> dict[str, Any]:
     row and streamed frame. When the JSON-serialized args exceed ``max_chars`` we
     replace the structured value with a truncated serialized preview and flag it
     with ``args_truncated`` — small args stay structured for the card to inspect.
+
+    Deeply nested or self-referential args are depth/cycle-bounded before
+    encoding (#7716/#7717): an unbounded container would otherwise raise
+    ``RecursionError`` from ``json.dumps`` here, or later from the event store's
+    ``deepcopy``/DB JSON encoder, failing the whole run.
     """
     name = call.get("name")
     args = call.get("args")
-    serialized = args if isinstance(args, str) else json.dumps(args, default=str, ensure_ascii=False)
+    if isinstance(args, str):
+        serialized = args
+    else:
+        if _exceeds_args_depth_or_cycle(args):
+            args = _bounded_args_copy(args)
+        serialized = json.dumps(args, default=str, ensure_ascii=False)
     if max_chars >= 0 and len(serialized) > max_chars:
         return {"name": name, "args": serialized[:max_chars], "args_truncated": True}
     return {"name": name, "args": args}
