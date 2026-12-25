@@ -480,6 +480,10 @@ def _trim_cjk_qualifier(word: str) -> str:
 def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
     """Compare retries within the same search filters, preserving CJK query grouping."""
     args, _ = _normalize_tool_call_args(call.get("args", {}))
+    if call.get("name") == "grep":
+        # Different file sets can produce identical empty results under one root.
+        glob = args.get("glob")
+        return f"grep:{glob}" if isinstance(glob, str) else None
     query = str(args.get("query") or "")
     if not _CJK_SEARCH_RE.search(query):
         # Token similarity already compares these queries. A new time range is a new search.
@@ -553,6 +557,8 @@ class _CallObservation:
             return False
         if tool == "web_search" and not self.is_error:
             return self.search_key == current.search_key
+        if tool == "grep" and not self.is_error and self.search_key != current.search_key:
+            return False
         return _compatible_identifiers(prior, tokens)
 
     @property
@@ -1429,7 +1435,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 tool_names=tool_names_tuple,
                 jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
-                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] == "web_search" else None,
+                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep"} else None,
             )
             history.append(observation)
             if len(history) > self.window_size:
