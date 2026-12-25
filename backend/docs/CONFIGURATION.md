@@ -2029,6 +2029,31 @@ and makes newly uploaded files unavailable inside the sandbox.
 
 See [Provisioner Setup Guide](../../docker/provisioner/README.md) for detailed configuration, prerequisites, and troubleshooting.
 
+Each provisioner-mode create (including recreations through a reused
+backend) logs one `sandbox.provision_requested` record in the Gateway
+(`stage=backend`, before the provisioning request) and one in the
+provisioner (`stage=provisioner`, while the Pod is built), so
+`sandbox.environment` entries trimmed at either stage are visible:
+
+```text
+sandbox.provision_requested stage=backend sandbox_id=<id> env.count=3 env.applied=2 dropped_keys=AIO_BASH_MAX_SESSIONS keys_hash=<16 hex chars>
+sandbox.provision_requested stage=provisioner sandbox_id=<id> env.count=3 env.applied=3 dropped_keys= keys_hash=<same hash>
+```
+
+At the backend stage, `env.count` / `env.applied` count operator
+`sandbox.environment` entries received and forwarded. At the provisioner
+stage, `env.count` also includes the dedicated entries the provisioner
+renders itself (`AIO_BASH_MAX_SESSIONS`, `MAX_SHELL_SESSIONS`, and
+`DEERFLOW_LARK_BROKER_URL` when the Lark broker is provisioned) and
+`env.applied` is the Pod's full environment; within either stage,
+`env.count - env.applied` is the number of dropped keys, so only-allowed
+keys record `env.count == env.applied`. `dropped_keys` lists the sorted
+reserved key names trimmed at that stage — values are never logged — and
+`keys_hash` (first 16 hex characters of the SHA-256 of the sorted applied
+operator key names) is identical at both stages, so the pair correlates.
+The record is INFO when a key was dropped and DEBUG otherwise. See
+[Provisioner environment records](../../docs/guide/sandbox.md#provisioner-environment-records).
+
 **E2B Cloud Sandbox** (runs sandbox code in [E2B](https://e2b.dev) cloud micro-VMs):
 
 ```yaml

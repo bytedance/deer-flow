@@ -349,6 +349,43 @@ Only new AIO sandbox Pods created by the updated Provisioner use these timings.
 The readiness probe still checks `/v1/sandbox` on the sandbox port. Existing Pods,
 liveness probes and the Provisioner's own health checks stay unchanged.
 
+## Provisioner environment records
+
+When a sandbox is created through the Kubernetes provisioner, both the
+Gateway backend and the provisioner log one `sandbox.provision_requested`
+record per create — including recreations through a reused backend — so a
+`sandbox.environment` entry that never reaches the Pod is visible instead of
+silently trimmed. For `sandbox.environment` set to
+`AIO_BASH_MAX_SESSIONS: "80"`, `LOG_LEVEL: "debug"`, and an `HTTP_PROXY`, the
+pair looks like:
+
+```text
+sandbox.provision_requested stage=backend sandbox_id=<id> env.count=3 env.applied=2 dropped_keys=AIO_BASH_MAX_SESSIONS keys_hash=<16 hex chars>
+sandbox.provision_requested stage=provisioner sandbox_id=<id> env.count=3 env.applied=3 dropped_keys= keys_hash=<same hash>
+```
+
+- `stage=backend` is logged by the Gateway before the provisioning request;
+  `stage=provisioner` is logged by the provisioner while it builds the Pod.
+  Gateway start-up validation and backend construction log no record.
+- `env.count` / `env.applied` are per-stage. At the backend stage they count
+  operator `sandbox.environment` entries received and forwarded. At the
+  provisioner stage `env.count` also includes the dedicated entries the
+  provisioner renders itself (`AIO_BASH_MAX_SESSIONS`, `MAX_SHELL_SESSIONS`,
+  and `DEERFLOW_LARK_BROKER_URL` when the Lark broker is provisioned), and
+  `env.applied` is the Pod's full environment. Within either stage,
+  `env.count - env.applied` is the number of dropped keys, so a request with
+  only allowed keys records `env.count == env.applied`.
+- `dropped_keys` names the sorted reserved keys trimmed at that stage
+  (`AIO_BASH_MAX_SESSIONS`, `MAX_SHELL_SESSIONS`, `DEERFLOW_LARK_BROKER_URL`);
+  a reserved key set in `sandbox.environment` is replaced by its dedicated
+  field, not applied as configured. Only key names are logged, never values.
+- `keys_hash` is the first 16 hex characters of the SHA-256 of the sorted
+  applied operator key names. Both stages hash the same key set, so the two
+  records for one create correlate by `keys_hash`, and recreations can be
+  compared without reading values.
+- The record is logged at INFO when a key was dropped and at DEBUG otherwise,
+  so a clean configuration does not add an INFO line to every create.
+
 ## Redis Cluster for shared sandbox ownership
 
 Gateways sharing AIO containers or E2B VMs can store ownership leases in Redis
