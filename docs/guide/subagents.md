@@ -456,6 +456,19 @@ slot. For a user-requested summary or delivery after background work, the option
 keeps ownership when active. See [batch dependencies and follow-up](../../backend/docs/BATCH_CONTINUATION.md)
 for authorization, cancellation, recovery and result semantics.
 
+Upgrade all batch workers before enabling `subagent_batches.recovery_policy: conservative`,
+then restart the Gateway. Each new batch retains the policy in effect at submission.
+If a worker stops after dispatch and before recording the result, the item becomes
+**Outcome unknown**. A timeout after dispatch has the same effect. The worker
+leaves the item unresolved and the UI hides the retry action because the external operation
+may already have succeeded. Dependents and the requested follow-up wait. Independent
+items can continue, recorded results stay available, and known execution failures
+can be retried explicitly. Recovery has been verified with one Gateway and SQLite.
+Open **Review result** to see the stored error details and attempt ID, when available,
+and use them to investigate whether the external operation took effect.
+See the [recovery contract](../../backend/docs/BATCH_CONTINUATION.md#conservative-recovery-opt-in)
+for cancellation, migration and how to investigate an unknown outcome.
+
 After an ordinary source run failure, including at the step limit, accepted
 batch items continue. The Gateway suppresses pending or dispatching automatic
 follow-ups and stops any run those follow-ups already launched.
@@ -488,6 +501,13 @@ slot before cancellation propagates. The cleanup waits for the capacity lock
 without its own deadline. Cancellation during timeout cleanup takes precedence
 over the queue timeout.
 
+Embedded hosts should isolate thread history and storage for unrelated callers.
+Batch controls and result readers use the storage owner and thread. An anonymous
+caller and a user named `default` share that storage bucket, but workers preserve
+the execution identity separately for tool selection, retries and file checks.
+Automatic follow-up and account verification require a named caller. See
+[batch ownership and recovery](../../backend/docs/BATCH_CONTINUATION.md#authority-cancellation-and-recovery).
+
 While durable batch tools are available, a later owner turn can explicitly inspect selected results with `read_batch_result(batch_id, position=0, offset=0, max_chars=4000)`. The reader is restricted to the current user and thread, including in explicitly bound SDK graphs. It returns one window of a JSON document containing the stored report, execution/error state and separate acceptance criteria/verdict, without starting or waiting for work. Concatenate `content` windows before parsing: pass `next_offset` and the returned `revision` as `expected_revision` until `next_offset` is null. A changed item returns `restart_required`; discard prior windows and start at zero. Use `next_position` for a selected next item within `batch_status.total_items`. The maximum window is 8,192 characters; metadata shares the window budget, and JSON response framing adds overhead. `result_truncated` means storage already capped the report; continuation cannot recover discarded content. A succeeded item is not an accepted task, and unchecked criteria remain UNVERIFIED. No automatic result ingestion, waiting loop or UI change is added.
 
 The complete escaped response also fits within 10,000 characters and the bound host's positive `tool_output` externalization/fallback limits, so normal budgeting preserves continuation JSON. Smaller limits can shorten a window; `budget_too_small` means the operator must raise the budget instead of retrying a zero-length page. Limits too small even for that error envelope cannot provide a usable structured response. Explicit SDK graphs with a custom output-budget middleware should supply the same `AppConfig` through `SubagentRuntime`; default graphs use default reader limits.
@@ -502,13 +522,13 @@ Snapshots preserve whole excerpts, not freshly fetched provider content. They in
 
 Explicitly enabled nested `task` delegation propagates omitted opaque source IDs in its captured artifact. Each outer report filters and deduplicates those IDs, and independently captured evidence can restore an omitted source. The durable snapshot publishes only the final count. Legacy task artifacts without omission IDs cannot reconstruct earlier forwarding losses; unknown prose citations are not treated as captured evidence.
 
-During a graceful shutdown, the worker returns claimed items that have not started to the queue without using a retry, provided it still owns their leases. Items that already started keep their attempts.
+During a graceful shutdown, the worker returns claimed items that have not attempted a durable dispatch or started execution to the queue without using a retry, provided it still owns their leases. Items with a dispatch attempt or started execution keep their attempts.
 
-If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
+Under the default `retry` policy, if an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
-Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued until you resume the batch. Under the default policy, exhausted attempts become failed and can be retried individually. Resuming a conservative batch preserves unknown outcomes.
 
-When a provider outage or rate limit delays a retry, the item returns to
+Under the default `retry` policy, a provider outage or rate limit returns the item to
 `pending` so another ready item can run. After the delay, it still needs a
 free slot in `max_live_items`. An attempt counts toward `max_attempts` if a
 tool ran, even if the tool raised an error after writing data. A call rejected
