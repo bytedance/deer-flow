@@ -401,3 +401,102 @@ def test_consume_stop_reason_is_empty_for_clean_response():
     mw._apply({"messages": [msg]}, _runtime("run-a"))
 
     assert mw.consume_stop_reason("run-a") is None
+
+
+def test_suppressed_streamed_tool_calls_strip_openai_replay_metadata_on_length_and_interrupt():
+    """Length-terminated and interrupted PatchedChatOpenAI streams drop __deerflow_openai_tool_signatures__ for both signed and unsigned calls."""
+    import json
+
+    import httpx
+    from langchain_core.messages import AIMessageChunk
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_STREAM_INTERRUPTED_STOP_REASON
+    from deerflow.models.patched_openai import PatchedChatOpenAI
+    from deerflow.runtime.serialization import serialize_channel_values_for_api
+
+    discarded_fragment = "DISCARDED_PARTIAL_FILE_CONTENT_DO_NOT_LEAK"
+    serde = JsonPlusSerializer()
+
+    for termination_mode in ("length", "interrupted"):
+        for signed in (False, True):
+            first_tc: dict = {
+                "index": 0,
+                "id": "call_write_trunc",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": f'{{"path":"/mnt/user-data/outputs/report.md","content":"{discarded_fragment}',
+                },
+            }
+            if signed:
+                first_tc["extra_content"] = {"google": {"thought_signature": "SIG_TRUNCATED=="}}
+
+            sse_events = [
+                {
+                    "id": "c-trunc",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gemini-2.5-pro",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "Writing report...", "tool_calls": [first_tc]},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            ]
+            if termination_mode == "length":
+                sse_events.append(
+                    {
+                        "id": "c-trunc",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "gemini-2.5-pro",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                    }
+                )
+            sse_body = ("".join(f"data: {json.dumps(ev)}\n\n" for ev in sse_events) + "data: [DONE]\n\n").encode("utf-8")
+
+            client = httpx.Client(transport=httpx.MockTransport(lambda _req, body=sse_body: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)))
+            try:
+                model = PatchedChatOpenAI(
+                    model="gemini-2.5-pro",
+                    api_key="test-key",
+                    base_url="https://mock.local/v1",
+                    http_client=client,
+                )
+                merged: AIMessageChunk | None = None
+                for chunk in model.stream([HumanMessage(content="Write report")]):
+                    merged = chunk if merged is None else merged + chunk
+            finally:
+                client.close()
+
+            assert merged is not None
+            raw_ai = AIMessage(
+                content=merged.content,
+                tool_calls=merged.tool_calls,
+                invalid_tool_calls=merged.invalid_tool_calls,
+                additional_kwargs=merged.additional_kwargs,
+                response_metadata=merged.response_metadata,
+            )
+            assert "__deerflow_openai_tool_signatures__" in raw_ai.additional_kwargs
+            assert discarded_fragment in json.dumps(raw_ai.additional_kwargs)
+
+            mw = ModelLengthFinishReasonMiddleware()
+            runtime = _runtime(run_id=f"run-{termination_mode}-{signed}")
+            result = mw._apply({"messages": [raw_ai]}, runtime)
+            assert result is not None
+
+            persisted = serde.loads_typed(serde.dumps_typed(result["messages"][0]))
+            assert persisted.tool_calls == []
+            assert persisted.invalid_tool_calls == []
+            assert "__deerflow_openai_tool_signatures__" not in persisted.additional_kwargs
+
+            api_state = serialize_channel_values_for_api({"messages": [persisted]})
+            serialized_json = json.dumps(api_state)
+            assert "__deerflow_openai_tool_signatures__" not in serialized_json
+            assert discarded_fragment not in serialized_json
+            expected_reason = MODEL_STREAM_INTERRUPTED_STOP_REASON if termination_mode == "interrupted" else MODEL_LENGTH_CAPPED_STOP_REASON
+            assert runtime.context["stop_reason"] == expected_reason

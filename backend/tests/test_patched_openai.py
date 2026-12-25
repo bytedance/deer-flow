@@ -1128,3 +1128,517 @@ def test_exact_id_reserved_before_positional_fallback_when_malformed_id_precedes
         assert out_tcs[0]["extra_content"] == {"google": {"thought_signature": "sig_valid_idless"}}
         assert out_tcs[1]["id"] == "a"
         assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_malformed_a"}}
+
+
+def test_repeated_call_ids_across_turns_keep_signatures_on_correct_turn():
+    """Three-request replay with identical assistant text and call ID 'a' keeps sig0 on turn 1 and sig1 on turn 2."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    responses = [
+        json.dumps(
+            {
+                "id": "chatcmpl-t1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gemini-2.5-pro",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Calling search",
+                            "tool_calls": [
+                                {
+                                    "id": "a",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": "{bad"},
+                                    "extra_content": {"google": {"thought_signature": "sig0"}},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        json.dumps(
+            {
+                "id": "chatcmpl-t2",
+                "object": "chat.completion",
+                "created": 2,
+                "model": "gemini-2.5-pro",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Calling search",
+                            "tool_calls": [
+                                {
+                                    "id": "a",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": '{"q": "valid"}'},
+                                    "extra_content": {"google": {"thought_signature": "sig1"}},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        json.dumps(
+            {
+                "id": "chatcmpl-t3",
+                "object": "chat.completion",
+                "created": 3,
+                "model": "gemini-2.5-pro",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "All done"}, "finish_reason": "stop"}],
+            }
+        ).encode("utf-8"),
+    ]
+
+    def _repair(messages: list) -> list:
+        dangling = DanglingToolCallMiddleware()
+        repaired: list[list] = []
+        dangling.wrap_model_call(
+            type("Req", (), {"messages": messages, "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+            lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+        )
+        return repaired[0]
+
+    for async_mode in (False, True):
+        captured: list[dict] = []
+        if not async_mode:
+
+            def _sync_handler(req: httpx.Request) -> httpx.Response:
+                captured.append(json.loads(req.content.decode("utf-8")))
+                return httpx.Response(200, headers={"content-type": "application/json"}, content=responses[len(captured) - 1])
+
+            client = httpx.Client(transport=httpx.MockTransport(_sync_handler))
+            try:
+                model = _make_model(http_client=client)
+                turn1 = _roundtrip_checkpoint(model.invoke([HumanMessage(content="Start")]))
+                hist1 = [_roundtrip_checkpoint(m) for m in _repair([HumanMessage(content="Start"), turn1])]
+                turn2 = _roundtrip_checkpoint(model.invoke([*hist1, HumanMessage(content="Retry")]))
+                hist2 = [_roundtrip_checkpoint(m) for m in _repair([*hist1, HumanMessage(content="Retry"), turn2])]
+                model.invoke([*hist2, HumanMessage(content="Finish")])
+            finally:
+                client.close()
+        else:
+
+            async def _run_async() -> None:
+                async def _async_handler(req: httpx.Request) -> httpx.Response:
+                    captured.append(json.loads(req.content.decode("utf-8")))
+                    return httpx.Response(200, headers={"content-type": "application/json"}, content=responses[len(captured) - 1])
+
+                aclient = httpx.AsyncClient(transport=httpx.MockTransport(_async_handler))
+                try:
+                    model = _make_model(http_async_client=aclient)
+                    turn1 = _roundtrip_checkpoint(await model.ainvoke([HumanMessage(content="Start")]))
+                    hist1 = [_roundtrip_checkpoint(m) for m in _repair([HumanMessage(content="Start"), turn1])]
+                    turn2 = _roundtrip_checkpoint(await model.ainvoke([*hist1, HumanMessage(content="Retry")]))
+                    hist2 = [_roundtrip_checkpoint(m) for m in _repair([*hist1, HumanMessage(content="Retry"), turn2])]
+                    await model.ainvoke([*hist2, HumanMessage(content="Finish")])
+                finally:
+                    await aclient.aclose()
+
+            asyncio.run(_run_async())
+
+        assert len(captured) == 3
+        assistant_turns = [m for m in captured[2]["messages"] if m["role"] == "assistant"]
+        assert len(assistant_turns) == 2
+        assert assistant_turns[0]["content"] == "Calling search"
+        assert assistant_turns[0]["tool_calls"][0]["id"] == "a"
+        assert assistant_turns[0]["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "sig0"}}
+        assert assistant_turns[1]["content"] == "Calling search"
+        assert assistant_turns[1]["tool_calls"][0]["id"] == "a"
+        assert assistant_turns[1]["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "sig1"}}
+
+
+def test_sdk_streaming_indexed_signature_update_after_unindexed_call():
+    """Unindexed complete search call followed by indexed metadata-only signature update yields one signed search call."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    sse_events = [
+        {
+            "id": "c-rev",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "a",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": '{"q": 1}'},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "c-rev",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "a",
+                                "extra_content": {"google": {"thought_signature": "SIG_INDEXED_AFTER_UNINDEXED=="}},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+    ]
+    sse_body = ("".join(f"data: {json.dumps(ev)}\n\n" for ev in sse_events) + "data: [DONE]\n\n").encode("utf-8")
+    ok_body = json.dumps(
+        {
+            "id": "c-ok",
+            "object": "chat.completion",
+            "created": 2,
+            "model": "gemini-2.5-pro",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }
+    ).encode("utf-8")
+
+    for async_mode in (False, True):
+        captured: list[dict] = []
+        if not async_mode:
+
+            def _sync_handler(req: httpx.Request) -> httpx.Response:
+                captured.append(json.loads(req.content.decode("utf-8")))
+                if len(captured) == 1:
+                    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+                return httpx.Response(200, headers={"content-type": "application/json"}, content=ok_body)
+
+            client = httpx.Client(transport=httpx.MockTransport(_sync_handler))
+            try:
+                model = _make_model(http_client=client)
+                merged: AIMessageChunk | None = None
+                for chunk in model.stream([HumanMessage(content="Go")]):
+                    merged = chunk if merged is None else merged + chunk
+                assert merged is not None
+                persisted = _roundtrip_checkpoint(
+                    AIMessage(
+                        content=merged.content,
+                        tool_calls=merged.tool_calls,
+                        invalid_tool_calls=merged.invalid_tool_calls,
+                        additional_kwargs=merged.additional_kwargs,
+                    )
+                )
+                dangling = DanglingToolCallMiddleware()
+                repaired: list[list] = []
+                dangling.wrap_model_call(
+                    type("Req", (), {"messages": [HumanMessage(content="Go"), persisted], "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+                    lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+                )
+                model.invoke([*repaired[0], HumanMessage(content="Continue")])
+            finally:
+                client.close()
+        else:
+
+            async def _run_async() -> AIMessage:
+                async def _async_handler(req: httpx.Request) -> httpx.Response:
+                    captured.append(json.loads(req.content.decode("utf-8")))
+                    if len(captured) == 1:
+                        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+                    return httpx.Response(200, headers={"content-type": "application/json"}, content=ok_body)
+
+                aclient = httpx.AsyncClient(transport=httpx.MockTransport(_async_handler))
+                try:
+                    model = _make_model(http_async_client=aclient)
+                    merged_async: AIMessageChunk | None = None
+                    async for chunk in model.astream([HumanMessage(content="Go")]):
+                        merged_async = chunk if merged_async is None else merged_async + chunk
+                    assert merged_async is not None
+                    persisted_async = _roundtrip_checkpoint(
+                        AIMessage(
+                            content=merged_async.content,
+                            tool_calls=merged_async.tool_calls,
+                            invalid_tool_calls=merged_async.invalid_tool_calls,
+                            additional_kwargs=merged_async.additional_kwargs,
+                        )
+                    )
+                    dangling = DanglingToolCallMiddleware()
+                    repaired: list[list] = []
+                    dangling.wrap_model_call(
+                        type("Req", (), {"messages": [HumanMessage(content="Go"), persisted_async], "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+                        lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+                    )
+                    await model.ainvoke([*repaired[0], HumanMessage(content="Continue")])
+                    return persisted_async
+                finally:
+                    await aclient.aclose()
+
+            persisted = asyncio.run(_run_async())
+
+        assert len(persisted.tool_calls) == 1
+        assert persisted.invalid_tool_calls == []
+        out_tcs = captured[1]["messages"][1]["tool_calls"]
+        assert len(out_tcs) == 1
+        assert out_tcs[0]["id"] == "a"
+        assert out_tcs[0]["function"]["name"] == "search"
+        assert json.loads(out_tcs[0]["function"]["arguments"]) == {"q": 1}
+        assert out_tcs[0]["extra_content"] == {"google": {"thought_signature": "SIG_INDEXED_AFTER_UNINDEXED=="}}
+
+
+def test_signed_tool_name_matches_after_dangling_call_whitespace_normalization():
+    """Signed calls with padded names like ' search ' preserve their signature after dangling-call repair in sync & async SDK calls."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    first_completion = json.dumps(
+        {
+            "id": "chatcmpl-ws",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "a",
+                                "type": "function",
+                                "function": {"name": " search ", "arguments": '{"q": "exact"}'},
+                                "extra_content": {"google": {"thought_signature": "sig_ws_exact"}},
+                            },
+                            {
+                                "type": "function",
+                                "function": {"name": " search ", "arguments": '{"q": "fallback"}'},
+                                "extra_content": {"google": {"thought_signature": "sig_ws_fallback"}},
+                            },
+                        ],
+                    },
+                }
+            ],
+        }
+    ).encode("utf-8")
+    second_completion = json.dumps(
+        {
+            "id": "chatcmpl-ws-ok",
+            "object": "chat.completion",
+            "created": 2,
+            "model": "gemini-2.5-pro",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+        }
+    ).encode("utf-8")
+
+    for async_mode in (False, True):
+        captured: list[dict] = []
+        if not async_mode:
+
+            def _sync_handler(req: httpx.Request) -> httpx.Response:
+                captured.append(json.loads(req.content.decode("utf-8")))
+                body = first_completion if len(captured) == 1 else second_completion
+                return httpx.Response(200, headers={"content-type": "application/json"}, content=body)
+
+            client = httpx.Client(transport=httpx.MockTransport(_sync_handler))
+            try:
+                model = _make_model(http_client=client)
+                first_msg = _roundtrip_checkpoint(model.invoke([HumanMessage(content="Search")]))
+                dangling = DanglingToolCallMiddleware()
+                repaired: list[list] = []
+                dangling.wrap_model_call(
+                    type("Req", (), {"messages": [HumanMessage(content="Search"), first_msg], "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+                    lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+                )
+                repaired_persisted = [_roundtrip_checkpoint(m) for m in repaired[0]]
+                model.invoke([*repaired_persisted, HumanMessage(content="Continue")])
+            finally:
+                client.close()
+        else:
+
+            async def _run_async() -> None:
+                async def _async_handler(req: httpx.Request) -> httpx.Response:
+                    captured.append(json.loads(req.content.decode("utf-8")))
+                    body = first_completion if len(captured) == 1 else second_completion
+                    return httpx.Response(200, headers={"content-type": "application/json"}, content=body)
+
+                aclient = httpx.AsyncClient(transport=httpx.MockTransport(_async_handler))
+                try:
+                    model = _make_model(http_async_client=aclient)
+                    first_msg = _roundtrip_checkpoint(await model.ainvoke([HumanMessage(content="Search")]))
+                    dangling = DanglingToolCallMiddleware()
+                    repaired: list[list] = []
+                    dangling.wrap_model_call(
+                        type("Req", (), {"messages": [HumanMessage(content="Search"), first_msg], "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+                        lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+                    )
+                    repaired_persisted = [_roundtrip_checkpoint(m) for m in repaired[0]]
+                    await model.ainvoke([*repaired_persisted, HumanMessage(content="Continue")])
+                finally:
+                    await aclient.aclose()
+
+            asyncio.run(_run_async())
+
+        out_tcs = captured[1]["messages"][1]["tool_calls"]
+        assert len(out_tcs) == 2
+        assert out_tcs[0]["id"] == "a"
+        assert out_tcs[0]["function"]["name"] == "search"
+        assert out_tcs[0]["extra_content"] == {"google": {"thought_signature": "sig_ws_exact"}}
+        assert out_tcs[1]["id"].startswith("deerflow_synthetic_tool_call_")
+        assert out_tcs[1]["function"]["name"] == "search"
+        assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_ws_fallback"}}
+
+
+def test_token_budget_hard_stop_preserves_unsigned_invalid_call_positions():
+    """Pruning a valid sibling leaves only the second malformed ID-less search call signed after repair."""
+    import asyncio
+    import json
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.config.token_budget_config import TokenBudgetConfig
+
+    first_completion = json.dumps(
+        {
+            "id": "chatcmpl-inv-pos",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Searching",
+                        "tool_calls": [
+                            {
+                                "id": "valid-1",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": '{"q": "ok"}'},
+                            },
+                            {
+                                "type": "function",
+                                "function": {"name": "search", "arguments": "{bad_first"},
+                            },
+                            {
+                                "type": "function",
+                                "function": {"name": "search", "arguments": "{bad_second"},
+                                "extra_content": {"google": {"thought_signature": "sig_second_invalid"}},
+                            },
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 600, "completion_tokens": 600, "total_tokens": 1200},
+        }
+    ).encode("utf-8")
+    second_completion = json.dumps(
+        {
+            "id": "chatcmpl-inv-pos-ok",
+            "object": "chat.completion",
+            "created": 2,
+            "model": "gemini-2.5-pro",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+        }
+    ).encode("utf-8")
+
+    for async_mode in (False, True):
+        captured: list[dict] = []
+        budget_mw = TokenBudgetMiddleware.from_config(TokenBudgetConfig(max_tokens=1000, hard_stop=True, enabled=True))
+        runtime = MagicMock()
+        runtime.context = {"thread_id": "t-inv", "run_id": f"r-inv-{async_mode}"}
+
+        if not async_mode:
+
+            def _sync_handler(req: httpx.Request) -> httpx.Response:
+                captured.append(json.loads(req.content.decode("utf-8")))
+                body = first_completion if len(captured) == 1 else second_completion
+                return httpx.Response(200, headers={"content-type": "application/json"}, content=body)
+
+            client = httpx.Client(transport=httpx.MockTransport(_sync_handler))
+            try:
+                model = _make_model(http_client=client)
+                raw_msg = model.invoke([HumanMessage(content="Search")])
+                budget_update = budget_mw.after_model({"messages": [raw_msg]}, runtime)
+                assert budget_update is not None
+                stopped_msg = _roundtrip_checkpoint(budget_update["messages"][0])
+                assert stopped_msg.tool_calls == []
+                assert len(stopped_msg.invalid_tool_calls) == 2
+
+                dangling = DanglingToolCallMiddleware()
+                repaired: list[list] = []
+                dangling.wrap_model_call(
+                    type("Req", (), {"messages": [HumanMessage(content="Search"), stopped_msg], "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+                    lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+                )
+                model.invoke([*repaired[0], HumanMessage(content="Continue")])
+            finally:
+                client.close()
+        else:
+
+            async def _run_async() -> None:
+                async def _async_handler(req: httpx.Request) -> httpx.Response:
+                    captured.append(json.loads(req.content.decode("utf-8")))
+                    body = first_completion if len(captured) == 1 else second_completion
+                    return httpx.Response(200, headers={"content-type": "application/json"}, content=body)
+
+                aclient = httpx.AsyncClient(transport=httpx.MockTransport(_async_handler))
+                try:
+                    model = _make_model(http_async_client=aclient)
+                    raw_msg = await model.ainvoke([HumanMessage(content="Search")])
+                    budget_update = await budget_mw.aafter_model({"messages": [raw_msg]}, runtime)
+                    assert budget_update is not None
+                    stopped_msg = _roundtrip_checkpoint(budget_update["messages"][0])
+                    assert stopped_msg.tool_calls == []
+                    assert len(stopped_msg.invalid_tool_calls) == 2
+
+                    dangling = DanglingToolCallMiddleware()
+                    repaired: list[list] = []
+                    dangling.wrap_model_call(
+                        type("Req", (), {"messages": [HumanMessage(content="Search"), stopped_msg], "override": staticmethod(lambda **kw: type("Req", (), kw)())})(),
+                        lambda r: (repaired.append(r.messages), AIMessage(content="ok"))[1],
+                    )
+                    await model.ainvoke([*repaired[0], HumanMessage(content="Continue")])
+                finally:
+                    await aclient.aclose()
+
+            asyncio.run(_run_async())
+
+        out_tcs = captured[1]["messages"][1]["tool_calls"]
+        assert len(out_tcs) == 2
+        assert out_tcs[0]["id"].startswith("deerflow_synthetic_tool_call_")
+        assert out_tcs[1]["id"].startswith("deerflow_synthetic_tool_call_")
+        assert out_tcs[0]["id"] != out_tcs[1]["id"]
+        assert "extra_content" not in out_tcs[0]
+        assert "thought_signature" not in out_tcs[0]
+        assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_second_invalid"}}

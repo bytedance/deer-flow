@@ -23,9 +23,10 @@ structure onto outgoing Chat Completions payloads in ``_get_request_payload``.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.language_models import LanguageModelInput
@@ -37,6 +38,19 @@ from deerflow.models.openai_response import GuardedChatOpenAI
 
 _TOOL_SIGNATURES_KEY = "__deerflow_openai_tool_signatures__"
 _UNPARSED_ARGS = object()
+_UNKNOWN_TOOL_NAME = "unknown_tool"
+
+
+@dataclass
+class _StreamSignatureState:
+    unindexed_call_counts: dict[str, int] = field(default_factory=dict)
+    indexed_slots_by_id: dict[str, set[int]] = field(default_factory=dict)
+
+
+_CURRENT_STREAM_STATE: ContextVar[_StreamSignatureState | None] = ContextVar(
+    "_deerflow_patched_openai_stream_state",
+    default=None,
+)
 
 
 @dataclass
@@ -94,6 +108,19 @@ def _as_non_empty_str(value: Any) -> str | None:
 
 def _as_call_id(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
+
+
+def _normalize_tool_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped if stripped else _UNKNOWN_TOOL_NAME
+
+
+def _names_match(rec_name: str | None, target_name: str | None) -> bool:
+    norm_rec = _normalize_tool_name(rec_name)
+    norm_target = _normalize_tool_name(target_name)
+    return norm_rec is None or norm_target is None or norm_rec == norm_target
 
 
 def _as_slot_index(value: Any) -> int | None:
@@ -258,17 +285,29 @@ def _coalesce_tool_signature_events(events: Sequence[Mapping[str, Any]]) -> list
             continue
         slot = _as_slot_index(event.get("slot"))
         call_id = _as_call_id(event.get("id"))
+        ev_has_payload = _as_non_empty_str(event.get("name")) is not None or (isinstance(event.get("args"), str) and bool(event.get("args")))
 
         if slot is not None:
-            existing = next(
-                (rec for rec in records if rec.slot == slot and (rec.call_id is None or call_id is None or rec.call_id == call_id)),
-                None,
-            )
-            if existing is None and call_id is not None:
-                id_matches = [rec for rec in records if rec.call_id == call_id]
-                if len(id_matches) == 1 and id_matches[0].slot is None and id_matches[0].name is None and id_matches[0].args_text is None:
-                    existing = id_matches[0]
-                    existing.slot = slot
+            existing = None
+            if call_id is not None:
+                existing = next(
+                    (rec for rec in records if rec.slot == slot and rec.call_id == call_id),
+                    None,
+                )
+                if existing is None:
+                    id_matches = [rec for rec in records if rec.call_id == call_id]
+                    if len(id_matches) == 1 and id_matches[0].slot is None:
+                        candidate = id_matches[0]
+                        candidate_has_payload = candidate.name is not None or candidate.args_text is not None
+                        if not ev_has_payload or not candidate_has_payload:
+                            existing = candidate
+                            if ev_has_payload:
+                                existing.slot = slot
+            if existing is None:
+                existing = next(
+                    (rec for rec in records if rec.slot == slot and (rec.call_id is None or call_id is None or rec.call_id == call_id)),
+                    None,
+                )
             if existing is None:
                 existing = _CoalescedToolSignature(slot=slot)
                 records.append(existing)
@@ -279,7 +318,6 @@ def _coalesce_tool_signature_events(events: Sequence[Mapping[str, Any]]) -> list
         # metadata-only. Complete unindexed function calls survive as distinct
         # calls in LangChain even when they reuse the same ID, so each needs its
         # own record.
-        ev_has_payload = _as_non_empty_str(event.get("name")) is not None or (isinstance(event.get("args"), str) and bool(event.get("args")))
         if call_id is not None:
             id_matches = [rec for rec in records if rec.call_id == call_id]
             if len(id_matches) == 1:
@@ -305,7 +343,11 @@ def _records_from_legacy_raw_tool_calls(raw_tool_calls: Sequence[Any]) -> list[_
     return _coalesce_tool_signature_events(events)
 
 
-def _sanitize_chunk_for_super(chunk: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_chunk_for_super(
+    chunk: dict[str, Any],
+    *,
+    stream_state: _StreamSignatureState | None = None,
+) -> dict[str, Any]:
     """Normalize metadata-only or null-function tool_call deltas before LangChain parses them.
 
     ``langchain_openai`` iterates ``delta["tool_calls"]`` expecting every entry to
@@ -349,19 +391,30 @@ def _sanitize_chunk_for_super(chunk: dict[str, Any]) -> dict[str, Any]:
             slot_index = _as_slot_index(raw_index)
             has_index = slot_index is not None
             has_valid_or_null_index = "index" in tc_map and (has_index or raw_index is None)
+            call_id = _as_call_id(tc_map.get("id"))
+            has_id = call_id is not None
             raw_func = tc_map.get("function")
             has_func_dict = isinstance(raw_func, Mapping)
             has_indexed_func_payload = has_func_dict and (raw_func.get("name") is not None or raw_func.get("arguments") is not None)
             has_unindexed_func_payload = has_func_dict and (_as_non_empty_str(raw_func.get("name")) is not None or _as_non_empty_str(raw_func.get("arguments")) is not None)
-            has_id = _as_call_id(tc_map.get("id")) is not None
 
-            should_forward = (has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload
+            is_metadata_for_unique_unindexed = (
+                has_index and has_id and not has_unindexed_func_payload and stream_state is not None and call_id not in stream_state.indexed_slots_by_id and stream_state.unindexed_call_counts.get(call_id, 0) == 1
+            )
+            should_forward = False if is_metadata_for_unique_unindexed else ((has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload)
             if not should_forward:
-                # Pure signature/metadata-only delta (including unindexed
-                # id+signature updates with no function payload): omit from
-                # super() so LangChain does not fabricate an extra tool call.
+                # Pure signature/metadata-only delta (including unindexed or
+                # post-unindexed id+signature updates with no function payload):
+                # omit from super() so LangChain does not fabricate an extra tool call.
                 tc_changed = True
                 continue
+
+            if stream_state is not None and call_id is not None:
+                if has_index:
+                    assert slot_index is not None
+                    stream_state.indexed_slots_by_id.setdefault(call_id, set()).add(slot_index)
+                else:
+                    stream_state.unindexed_call_counts[call_id] = stream_state.unindexed_call_counts.get(call_id, 0) + 1
 
             if has_valid_or_null_index and has_func_dict:
                 sanitized_tcs.append(raw_tc)
@@ -449,11 +502,11 @@ def _restore_assistant_messages(
     payload_messages: Sequence[dict[str, Any]],
     original_messages: Sequence[BaseMessage],
 ) -> None:
-    """Restore assistant tool-call signatures without drifting across ``ChatMessage(role='assistant')``."""
+    """Restore assistant tool-call signatures in turn order without drifting across repeated IDs."""
     assistant_originals: list[BaseMessage] = [msg for msg in original_messages if isinstance(msg, AIMessage) or (isinstance(msg, ChatMessage) and msg.role == "assistant")]
     assistant_payloads = [msg for msg in payload_messages if isinstance(msg, dict) and msg.get("role") == "assistant"]
 
-    if len(assistant_originals) == len(assistant_payloads) and any(not isinstance(msg, AIMessage) for msg in assistant_originals):
+    if len(assistant_originals) == len(assistant_payloads):
         for payload_msg, orig_msg in zip(assistant_payloads, assistant_originals, strict=True):
             if isinstance(orig_msg, AIMessage):
                 _restore_tool_call_signatures(payload_msg, orig_msg)
@@ -464,6 +517,44 @@ def _restore_assistant_messages(
 
 class PatchedChatOpenAI(GuardedChatOpenAI):
     """ChatOpenAI with ``thought_signature`` preservation for Gemini thinking via OpenAI gateway."""
+
+    def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+        state = _StreamSignatureState()
+        inner = super()._stream(*args, **kwargs)
+        try:
+            while True:
+                token = _CURRENT_STREAM_STATE.set(state)
+                try:
+                    try:
+                        chunk = next(inner)
+                    except StopIteration:
+                        break
+                finally:
+                    _CURRENT_STREAM_STATE.reset(token)
+                yield chunk
+        finally:
+            close = getattr(inner, "close", None)
+            if callable(close):
+                close()
+
+    async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
+        state = _StreamSignatureState()
+        inner = super()._astream(*args, **kwargs)
+        try:
+            while True:
+                token = _CURRENT_STREAM_STATE.set(state)
+                try:
+                    try:
+                        chunk = await inner.__anext__()
+                    except StopAsyncIteration:
+                        break
+                finally:
+                    _CURRENT_STREAM_STATE.reset(token)
+                yield chunk
+        finally:
+            aclose = getattr(inner, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     def _convert_chunk_to_generation_chunk(
         self,
@@ -480,7 +571,7 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
             if isinstance(raw_tool_calls, Sequence) and not isinstance(raw_tool_calls, (str, bytes)):
                 captured_events = _capture_tool_signature_events(raw_tool_calls, streaming=True)
 
-        safe_chunk = _sanitize_chunk_for_super(chunk) if isinstance(chunk, dict) else chunk
+        safe_chunk = _sanitize_chunk_for_super(chunk, stream_state=_CURRENT_STREAM_STATE.get()) if isinstance(chunk, dict) else chunk
         generation_chunk = super()._convert_chunk_to_generation_chunk(
             safe_chunk,
             default_chunk_class,
@@ -588,13 +679,13 @@ def sync_openai_tool_signature_metadata(
         tc_id = _as_call_id(tc.get("id"))
         tc_name = _as_non_empty_str(tc.get("name"))
         id_ok = rec.call_id is None or tc_id is None or rec.call_id == tc_id
-        name_ok = rec.name is None or tc_name is None or rec.name == tc_name
+        name_ok = _names_match(rec.name, tc_name)
         return id_ok and name_ok
 
     def _exact_id_compatible(rec: _CoalescedToolSignature, tc: Mapping[str, Any]) -> bool:
         tc_id = _as_call_id(tc.get("id"))
         tc_name = _as_non_empty_str(tc.get("name"))
-        return rec.call_id == tc_id and (rec.name is None or tc_name is None or rec.name == tc_name)
+        return rec.call_id == tc_id and _names_match(rec.name, tc_name)
 
     def _args_match(rec: _CoalescedToolSignature, tc: Mapping[str, Any]) -> bool:
         if rec.args_text is None or "args" not in tc:
@@ -708,28 +799,26 @@ def sync_openai_tool_signature_metadata(
                 (idx for idx, rec in enumerate(records) if idx not in reserved_records and _compatible(rec, inv_tc)),
                 None,
             )
-        if inv_idx is None:
-            continue
-        reserved_records.add(inv_idx)
-        used_records.add(inv_idx)
-        rec = records[inv_idx]
-        if not rec.has_signature:
-            continue
+        rec = None
+        if inv_idx is not None:
+            reserved_records.add(inv_idx)
+            used_records.add(inv_idx)
+            rec = records[inv_idx]
         inv_slot = len(synced_events)
         inv_event: dict[str, Any] = {"slot": inv_slot}
-        call_id = _as_call_id(inv_tc.get("id")) or rec.call_id
-        name = _as_non_empty_str(inv_tc.get("name")) or rec.name
+        call_id = _as_call_id(inv_tc.get("id")) or (rec.call_id if rec is not None else None)
+        name = _as_non_empty_str(inv_tc.get("name")) or (rec.name if rec is not None else None)
         if call_id is not None:
             inv_event["id"] = call_id
         if name is not None:
             inv_event["name"] = name
-        if rec.args_text is not None:
+        if rec is not None and rec.args_text is not None:
             inv_event["args"] = rec.args_text
         elif isinstance(inv_tc.get("args"), str):
             inv_event["args"] = inv_tc["args"]
-        if rec.extra_content and not rec.extra_conflict:
+        if rec is not None and rec.extra_content and not rec.extra_conflict:
             inv_event["extra_content"] = deepcopy(rec.extra_content)
-        if rec.top_signature and not rec.top_conflict:
+        if rec is not None and rec.top_signature and not rec.top_conflict:
             inv_event["top_signature"] = rec.top_signature
         synced_events.append(inv_event)
 
@@ -772,7 +861,7 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
         p_args = _canonical_args(raw_func.get("arguments")) if isinstance(raw_func, Mapping) else _UNPARSED_ARGS
 
         id_candidates = [idx for idx, rec in enumerate(records) if idx not in used_indices and rec.call_id == p_id]
-        name_filtered = [idx for idx in id_candidates if records[idx].name is None or p_name is None or records[idx].name == p_name]
+        name_filtered = [idx for idx in id_candidates if _names_match(records[idx].name, p_name)]
         matched_idx: int | None = None
         if len(name_filtered) == 1:
             matched_idx = name_filtered[0]
@@ -803,15 +892,21 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
         for idx, rec in enumerate(records):
             if idx in used_indices:
                 continue
-            if rec.slot is None and rec.name is None:
+            if rec.slot is None and rec.name is None and rec.args_text is None:
                 continue
             ids_compatible = rec.call_id is None if is_synthetic else (rec.call_id is None or p_id is None)
-            names_compatible = rec.name is None or p_name is None or rec.name == p_name
+            names_compatible = _names_match(rec.name, p_name)
             if ids_compatible and names_compatible:
                 eligible.append(idx)
 
         if not eligible:
             continue
+
+        norm_p_name = _normalize_tool_name(p_name)
+        if norm_p_name is not None:
+            exact_name = [idx for idx in eligible if _normalize_tool_name(records[idx].name) == norm_p_name]
+            if exact_name:
+                eligible = exact_name
 
         matched_idx = None
         if p_args is not _UNPARSED_ARGS:
