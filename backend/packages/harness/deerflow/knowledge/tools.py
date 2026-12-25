@@ -12,7 +12,7 @@ from deerflow.extensions import resolve_run_extensions
 from deerflow.knowledge.providers import KNOWLEDGE_TOOL_OPERATIONS, get_knowledge_capabilities, resolve_knowledge_provider, search_provider, validate_scope_capabilities
 from deerflow.knowledge.sources import format_result
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_execution_proof, get_authenticated_user_id, resolve_runtime_owner
 from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
@@ -56,14 +56,17 @@ async def execute_knowledge_search(query: str, runtime: Runtime, *, tool_name: s
         if scope is not None:
             validate_scope_capabilities(scope, get_knowledge_capabilities(app_config, extensions=extensions))
         provider = resolve_knowledge_provider(app_config, extensions=extensions, tool_name=tool_name)
-        result = await search_provider(
-            provider,
-            query.strip(),
-            scope=scope,
-            user_id=resolve_runtime_user_id(runtime),
-            operation=KNOWLEDGE_TOOL_OPERATIONS[tool_name],
-            agent_name=_execution_agent_name(context, getattr(runtime, "config", None)),
-        )
+        # Standalone graphs can run under a different host user without the SDK.
+        owner = resolve_runtime_owner(runtime)
+        with bind_execution_proof(owner, get_authenticated_user_id()):
+            result = await search_provider(
+                provider,
+                query.strip(),
+                scope=scope,
+                user_id=owner or DEFAULT_USER_ID,
+                operation=KNOWLEDGE_TOOL_OPERATIONS[tool_name],
+                agent_name=_execution_agent_name(context, getattr(runtime, "config", None)),
+            )
         return format_result(result)
     except PermissionError:
         return "Error: The selected knowledge scope is not accessible.", None

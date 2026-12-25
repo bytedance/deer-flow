@@ -1863,6 +1863,8 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
+> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
+
 **Local Workspace** (provides workspace file tools):
 ```yaml
 sandbox:
@@ -2934,6 +2936,11 @@ An embedded `DeerFlowClient` uses the `acp_agents` settings it loaded at
 construction for both the `invoke_acp_agent` tool and its system prompt.
 After changing these settings, create a new client to pick up the new agent
 list. Calling `reset_agent()` rebuilds the graph with the same client settings.
+
+When calling `invoke_acp_agent` outside a LangGraph graph, pass a valid
+`configurable.thread_id` to use the current user's thread workspace. Without
+a thread ID, the process and its ACP session use the shared
+`{base_dir}/acp-workspace/` directory.
 
 MiniMax Code is a native ACP agent, so it does not need an adapter. For local
 Gateway runs, install it with `npm install --global @minimax-ai/code`, run

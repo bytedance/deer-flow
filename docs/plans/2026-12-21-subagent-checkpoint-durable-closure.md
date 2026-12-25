@@ -2,7 +2,7 @@
 
 **状态**　Phase 2.1–2.5 已在独立工作树实现并完成 SQLite 双模式验收。基线为 [upstream/main · 1d51adf17](https://github.com/bytedance/deer-flow/commit/1d51adf177baaa120674692837bf8addd292c46c)，承接 [RFC #8456](https://github.com/bytedance/deer-flow/discussions/8456) 与 [第一阶段只读 inventory](https://github.com/bytedance/deer-flow/pull/8520)。
 
-[迁移 0069](../../backend/packages/harness/deerflow/persistence/migrations/versions/0069_subagent_checkpoint_writers.py) 和 [存储 API](../../backend/packages/harness/deerflow/runtime/checkpointer/subagent_closure.py) 提供建表、安装触发器、首写登记与条件关闭。[存储契约测试](../../backend/tests/test_subagent_checkpoint_closure.py) 直接调用这些接口。[执行级写入跟踪](../../backend/packages/harness/deerflow/runtime/checkpointer/subagent_writer.py) 已接入普通委派。[只读 inventory](../../backend/scripts/subagent_history_inventory.py) 会核验提交证据，使用说明见 [Sub-Agents](../guide/subagents.md#inspect-one-threads-child-history)。
+[迁移 0070](../../backend/packages/harness/deerflow/persistence/migrations/versions/0070_subagent_checkpoint_writers.py) 和 [存储 API](../../backend/packages/harness/deerflow/runtime/checkpointer/subagent_closure.py) 提供建表、安装触发器、首写登记与条件关闭。[存储契约测试](../../backend/tests/test_subagent_checkpoint_closure.py) 直接调用这些接口。[执行级写入跟踪](../../backend/packages/harness/deerflow/runtime/checkpointer/subagent_writer.py) 已接入普通委派。[只读 inventory](../../backend/scripts/subagent_history_inventory.py) 会核验提交证据，使用说明见 [Sub-Agents](../guide/subagents.md#inspect-one-threads-child-history)。
 
 ## 关闭记录的提交位置
 
@@ -118,7 +118,7 @@ CREATE TABLE subagent_checkpoint_writers (
 
 首次安装要求写入跟踪表为空。启动、关闭和 inventory 都要比对 `sqlite_schema` 中四个触发器的目标表与版本化 SQL 定义，不能只比名称。已有登记时如发现缺失或定义不符，禁止静默重建并追认旧证据。启用此功能时启动检查必须明确报错，离线 inventory 降级为未知。关闭开关只停止跟踪新任务，已有地址的数据库保护继续生效。v1 信任宿主及数据库 schema 的管理者，不承诺抵御手工篡改数据库文件。
 
-显式启用历史的嵌入式调用方默认没有签发权限，启动时不安装触发器，也不要求迁移至 `0069`。数据库中已由 Gateway 安装的触发器继续生效。现有整线程删除流程保留登记行和物理地址保护。即使 inventory 已无可显示的历史，非空登记表仍阻止降级。
+显式启用历史的嵌入式调用方默认没有签发权限，启动时不安装触发器，也不要求迁移至 `0070`。数据库中已由 Gateway 安装的触发器继续生效。现有整线程删除流程保留登记行和物理地址保护。即使 inventory 已无可显示的历史，非空登记表仍阻止降级。
 
 ### 首写登记
 

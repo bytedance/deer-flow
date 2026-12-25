@@ -45,16 +45,16 @@ make test-blocking-io
   via `clock_timestamp()`. Hold the source saver lock on single connections.
 - Keep runs active through duration writes. Rollback after `interrupted` needs a matching request and live lease.
   Fence post-commit goal cleanup and interrupted titles by the new `checkpoint_write` reservation's run identity.
-- Only top-level Gateway `task` writers sharing the app's SQLite file can close.
-  Register before writing. After clean stream exit, seal and drain calls and commits while registered.
+- Only top-level Gateway `task` writers in the app's SQLite file can close.
+  Register before writing. On clean stream exit, seal and drain calls and commits while registered.
   Check acknowledged counts. Keep [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
   and inventory digest. Block peers until rollback succeeds.
   Clones share a writer. Scope delta keys by allowlist and keep the thread prefix.
 
 ## Admission and terminal commit
 
-- Only the run-owning worker commits terminal state. Lost/expired leases fence
-  later writes so recovery cannot be overwritten.
+- Fence terminal writes by owner and lease. Commit approval metadata with
+  the pause so immediate resumes can match the request ID.
 - Register completion before cleanup awaits; cancellation then remains safe and
   idempotent requests replay the stored result.
 - Always finish terminal cleanup of streams, journals and graph references.
