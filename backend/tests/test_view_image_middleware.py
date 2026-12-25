@@ -1,12 +1,11 @@
 """Unit tests for ViewImageMiddleware.
 
-Tests cover the middleware's ability to inject image details (including base64
-payloads) into the model request, triggered only when the previous assistant
-turn contained `view_image` tool calls that have all been completed with
-corresponding ToolMessages.
+Image details (including base64 payloads) are injected only when the last
+AIMessage of the current user turn contains `view_image` tool calls and all
+tool calls in that message have corresponding ToolMessages.
 
 Covered behavior:
-- `_get_last_assistant_message` returns the most recent AIMessage (or None).
+- `_get_last_assistant_message` returns the last AIMessage of the current user turn (or None).
 - `_has_view_image_tool` only matches assistant messages with `view_image` tool calls.
 - `_all_tools_completed` verifies every tool call id has a matching ToolMessage.
 - `_create_image_details_message` produces correctly structured content blocks,
@@ -147,6 +146,25 @@ async def test_revisited_image_returns_to_model_context(budget_image_runtime, us
     assert [base64.b64decode(url.split(",", 1)[1]) for url in after] == [payloads[path] for path in [*paths[2:], paths[0]]]
     assert runtime.state["viewed_images"] == saved
     assert list(saved) == paths
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_view_image_stops_at_next_user_turn(budget_image_runtime, use_async):
+    runtime, payloads = budget_image_runtime
+    path = next(iter(payloads))
+    request = _view_budget_image(runtime, path, "view")
+    hint = HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True})
+    messages = [HumanMessage(content="Describe this image"), *request.messages, hint]
+    request = request.override(messages=messages, state={**request.state, "messages": messages})
+    assert await _capture_budget_request(request, use_async) == ["data:image/png;base64," + base64.b64encode(payloads[path]).decode("ascii")]
+
+    # The run stopped after the tool result, before the assistant replied.
+    messages = [*messages, HumanMessage(content="What's the time?")]
+    snapshot = [message.model_copy(deep=True) for message in messages]
+    follow_up = request.override(messages=messages, state={**request.state, "messages": messages})
+    assert await _capture_budget_request(follow_up, use_async) == []
+    assert follow_up.messages == follow_up.state["messages"] == snapshot
 
 
 def _view_image_call(call_id: str = "call_1", path: str = "/mnt/user-data/uploads/img.png") -> dict:
