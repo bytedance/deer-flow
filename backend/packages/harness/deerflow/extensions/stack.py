@@ -121,10 +121,12 @@ def _placement_anchors_for_scope(scope: AgentScope) -> dict[Placement, Placement
     if scope != AgentScope.SUBAGENT:
         return PLACEMENT_ANCHORS
 
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     anchors = PLACEMENT_ANCHORS.snapshot()
     anchors[Placement.MODEL_PHYSICAL] = PlacementAnchor.of(
+        inner_of_last(ContextBudgetMiddleware),
         inner_of_last(SystemMessageCoalescingMiddleware),
         PLACEMENT_ANCHORS[Placement.MODEL_PHYSICAL],
     )

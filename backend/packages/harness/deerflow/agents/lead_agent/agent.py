@@ -817,7 +817,17 @@ def build_middlewares(
     # request copy only. Appended last so it sees the final message list; with
     # no declared context_window it passes through and the overflow recovery
     # in LLMErrorHandlingMiddleware still applies.
-    middlewares.append(ContextBudgetMiddleware.from_model_config(model_config))
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+
+    for middleware in middlewares:
+        if isinstance(middleware, LLMErrorHandlingMiddleware):
+            middleware.enable_inner_context_budget()
 
     # Inject custom middlewares before ClarificationMiddleware
     if custom_middlewares:
@@ -1101,11 +1111,11 @@ def _assemble_lead_agent(
         resolved_app_config.database.checkpoint_channel_mode,
     )
 
-    # Resolve one authoritative identity for every user-scoped factory input.
-    # Agent Server's reserved auth fields win over ordinary client-supplied
-    # context/configurable values; the embedded Gateway path uses context.user_id.
-    from deerflow.runtime.user_context import resolve_config_user_id
+    from deerflow.runtime.user_context import resolve_config_owner, resolve_config_user_id
 
+    owner = resolve_config_owner(config)
+    # Keep the legacy storage fallback out of model and tool authorization.
+    cfg["user_id"] = owner
     resolved_user_id = resolve_config_user_id(config)
     if skill_storage is not None:
         validate_injected_skill_storage(skill_storage, container_root=resolved_app_config.skills.container_path, user_id=resolved_user_id)
@@ -1136,7 +1146,7 @@ def _assemble_lead_agent(
     pinned_agent = isinstance(agent_authority, AgentMcpAuthority) and not is_bootstrap and not cfg.get("is_subagent")
     if pinned_agent:
         agent_config = agent_authority.agent_config()
-        if agent_authority.user_id != resolved_user_id or agent_config is None or agent_config.name != agent_name:
+        if agent_authority.user_id != owner or agent_config is None or agent_config.name != agent_name:
             raise ValueError("Admitted MCP agent definition does not match this run")
         agent_soul = agent_authority.soul
     else:
@@ -1336,7 +1346,7 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id, **batch_options) + [setup_agent]
+        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=owner, **batch_options) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1492,7 +1502,7 @@ def _assemble_lead_agent(
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
     raw_tools = get_available_tools(
-        mcp_user_id=resolved_user_id,
+        mcp_user_id=owner,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
