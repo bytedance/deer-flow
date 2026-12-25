@@ -92,7 +92,7 @@ def _fix_messages(messages: list) -> list:
             text = msg.content or ""
 
         # Convert AIMessage with tool_calls to raw XML text format
-        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", []):
+        if isinstance(msg, AIMessage) and (msg.tool_calls or msg.invalid_tool_calls):
             xml_parts = []
             for tool in msg.tool_calls:
                 args_xml = " ".join(f"<parameter={html.escape(str(k), quote=False)}>{html.escape(_render_tool_arg(v), quote=False)}</parameter>" for k, v in tool.get("args", {}).items())
@@ -418,7 +418,8 @@ class MindIEChatModel(GuardedChatOpenAI):
     @staticmethod
     def _simulate_stream(result: ChatResult) -> Iterator[ChatGenerationChunk]:
         """Keep sync/async tool-mode chunking and terminal usage identical."""
-        for gen in result.generations:
+        # A single simulated stream cannot combine independent completion choices.
+        for gen in result.generations[:1]:
             msg = gen.message
             content = msg.content
             standard_tool_calls = getattr(msg, "tool_calls", [])
