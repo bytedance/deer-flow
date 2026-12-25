@@ -22,6 +22,7 @@ from deerflow.authz.provider import (
     AuthzRequest,
     Principal,
 )
+from deerflow.authz.verdict import MalformedVerdictError
 from deerflow.config.app_config import AppConfig
 from deerflow.config.authorization_config import (
     AuthorizationConfig,
@@ -585,6 +586,55 @@ class TestGuardrailAuthorizationAdapter:
         adapter = GuardrailAuthorizationAdapter(_ExplodingProvider())
         with pytest.raises(RuntimeError, match="provider crashed"):
             asyncio.run(adapter.aevaluate(_make_guardrail_request()))
+
+    @pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+    def test_evaluate_rejects_a_malformed_allow(self, allow):
+        """A verdict whose allow is not a real bool carries no decision.
+
+        ``AuthzDecision`` is a plain dataclass, so the ``allow: bool``
+        annotation is not enforced. A non-empty string and the integer 1 are
+        both truthy, so reading the field as a truth value turns a verdict
+        that expressed no decision into an allow. The adapter refuses it, so
+        the caller sees a provider failure instead of an allow.
+        """
+
+        class _MalformedProvider:
+            name = "malformed"
+
+            def authorize(self, request: AuthzRequest) -> AuthzDecision:
+                return AuthzDecision(allow=allow)
+
+            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
+                return self.authorize(request)
+
+            def filter_resources(self, principal: Principal, resource_type: str, candidates: list[str]) -> list[str]:
+                return list(candidates)
+
+        adapter = GuardrailAuthorizationAdapter(_MalformedProvider())
+        with pytest.raises(MalformedVerdictError, match="bool allow"):
+            adapter.evaluate(_make_guardrail_request())
+        with pytest.raises(MalformedVerdictError, match="bool allow"):
+            asyncio.run(adapter.aevaluate(_make_guardrail_request()))
+
+    @pytest.mark.parametrize("allow", [True, False], ids=["allow", "deny"])
+    def test_evaluate_accepts_a_real_bool_allow(self, allow):
+        """The check rejects a malformed allow only; a real bool still decides."""
+
+        class _BoolProvider:
+            name = "bool-provider"
+
+            def authorize(self, request: AuthzRequest) -> AuthzDecision:
+                return AuthzDecision(allow=allow)
+
+            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
+                return self.authorize(request)
+
+            def filter_resources(self, principal: Principal, resource_type: str, candidates: list[str]) -> list[str]:
+                return list(candidates)
+
+        adapter = GuardrailAuthorizationAdapter(_BoolProvider())
+        assert adapter.evaluate(_make_guardrail_request()).allow is allow
+        assert asyncio.run(adapter.aevaluate(_make_guardrail_request())).allow is allow
 
 
 # --- Configuration ---

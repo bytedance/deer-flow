@@ -8,7 +8,9 @@ from unittest.mock import MagicMock
 import pytest
 from langgraph.errors import GraphBubbleUp
 
+from deerflow.authz.adapter import GuardrailAuthorizationAdapter
 from deerflow.authz.outcome import pop_authorization_outcome
+from deerflow.authz.provider import AuthzDecision, AuthzReason
 from deerflow.guardrails.builtin import AllowlistProvider
 from deerflow.guardrails.middleware import GuardrailMiddleware
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailReason, GuardrailRequest
@@ -78,6 +80,26 @@ class _ExplodingProvider:
 
     async def aevaluate(self, request: GuardrailRequest) -> GuardrailDecision:
         raise RuntimeError("provider crashed")
+
+
+class _MalformedAllowProvider:
+    """A provider that returns a verdict whose ``allow`` is not a real ``bool``.
+
+    ``GuardrailDecision`` is a plain dataclass, so the ``allow: bool``
+    annotation is not enforced. A custom or remote provider can therefore
+    hand back ``allow="false"`` and the middleware reads it as a truth value.
+    """
+
+    name = "malformed-allow"
+
+    def __init__(self, allow):
+        self.allow = allow
+
+    def evaluate(self, request: GuardrailRequest) -> GuardrailDecision:
+        return GuardrailDecision(allow=self.allow, reasons=[GuardrailReason(code="oap.allowed")])
+
+    async def aevaluate(self, request: GuardrailRequest) -> GuardrailDecision:
+        return self.evaluate(request)
 
 
 # --- AllowlistProvider tests ---
@@ -204,6 +226,218 @@ class TestGuardrailMiddleware:
         result = mw.wrap_tool_call(req, handler)
         handler.assert_called_once_with(req)
         assert result is expected
+
+    @pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+    def test_malformed_allow_is_not_read_as_an_allow(self, allow):
+        """A verdict whose allow is not a real bool carries no decision.
+
+        ``GuardrailDecision`` is a plain dataclass, so the ``allow: bool``
+        annotation is not enforced. A non-empty string and the integer 1 are
+        both truthy, so reading the field as a truth value turns a verdict
+        that expressed no decision into an allow. The provider's malformed
+        return must follow the configured fail-closed path instead.
+        """
+        mw = GuardrailMiddleware(_MalformedAllowProvider(allow), fail_closed=True)
+        req = _make_tool_call_request("bash", call_id="malformed-1")
+        handler = MagicMock()
+        result = mw.wrap_tool_call(req, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert "oap.malformed_verdict" in result.content
+
+    @pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+    def test_async_malformed_allow_is_not_read_as_an_allow(self, allow):
+        mw = GuardrailMiddleware(_MalformedAllowProvider(allow), fail_closed=True)
+        req = _make_tool_call_request("bash", call_id="malformed-2")
+        expected = MagicMock()
+        calls = []
+
+        async def handler(r):
+            calls.append(r)
+            return expected
+
+        async def run():
+            return await mw.awrap_tool_call(req, handler)
+
+        result = asyncio.run(run())
+        assert calls == [], "the malformed verdict was read as an allow and the tool ran"
+        assert result.status == "error"
+        assert "oap.malformed_verdict" in result.content
+
+    @pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+    def test_malformed_allow_is_not_audited_as_allowed(self, allow):
+        """The audit must not record a malformed verdict as an allow."""
+        mw = GuardrailMiddleware(_MalformedAllowProvider(allow), fail_closed=True)
+        req = _make_tool_call_request("bash", call_id="malformed-3")
+        mw.wrap_tool_call(req, MagicMock())
+        outcome = pop_authorization_outcome(req.runtime.context, "malformed-3")
+        assert outcome is not None
+        assert outcome.decision == "denied"
+        assert "oap.malformed_verdict" in outcome.reason_codes
+
+    def test_malformed_allow_follows_the_fail_open_policy(self):
+        """A malformed verdict is a provider failure, so fail-open still applies."""
+        mw = GuardrailMiddleware(_MalformedAllowProvider("false"), fail_closed=False)
+        req = _make_tool_call_request("bash", call_id="malformed-4")
+        expected = MagicMock()
+        handler = MagicMock(return_value=expected)
+        result = mw.wrap_tool_call(req, handler)
+        handler.assert_called_once_with(req)
+        assert result is expected
+        outcome = pop_authorization_outcome(req.runtime.context, "malformed-4")
+        assert outcome is not None
+        assert outcome.decision == "allowed"
+        assert "oap.malformed_verdict" in outcome.reason_codes
+        # A fail-open allow is not a policy allow, so it must not look like a
+        # clean one to an observer that reads only ``decision``.
+        assert outcome.degraded is True
+
+    def test_a_malformed_verdict_is_never_audited_as_a_clean_allow(self):
+        """No malformed verdict may reach the audit as an unmarked allow."""
+        for fail_closed in (True, False):
+            mw = GuardrailMiddleware(_MalformedAllowProvider("false"), fail_closed=fail_closed)
+            req = _make_tool_call_request("bash", call_id=f"malformed-degraded-{fail_closed}")
+            mw.wrap_tool_call(req, MagicMock())
+            outcome = pop_authorization_outcome(req.runtime.context, f"malformed-degraded-{fail_closed}")
+            assert outcome is not None
+            assert outcome.reason_codes == ("oap.malformed_verdict",)
+            if fail_closed:
+                assert outcome.decision == "denied"
+                assert outcome.degraded is False
+            else:
+                assert outcome.degraded is True
+
+    def test_a_provider_error_fail_open_is_also_degraded(self):
+        """The marker covers every fail-open allow, not only malformed verdicts."""
+        mw = GuardrailMiddleware(_ExplodingProvider(), fail_closed=False)
+        req = _make_tool_call_request("bash", call_id="evaluator-degraded")
+        mw.wrap_tool_call(req, MagicMock())
+        outcome = pop_authorization_outcome(req.runtime.context, "evaluator-degraded")
+        assert outcome is not None
+        assert outcome.decision == "allowed"
+        assert outcome.degraded is True
+
+    def test_a_policy_allow_is_not_degraded(self):
+        """A real allow is a policy decision, so it carries no marker."""
+        mw = GuardrailMiddleware(_AllowAllProvider())
+        req = _make_tool_call_request("bash", call_id="policy-allow")
+        mw.wrap_tool_call(req, MagicMock())
+        outcome = pop_authorization_outcome(req.runtime.context, "policy-allow")
+        assert outcome is not None
+        assert outcome.decision == "allowed"
+        assert outcome.degraded is False
+
+    # End-to-end through the authorization adapter: the adapter raises the
+    # malformed-verdict error itself, so the middleware must still recognise
+    # it and apply its own policy rather than treating it as an opaque
+    # provider failure.
+    @pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+    def test_malformed_allow_through_the_authorization_adapter_is_refused(self, allow):
+        """A malformed AuthzDecision must not reach the tool as an allow."""
+
+        class _MalformedAuthzProvider:
+            name = "malformed-authz"
+
+            def authorize(self, request):
+                return AuthzDecision(allow=allow, reasons=[AuthzReason(code="test.allowed")])
+
+            async def aauthorize(self, request):
+                return self.authorize(request)
+
+            def filter_resources(self, principal, resource_type, candidates):
+                return list(candidates)
+
+        mw = GuardrailMiddleware(GuardrailAuthorizationAdapter(_MalformedAuthzProvider()), fail_closed=True)
+        req = _make_tool_call_request("bash", call_id="adapter-malformed-1")
+        handler = MagicMock()
+        result = mw.wrap_tool_call(req, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert "oap.malformed_verdict" in result.content
+        outcome = pop_authorization_outcome(req.runtime.context, "adapter-malformed-1")
+        assert outcome is not None
+        assert outcome.decision == "denied"
+        assert "oap.malformed_verdict" in outcome.reason_codes
+
+    @pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+    def test_async_malformed_allow_through_the_authorization_adapter_is_refused(self, allow):
+        """The async path through the adapter is refused the same way."""
+
+        class _MalformedAuthzProvider:
+            name = "malformed-authz"
+
+            def authorize(self, request):
+                return AuthzDecision(allow=allow)
+
+            async def aauthorize(self, request):
+                return self.authorize(request)
+
+            def filter_resources(self, principal, resource_type, candidates):
+                return list(candidates)
+
+        mw = GuardrailMiddleware(GuardrailAuthorizationAdapter(_MalformedAuthzProvider()), fail_closed=True)
+        req = _make_tool_call_request("bash", call_id="adapter-malformed-2")
+        expected = MagicMock()
+        calls = []
+
+        async def handler(r):
+            calls.append(r)
+            return expected
+
+        async def run():
+            return await mw.awrap_tool_call(req, handler)
+
+        result = asyncio.run(run())
+        assert calls == [], "the malformed verdict was read as an allow and the tool ran"
+        assert result.status == "error"
+        assert "oap.malformed_verdict" in result.content
+        outcome = pop_authorization_outcome(req.runtime.context, "adapter-malformed-2")
+        assert outcome is not None
+        assert outcome.decision == "denied"
+        assert "oap.malformed_verdict" in outcome.reason_codes
+
+    def test_malformed_allow_through_the_authorization_adapter_follows_fail_open(self):
+        """Fail-open still applies to a malformed verdict from the adapter."""
+
+        class _MalformedAuthzProvider:
+            name = "malformed-authz"
+
+            def authorize(self, request):
+                return AuthzDecision(allow="false")
+
+            async def aauthorize(self, request):
+                return self.authorize(request)
+
+            def filter_resources(self, principal, resource_type, candidates):
+                return list(candidates)
+
+        mw = GuardrailMiddleware(GuardrailAuthorizationAdapter(_MalformedAuthzProvider()), fail_closed=False)
+        req = _make_tool_call_request("bash", call_id="adapter-malformed-3")
+        expected = MagicMock()
+        handler = MagicMock(return_value=expected)
+        result = mw.wrap_tool_call(req, handler)
+        handler.assert_called_once_with(req)
+        assert result is expected
+        outcome = pop_authorization_outcome(req.runtime.context, "adapter-malformed-3")
+        assert outcome is not None
+        assert outcome.decision == "allowed"
+        assert "oap.malformed_verdict" in outcome.reason_codes
+        assert outcome.degraded is True
+
+    @pytest.mark.parametrize("allow", [True, False], ids=["allow", "deny"])
+    def test_a_real_bool_allow_is_unaffected(self, allow):
+        """The check rejects a malformed allow only; a real bool still decides."""
+        mw = GuardrailMiddleware(_MalformedAllowProvider(allow), fail_closed=True)
+        req = _make_tool_call_request("bash")
+        expected = MagicMock()
+        handler = MagicMock(return_value=expected)
+        result = mw.wrap_tool_call(req, handler)
+        if allow:
+            handler.assert_called_once_with(req)
+            assert result is expected
+        else:
+            handler.assert_not_called()
+            assert result.status == "error"
 
     def test_passport_passed_as_agent_id(self):
         captured = {}

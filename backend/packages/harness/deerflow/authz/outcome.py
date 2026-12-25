@@ -29,6 +29,12 @@ class AuthorizationOutcome:
     policy_id: str
     policy_version: str
     reason_codes: tuple[str, ...] = ()
+    #: True when the call was resolved by the fail-open policy because the
+    #: evaluator produced no usable decision, rather than by a policy that
+    #: allowed the call. An observer that only reads ``decision`` would see a
+    #: clean allow, so the marker keeps a degraded allow distinguishable from
+    #: a policy allow. The ``reason_codes`` say which failure it was.
+    degraded: bool = False
 
 
 def put_authorization_outcome(context: object, tool_call_id: object, outcome: AuthorizationOutcome) -> None:
