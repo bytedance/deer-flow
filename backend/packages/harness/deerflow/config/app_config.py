@@ -223,7 +223,7 @@ def apply_logging_level(name: str | None) -> None:
     intentionally restrictive for third-party log output.
     """
     level = logging_level_from_config(name)
-    for logger_name in ("deerflow", "app"):
+    for logger_name in ("deerflow", "deerflow_sandbox_api", "app"):
         logging.getLogger(logger_name).setLevel(level)
     for handler in logging.root.handlers:
         if level < handler.level:

@@ -15,6 +15,7 @@ members = [
     "deer-flow",
     "deerflow-extension-api",
     "deerflow-harness",
+    "deerflow-sandbox-api",
 ]
 overrides = [{ name = "websockets", specifier = "==16.0" }]
 excludes = ["orjson"]
@@ -1038,6 +1039,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "ddgs" },
     { name = "deerflow-extension-api" },
+    { name = "deerflow-sandbox-api" },
     { name = "dotenv" },
     { name = "duckdb" },
     { name = "e2b-code-interpreter" },
@@ -1131,6 +1133,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=9.10.0" },
     { name = "deerflow-extension-api", editable = "packages/extension-api" },
+    { name = "deerflow-sandbox-api", editable = "packages/sandbox-api" },
     { name = "dotenv", specifier = ">=0.9.9" },
     { name = "duckdb", specifier = ">=1.4.4" },
     { name = "e2b-code-interpreter", specifier = ">=2.8.0" },
@@ -1181,6 +1184,11 @@ requires-dist = [
     { name = "tzdata", specifier = ">=2025.1" },
 ]
 provides-extras = ["tui", "groundroute", "ollama", "postgres", "redis", "pymupdf", "boxlite", "tenki", "opensandbox", "boxd", "monocle", "browser", "memory-zh"]
+
+[[package]]
+name = "deerflow-sandbox-api"
+version = "0.1.0"
+source = { editable = "packages/sandbox-api" }
 
 [[package]]
 name = "defusedxml"

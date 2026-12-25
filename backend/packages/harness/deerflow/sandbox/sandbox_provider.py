@@ -1,12 +1,8 @@
-import asyncio
 import logging
 import os
-import signal
 import threading
-from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from deerflow.config import get_app_config
@@ -22,287 +18,44 @@ from deerflow.sandbox.config_validation import (
     _normalize_redis_url_for_comparison,
     resolve_and_validate_sandbox_config,
 )
-from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
-from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
-from deerflow.sandbox.sandbox import Sandbox
+from deerflow_sandbox_api.config_view import (
+    SandboxProviderConfigView,
+    register_provider_config_view_resolver,
+)
+from deerflow_sandbox_api.exceptions import (
+    SandboxRuntimeError as SandboxRuntimeError,
+)
+from deerflow_sandbox_api.provider import (
+    SandboxProvider as SandboxProvider,
+)
+from deerflow_sandbox_api.provider import (
+    register_sync_lifecycle_offloader,
+)
+from deerflow_sandbox_api.recovery import (
+    SandboxFailureEvidence as SandboxFailureEvidence,
+)
+from deerflow_sandbox_api.recovery import (
+    SandboxInstanceRef as SandboxInstanceRef,
+)
+from deerflow_sandbox_api.sandbox import Sandbox as Sandbox
 
 if TYPE_CHECKING:
     from deerflow.config.sandbox_config import SandboxConfig
-    from deerflow.skills.projection import SkillProjectionPaths
 
 logger = logging.getLogger(__name__)
 
 
+def _host_sync_lifecycle_offloader(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Awaitable[Any]:
+    """Dynamic indirection so tests monkeypatching ``run_sync_lifecycle_operation`` still apply."""
+    return run_sync_lifecycle_operation(func, *args, **kwargs)
+
+
+register_sync_lifecycle_offloader(_host_sync_lifecycle_offloader)
+
+
 class SandboxConfigBindingError(SandboxConfigValidationError):
     """Raised when a host or client attempts to bind an incompatible sandbox configuration."""
-
-
-class SandboxProvider(ABC):
-    """Abstract base class for sandbox providers"""
-
-    uses_thread_data_mounts: bool = False
-    supports_instance_recovery: bool = False
-    needs_upload_permission_adjustment: bool = True
-    # Optional isolation declaration for unregistered external providers during
-    # transition. Registered providers use their catalog descriptor instead.
-    supports_isolated_bash: bool | None = None
-    # Capability for enforcing a lead Agent's physical skill view across the
-    # provider's current Agent-accessible tool surface. Host-backed providers
-    # must return False whenever shell access can bypass managed path mappings.
-    supports_agent_skill_isolation: bool = False
-    # Opt in only when acquire/reuse itself exposes the prepared thread view,
-    # without a separate sync_agent_skills upload before tools can access it.
-    supports_lazy_agent_skill_isolation: bool = False
-    # Opt in only with can_preserve_skill_view: durable batch items may then
-    # pin a thread view to share the sandbox of the lead that submitted them.
-    supports_skill_view_pinning: bool = False
-
-    _signal_handlers_deferred = False
-
-    def require_isolated_skill_scope(self) -> None:
-        """Require isolation and a live workspace shared with the thread sandbox."""
-        provider_name = type(self).__name__
-        if not self.supports_agent_skill_isolation:
-            raise SandboxRuntimeError(f"Sandbox provider {provider_name} cannot enforce subagent skill filesystem isolation")
-        if not self.uses_thread_data_mounts:
-            raise SandboxRuntimeError(
-                f"Sandbox provider {provider_name} cannot share the thread workspace with a separate subagent skill view. "
-                "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
-                "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
-            )
-
-    def can_preserve_skill_view(self, thread_id: str, *, user_id: str, view_signature: str) -> bool:
-        """Whether this scope's sandbox shows that thread view revision.
-
-        Asked under the thread's projection lock, only when
-        ``supports_skill_view_pinning`` is set, before a durable batch item
-        pins the host view (``view_signature`` from its manifest) to share the
-        lead's sandbox. True vouches that the view the provider installed in
-        the sandbox is that revision, and that it installs nothing else while
-        the host view stays pinned. Code running in the sandbox with write
-        access to the view can still change it, as it can for the lead. The
-        default keeps such items on their own skill view; providers with live
-        thread mounts can give them one. This lookup reads only in-memory
-        state.
-        """
-        return False
-
-    def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
-        """Whether this scope needs eager synchronization on a lazy provider.
-
-        Providers can require eager acquisition and strict ``sync_agent_skills``
-        when an active or initializing remote could reuse an older skill view.
-        This lookup reads only in-memory state.
-        """
-        return False
-
-    def _register_signal_handlers(self) -> None:
-        """Install process signal handlers for providers that own sandbox resources."""
-
-    def _register_or_defer_signal_handlers(self) -> None:
-        if threading.current_thread() is threading.main_thread():
-            self._register_signal_handlers()
-        else:
-            self._signal_handlers_deferred = True
-
-    @contextmanager
-    def gateway_signal_handlers(self) -> Iterator[None]:
-        """Install a worker-built provider's SIGHUP fallback for the Gateway lifespan."""
-        if not self._signal_handlers_deferred or not hasattr(signal, "SIGHUP") or threading.current_thread() is not threading.main_thread():
-            yield
-            return
-
-        previous = signal.getsignal(signal.SIGHUP)
-        if previous is None:  # A native handler cannot be restored with signal.signal().
-            yield
-            return
-        self._register_signal_handlers()
-        installed = signal.getsignal(signal.SIGHUP)
-        self._signal_handlers_deferred = False
-        try:
-            yield
-        finally:
-            if signal.getsignal(signal.SIGHUP) is installed:
-                signal.signal(signal.SIGHUP, previous)
-            self._signal_handlers_deferred = True
-
-    @abstractmethod
-    def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-        """Acquire a sandbox environment and return its ID.
-
-        Returns:
-            The ID of the acquired sandbox environment.
-        """
-        pass
-
-    async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-        """Acquire a sandbox without blocking the event loop.
-
-        Most sandbox providers expose a synchronous lifecycle API because local
-        Docker/provisioner operations are blocking. Async runtimes should call
-        this method so those blocking operations run in a worker thread instead
-        of stalling the event loop.
-        """
-        return await asyncio.to_thread(self.acquire, thread_id, user_id=user_id)
-
-    def acquire_instance(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
-        """Acquire a concrete generation, keeping the returned client and its ID together."""
-        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
-
-    async def acquire_instance_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
-        """Acquire a concrete generation without blocking the event loop."""
-        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
-
-    def report_failure(self, ref: SandboxInstanceRef, evidence: SandboxFailureEvidence) -> None:
-        """Record evidence against this exact client via an in-memory update."""
-        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
-
-    def release_instance(self, ref: SandboxInstanceRef) -> None:
-        """Return this generation only. A late release cannot park a replacement."""
-        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
-
-    def sync_agent_skills(
-        self,
-        sandbox_id: str,
-        *,
-        thread_id: str,
-        user_id: str,
-        projection: "SkillProjectionPaths",
-    ) -> None:
-        """Synchronize a prepared thread skill projection into a sandbox.
-
-        Bind-mount providers observe the stable projection roots directly and
-        use this no-op implementation. Upload-based providers override it.
-        """
-
-    async def sync_agent_skills_async(
-        self,
-        sandbox_id: str,
-        *,
-        thread_id: str,
-        user_id: str,
-        projection: "SkillProjectionPaths",
-    ) -> None:
-        """Async wrapper that keeps lifecycle ownership until sync finishes."""
-        await run_sync_lifecycle_operation(
-            self.sync_agent_skills,
-            sandbox_id,
-            thread_id=thread_id,
-            user_id=user_id,
-            projection=projection,
-        )
-
-    @abstractmethod
-    def get(self, sandbox_id: str) -> Sandbox | None:
-        """Get a sandbox environment by ID.
-
-        Args:
-            sandbox_id: The ID of the sandbox environment to retain.
-        """
-        pass
-
-    def get_scoped(
-        self,
-        sandbox_id: str,
-        *,
-        thread_id: str,
-        user_id: str,
-    ) -> Sandbox | None:
-        """Return an active sandbox only when it belongs to this identity.
-
-        This hook must remain a non-blocking in-memory lookup. Providers that
-        do not implement identity-aware lookup fail closed; the caller then
-        resolves the canonical sandbox through ``acquire``.
-        """
-        del sandbox_id, thread_id, user_id
-        return None
-
-    def delete_thread_upload(self, thread_id: str, filename: str, *, user_id: str | None) -> None:
-        """Remove the remote copy of an upload the Gateway has just deleted.
-
-        Providers that mount the Gateway's thread directory, or keep no copy
-        outside the Gateway, need nothing here.
-        """
-        del thread_id, filename, user_id
-
-    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
-        """Remove thread files the provider keeps outside the Gateway.
-
-        Called before a thread is deleted. Raise when the files could not be
-        removed so the deletion can be retried.
-        """
-        del thread_id, user_id
-
-    @contextmanager
-    def prepare_thread_storage_deletion(self, thread_id: str, *, user_id: str | None) -> Iterator[Callable[[], None]]:
-        """Reserve cleanup resources without deleting files. Release even if the purge is skipped.
-
-        Providers that need capacity should acquire it before yielding. The
-        Gateway calls the yielded purge only after worker shutdown.
-        """
-        yield partial(self.delete_thread_storage, thread_id, user_id=user_id)
-
-    @abstractmethod
-    def release(self, sandbox_id: str) -> None:
-        """Release a sandbox environment.
-
-        Args:
-            sandbox_id: The ID of the sandbox environment to destroy.
-        """
-        pass
-
-    def reset(self) -> None:
-        """Clear cached state that survives provider instance replacement.
-
-        Provider overrides can release resources and make the instance unusable.
-        """
-        pass
-
-    def sandbox_network_mode(self) -> str:
-        """Return the provider's effective outbound network mode."""
-        return "open"
-
-    def sandbox_network_temporary_grant_ttl(self) -> int:
-        return 300
-
-    def consume_network_policy_events(self, sandbox_id: str) -> list[dict[str, object]]:
-        """Claim the oldest unsurfaced trusted-proxy event for a sandbox.
-
-        Providers without a managed network policy use the empty default.
-        """
-        del sandbox_id
-        return []
-
-    async def consume_network_policy_events_async(self, sandbox_id: str) -> list[dict[str, object]]:
-        return await run_sync_lifecycle_operation(
-            self.consume_network_policy_events,
-            sandbox_id,
-        )
-
-    def deny_pending_network_policy_events(self, sandbox_id: str) -> bool:
-        """Atomically deny all unsurfaced trusted-proxy events for a sandbox."""
-        del sandbox_id
-        return False
-
-    async def deny_pending_network_policy_events_async(self, sandbox_id: str) -> bool:
-        return await run_sync_lifecycle_operation(
-            self.deny_pending_network_policy_events,
-            sandbox_id,
-        )
-
-    def decide_network_policy_request(self, sandbox_id: str, request_id: str, decision: str) -> bool:
-        """Apply a user decision to one trusted-proxy event."""
-        del sandbox_id, request_id, decision
-        return False
-
-    async def decide_network_policy_request_async(self, sandbox_id: str, request_id: str, decision: str) -> bool:
-        return await run_sync_lifecycle_operation(
-            self.decide_network_policy_request,
-            sandbox_id,
-            request_id,
-            decision,
-        )
 
 
 class _BindingToken:
@@ -347,10 +100,11 @@ _default_sandbox_factory_path: str | None = None
 _default_sandbox_provider_binding: EffectiveSandboxBindingSpec | None = None
 _active_sandbox_binding: EffectiveSandboxBindingSpec | None = None
 _active_binding_token: _BindingToken | None = None
+_cached_provider_config_view_pair: tuple[EffectiveSandboxBindingSpec, SandboxProviderConfigView] | None = None
 _lifecycle_generation: int = 0
 _state_generation: int = 0
 # Guards every read and write of
-# `(_default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation)`
+# `(_default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation)`
 # as a single atomic tuple. The singleton is
 # reachable from more than one OS thread (e.g. the main event loop and the Feishu
 # channel thread, which runs its own loop), so a bare check-then-create can double
@@ -897,7 +651,7 @@ def _release_sandbox_binding_adoption(spec: EffectiveSandboxBindingSpec) -> bool
     unborrowed host-warmed provider if present) and returns ``True``.
     """
     global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding
-    global _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    global _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation
     detached_provider: SandboxProvider | None = None
     with _provider_lock:
         if _active_sandbox_binding is not spec or _active_binding_token is None:
@@ -915,6 +669,7 @@ def _release_sandbox_binding_adoption(spec: EffectiveSandboxBindingSpec) -> bool
             _active_binding_token.rolled_back = True
             _active_sandbox_binding = None
             _active_binding_token = None
+            _cached_provider_config_view_pair = None
             _lifecycle_generation += 1
             _state_generation += 1
             released = True
@@ -952,7 +707,7 @@ def _shutdown_unadopted_sandbox_binding(spec: EffectiveSandboxBindingSpec) -> bo
     constructed the provider) keeps both intact.
     """
     global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding
-    global _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    global _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation
     provider: SandboxProvider | None = None
     factory_path: str | None = None
     provider_binding: EffectiveSandboxBindingSpec | None = None
@@ -980,6 +735,7 @@ def _shutdown_unadopted_sandbox_binding(spec: EffectiveSandboxBindingSpec) -> bo
                 binding_token.rolled_back = True
             _active_sandbox_binding = None
             _active_binding_token = None
+            _cached_provider_config_view_pair = None
             _lifecycle_generation += 1
             _state_generation += 1
             state_gen_at_detach = _state_generation
@@ -1022,7 +778,7 @@ def _rollback_sandbox_binding(spec: EffectiveSandboxBindingSpec) -> bool:
     when it is still *spec*, no provider has been constructed for it yet, and no
     other caller has adopted the binding.
     """
-    global _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    global _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation
     blocked_reason: str | None = None
     with _provider_lock:
         if _active_sandbox_binding is not spec:
@@ -1039,6 +795,7 @@ def _rollback_sandbox_binding(spec: EffectiveSandboxBindingSpec) -> bool:
                 _active_binding_token.rolled_back = True
             _active_sandbox_binding = None
             _active_binding_token = None
+            _cached_provider_config_view_pair = None
             _lifecycle_generation += 1
             _state_generation += 1
             return True
@@ -1281,7 +1038,7 @@ def reset_sandbox_provider() -> None:
     Do not reuse the detached provider after reset.
     Use `shutdown_sandbox_provider()` for proper cleanup.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation
     # Detach references under the lock, then run the provider's `reset()`
     # callback outside it (see the `_provider_lock` note).
     with _provider_lock:
@@ -1293,6 +1050,7 @@ def reset_sandbox_provider() -> None:
         _default_sandbox_provider_binding = None
         _active_sandbox_binding = None
         _active_binding_token = None
+        _cached_provider_config_view_pair = None
         _lifecycle_generation += 1
         _state_generation += 1
     if provider is not None:
@@ -1312,7 +1070,7 @@ def shutdown_sandbox_provider() -> None:
     callbacks run outside the registry lock; discard execution leases only
     after successful shutdown.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation
     # Detach references under the lock, then run the (potentially slow)
     # `shutdown()` callback outside it (see the `_provider_lock` note).
     with _provider_lock:
@@ -1328,6 +1086,7 @@ def shutdown_sandbox_provider() -> None:
         _default_sandbox_provider_binding = None
         _active_sandbox_binding = None
         _active_binding_token = None
+        _cached_provider_config_view_pair = None
         _lifecycle_generation += 1
         _state_generation += 1
         expected_state_generation = _state_generation
@@ -1375,7 +1134,7 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
         provider: The SandboxProvider instance to use.
         factory_path: Optional ``pkg.mod:Class`` path associated with ``provider``.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _state_generation
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _state_generation
     normalized_factory_path = factory_path
     if isinstance(factory_path, str) and factory_path.strip():
         try:
@@ -1389,8 +1148,38 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
         _default_sandbox_provider_binding = None
         _active_sandbox_binding = None
         _active_binding_token = None
+        _cached_provider_config_view_pair = None
         _state_generation += 1
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
         discard_sandbox_lease_manager(previous)
+
+
+def _host_provider_config_view_resolver() -> SandboxProviderConfigView | None:
+    """Expose the active in-memory binding spec as a cached, zero-I/O sandbox API view."""
+    global _cached_provider_config_view_pair
+    with _provider_lock:
+        spec = _active_sandbox_binding
+        if spec is None:
+            _cached_provider_config_view_pair = None
+            return None
+        cached = _cached_provider_config_view_pair
+        if cached is not None and cached[0] is spec:
+            return cached[1]
+    view = SandboxProviderConfigView(
+        provider_id=spec.provider_id,
+        factory_path=spec.factory_path,
+        options=spec.effective_options,
+        config_fingerprint=spec.config_fingerprint,
+    )
+    with _provider_lock:
+        if _active_sandbox_binding is spec:
+            cached = _cached_provider_config_view_pair
+            if cached is not None and cached[0] is spec:
+                return cached[1]
+            _cached_provider_config_view_pair = (spec, view)
+    return view
+
+
+register_provider_config_view_resolver(_host_provider_config_view_resolver)

@@ -1,0 +1,137 @@
+name: Sandbox API Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'backend/packages/sandbox-api/**'
+      - 'backend/packages/harness/pyproject.toml'
+      - 'backend/packages/harness/deerflow/sandbox/**'
+      - 'backend/packages/harness/deerflow/config/paths.py'
+      - 'backend/packages/harness/deerflow/config/sandbox_config.py'
+      - 'backend/packages/harness/deerflow/skills/projection.py'
+      - 'backend/packages/harness/deerflow/community/**'
+      - 'backend/pyproject.toml'
+      - 'backend/uv.lock'
+      - 'backend/tests/test_sandbox_api_contract.py'
+      - '.github/workflows/sandbox-api-check.yml'
+      - '.github/workflows/publish-sandbox-api.yml'
+  push:
+    branches: [main, "*-dev"]
+    paths:
+      - 'backend/packages/sandbox-api/**'
+      - 'backend/packages/harness/pyproject.toml'
+      - 'backend/packages/harness/deerflow/sandbox/**'
+      - 'backend/packages/harness/deerflow/config/paths.py'
+      - 'backend/packages/harness/deerflow/config/sandbox_config.py'
+      - 'backend/packages/harness/deerflow/skills/projection.py'
+      - 'backend/packages/harness/deerflow/community/**'
+      - 'backend/pyproject.toml'
+      - 'backend/uv.lock'
+      - 'backend/tests/test_sandbox_api_contract.py'
+      - '.github/workflows/sandbox-api-check.yml'
+      - '.github/workflows/publish-sandbox-api.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-api-check-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  check-sandbox-api:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.1'
+      - name: Verify lockfile and run sandbox API contract tests
+        working-directory: backend
+        run: |
+          uv lock --check
+          uv sync --locked
+          uv run --locked pytest tests/test_sandbox_api_contract.py -q
+      - name: Build deerflow-sandbox-api wheel and sdist
+        working-directory: backend
+        run: uv build --package deerflow-sandbox-api --out-dir ../dist-sandbox-api
+      - name: Smoke-test wheel in isolated zero-dependency environment
+        shell: bash
+        run: |
+          uv venv --python 3.12 /tmp/sandbox-api-smoke
+          uv pip install --python /tmp/sandbox-api-smoke/bin/python --no-deps dist-sandbox-api/deerflow_sandbox_api-*.whl
+          /tmp/sandbox-api-smoke/bin/python - <<'PY'
+          import asyncio
+          import sys
+          import typing
+          from pathlib import Path
+          from types import SimpleNamespace
+
+          import deerflow_sandbox_api
+          from deerflow_sandbox_api import (
+              SANDBOX_API_VERSION,
+              CommandOutput,
+              Sandbox,
+              SandboxProvider,
+              SandboxProviderConfigView,
+              SkillProjectionPathsProtocol,
+              get_active_provider_config_view,
+              use_provider_config_view,
+              validate_extra_env,
+          )
+
+          for forbidden in ("deerflow", "pydantic", "regex", "redis", "httpx", "langchain", "langgraph", "fastapi"):
+              assert forbidden not in sys.modules, f"forbidden module loaded: {forbidden}"
+          assert (Path(deerflow_sandbox_api.__file__).parent / "py.typed").is_file(), "py.typed missing from built wheel"
+
+          class _SmokeSandbox(Sandbox):
+              def execute_command(self, command, env=None, timeout=None):
+                  validate_extra_env(env)
+                  return CommandOutput("ok", 0)
+              def read_file(self, path, start_line=None, end_line=None):
+                  return ""
+              def download_file(self, path, *, max_bytes=None):
+                  return b""
+              def list_dir(self, path, max_depth=2):
+                  return []
+              def write_file(self, path, content, append=False):
+                  pass
+              def glob(self, path, pattern, *, include_dirs=False, max_results=200):
+                  return [], False
+              def grep(self, path, pattern, *, glob=None, literal=False, case_sensitive=False, max_results=100):
+                  return [], False
+              def update_file(self, path, content):
+                  pass
+
+          class _SmokeProvider(SandboxProvider):
+              def __init__(self):
+                  self.sb = _SmokeSandbox("smoke-1")
+              def acquire(self, thread_id=None, *, user_id=None):
+                  return self.sb.id
+              def get(self, sandbox_id):
+                  return self.sb if sandbox_id == self.sb.id else None
+              def release(self, sandbox_id):
+                  pass
+
+          hints = typing.get_type_hints(SandboxProvider.sync_agent_skills)
+          assert hints["projection"] is SkillProjectionPathsProtocol
+
+          provider = _SmokeProvider()
+          proj = SimpleNamespace(public=Path("/p"), custom=Path("/c"), legacy=Path("/l"), integrations=Path("/i"))
+          assert isinstance(proj, SkillProjectionPathsProtocol)
+          asyncio.run(provider.sync_agent_skills_async("smoke-1", thread_id="t1", user_id="u1", projection=proj))
+
+          view = SandboxProviderConfigView(provider_id="smoke", factory_path="smoke:Provider", options={"k": "v"}, config_fingerprint="fp")
+          assert hash(view) == hash(SandboxProviderConfigView(provider_id="smoke", factory_path="smoke:Provider", config_fingerprint="fp"))
+          with use_provider_config_view(view):
+              assert get_active_provider_config_view() is view
+          assert get_active_provider_config_view() is None
+          assert "deerflow" not in sys.modules
+          print(f"OK: isolated wheel smoke check passed for deerflow-sandbox-api=={SANDBOX_API_VERSION}")
+          PY

@@ -1,10 +1,11 @@
 # Backend (`backend/`)
 
 The Python backend: the publishable harness in `packages/harness/deerflow/`, the
-public extension contract in `packages/extension-api/`, and the unpublished
-Gateway and IM channels in `app/`. In every deployment the agent runtime runs
-inside the Gateway. Design docs are in [docs/](docs/); start with
-[ARCHITECTURE.md](docs/ARCHITECTURE.md) and [API.md](docs/API.md).
+public extension contract in `packages/extension-api/`, the zero-dependency
+sandbox provider contract in `packages/sandbox-api/` (`deerflow-sandbox-api`),
+and the unpublished Gateway and IM channels in `app/`. In every deployment the
+agent runtime runs inside the Gateway. Design docs are in [docs/](docs/); start
+with [ARCHITECTURE.md](docs/ARCHITECTURE.md) and [API.md](docs/API.md).
 
 ## Guides by area
 

@@ -860,3 +860,26 @@ This is the difference between a chatbot with tool access and an agent with an a
 ├── workspace/        ← agents' working directory
 └── outputs/          ← final deliverables
 ```
+
+## Building an External Sandbox Provider
+
+External sandbox provider packages can depend on the standalone,
+zero-dependency `deerflow-sandbox-api` package (`backend/packages/sandbox-api/`)
+instead of `deerflow-harness`. It ships the pure-stdlib `Sandbox` and
+`SandboxProvider` contracts, `SkillProjectionPathsProtocol`, `CommandOutput`,
+`ReadFailureText`, `validate_extra_env`, `WarmPoolLifecycleMixin`,
+`AcquireSerializer`, scope-token identity helpers, and remote `list_dir` /
+`glob` / `grep` parsing helpers from one stable top-level module
+(`from deerflow_sandbox_api import ...`).
+
+To read active provider options without touching `config.yaml` or importing host
+internals, call `get_active_provider_config_view()`, which returns a narrow,
+deeply frozen `SandboxProviderConfigView` backed by the host's in-memory binding
+(`repr()` / `str()` print option keys only so values are not echoed in logs or
+tracebacks, while providers read configured values from `view.options`; note
+that Pydantic `SecretStr` entries from host config stay `SecretStr` objects and
+should be unwrapped with `.get_secret_value()` when needed). In
+offline provider unit tests, bind a synthetic view with
+`with use_provider_config_view(view):` (or `use_provider_config_view(None)` to
+suppress any host binding) and run the provider's test suite with no DeerFlow
+checkout installed.

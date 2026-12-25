@@ -1,0 +1,22 @@
+[project]
+name = "deerflow-sandbox-api"
+version = "0.1.0"
+description = "Zero-dependency public contracts and shared remote helpers for DeerFlow sandbox providers"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+# Strictly stdlib-only so external sandbox provider repos can install and test
+# offline without pulling deerflow-harness, Pydantic, LangGraph, or regex.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/bytedance/deer-flow"
+Repository = "https://github.com/bytedance/deer-flow"
+Issues = "https://github.com/bytedance/deer-flow/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["deerflow_sandbox_api"]

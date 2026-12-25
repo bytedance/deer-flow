@@ -482,11 +482,11 @@ You need **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/) (recommended),
 and an `ovsa` built from OpenViking's `feat/vika` branch. Check out that
 branch before following the [SuperAgent source setup](https://github.com/volcengine/OpenViking/blob/feat/vika/superagent/docs/installation-reference.md#running-from-source).
 
-`deerflow-harness` and its workspace dependency `deerflow-extension-api` are
-not yet published on PyPI, so install DeerFlow from source using one of the
-following methods. `langgraph-checkpoint-sqlite` (`>=3.1.2,<3.2`) is already
-declared as a core dependency of `deerflow-harness` and is installed
-automatically.
+`deerflow-harness` and its workspace dependencies `deerflow-extension-api` and
+`deerflow-sandbox-api` are not yet published on PyPI, so install DeerFlow from
+source using one of the following methods. `langgraph-checkpoint-sqlite`
+(`>=3.1.2,<3.2`) is already declared as a core dependency of `deerflow-harness`
+and is installed automatically.
 
 #### Option 1: Repository checkout with `uv sync` (recommended)
 
@@ -515,7 +515,8 @@ export DEER_FLOW_CONFIG_PATH="/path/to/deer-flow/config.yaml"
 If you want `deerflow` on `PATH` so SuperAgent can locate the Python
 interpreter automatically via the `deerflow` script's `#!` shebang, install
 from a local checkout or directly from GitHub with `uv tool` (which resolves
-the sibling `deerflow-extension-api` workspace package automatically):
+the sibling `deerflow-extension-api` and `deerflow-sandbox-api` workspace
+packages automatically):
 
 ```bash
 # From a local checkout:
@@ -535,11 +536,11 @@ from disk).
 
 > [!NOTE]
 > If you install into an existing virtual environment with standard `pip`
-> instead of `uv`, pass `'mcp<2'` along with both workspace packages together
-> because `deerflow-extension-api` is not on PyPI:
+> instead of `uv`, pass `'mcp<2'` along with all workspace packages together
+> because `deerflow-extension-api` and `deerflow-sandbox-api` are not on PyPI:
 >
 > ```bash
-> pip install 'mcp<2' ./backend/packages/extension-api ./backend/packages/harness
+> pip install 'mcp<2' ./backend/packages/extension-api ./backend/packages/sandbox-api ./backend/packages/harness
 > ```
 
 #### Model configuration and credentials

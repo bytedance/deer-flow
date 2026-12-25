@@ -1,6 +1,6 @@
 """Reproducible bounded export measurements against production entry points.
 
-Run from backend with PYTHONPATH=packages/harness:packages/extension-api:.:
+Run from backend with PYTHONPATH=packages/harness:packages/extension-api:packages/sandbox-api:.:
     python scripts/benchmark/skill_export.py
 Each workload uses a fresh process; RSS is that process's peak, including imports.
 No scripts, network, models, or security scanners are invoked by this benchmark.

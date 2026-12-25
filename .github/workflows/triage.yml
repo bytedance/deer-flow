@@ -76,15 +76,15 @@ jobs:
             // ---- area: replaces .github/labeler.yml (path -> area) ----
             const AREA_RULES = [
               ['area:frontend', [/^frontend\//]],
-              // Cover both backend packages. Keep the harness exclusions aligned
-              // with the dedicated tree rules below; the offline replay checks this.
+              // Cover backend packages not owned by a dedicated area below. Keep the
+              // harness exclusions aligned with the dedicated tree rules; the offline replay checks this.
               ['area:backend',  [
                 /^backend\/app\//,
                 /^backend\/packages\/harness\/(?!deerflow\/(?:agents|subagents|reflection|sandbox|skills|mcp)\/)/,
                 /^backend\/packages\/extension-api\//,
               ]],
               ['area:agents',   [/^backend\/packages\/harness\/deerflow\/(agents|subagents|reflection)\//, /(^|\/)langgraph\.json$/, /^backend\/.*\/prompts\//]],
-              ['area:sandbox',  [/^docker\//, /^backend\/packages\/harness\/deerflow\/sandbox\//, /(^|\/)Dockerfile$/]],
+              ['area:sandbox',  [/^docker\//, /^backend\/packages\/harness\/deerflow\/sandbox\//, /^backend\/packages\/sandbox-api\//, /(^|\/)Dockerfile$/]],
               ['area:skills',   [/^skills\//, /^backend\/packages\/harness\/deerflow\/skills\//, /^frontend\/src\/core\/skills\//]],
               ['area:mcp',      [/^backend\/packages\/harness\/deerflow\/mcp\//, /^frontend\/src\/core\/mcp\//]],
               // deploy/ holds the Helm chart, which is release/deploy tooling like

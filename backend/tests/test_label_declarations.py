@@ -233,6 +233,8 @@ def test_pr_area_labels_cover_backend_packages():
     cases = [
         ([f"{harness}/pyproject.toml", "backend/uv.lock"], {"area:backend", "area:deps"}),
         (["backend/packages/extension-api/deerflow_extension_api/__init__.py"], {"area:backend"}),
+        (["backend/packages/sandbox-api/deerflow_sandbox_api/__init__.py"], {"area:sandbox"}),
+        (["backend/packages/sandbox-api/pyproject.toml"], {"area:sandbox", "area:deps"}),
         ([f"{harness}/deerflow/__init__.py"], {"area:backend"}),
         ([f"{harness}/deerflow/agents_extra/example.py"], {"area:backend"}),
         (
