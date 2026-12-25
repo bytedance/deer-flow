@@ -75,6 +75,7 @@ from app.gateway.services import (
     build_thread_checkpoint_state_accessor,
     format_step_limit_fallback_message,
     read_wait_run_result,
+    refresh_fenced_run_snapshot,
     serialize_wait_run_status,
     sse_consumer,
     start_run,
@@ -221,9 +222,16 @@ def _scope_http_run_idempotency_key(request: Request, thread_id: str, key: str |
 
 
 async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    """Return a response record reflecting durable status/error/stop reason.
+
+    Hydrated ``store_only`` records are detached copies and are updated in
+    place. A local record on a former owner whose lease was lost or whose
+    terminal status was not durably persisted must remain fenced in memory, so
+    we return a separate durable snapshot instead when it matches the original
+    thread and run incarnation.
+    """
     if not getattr(record, "store_only", False):
-        return record
+        return await refresh_fenced_run_snapshot(run_mgr, record)
     store = getattr(run_mgr, "_store", None)
     get = getattr(store, "get", None)
     if get is None:

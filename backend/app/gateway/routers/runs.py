@@ -16,6 +16,7 @@ from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
     read_wait_run_result,
+    refresh_fenced_run_snapshot,
     serialize_wait_run_status,
     sse_consumer,
     start_run_reporting_reuse,
@@ -75,6 +76,7 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
         completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
 
     if completed:
+        record = await refresh_fenced_run_snapshot(run_mgr, record)
         return await read_wait_run_result(request, record)
 
     return serialize_wait_run_status(record)

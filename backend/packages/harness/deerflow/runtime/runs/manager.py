@@ -1302,6 +1302,39 @@ class RunManager:
             logger.warning("Failed to map store row for run %s", run_id, exc_info=True)
             return None
 
+    async def get_store_record(
+        self,
+        run_id: str,
+        *,
+        user_id: str | None = None,
+        raise_on_store_error: bool = False,
+    ) -> RunRecord | None:
+        """Return a detached store-only snapshot of the durable row, bypassing local cache.
+
+        A worker that lost its run lease keeps a stale local record, so ``get``
+        keeps returning that cached record instead of the durable row written by
+        the peer that recovered the orphan. Observers on the former owner use
+        this snapshot to see the matching durable outcome.
+        """
+        if self._store is None:
+            return None
+        try:
+            row = await self._store.get(run_id, user_id=user_id)
+        except Exception:
+            if raise_on_store_error:
+                raise
+            logger.warning("Failed to hydrate run %s from store", run_id, exc_info=True)
+            return None
+        if row is None:
+            return None
+        try:
+            return self._record_from_store(row)
+        except Exception:
+            if raise_on_store_error:
+                raise
+            logger.warning("Failed to map store row for run %s", run_id, exc_info=True)
+            return None
+
     async def aget(
         self,
         run_id: str,
