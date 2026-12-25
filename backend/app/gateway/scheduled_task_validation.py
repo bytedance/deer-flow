@@ -288,6 +288,17 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             if not isinstance(raw_cron, str):
                 raise scheduler_error(422, "invalid_schedule", "cron schedule requires schedule_spec.cron")
             schedule_spec["cron"] = normalize_cron_expression(raw_cron)
+            # Older stored rows may not have gone through the current API.
+            # Normalize a copy for comparison; a valid edit must still be
+            # able to replace a malformed historical definition.
+            if existing["schedule_type"] == "cron" and isinstance(previous_spec, dict):
+                previous_spec = dict(previous_spec)
+                previous_cron = previous_spec.get("cron")
+                if isinstance(previous_cron, str):
+                    try:
+                        previous_spec["cron"] = normalize_cron_expression(previous_cron)
+                    except ValueError:
+                        pass
         if schedule_type == "interval":
             every_seconds = validate_interval_seconds(schedule_spec, scheduler_config.min_once_delay_seconds)
             previous_seconds = None
@@ -303,6 +314,10 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
                 upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
         else:
             upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
+            # A PATCH may echo the cron definition while changing only metadata.
+            # Keep the enabled cursor: the next poll may not have claimed it yet.
+            if schedule_type == existing["schedule_type"] == "cron" and existing["status"] == "enabled" and schedule_spec == previous_spec and timezone == existing["timezone"] and existing.get("next_run_at") is not None:
+                upcoming = _as_datetime(existing["next_run_at"])
     except (ValueError, OverflowError) as exc:
         raise scheduler_error(422, "invalid_schedule", str(exc)) from exc
     # An unchanged future instant already passed admission; editing other fields does not re-apply the creation-time minimum delay.
