@@ -16,7 +16,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import PurePosixPath
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, NamedTuple, TypeVar
 
 from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, abort_connection_transport, shutdown_private_loop
 from app.channels.commands import is_feishu_task_command, is_known_channel_command, strip_leading_mentions
@@ -269,37 +269,126 @@ def _fitting_prefix_end(text: str, start: int, budget: int) -> tuple[int, int]:
     return end, last_newline
 
 
-def _clip_card_text(text: str, marker: str = _CARD_TRUNCATION_MARKER) -> str:
-    """Clip *text* to one card, ending it with *marker* when anything was cut."""
-    budget = _card_text_budget()
+def _clip_card_text(text: str, marker: str = _CARD_TRUNCATION_MARKER, *, reserve: int = 0) -> str:
+    """Clip *text* to one card, ending it with *marker* when anything was cut.
+
+    *reserve* is the number of bytes the caller adds to the card around *text*.
+    """
+    budget = _card_text_budget() - reserve
     if _card_text_bytes(text) <= budget:
         return text
     end, _ = _fitting_prefix_end(text, 0, budget - _card_text_bytes(marker))
     return text[:end] + marker
 
 
+# One line that opens or closes a fenced code block (a line without its newline).
+_FENCE_LINE = re.compile(r"[ \t]*(?P<marker>`{3,}|~{3,})(?P<info>[^\n]*?)[ \t]*\r?")
+
+
+class _OpenFence(NamedTuple):
+    marker: str  # the fence characters, which the closing line repeats
+    opener: str  # the whole opening line, indentation and language tag included
+
+
+def _fence_after_line(fence: _OpenFence | None, line: str) -> _OpenFence | None:
+    """The code block that is open after *line*, given the one open before it."""
+    match = _FENCE_LINE.fullmatch(line.rstrip("\n"))
+    if match is None:
+        return fence
+    marker, info = match["marker"], match["info"]
+    if fence is None:
+        # A backtick fence's info string cannot hold a backtick: that is inline code.
+        if marker[0] == "`" and "`" in info:
+            return None
+        return _OpenFence(marker, line.rstrip("\r\n"))
+    if marker[0] == fence.marker[0] and len(marker) >= len(fence.marker) and not info:
+        return None
+    return fence
+
+
+def _carried_fence(fence: _OpenFence | None, budget: int) -> _OpenFence | None:
+    """*fence* when it is short enough to be closed and reopened across cards."""
+    if fence is not None and _card_text_bytes(fence.opener) + _card_text_bytes("\n" + fence.marker) <= budget // 4:
+        return fence
+    return None
+
+
+def _fence_close(body: str, fence: _OpenFence) -> str:
+    return ("" if body.endswith("\n") else "\n") + fence.marker
+
+
+def _card_end(text: str, start: int, budget: int, fence: _OpenFence | None, total_budget: int) -> tuple[int, _OpenFence | None, str]:
+    """Where the card that begins at *start* ends, the code block open there, and the line that closes it.
+
+    The card ends after the last line that fits *budget*. A block still open at
+    the end of a card that does not finish the text is closed there (the closing
+    line counts against *budget*), and the next card reopens it. A split is not
+    placed straight after a block's opener or straight before its closing line,
+    which would leave an empty block.
+    """
+    used = 0
+    pos = start
+    best: tuple[int, _OpenFence | None, str] | None = None
+    in_block = 0  # lines of the open block that this card holds so far
+    while pos < len(text):
+        newline = text.find("\n", pos)
+        line_end = len(text) if newline < 0 else newline + 1
+        line = text[pos:line_end]
+        cost = _card_text_bytes(line)
+        if used + cost > budget:
+            break
+        used += cost
+        after = _fence_after_line(fence, line)
+        in_block = in_block + 1 if after is not None and fence is not None else 0
+        fence = after
+        pos = line_end
+        if pos >= len(text):
+            best = (pos, fence, "")  # the whole rest fits: no split, nothing to close
+            break
+        carried = _carried_fence(fence, total_budget)
+        if carried is None:
+            best = (pos, fence, "")
+            continue
+        closing = _fence_close(text[start:pos], carried)
+        next_line = text[pos : (text.find("\n", pos) + 1) or len(text)]
+        if in_block and used + _card_text_bytes(closing) <= budget and _fence_after_line(fence, next_line) is not None:
+            best = (pos, fence, closing)
+    if best is not None:
+        return best
+    # No line fits on its own: cut inside the first one.
+    carried = _carried_fence(fence, total_budget)
+    reserve = _card_text_bytes("\n" + carried.marker) if carried else 0
+    end, _ = _fitting_prefix_end(text, start, budget - reserve)
+    end = max(end, start + 1)  # always advance, even past an oversized character
+    return end, fence, _fence_close(text[start:end], carried) if carried else ""
+
+
 def _split_card_text(text: str) -> list[str]:
     """Split *text* into cards, preferring line boundaries so markdown survives.
 
-    Each newline stays on the tail of its card, so the cards join back to
-    the original text. Past ``FEISHU_MAX_CARDS_PER_REPLY`` the last card is
-    clipped instead.
+    Each newline stays on the tail of its card, so cards without a split code
+    block join back to the original text. A code block that a split cuts open is
+    closed at the end of its card and reopened, with its language tag, at the
+    start of the next, so every card renders it as code; those fence lines are
+    the only text the cards add. Past ``FEISHU_MAX_CARDS_PER_REPLY`` the last
+    card is clipped instead.
     """
     budget = _card_text_budget()
     if _card_text_bytes(text) <= budget:
         return [text]
     cards: list[str] = []
     start = 0
+    fence: _OpenFence | None = None
     while start < len(text):
+        carried = _carried_fence(fence, budget)
+        prefix = carried.opener + "\n" if carried is not None else ""
+        prefix_bytes = _card_text_bytes(prefix)
         if len(cards) == FEISHU_MAX_CARDS_PER_REPLY - 1:
             logger.warning("[Feishu] reply of %d characters exceeds %d cards, clipping the last one", len(text), FEISHU_MAX_CARDS_PER_REPLY)
-            cards.append(_clip_card_text(text[start:]))
+            cards.append(prefix + _clip_card_text(text[start:], reserve=prefix_bytes))
             break
-        end, last_newline = _fitting_prefix_end(text, start, budget)
-        if end < len(text) and last_newline >= start:
-            end = last_newline + 1
-        end = max(end, start + 1)  # always advance, even past an oversized character
-        cards.append(text[start:end])
+        end, fence, closing = _card_end(text, start, budget - prefix_bytes, fence, budget)
+        cards.append(prefix + text[start:end] + closing)
         start = end
     return cards
 
