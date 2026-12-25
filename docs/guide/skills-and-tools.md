@@ -83,9 +83,17 @@ The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
 
-The data-analysis console preview displays carriage returns and line feeds in
-column names and values as `\r` and `\n` so each result row fits on one line.
+The data-analysis console displays carriage returns and line feeds as `\r`
+and `\n` in table and column names, sample rows (`inspect`), query results
+(`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
+
+When stdout uses a limited encoding, such as a Windows code page in a pipe,
+the CLI escapes only characters it cannot print (for example, `茶` as `\u8336`).
+Exported files keep the original Unicode text.
+
+If a SQL query fails, the CLI reports the error on stderr and exits with
+status 1. Any existing file at `--output-file` keeps its previous contents.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
@@ -254,6 +262,8 @@ Its optional `is_instrumental` field accepts the JSON booleans `true` and `false
 If `MINIMAX_API_KEY` is missing, the CLI prints the error to stderr, exits with status 1, and preserves any existing output file.
 
 The bundled skill-creator trigger evaluator drains CLI output through EOF, so a completed subprocess does not turn a recorded skill trigger into a false negative.
+The skill-creator optimizer requires unique query text in `--eval-set` so the same prompt cannot appear in both training and held-out scores. Use `--runs-per-query` for repeated trials.
+
 The bundled skill-creator description optimizer reads YAML frontmatter consistently with skill validation, preserving quoted strings and multiline descriptions. Its scripts require PyYAML, as does the skill package validator. Invalid skill metadata is reported on stderr with a nonzero exit status rather than a traceback.
 
 Skills are loaded progressively — only when the task needs them, not all at once. This keeps the context window lean and makes DeerFlow work well even with token-sensitive models.
@@ -271,6 +281,9 @@ The bundled chart-visualization command does the same for an unknown chart tool,
 a spec missing `tool`, or a chart-service HTTP failure. Successful chart URLs,
 including spreadsheets (`generate_spreadsheet`), stay on stdout. A mixed batch
 still prints URLs for the charts that succeeded, then exits with status 1.
+The `tool` field must be a string naming a registered chart tool. The CLI rejects
+inherited names like `constructor` and arrays like `["generate_spreadsheet"]`
+before making a request.
 
 When deferred skill discovery is enabled, `describe_skill` ranks installed skills by bounded, Unicode-normalized intent-term coverage across names and descriptions. Natural multi-term requests can therefore find a relevant skill without requiring one exact phrase, while exact `select:` and required-name `+prefix` lookups remain available. Ranked searches use up to 256 characters and return up to five results; exact `select:` lists are not truncated and return all requested catalog matches.
 
@@ -308,6 +321,8 @@ File reads accept raw repository-relative paths and preserve spaces, Unicode,
 Directory listings ask for the repository's own default branch, so a repository that
 uses neither `main` nor `master` reports its current tree instead of a stale branch.
 They indicate when GitHub or the local output limit truncates the listing.
+The tree view quotes names containing nonprintable characters or backslashes
+and escapes them so each entry stays on one line. Use the original path for file reads.
 The `issues` command excludes pull requests and follows additional pages to fill
 its requested issue limit; the `prs` command remains available for pull requests.
 
@@ -337,10 +352,10 @@ every digit as text.
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. A MAP key that is a
 date, timestamp, decimal, or blob is written as its text form, because JSON
-object keys are text. A result column whose MAP keys have a UNION or TIMESTAMP_NS
-type, at any depth, stops the export before the output file is opened, because the
-DuckDB Python client can merge keys that DuckDB keeps apart, such as a DECIMAL key
-`1.50` and a DOUBLE key `1.5`, and the merged entry would be lost without an error.
+object keys are text. JSON export stops before opening the output file if a MAP
+at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
+The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
+`1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
 Use `map_entries(<column>)` to export the key-value pairs as a list, or CAST the
 keys to one plain type, such as `VARCHAR`. Two keys that would be written as the
 same JSON text also stop the export.
@@ -461,14 +476,41 @@ host, every archive member passes structural safety guards, and a content hash
 of the effective installed skill tree (including DeerFlow's injected shared
 guidance) is recorded so content changes are auditable across reinstalls.
 
-When `sandbox.use` selects the AIO provider, the same install also downloads the
+The Gateway serializes installs across workers. It stages the managed CLI,
+skill pack and any required local AIO runtime before publishing the skill
+manifest last. If preparation fails, the old installation stays in place.
+If publication fails, the installer rolls back earlier changes. Separate
+renames do not protect against a process or machine crash. An offline skill
+archive leaves the Gateway CLI under operator control.
+
+When `sandbox.use` selects the local AIO provider, the same install also downloads the
 official Linux amd64 and arm64 CLI release archives, verifies their published
 SHA-256 checksums, safely extracts one executable per architecture, and mounts
 the resulting runtime read-only at `/mnt/integrations/lark-cli/runtime`. An
 architecture-selecting launcher in that mount makes `lark-cli` available in the
 sandbox `PATH`. Air-gapped AIO deployments can pre-stage a symlink-free runtime
 tree containing `bin/lark-cli` plus both `linux-{amd64,arm64}/lark-cli` files and
-set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory.
+set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory. The source
+can be read-only. On POSIX the Gateway temporarily grants owner write access
+to its managed directories during the update and restores their permissions
+after success or rollback. The source tree and the sandbox's read-only
+mount remain unchanged.
+
+Local AIO sandboxes that already mount the runtime can use an upgraded or
+downgraded CLI without restarting. The installer keeps the mounted directory
+in place and replaces each executable atomically. A running CLI process can
+finish on its original binary. The files switch individually, so concurrent
+commands can see different versions during an upgrade.
+
+If the first install fails during publication, the installer can leave an
+empty mount point. The runtime reports that it is unavailable until a retry
+succeeds. Sandboxes that mounted the directory during the failed install
+pick up the CLI on retry.
+
+If an older Gateway version left a sandbox with an empty mount after a
+successful upgrade, wait for active tasks to finish and restart that Docker
+container. Recreate sandboxes that started before the runtime directory
+existed so they can mount it.
 
 > **Sandbox trust boundary:** the browser never receives the Lark app secret, but
 > agent conversations run `lark-cli` inside the sandbox, so the per-user
@@ -603,6 +645,14 @@ For You.com `web_search`, set `include_domains` and `exclude_domains` in
 with or without an API key. See
 [You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
 for limits and empty results.
+
+For Serply `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter `search`, `news` and `scholar` results before applying
+`max_results`. Each list accepts up to 10 domains. Omit it or use `[]` for
+no restriction. Exclusions take priority and cover subdomains. Scholar keeps
+matching articles even when it must clear an out-of-scope PDF link. See
+[Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
+for an example and details on empty results.
 
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set

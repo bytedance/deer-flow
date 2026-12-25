@@ -22,7 +22,10 @@ import {
   extensionDirectoryCategories,
   type ExtensionCategory,
 } from "@/core/extensions/documentation";
-import { useFrontendExtensions } from "@/core/extensions/hooks";
+import {
+  useExtensionCatalog,
+  useFrontendExtensions,
+} from "@/core/extensions/hooks";
 import { pluginPages } from "@/core/extensions/pages";
 import { extensionIcon } from "@/core/extensions/registry";
 import { useI18n } from "@/core/i18n/hooks";
@@ -183,6 +186,7 @@ function CatalogExtensionRow({
 export function ExtensionGallery({ query = "" }: { query?: string }) {
   const { t, locale } = useI18n();
   const dir = t.extensions.directory;
+  const catalog = useExtensionCatalog();
   const publicQuery = useFrontendExtensions();
   const params = useSearchParams();
   const router = useRouter();
@@ -197,6 +201,7 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
     publicQuery.data ?? [],
     t.extensions.catalog,
     locale,
+    catalog.data,
   );
   const source = publicQuery;
   const discovery: DiscoveryState = source.isPending
@@ -214,7 +219,7 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
     router.replace(`${pathname}?${next.toString()}`, { scroll: false });
   }
 
-  const status =
+  const runtimeStatus =
     discovery === "pending" ? (
       <p role="status" className="text-muted-foreground text-sm">
         {t.extensions.loading}
@@ -232,6 +237,19 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
       </div>
     ) : null;
 
+  const status = (
+    <>
+      {runtimeStatus}
+      {catalog.isError && (
+        <p role="status" className="text-muted-foreground text-sm">
+          {t.extensions.registryUnavailable}
+        </p>
+      )}
+      {catalog.isPending && discoveryReady && (
+        <p role="status">{t.extensions.loading}</p>
+      )}
+    </>
+  );
   const reload = (
     <Button
       variant="ghost"
@@ -262,7 +280,7 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
         </div>
         {status}
         {!entry ? (
-          discoveryReady ? (
+          discoveryReady && !catalog.isPending && !catalog.isError ? (
             <p className="text-muted-foreground py-8">
               {t.extensions.notInstalled}
             </p>
@@ -293,7 +311,18 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
   const matchesQuery = (entry: ExtensionCatalogEntry) => {
     if (!isSearching) return true;
     const categoryLabel = dir.categories[entry.category];
-    return `${entry.title} ${entry.description} ${entry.package ?? ""} ${entry.id} ${categoryLabel} ${entry.loaded?.title ?? ""} ${entry.loaded?.description ?? ""}`
+    return [
+      entry.title,
+      entry.description,
+      entry.package,
+      entry.id,
+      categoryLabel,
+      entry.loaded?.title,
+      entry.loaded?.description,
+      entry.registryMatch?.package,
+      entry.registryMatch?.title,
+    ]
+      .join(" ")
       .toLowerCase()
       .includes(trimmedQuery);
   };
@@ -336,8 +365,12 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
     installedVisible.length > 0 || (scope === "installed" && discoveryReady);
   const showCatalogSection = catalogVisible.length > 0;
   const showExamplesSection = examplesVisible.length > 0;
+  // Gate on the Registry request too: with a slow catalog, the rows seen so far
+  // are partial data and an "empty result" announcement would be a lie.
   const nothingMatched =
     scope === "all" &&
+    discoveryReady &&
+    !catalog.isPending &&
     !installedVisible.length &&
     !catalogVisible.length &&
     !examplesVisible.length;

@@ -3,9 +3,9 @@
 Assembles the tool list of an agent (`get_available_tools`) and holds the
 built-in tools: task delegation, tool search, clarification, scheduling,
 conversation reading, skill management, ACP agents and the artifact registry.
-Search, fetch and sandbox providers are in `../community/<provider>/`, each with
-its own guide. The tools themselves, their parameters and their limits are in
-the code and in each tool description.
+Existing search, fetch and sandbox providers live in `../community/<provider>/`,
+each with its own guide. The tools themselves, their parameters and their limits
+are in the code and in each tool description.
 Background: [tool artifacts](../agents/middlewares/TOOL_ARTIFACTS.md),
 [file upload](../../../../docs/FILE_UPLOAD.md).
 

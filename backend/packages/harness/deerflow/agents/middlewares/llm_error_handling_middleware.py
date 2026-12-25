@@ -24,7 +24,13 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import (
+    CONTEXT_TRIM_POLICY,
+    count_tool_tokens,
+    overflow_token_counter,
+    replace_request_messages,
+    trim_messages_for_overflow,
+)
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
@@ -69,6 +75,8 @@ class _ModelFallbackState:
 
     active: Any | None = None
     tried: set[str] = field(default_factory=set)
+    inner_budget_observed: bool = False
+    inner_budget_known_models: tuple[Any, ...] = ()
 
 
 def _raise_for_empty_response(response: ModelCallResult) -> None:
@@ -172,6 +180,12 @@ _REASON_RETRY_BUDGETS: dict[str, int] = {
 # Lower-cased message of the ``ValueError`` langchain_core raises when a
 # streamed response (HTTP 200) yields no generation chunk at all.
 _EMPTY_STREAM_MARKER = "no generations found in stream."
+
+# Structured provider error types that name a server-side failure when no HTTP
+# error status exists, e.g. an ``error`` event inside an HTTP-200 stream.
+# OpenAI sends ``server_error``; Anthropic documents ``api_error`` (500) and
+# ``overloaded_error`` (529) for its stream ``error`` events.
+_IN_BAND_ERROR_TYPE_STATUS = {"server_error": 500, "api_error": 500, "overloaded_error": 529}
 
 # Process-global LLM call concurrency cap. ONE limiter is shared across every
 # ``LLMErrorHandlingMiddleware`` instance and every call path: the lead agent
@@ -429,7 +443,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     # burst-rate (limit_burst_rate) spikes. See _get_process_limiter.
     max_concurrent_llm_calls: int = 0
 
-    def __init__(self, *, app_config: AppConfig, primary_model_name: str | None = None, fallback_models: Sequence[Any] = (), **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        app_config: AppConfig,
+        primary_model_name: str | None = None,
+        fallback_models: Sequence[Any] = (),
+        inner_context_budget: bool = False,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
 
         # Assembly-resolved fallback chain (see ``deerflow.models.fallbacks``).
@@ -437,6 +459,11 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # the error path never constructs providers while a request is failing.
         self.primary_model_name = primary_model_name
         self.fallback_models = tuple(fallback_models)
+        # When an inner ContextBudgetMiddleware is mounted on the same stack
+        # (after DeferredToolFilterMiddleware and SystemMessageCoalescingMiddleware),
+        # defer fallback context budgeting to that inner boundary so unpromoted
+        # deferred tool schemas are stripped and system blocks coalesced first.
+        self._inner_context_budget = inner_context_budget
         # Fallback progress is run-scoped (see ``_fallback_state``); this
         # instance-level state only backs direct calls that carry no runtime
         # context, where there is exactly one caller.
@@ -1013,20 +1040,53 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             context[_FALLBACK_STATE_CONTEXT_KEY] = state
         return state
 
+    def enable_inner_context_budget(self) -> None:
+        """Mark that the enclosing stack mounted a fallback-aware inner ContextBudgetMiddleware."""
+        self._inner_context_budget = True
+
+    @staticmethod
+    def _record_inner_budget_probe(state: _ModelFallbackState, probe: Any) -> None:
+        if probe is not None and probe.seen:
+            state.inner_budget_observed = True
+            state.inner_budget_known_models = tuple(getattr(probe, "known_fallback_models", ()))
+
+    def _defers_fallback_budget(self, state: _ModelFallbackState, fallback: Any) -> bool:
+        if state.inner_budget_observed:
+            model = getattr(fallback, "model", None)
+            if model is None:
+                return False
+            return any(known is model for known in state.inner_budget_known_models)
+        return self._inner_context_budget
+
     def _bind_active_fallback(self, request: ModelRequest, state: _ModelFallbackState) -> ModelRequest:
         """Rebind the request to the run's active fallback, when it has one."""
         if state.active is None:
             return request
-        # Trimming only changes the request copy, so later calls can repeat the same trim.
-        return self._prepare_fallback_request(request, state.active, trim_log_level=logging.DEBUG)
+        # Trimming only changes the request copy, so later calls can repeat the
+        # same trim; log expected repeated trims at debug level.
+        return self._prepare_fallback_request(
+            request,
+            state.active,
+            apply_budget=not self._defers_fallback_budget(state, state.active),
+            trim_log_level=logging.DEBUG,
+        )
 
-    def _prepare_fallback_request(self, request: ModelRequest, fallback: Any, *, trim_log_level: int = logging.WARNING) -> ModelRequest:
-        """Rebind to ``fallback`` and apply the fallback's own context budget."""
+    def _prepare_fallback_request(
+        self,
+        request: ModelRequest,
+        fallback: Any,
+        *,
+        apply_budget: bool = True,
+        trim_log_level: int = logging.WARNING,
+    ) -> ModelRequest:
+        """Rebind to ``fallback`` and optionally apply the fallback's own context budget."""
         rebound = request.override(model=fallback.model)
+        if not apply_budget:
+            return rebound
         window = getattr(fallback, "context_window", None)
         if isinstance(window, int) and window > 0:
-            # The configured guard uses the primary's window. Enforce the fallback's
-            # own budget both at the switch and on every later call in the run.
+            # Standalone callers without an inner ContextBudgetMiddleware still
+            # enforce the active fallback's own window on Call 1 and Call 2+.
             from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 
             output_cap = getattr(fallback, "output_cap", None)
@@ -1043,8 +1103,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             name = getattr(fallback, "name", None)
             if not isinstance(name, str) or name in state.tried:
                 continue
+            apply_budget = not self._defers_fallback_budget(state, fallback)
             try:
-                rebound = self._prepare_fallback_request(request, fallback)
+                rebound = self._prepare_fallback_request(request, fallback, apply_budget=apply_budget)
             except Exception:
                 logger.warning("Could not bind fallback model '%s' to the request; skipping it.", name, exc_info=True)
                 state.tried.add(name)
@@ -1092,7 +1153,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             logger.debug("Failed to emit async llm_model_fallback event", exc_info=True)
 
     @staticmethod
-    def _declared_output_cap(request: Any) -> int | None:
+    def _declared_output_cap(request: Any, *, active_fallback: Any = None) -> int | None:
         """Return the request's per-call output cap, when the caller declares one."""
         settings = getattr(request, "model_settings", None)
         if isinstance(settings, dict):
@@ -1101,6 +1162,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 if _is_output_cap(value):
                     return value
         model = getattr(request, "model", None)
+        if active_fallback is not None and getattr(active_fallback, "model", None) is model:
+            fallback_cap = getattr(active_fallback, "output_cap", None)
+            if _is_output_cap(fallback_cap):
+                return fallback_cap
         # The model entry's max_tokens from config.yaml is a constructor field of
         # the chat model (ChatOpenAI/ChatAnthropic ``max_tokens``, Gemini
         # ``max_output_tokens``, Ollama ``num_predict``), not a request setting.
@@ -1115,7 +1180,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 return value
         return None
 
-    def _trim_overflow_request(self, request: Any, exc: BaseException) -> Any | None:
+    def _trim_overflow_request(self, request: Any, exc: BaseException, *, active_fallback: Any = None) -> Any | None:
         """Return a request with the oldest history dropped, or None when trimming cannot help."""
         from langchain_core.messages.utils import count_tokens_approximately
 
@@ -1128,13 +1193,58 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         system_message = getattr(request, "system_message", None)
         system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
         current = count_tokens_approximately(list(messages)) + system_tokens
-        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens
-        if target <= 0:
+        result = trim_messages_for_overflow(
+            messages,
+            exc=exc,
+            detail=_extract_error_detail(exc),
+            current_tokens=current,
+            fixed_overhead_tokens=system_tokens,
+            output_reserve_tokens=self._declared_output_cap(request, active_fallback=active_fallback),
+        )
+        if result is None:
             return None
-        trimmed = trim_messages_to_budget(messages, target_tokens=target)
-        if trimmed is None:
-            return None
+        trimmed, _ = result
         return replace_request_messages(request, trimmed)
+
+    def _tighten_inner_overflow_budget(self, probe: Any, exc: BaseException, *, active_fallback: Any = None) -> int | None:
+        """Compute a strictly tighter inner budget from the delivered post-budget request.
+
+        Returns ``None`` when the delivered request cannot be shrunk further
+        (for example, when only the protected active turn remains), preventing
+        a duplicate failing retry.
+        """
+        delivered = getattr(probe, "delivered_request", None)
+        messages = getattr(delivered, "messages", None)
+        if not isinstance(messages, list) or not messages:
+            return None
+        token_counter = overflow_token_counter(getattr(probe, "token_counter", None))
+        system_message = getattr(delivered, "system_message", None)
+        system_tokens = token_counter([system_message]) if isinstance(system_message, SystemMessage) else 0
+        tool_tokens = count_tool_tokens(list(getattr(delivered, "tools", None) or []))
+        overhead = system_tokens + tool_tokens
+        delivered_tokens = token_counter(messages) + overhead
+        if delivered_tokens <= 0:
+            return None
+        output_reserve = self._declared_output_cap(delivered, active_fallback=active_fallback)
+        if output_reserve is None:
+            active_model = getattr(active_fallback, "model", None) if active_fallback is not None else None
+            known_models = getattr(probe, "known_fallback_models", ())
+            if active_model is None or any(known is active_model for known in known_models):
+                probe_reserve = getattr(probe, "output_reserve_tokens", None)
+                output_reserve = probe_reserve if _is_output_cap(probe_reserve) else None
+        result = trim_messages_for_overflow(
+            messages,
+            exc=exc,
+            detail=_extract_error_detail(exc),
+            current_tokens=delivered_tokens,
+            fixed_overhead_tokens=overhead,
+            output_reserve_tokens=output_reserve,
+            token_counter=token_counter,
+        )
+        if result is None:
+            return None
+        _, target_total = result
+        return target_total
 
     @override
     def wrap_model_call(
@@ -1142,17 +1252,19 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        state = self._fallback_state(request)
-        request = self._bind_active_fallback(request, state)
+        from deerflow.agents.middlewares.context_budget_middleware import track_inner_budget_probe
+
+        entry_request = request
+        state = self._fallback_state(entry_request)
+        request = self._bind_active_fallback(entry_request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # Each model has its own breaker, so an open circuit means *this* model
         # is unavailable: advance the chain instead of fast-failing the run.
         if self._check_circuit(circuit_key, probe_token=admission):
             failed_model = getattr(state.active, "name", None) or self.primary_model_name
-            base_request = request
             while True:
-                switched = self._activate_next_fallback(base_request, state, reason="circuit_open")
+                switched = self._activate_next_fallback(entry_request, state, reason="circuit_open")
                 if switched is None:
                     return self._build_error_fallback_message(
                         self._build_circuit_breaker_message(),
@@ -1176,9 +1288,13 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         attempt = 1
         prev_delay_ms: int | None = None
         overflow_trimmed = False
+        overflow_budget_override: int | None = None
         while True:
+            budget_probe = None
             try:
-                response = self._bounded_model_call_sync(request, handler)
+                with track_inner_budget_probe(override_budget=overflow_budget_override) as budget_probe:
+                    response = self._bounded_model_call_sync(request, handler)
+                self._record_inner_budget_probe(state, budget_probe)
                 _raise_for_empty_response(response)
                 self._record_success(circuit_key, admission=admission)
                 return response
@@ -1187,6 +1303,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 self._release_half_open_probe(circuit_key, admission=admission)
                 raise
             except Exception as exc:
+                self._record_inner_budget_probe(state, budget_probe)
                 _share_rate_limit_cooldown(request, exc)
                 retriable, reason = self._classify_error(exc)
                 max_attempts = self._max_attempts_for(exc, reason)
@@ -1194,16 +1311,29 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 # resend: keep it available even when retry_max_attempts is 1 ("no
                 # retry"). overflow_trimmed bounds it to a single attempt.
                 if reason == "context_overflow" and not overflow_trimmed:
-                    trimmed_request = self._trim_overflow_request(request, exc)
-                    if trimmed_request is not None:
-                        overflow_trimmed = True
-                        request = trimmed_request
-                        attempt += 1
-                        logger.warning(
-                            "Context window exceeded; trimmed the outbound request and retrying once: %s",
-                            _extract_error_detail(exc),
-                        )
-                        continue
+                    if budget_probe is not None and budget_probe.seen:
+                        tightened_budget = self._tighten_inner_overflow_budget(budget_probe, exc, active_fallback=state.active)
+                        if tightened_budget is not None:
+                            overflow_trimmed = True
+                            overflow_budget_override = tightened_budget
+                            attempt += 1
+                            logger.warning(
+                                "Context window exceeded after inner budgeting; tightened budget to %d tokens and retrying once: %s",
+                                tightened_budget,
+                                _extract_error_detail(exc),
+                            )
+                            continue
+                    else:
+                        trimmed_request = self._trim_overflow_request(request, exc, active_fallback=state.active)
+                        if trimmed_request is not None:
+                            overflow_trimmed = True
+                            request = trimmed_request
+                            attempt += 1
+                            logger.warning(
+                                "Context window exceeded; trimmed the outbound request and retrying once: %s",
+                                _extract_error_detail(exc),
+                            )
+                            continue
                 should_retry = retriable and attempt < max_attempts
                 if should_retry and reason == "empty_response":
                     should_retry = _consume_empty_response_retry(request)
@@ -1238,10 +1368,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     self._release_half_open_probe(circuit_key, admission=admission)
                 if self._can_fallback(reason):
                     failed_model = getattr(state.active, "name", None) or self.primary_model_name
-                    base_request = request
                     activated = False
                     while True:
-                        switched = self._activate_next_fallback(base_request, state, reason=reason)
+                        switched = self._activate_next_fallback(entry_request, state, reason=reason)
                         if switched is None:
                             break
                         request, fallback_name = switched
@@ -1261,6 +1390,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         attempt = 1
                         prev_delay_ms = None
                         overflow_trimmed = False
+                        overflow_budget_override = None
                         continue
                 return self._build_user_fallback_message(exc, reason)
 
@@ -1270,17 +1400,19 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        state = self._fallback_state(request)
-        request = self._bind_active_fallback(request, state)
+        from deerflow.agents.middlewares.context_budget_middleware import track_inner_budget_probe
+
+        entry_request = request
+        state = self._fallback_state(entry_request)
+        request = self._bind_active_fallback(entry_request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # See the sync path: each model has its own breaker, so an open circuit
         # advances the chain rather than fast-failing the run.
         if self._check_circuit(circuit_key, probe_token=admission):
             failed_model = getattr(state.active, "name", None) or self.primary_model_name
-            base_request = request
             while True:
-                switched = self._activate_next_fallback(base_request, state, reason="circuit_open")
+                switched = self._activate_next_fallback(entry_request, state, reason="circuit_open")
                 if switched is None:
                     return self._build_error_fallback_message(
                         self._build_circuit_breaker_message(),
@@ -1304,10 +1436,14 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         attempt = 1
         prev_delay_ms: int | None = None
         overflow_trimmed = False
+        overflow_budget_override: int | None = None
         try:
             while True:
+                budget_probe = None
                 try:
-                    response = await self._bounded_model_call(request, handler)
+                    with track_inner_budget_probe(override_budget=overflow_budget_override) as budget_probe:
+                        response = await self._bounded_model_call(request, handler)
+                    self._record_inner_budget_probe(state, budget_probe)
                     _raise_for_empty_response(response)
                     self._record_success(circuit_key, admission=admission)
                     return response
@@ -1316,21 +1452,35 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     self._release_half_open_probe(circuit_key, admission=admission)
                     raise
                 except Exception as exc:
+                    self._record_inner_budget_probe(state, budget_probe)
                     _share_rate_limit_cooldown(request, exc)
                     retriable, reason = self._classify_error(exc)
                     max_attempts = self._max_attempts_for(exc, reason)
                     # Same rationale as the sync path: one trim, then a bounded retry.
                     if reason == "context_overflow" and not overflow_trimmed:
-                        trimmed_request = self._trim_overflow_request(request, exc)
-                        if trimmed_request is not None:
-                            overflow_trimmed = True
-                            request = trimmed_request
-                            attempt += 1
-                            logger.warning(
-                                "Context window exceeded; trimmed the outbound request and retrying once: %s",
-                                _extract_error_detail(exc),
-                            )
-                            continue
+                        if budget_probe is not None and budget_probe.seen:
+                            tightened_budget = self._tighten_inner_overflow_budget(budget_probe, exc, active_fallback=state.active)
+                            if tightened_budget is not None:
+                                overflow_trimmed = True
+                                overflow_budget_override = tightened_budget
+                                attempt += 1
+                                logger.warning(
+                                    "Context window exceeded after inner budgeting; tightened budget to %d tokens and retrying once: %s",
+                                    tightened_budget,
+                                    _extract_error_detail(exc),
+                                )
+                                continue
+                        else:
+                            trimmed_request = self._trim_overflow_request(request, exc, active_fallback=state.active)
+                            if trimmed_request is not None:
+                                overflow_trimmed = True
+                                request = trimmed_request
+                                attempt += 1
+                                logger.warning(
+                                    "Context window exceeded; trimmed the outbound request and retrying once: %s",
+                                    _extract_error_detail(exc),
+                                )
+                                continue
                     should_retry = retriable and attempt < max_attempts
                     if should_retry and reason == "empty_response":
                         should_retry = _consume_empty_response_retry(request)
@@ -1365,10 +1515,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         self._release_half_open_probe(circuit_key, admission=admission)
                     if self._can_fallback(reason):
                         failed_model = getattr(state.active, "name", None) or self.primary_model_name
-                        base_request = request
                         activated = False
                         while True:
-                            switched = self._activate_next_fallback(base_request, state, reason=reason)
+                            switched = self._activate_next_fallback(entry_request, state, reason=reason)
                             if switched is None:
                                 break
                             request, fallback_name = switched
@@ -1388,6 +1537,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                             attempt = 1
                             prev_delay_ms = None
                             overflow_trimmed = False
+                            overflow_budget_override = None
                             continue
                     return self._build_user_fallback_message(exc, reason)
         except asyncio.CancelledError:
@@ -1405,11 +1555,15 @@ def _extract_error_code(exc: BaseException) -> Any:
 
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
-        for key in ("code", "type"):
+        error = body.get("error")
+        # Anthropic wraps every error, over HTTP and inside a stream, as
+        # {"type": "error", "error": {"type": ...}}. The outer type names no
+        # cause, so the nested type is the code.
+        envelope = body.get("type") == "error" and isinstance(error, dict)
+        for key in ("code",) if envelope else ("code", "type"):
             value = body.get(key)
             if value not in (None, ""):
                 return value
-        error = body.get("error")
         if isinstance(error, dict):
             for key in ("code", "type"):
                 value = error.get(key)
@@ -1419,17 +1573,21 @@ def _extract_error_code(exc: BaseException) -> Any:
 
 
 def _extract_status_code(exc: BaseException) -> int | None:
-    for attr in ("status_code", "status"):
-        value = getattr(exc, attr, None)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
+    """Return the HTTP error status, skipping a non-error one.
+
+    A stream that fails after the provider answered ``200`` (Anthropic raises
+    ``APIStatusError`` with ``status_code == 200``) carries the status of the
+    stream opening, not of the failure; the in-band fields describe the failure.
+    """
     response = getattr(exc, "response", None)
-    status = getattr(response, "status_code", None)
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
+    for value in (getattr(exc, "status_code", None), getattr(exc, "status", None), getattr(response, "status_code", None)):
+        if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+            return value
+    return None
 
 
 def _extract_in_band_status(exc: BaseException, *, include_type: bool = True) -> int | None:
-    """Read only explicit numeric fields or the provider's server_error type."""
+    """Read only explicit numeric fields or a provider's server-side error type."""
     body = getattr(exc, "body", None)
     body = body if isinstance(body, dict) else {}
     error = body.get("error")
@@ -1448,8 +1606,9 @@ def _extract_in_band_status(exc: BaseException, *, include_type: bool = True) ->
             return status
     if include_type:
         for value in (getattr(exc, "type", None), body.get("type"), error.get("type")):
-            if isinstance(value, str) and value.strip().lower() == "server_error":
-                return 500
+            status = _IN_BAND_ERROR_TYPE_STATUS.get(value.strip().lower()) if isinstance(value, str) else None
+            if status is not None:
+                return status
     return None
 
 
