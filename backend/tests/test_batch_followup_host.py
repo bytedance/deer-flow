@@ -411,7 +411,10 @@ async def test_followup_waits_for_an_actual_answer_without_a_goal(batch_host, mo
     async def ask():
         asked = await runs.start(thread_id=batch["thread_id"], input={"messages": [{"role": "user", "content": "ask"}]})
         assert (await runs.wait(thread_id=batch["thread_id"], run_id=asked.run_id, timeout=5)).status == "success"
-        assert (await state.run_manager.get(asked.run_id)).human_input_request == question
+        record = await state.run_manager.get(asked.run_id)
+        # The worker attaches the question after it commits the status.
+        await asyncio.wait_for(asyncio.shield(record.task), 5)
+        assert record.human_input_request == question
 
     await ask()
     assert await controller.dispatch(batch) == {"status": "waiting"}
