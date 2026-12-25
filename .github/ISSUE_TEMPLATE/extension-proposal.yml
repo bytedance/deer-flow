@@ -11,12 +11,24 @@ body:
         [deer-flow organization](https://github.com/deer-flow) or host it yourself.
         The community can help set up a new organization repository and set up
         and maintain its CI and release workflows.
+        If you request organization hosting, a maintainer reviews the proposal
+        before adding `extension:provision-approved` to request a provisioning
+        draft PR. The `extension` label alone is only a classification.
 
   - type: input
     id: name
     attributes:
       label: Extension name
       description: Provide the proposed extension name and Python package name if known.
+    validations:
+      required: true
+
+  - type: input
+    id: repository_description
+    attributes:
+      label: Repository description
+      description: Write a concise, single-line plain-text description (1–350 characters) for the GitHub repository. This is used directly by the automated provisioning workflow; keep detailed use cases in the next field.
+      placeholder: "Briefly describe what your extension adds to DeerFlow"
     validations:
       required: true
 

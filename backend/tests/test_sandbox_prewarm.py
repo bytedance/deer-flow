@@ -150,15 +150,20 @@ print(json.dumps(found))
 async def test_denied_prewarm_never_acquires(setup, monkeypatch, caplog):
     provider, _ = setup
 
+    principals = []
+
     async def deny(**kwargs):
+        principals.append(kwargs["context"]["user_id"])
         raise SandboxAuthorizationError()
 
-    monkeypatch.setattr(prewarm, "authorize_sandbox_execution_async", deny, raising=False)
+    monkeypatch.setattr(prewarm, "authorize_sandbox_execution_async", deny)
     rt = runtime()
+    rt.server_info = SimpleNamespace(user={"identity": "server"})
     with caplog.at_level(logging.DEBUG, logger=prewarm.__name__):
         handle = start(rt)
         await handle.task
     await release_sandbox_execution_lease_async(rt.context)
+    assert principals == ["server"]
     assert provider.calls == []
     records = [record for record in caplog.records if record.name == prewarm.__name__]
     assert len(records) == 1
@@ -909,6 +914,11 @@ async def test_execution_cleanup_revokes_prewarm_admission(setup):
     [
         "deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider",
         "deerflow.community.vefaas_sandbox.provider:VeFaaSSandboxProvider",
+        # Catalog short IDs resolve to the same opted-in providers.
+        "aio",
+        "vefaas",
+        # Unregistered custom providers keep the legacy class-name opt-in.
+        "example.custom:AioSandboxProvider",
     ],
 )
 async def test_vefaas_provider_is_admitted_for_prewarm_and_claimed_once(setup, provider_use):
@@ -934,6 +944,10 @@ async def test_vefaas_provider_is_admitted_for_prewarm_and_claimed_once(setup, p
     [
         "deerflow.sandbox.local:LocalSandboxProvider",
         "deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        "local",
+        "e2b",
+        "not-a-registered-provider",
+        "example.custom:OtherSandboxProvider",
         None,
     ],
 )

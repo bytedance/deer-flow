@@ -412,6 +412,8 @@ def test_recoverable_errors_stay_warned_indefinitely():
     [
         ("no_results", "rewrite_query", "rephrasing your search"),
         ("capacity", "retry_later", "try again later"),
+        pytest.param(["producer-only-error"], "rewrite_query", "not producing new information", id="malformed-error-type"),
+        pytest.param("no_results", {"action": "producer-only-action"}, "returned no results", id="malformed-next-action"),
     ],
 )
 def test_recoverable_error_re_injects_hint_past_escalation(error_type, action, hint_text):
@@ -420,21 +422,24 @@ def test_recoverable_error_re_injects_hint_past_escalation(error_type, action, h
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=1, inject_assessment=True)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message(error_type=error_type, recommended_next_action=action)
+    error_msg = _make_error_message()
+    error_msg.additional_kwargs[TOOL_META_KEY].update(error_type=error_type, recommended_next_action=action)
 
     def handler(_r):
         return error_msg
 
     # Reach warned (call 2) and past escalation (call 3+)
     for _ in range(4):
-        mw.wrap_tool_call(req, handler)
+        assert mw.wrap_tool_call(req, handler) is error_msg
 
+    assert mw._phase_states["t1"]["web_search"].phase == "warned"
     # All hints from call 2 onward should have been queued (capped at _MAX_PENDING_PER_RUN=3).
     # >= 2 proves that at least one hint was queued *inside* the escalation zone (calls 3+),
     # not just the initial WARNED hint at call 2.
     hints = mw._drain_pending(rt)
     assert len(hints) >= 2
     assert all("PROGRESS HINT" in hint and hint_text in hint for hint in hints)
+    assert all("producer-only-" not in hint for hint in hints)
 
 
 # ---------------------------------------------------------------------------
@@ -1382,21 +1387,30 @@ async def test_awrap_tool_call_blocked_intercepted_without_calling_handler():
 
 
 @pytest.mark.anyio
-async def test_awrap_tool_call_auth_error_immediately_blocked():
+@pytest.mark.parametrize(
+    ("error_type", "reason_text"),
+    [
+        ("auth", "Authentication failure"),
+        pytest.param({"name": "producer-only-error"}, "summarize and move on", id="malformed-error-type"),
+    ],
+)
+async def test_awrap_tool_call_unrecoverable_stop_immediately_blocks(error_type, reason_text):
     mw = _make_mw(stagnation_threshold=5)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
-    auth_msg = _make_error_message(
-        error_type="auth",
+    error_msg = _make_error_message(
         recoverable_by_model=False,
         recommended_next_action="stop",
     )
+    error_msg.additional_kwargs[TOOL_META_KEY]["error_type"] = error_type
 
-    await mw.awrap_tool_call(req, AsyncMock(return_value=auth_msg))
+    assert await mw.awrap_tool_call(req, AsyncMock(return_value=error_msg)) is error_msg
 
     state = mw._phase_states["t1"]["web_search"]
     assert state.phase == "blocked"
     assert state.block_reason is not None
+    assert reason_text in state.block_reason
+    assert "producer-only-" not in state.block_reason
 
 
 @pytest.mark.anyio

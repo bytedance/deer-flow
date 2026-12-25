@@ -22,7 +22,7 @@ from deerflow.utils.atomic_write import publish_bytes_atomically as _publish_byt
 from deerflow.utils.output_names import output_name_candidates
 from deerflow.utils.readability import ReadabilityExtractor
 
-from .browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessScreenshotResult
+from .browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessHTTPFailure, BrowserlessScreenshotResult
 
 logger = logging.getLogger(__name__)
 
@@ -224,8 +224,15 @@ def _thread_outputs_path(runtime: Runtime) -> Path | str:
     return Path(outputs_path)
 
 
+def _failure_artifact(content: str) -> dict | None:
+    if isinstance(content, BrowserlessHTTPFailure) and 400 <= content.status_code <= 599:
+        return {"deerflow_http_response": {"status_code": content.status_code}}
+    return None
+
+
 def _tool_message(content: str, tool_call_id: str) -> Command:
-    return Command(update={"messages": [ToolMessage(content, tool_call_id=tool_call_id)]})
+    message = ToolMessage(str(content), tool_call_id=tool_call_id, artifact=_failure_artifact(content))
+    return Command(update={"messages": [message]})
 
 
 def _reserve_output_name(outputs_path: Path, name: str) -> bool:
@@ -353,7 +360,7 @@ async def web_fetch_tool(url: str) -> tuple[str, dict | None]:
         )
 
         if isinstance(result, str):
-            return result, None
+            return str(result), _failure_artifact(result)
 
         article = await asyncio.to_thread(_readability_extractor.extract_article, result.html, url=url)
         # Preserve target HTTP evidence outside page prose. Direct string callers

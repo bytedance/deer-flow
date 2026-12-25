@@ -73,8 +73,12 @@ def test_format_sse_basic():
 def test_format_sse_with_event_id():
     from app.gateway.services import format_sse
 
-    frame = format_sse("metadata", {"run_id": "abc"}, event_id="123-0")
-    assert "id: 123-0" in frame
+    payload = {"dispatch_message_id": 'dispatch-"quoted"\r\ncontinued'}
+    frame = format_sse("custom", payload, event_id="123-0")
+    event_line, data_line, id_line, terminator = frame.splitlines()
+    assert (event_line, id_line, terminator) == ("event: custom", "id: 123-0", "")
+    assert data_line.startswith("data: ")
+    assert json.loads(data_line.removeprefix("data: ")) == payload
 
 
 def test_format_sse_end_event_null():
@@ -6000,6 +6004,8 @@ async def test_run_agent_full_mode_rejects_delta_before_graph_invocation():
         set_status=set_status,
         set_status_if_not_cancelled=AsyncMock(side_effect=set_status_if_not_cancelled),
         cleanup=AsyncMock(),
+        # A real RunManager without a run_ownership config reports False.
+        heartbeat_enabled=False,
     )
     record = RunRecord(
         run_id="run-checkpoint-mode",
@@ -6080,6 +6086,8 @@ async def test_run_agent_full_mode_checks_selected_checkpoint_before_graph():
         set_status=set_status,
         set_status_if_not_cancelled=AsyncMock(side_effect=set_status_if_not_cancelled),
         cleanup=AsyncMock(),
+        # A real RunManager without a run_ownership config reports False.
+        heartbeat_enabled=False,
     )
     record = RunRecord(
         run_id="run-selected-checkpoint-mode",
