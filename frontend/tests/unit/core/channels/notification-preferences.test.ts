@@ -15,12 +15,13 @@ beforeEach(() => {
   rs.mocked(fetcher).mockReset();
 });
 
-test("loads effective preferences with an expected-owner fence and consumed signal", async () => {
+test("legacy preferences keep DingTalk off and preserve the owner fence and signal", async () => {
   rs.mocked(fetcher).mockResolvedValue(new Response(JSON.stringify(defaults)));
   const signal = new AbortController().signal;
-  expect(await loadChannelNotificationPreferences("default", signal)).toEqual(
-    defaults,
-  );
+  expect(await loadChannelNotificationPreferences("default", signal)).toEqual({
+    ...defaults,
+    dingtalk: false,
+  });
   expect(rs.mocked(fetcher)).toHaveBeenCalledWith(
     "/backend/api/channels/notification-preferences",
     expect.objectContaining({
@@ -51,7 +52,12 @@ test("updates exactly one provider, preserving false and the authenticated viewe
   );
 });
 
-test.each([{ feishu: true }, { ...defaults, qq: "false" }, null])(
+test.each([
+  { feishu: true },
+  { ...defaults, qq: "false" },
+  { ...defaults, dingtalk: "true" },
+  null,
+])(
   "rejects malformed effective preferences instead of inventing defaults",
   async (body) => {
     rs.mocked(fetcher).mockResolvedValue(new Response(JSON.stringify(body)));

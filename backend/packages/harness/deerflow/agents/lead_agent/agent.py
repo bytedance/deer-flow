@@ -379,7 +379,7 @@ You have access to the `write_todos` tool to help you manage and track complex m
 - Update todos at meaningful milestones; group related status changes in one call
 - Mark a task `completed` only after it is fully finished and verified
 - Use `in_progress` only for work that is actively underway; do not keep a task active just to show progress
-- DO NOT use this tool for simple tasks (< 3 steps) - just complete them directly
+- Unless the user asks for a todo list, DO NOT use this tool for simple tasks (< 3 steps); just complete them directly
 
 **When to Use:**
 This tool is designed for complex objectives that require systematic tracking:
@@ -409,7 +409,7 @@ Writing todos takes time and tokens - use it when helpful for managing complex p
 
     tool_description = """Use this tool to create and manage a structured task list for complex work sessions.
 
-**IMPORTANT: Only use this tool for complex tasks (3+ steps). For simple requests, just do the work directly.**
+**IMPORTANT: Only use this tool for complex tasks (3+ steps) or when the user asks for a todo list. For other simple requests, just do the work directly.**
 
 ## When to Use
 

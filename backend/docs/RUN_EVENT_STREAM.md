@@ -298,10 +298,10 @@ summarized messages, and the middleware's cumulative counters; see
 [summarization.md](summarization.md). Summary text and message content are
 never copied into this event.
 
-Ordinary task-tool subagents forward loop-detection, tool-promotion, and
-tool-progress appends to the parent run loop through dedicated recorder context
-keys. The loop-bound `RunJournal` itself never enters the isolated subagent
-loop.
+Ordinary task-tool subagents forward guardrail, loop-detection, tool-promotion,
+and tool-progress appends to the parent run loop through dedicated recorder
+context keys. The loop-bound `RunJournal` itself never enters the isolated
+subagent loop.
 
 ### Opaque Run Outputs
 
@@ -415,8 +415,8 @@ be used by new producers.
 - Nested non-JSON values in `run.end.content` have backend-dependent
   representations: memory retains Python values, while JSONL and database
   stores read them back as strings.
-- Durable batch subagent loop detection, deferred-tool promotion, and
-  tool-progress transitions do not emit middleware events because those runs
-  have no parent run journal.
+- Durable batch subagent guardrail decisions, loop detection, deferred-tool
+  promotion, and tool-progress transitions do not emit middleware events because
+  those runs have no parent run journal.
 - Journal attribution, token accounting, and external tracing metadata still
   depend on manual instrumentation at several LLM call sites.
