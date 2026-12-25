@@ -271,6 +271,47 @@ class TestThreadMetaRepository:
             assert record["metadata"] == {"base": index, "left": index, "right": index}
 
     @pytest.mark.anyio
+    async def test_title_search_pages_casefolded_matches_without_resorting_each_batch(self, repo):
+        from datetime import UTC, datetime, timedelta
+
+        from sqlalchemy import event, insert
+
+        from deerflow.persistence.engine import get_engine, get_session_factory
+        from deerflow.persistence.thread_meta.model import ThreadMetaRow
+
+        now = datetime.now(UTC)
+        async with get_session_factory()() as session:
+            await session.execute(
+                insert(ThreadMetaRow),
+                [
+                    {
+                        "thread_id": f"t-{i}",
+                        "display_name": "Straße" if i in {0, 3, 410} else "Notes",
+                        "user_id": "reader",
+                        "updated_at": now + timedelta(seconds=i),
+                    }
+                    for i in range(411)
+                ],
+            )
+            await session.commit()
+
+        statements = []
+
+        def count_selects(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                statements.append(statement)
+
+        engine = get_engine().sync_engine
+        event.listen(engine, "before_cursor_execute", count_selects)
+        try:
+            results = await repo.search(query=" STRASSE ", offset=1, limit=1, user_id="reader")
+        finally:
+            event.remove(engine, "before_cursor_execute", count_selects)
+
+        assert [row["thread_id"] for row in results] == ["t-3"]
+        assert len(statements) == 1
+
+    @pytest.mark.anyio
     async def test_search_orders_pinned_threads_before_newer_unpinned_threads(self, repo):
         await repo.create("older-pinned", metadata={THREAD_PINNED_METADATA_KEY: True})
         await repo.create("newer-unpinned")
