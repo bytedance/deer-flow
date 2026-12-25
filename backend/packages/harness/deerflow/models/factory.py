@@ -43,6 +43,9 @@ _MODEL_METADATA_FIELDS: frozenset[str] = frozenset(
         # forward unknown kwargs into the completion request payload.
         "pricing",
         "request_admission",
+        # Assembly-time provider-availability policy; the middleware resolves
+        # it, and a provider client would forward it into the request payload.
+        "fallbacks",
     }
 )
 
@@ -650,7 +653,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     if model_config is None:
         raise ValueError(f"Model {name} not found in config") from None
     model_class = resolve_class(model_config.use, BaseChatModel)
-    if model_config.use == "langchain_openai:ChatOpenAI" and model_class is ChatOpenAI:
+    if model_class is ChatOpenAI:
         model_class = GuardedChatOpenAI
     if model_config.use == "langchain_deepseek:ChatDeepSeek":
         from langchain_deepseek import ChatDeepSeek
@@ -659,6 +662,13 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
 
         if model_class is ChatDeepSeek:
             model_class = GuardedChatDeepSeek
+    if getattr(model_class, "__name__", "") == "ChatAnthropic" and getattr(model_class, "__module__", "").startswith("langchain_anthropic"):
+        from langchain_anthropic import ChatAnthropic
+
+        from deerflow.models.claude_provider import GuardedChatAnthropic
+
+        if model_class is ChatAnthropic:
+            model_class = GuardedChatAnthropic
     model_settings_from_config = model_config.model_dump(exclude_none=True, exclude=set(_MODEL_METADATA_FIELDS))
     if isinstance(model_config.reasoning, bool | str):
         # Before the capability contract, ``reasoning`` was an unrestricted
@@ -815,6 +825,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         # The locked SDK only applies these sampling restrictions to GPT-5.
         for key in ("temperature", "top_p", "top_logprobs"):
             effective_model_settings.pop(key, None)
+    if model_config.request_admission is not None and model_config.request_admission.tokens_per_minute is not None:
+        from deerflow.models.request_admission import with_token_admission
+
+        model_class = with_token_admission(model_class)
     model_instance = model_class(**effective_model_settings)
 
     if translate_context_window:

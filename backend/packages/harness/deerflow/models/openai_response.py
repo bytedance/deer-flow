@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
+from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
@@ -79,5 +80,32 @@ class OpenAIStreamTruncationMixin:
             yield marker
 
 
+def _openai_tool_schema(tool: Any) -> Any:
+    """Keep the edit-mode constraint local on endpoints that reject root oneOf (#9434)."""
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        return tool
+    # Chat Completions nests the declaration, Responses sends it inline.
+    function = tool.get("function", tool)
+    if not isinstance(function, dict) or function.get("name") != "str_replace":
+        return tool
+    params = function.get("parameters")
+    if not isinstance(params, dict) or params.get("type") != "object" or "oneOf" not in params:
+        return tool
+    properties = params.get("properties")
+    if not isinstance(properties, dict) or not {"path", "old_str", "new_str", "edits"} <= properties.keys():
+        return tool
+
+    # The caller may reuse the schema for approval or another provider. The
+    # sandbox still validates the single-edit and batch forms at execution.
+    declaration = {**function, "parameters": {key: value for key, value in params.items() if key != "oneOf"}}
+    return declaration if function is tool else {**tool, "function": declaration}
+
+
 class GuardedChatOpenAI(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, ChatOpenAI):
     """ChatOpenAI with typed handling for empty choices and truncated tool-call streams."""
+
+    def _get_request_payload(self, input_: LanguageModelInput, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if tools := payload.get("tools"):
+            payload["tools"] = [_openai_tool_schema(tool) for tool in tools]
+        return payload

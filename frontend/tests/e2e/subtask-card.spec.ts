@@ -218,6 +218,110 @@ async function startRunningSubtaskStream() {
 }
 
 test.describe("Subtask card", () => {
+  test("keeps separate results and usage when dispatches reuse a call ID in one run", async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const dispatch = (
+      prompt: string,
+      tokens: number,
+      result: Record<string, string>,
+    ) => [
+      {
+        type: "ai",
+        id: "dispatch-" + prompt,
+        run_id: MOCK_RUN_ID,
+        content: "",
+        tool_calls: [{ id: "call_0", name: "task", args: { prompt } }],
+      },
+      {
+        type: "tool",
+        id: "result-" + prompt,
+        run_id: MOCK_RUN_ID,
+        name: "task",
+        tool_call_id: "call_0",
+        content: "",
+        additional_kwargs: {
+          ...result,
+          subagent_token_usage: {
+            input_tokens: tokens,
+            output_tokens: 0,
+            total_tokens: tokens,
+          },
+        },
+      },
+    ];
+    const messages = [
+      { type: "human", id: "request", content: "Run two tasks" },
+      ...dispatch("First task", 1000, {
+        subagent_status: "completed",
+        subagent_result_brief: "First answer",
+      }),
+      ...dispatch("Second task", 500, {
+        subagent_status: "failed",
+        subagent_error: "Second error",
+      }),
+    ];
+    mockLangGraphAPI(page, {
+      threads: [{ thread_id: MOCK_THREAD_ID, title: "Repeated IDs", messages }],
+    });
+    await page.route("**/api/models", (route) =>
+      route.fulfill({ json: { models: [], token_usage: { enabled: true } } }),
+    );
+    const stepRequests: (string | null)[] = [];
+    // An older server can ignore the new filter and return unowned steps.
+    await page.route(`**/runs/${MOCK_RUN_ID}/events*`, (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      stepRequests.push(query.get("dispatch_message_id"));
+      return route.fulfill({
+        json: [
+          {
+            event_type: "subagent.step",
+            content: {
+              task_id: "call_0",
+              kind: "tool",
+              message_index: 1,
+              tool_name: "unowned_step",
+              text: "",
+            },
+          },
+        ],
+      });
+    });
+    const checkCards = async () => {
+      stepRequests.length = 0;
+      const first = page.getByRole("button", { name: /First task/ });
+      const second = page.getByRole("button", { name: /Second task/ });
+      await expect(first).toContainText("Subtask completed");
+      await expect(first).toContainText("1,000 Tokens");
+      await expect(second).toContainText("Subtask failed");
+      await expect(second).toContainText("500 Tokens");
+      await first.click();
+      await expect(page.getByText("First answer")).toBeVisible();
+      await second.click();
+      await expect(page.getByText("Second error")).toBeVisible();
+      await expect(page.getByText("Step history unavailable")).toHaveCount(2);
+      await expect(page.getByText("unowned_step")).toHaveCount(0);
+      expect(stepRequests).toEqual([
+        "dispatch-First task",
+        "dispatch-Second task",
+      ]);
+    };
+    const url = `/workspace/chats/${MOCK_THREAD_ID}`;
+    try {
+      await page.goto(url);
+      await checkCards();
+      await page.reload();
+      await checkCards();
+      await page.goto("/workspace/chats/new");
+      await page.goto(url);
+      await checkCards();
+    } finally {
+      expect(errors).toEqual([]);
+    }
+  });
+
   test("shows failed after a stopped task thread is reloaded", async ({
     page,
   }) => {

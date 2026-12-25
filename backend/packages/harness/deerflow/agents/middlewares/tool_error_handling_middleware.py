@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, override
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
@@ -439,6 +439,9 @@ def _build_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
+    primary_model_name: str | None = None,
+    inner_context_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
@@ -499,7 +502,14 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 
         tail.append(DanglingToolCallMiddleware())
-    tail.append(LLMErrorHandlingMiddleware(app_config=app_config))
+    tail.append(
+        LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name=primary_model_name,
+            fallback_models=model_fallbacks,
+            inner_context_budget=inner_context_budget,
+        )
+    )
 
     # ToolReceiptMiddleware is the outermost wrap_tool_call layer: Guardrail,
     # SandboxAudit, ReadBeforeWrite, and ToolProgress can all short-circuit a
@@ -643,6 +653,9 @@ def build_lead_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
+    primary_model_name: str | None = None,
+    inner_context_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
@@ -660,6 +673,9 @@ def build_lead_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        model_fallbacks=model_fallbacks,
+        primary_model_name=primary_model_name,
+        inner_context_budget=inner_context_budget,
     )
 
 
@@ -678,6 +694,7 @@ def build_subagent_runtime_middlewares(
     skill_authorization=None,
     extensions=None,
     skill_storage: SkillStorage | None = None,
+    model_fallbacks: Sequence[object] = (),
 ) -> list[AgentMiddleware]:
     """Middlewares shared by subagent runtime before subagent-only middlewares.
 
@@ -715,6 +732,9 @@ def build_subagent_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        model_fallbacks=model_fallbacks,
+        primary_model_name=model_name,
+        inner_context_budget=True,
     )
 
     # Enabled/configured skills are discoverable metadata, not authority over
@@ -918,7 +938,12 @@ def build_subagent_runtime_middlewares(
     # checkpoints are never written.
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else None))
+    middlewares.append(
+        ModelContentCompatibilityMiddleware(
+            supports_vision=model_config.supports_vision if model_config is not None else None,
+            fallback_models=model_fallbacks,
+        )
+    )
 
     # SubagentDateContextMiddleware (#4781) — inject framework-owned temporal
     # context before the first model call without registering the lead agent's
@@ -942,6 +967,19 @@ def build_subagent_runtime_middlewares(
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     middlewares.append(SystemMessageCoalescingMiddleware())
+
+    # Backstop for turns where compaction was skipped, disabled, or a fallback
+    # switches to a smaller-window model: enforce the active model's declared
+    # context window after deferred tools are filtered and system messages are
+    # coalesced.
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
 
     from deerflow_extension_api import AgentScope
 

@@ -160,6 +160,7 @@ function WorkerConversation({
     restInterrupts: metadata.data?.interrupts,
     restInterruptsLoading: metadata.isLoading,
     restInterruptsError: metadata.isError,
+    restInterruptsUpdatedAt: metadata.dataUpdatedAt,
   });
   useEffect(() => {
     onStreamingTaskChange(stream.isStreamActive ? task.id : null);
