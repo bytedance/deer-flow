@@ -307,6 +307,44 @@ def test_registry_cache_invalidates_on_config_edit(base_dir: Path) -> None:
     assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"edited"}
 
 
+def test_registry_cache_invalidates_on_config_edit_with_preserved_mtime(base_dir: Path) -> None:
+    """A rewrite that keeps mtime and size still invalidates the cache.
+
+    Coarse-mtime filesystems and timestamp-preserving copy/restore can commit a
+    new binding while the file metadata looks unchanged. The store's content
+    digest must still move, or the cached registry keeps routing webhooks by
+    the old binding.
+    """
+    import os
+
+    agent_dir = _write_agent(
+        base_dir,
+        "default",
+        "preserved",
+        {"name": "preserved", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
+    )
+    config = agent_dir / "config.yaml"
+    metadata = config.stat()
+
+    first = build_github_agent_registry()
+    assert {m.agent.name for m in lookup_agents(first, "a/b", "pull_request")} == {"preserved"}
+
+    # Same byte length (a/b and c/d), then restore the original mtime to model
+    # a same-tick or metadata-preserving update.
+    config.write_text(
+        yaml.safe_dump({"name": "preserved", "github": {"bindings": [{"repo": "c/d", "triggers": {"pull_request": {}}}]}}),
+        encoding="utf-8",
+    )
+    os.utime(config, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    assert config.stat().st_size == metadata.st_size
+    assert config.stat().st_mtime_ns == metadata.st_mtime_ns
+
+    second = build_github_agent_registry()
+    assert second is not first
+    assert lookup_agents(second, "a/b", "pull_request") == []
+    assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"preserved"}
+
+
 # ---------------------------------------------------------------------------
 # Legacy shared layout ({base_dir}/agents/) for unmigrated installations
 # ---------------------------------------------------------------------------

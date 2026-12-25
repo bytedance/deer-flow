@@ -145,6 +145,6 @@ class AgentStore(abc.ABC):
 
         Equal tokens mean "nothing changed since last read". The GitHub registry
         keys its cache off this instead of ``stat()`` so it works for both
-        backends (mtime triples for ``file``; a deterministic digest of stored
-        agent contents for ``db``).
+        backends (a content digest of each agent's config.yaml and SOUL.md for
+        ``file``; a deterministic digest of stored agent contents for ``db``).
         """

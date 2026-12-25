@@ -14,6 +14,7 @@ tests target.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 import tempfile
@@ -195,14 +196,34 @@ class FileAgentStore(AgentStore):
         return "deleted"
 
     def signature(self) -> Hashable:
-        sig: list[tuple[str, str, float]] = []
+        # The GitHub registry uses this token to decide whether cached agent
+        # bindings are still current. File metadata alone is not sufficient:
+        # a rewrite can reuse the same mtime (coarse filesystem resolution,
+        # timestamp-preserving copy/restore) or keep the same byte length, and
+        # a SOUL.md-only edit never touches config.yaml. Digest the effective
+        # definition — config.yaml and SOUL.md contents — like the SQL store.
+        entries: list[tuple[str, str, bytes]] = []
         for user_id, name in self._discover():
-            config = resolve_agent_dir(name, user_id=user_id) / "config.yaml"
+            agent_dir = resolve_agent_dir(name, user_id=user_id)
+            digest = hashlib.sha256()
             try:
-                sig.append((user_id, name, config.stat().st_mtime))
+                digest.update((agent_dir / "config.yaml").read_bytes())
             except OSError:
                 continue
-        return tuple(sig)
+            soul_path = agent_dir / SOUL_FILENAME
+            digest.update(b"\x00soul\x00")
+            try:
+                soul_bytes = soul_path.read_bytes()
+            except FileNotFoundError:
+                digest.update(b"\x00")
+            except OSError:
+                continue
+            else:
+                digest.update(b"\x01")
+                digest.update(soul_bytes)
+            entries.append((user_id, name, digest.digest()))
+        entries.sort(key=lambda entry: (entry[0], entry[1]))
+        return tuple(entries)
 
     # -- internals --
 
