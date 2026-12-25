@@ -33,7 +33,15 @@ describe("formatTaskTime", () => {
   });
 
   it("shares a formatter across a history page in one zone", () => {
-    const constructors = rs.spyOn(Intl, "DateTimeFormat");
+    const DateTimeFormat = Intl.DateTimeFormat;
+    let constructions = 0;
+    // Forward construction to the native formatter so its internal slots are initialized.
+    Intl.DateTimeFormat = new Proxy(DateTimeFormat, {
+      construct(target, args) {
+        constructions++;
+        return Reflect.construct(target, args);
+      },
+    });
     try {
       const options = { ...en, timeZone: "Asia/Kathmandu" };
       for (let minute = 0; minute < 50; minute++) {
@@ -43,12 +51,12 @@ describe("formatTaskTime", () => {
           .slice(11, 16);
         expect(formatTaskTime(iso, options)).toBe(`Today ${expected}`);
       }
-      expect(constructors.mock.calls.length).toBeLessThanOrEqual(1);
-      expect(formatTaskTime(NOW.toISOString(), { ...en, timeZone: "UTC" })).toBe(
-        "Today 04:00",
-      );
+      expect(constructions).toBeLessThanOrEqual(1);
+      expect(
+        formatTaskTime(NOW.toISOString(), { ...en, timeZone: "UTC" }),
+      ).toBe("Today 04:00");
     } finally {
-      constructors.mockRestore();
+      Intl.DateTimeFormat = DateTimeFormat;
     }
   });
 
