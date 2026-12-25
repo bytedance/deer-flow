@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
+from app.channels.connection_identity import dingtalk_notice_binding, is_dingtalk_private_binding
 from app.channels.notification_groups import is_notification_group
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
 from deerflow.persistence.channel_connections.model import ChannelConnectionRow
@@ -162,6 +163,13 @@ def _idle_notice_key(task_id: str, anchor: str) -> str:
     """
     digest = hashlib.sha256(f"{task_id}\x00{anchor}".encode()).hexdigest()
     return f"idle:{digest[:48]}"
+
+
+def _binding_payload(binding: ChannelConnectionRow) -> dict[str, Any]:
+    """Tie a DingTalk notice to the binding it was queued for; other providers add nothing."""
+    if binding.provider != "dingtalk":
+        return {}
+    return {"binding": dingtalk_notice_binding(connection_id=binding.id, updated_at=binding.updated_at, metadata=binding.metadata_json)}
 
 
 def _notice_payload(task, occurrence, event: str, reason: str | None, *, locale: str | None) -> dict[str, Any]:
@@ -378,12 +386,13 @@ class ScheduledTaskService:
             binding
             for binding in bindings
             if preferences.get(binding.provider, False)
+            and (binding.provider != "dingtalk" or is_dingtalk_private_binding(workspace_id=binding.workspace_id, metadata=binding.metadata_json))
             # QQ group member OpenIDs are not the C2C recipient namespace.
             and (binding.provider != "qq" or ((binding.metadata_json or {}).get("chat_type") == "c2c" and (binding.workspace_id or "").endswith(":c2c")))
         ]
         payload = _notice_payload(task, occurrence, event, reason, locale=await self._owner_locale(session, task.user_id))
         task_run_id = occurrence.id if occurrence is not None else _idle_notice_key(task.id, lifecycle_anchor(task, occurrence, now=now))
-        recipients = [(binding.provider, binding.external_account_id, payload) for binding in bindings]
+        recipients = [(binding.provider, binding.external_account_id, {**payload, **_binding_payload(binding)}) for binding in bindings]
         if group_connection_id:
             group_row = await session.scalar(select(ChannelConnectionRow).where(ChannelConnectionRow.id == group_connection_id))
             if group_row is None:
@@ -1333,7 +1342,7 @@ class ScheduledTaskService:
             if persisted_run is not None and persisted_run.status != record.status.value:
                 return
             candidate_bindings = [
-                (binding.provider, binding.external_account_id)
+                (binding.provider, binding.external_account_id, _binding_payload(binding))
                 for binding in await session.scalars(
                     select(ChannelConnectionRow).where(
                         ChannelConnectionRow.owner_user_id == user_id,
@@ -1343,6 +1352,7 @@ class ScheduledTaskService:
                 if binding.provider
                 and binding.external_account_id
                 and supports_proactive_notifications(binding.provider)
+                and (binding.provider != "dingtalk" or is_dingtalk_private_binding(workspace_id=binding.workspace_id, metadata=binding.metadata_json))
                 and (binding.provider != "qq" or ((binding.metadata_json or {}).get("chat_type") == "c2c" and (binding.workspace_id or "").endswith(":c2c")))
             ]
             candidate_group_provider: str | None = None
@@ -1411,7 +1421,7 @@ class ScheduledTaskService:
             )
             if not preferences.get(event, False):
                 return
-            recipients = [(provider, target, payload) for provider, target in candidate_bindings if preferences.get(provider, False)]
+            recipients = [(provider, target, {**payload, **binding_payload}) for provider, target, binding_payload in candidate_bindings if preferences.get(provider, False)]
             if group_connection_id and candidate_group_provider and preferences.get(candidate_group_provider, False):
                 recipients.append((candidate_group_provider, group_connection_id, {**payload, "target_type": "group"}))
             for provider, target, notice_payload in recipients:
