@@ -2,13 +2,15 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import case, func, or_, select, text
-from sqlalchemy.orm import aliased, load_only
+from sqlalchemy.orm import aliased, defer, load_only
 
 from deerflow.persistence.clock import db_now
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, CoordinationInputRow, CoordinationTaskRow, TaskStatus
@@ -31,6 +33,33 @@ WAITING_EXECUTIONS = ("waiting_for_input", WAITING_FOR_CLARIFICATION)
 TERMINAL_EXECUTIONS = frozenset({"success", "error", "stopped", "delivery_failed", "admission_failed", "superseded", "timeout", "interrupted"})
 WORKER_SHUTDOWN = "coordination_gateway_shutdown"
 INPUT_SOURCES = {"input": "task_api", "resume": "task_api", "chat": "worker_chat", "run-input": "run_input"}
+MAX_PREREQUISITE_BYTES = 8192
+
+
+class ArtifactHandoff(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    source_task_id: str = Field(min_length=1)
+    source_execution_id: str = Field(min_length=1)
+    artifact_id: str = Field(min_length=1)
+    source_path: str = Field(min_length=1)
+    size: int = Field(ge=0, le=MAX_PREREQUISITE_BYTES)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    last_read_execution_id: str | None = Field(default=None, min_length=1)
+
+
+class ArtifactHandoffError(TaskConflict):
+    """The requested snapshot is missing or no longer matches the plan."""
+
+
+def _handoff_decision(execution: Execution | None) -> dict | None:
+    if execution is None or "artifact_handoff" not in (execution.decision or {}):
+        return None
+    try:
+        binding = ArtifactHandoff.model_validate(execution.decision["artifact_handoff"])
+    except ValidationError:
+        return None
+    return {"artifact_handoff": binding.model_dump()}
 
 
 def is_interrupt_resume(execution) -> bool:
@@ -527,10 +556,13 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
 
         def worker_view(task):
             assignment = assignments.get(task.id)
-            execution = _execution_view(executions.get(task.id), task)
+            latest = executions.get(task.id)
+            execution = _execution_view(latest, task)
             if execution is not None:
                 if detail:
                     execution["artifacts"] = refs[task.id]
+                    if handoff := _handoff_decision(latest):
+                        execution.update(handoff)
                 elif execution["result_text"] is not None:
                     execution["result_text"] = execution["result_text"][:600]
             return {"assignment": assignment.to_dict() if assignment else None, "execution": execution}
@@ -615,9 +647,13 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Task no longer accepts this execution")
             worker = await session.get(Assignment, (task_id, execution.epoch))
             root = task if task.root_id == task.id else await self._lookup(session, owner, task.root_id)
+            assignment = worker.to_dict()
+            if "artifact_handoff" in (execution.decision or {}) or (task.parent_id and (root.run_settings or {}).get("allow_artifact_handoff") is True):
+                if binding := await self._prerequisite_artifact(session, task, execution):
+                    assignment["artifact_handoff"] = binding
             # Pause identifiers bind replays in storage and are not graph input.
             frozen = {k: v for k, v in execution.frozen_input.items() if k not in ("resumed_execution_id", "resumed_interrupt_id")}
-            return worker.to_dict(), frozen, task.project_id, task.run_settings, root.channel_origin
+            return assignment, frozen, task.project_id, task.run_settings, root.channel_origin
 
     async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, tasks):
         if not 1 <= len(tasks) <= 8:
@@ -645,6 +681,9 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 key = item["key"]
                 if key in task_ids or any(dep not in task_ids for dep in item["depends_on"]):
                     raise TaskConflict("Task keys must be unique and dependencies must name earlier tasks")
+                if (source := item.get("artifact_from")) is not None:
+                    if (root.run_settings or {}).get("allow_artifact_handoff") is not True or source not in item["depends_on"]:
+                        raise TaskConflict("Artifact handoff requires opt-in and a direct dependency")
                 child_id = uuid4().hex
                 durable_key = sha256(f"{execution_id}:{key}".encode()).hexdigest()
                 children.append(
@@ -674,6 +713,89 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             execution.decision = {"tasks": tasks, "task_ids": task_ids}
             _touch(root)
             return task_ids
+
+    async def _artifact_source(self, session, task) -> Execution | None:
+        root = await self._lookup(session, task.owner_id, task.root_id)
+        plan = await session.scalar(self._latest(root.id).options(load_only(Execution.decision, Execution.status, Execution.epoch, Execution.covered_seq)))
+        ids = _plan_ids(plan) or {}
+        if (
+            not root.coordinator
+            or (root.run_settings or {}).get("allow_artifact_handoff") is not True
+            or root.status != TaskStatus.RUNNING
+            or root.project_id != task.project_id
+            or task.parent_id != root.id
+            or task.id not in ids.values()
+            or plan is None
+            or plan.status != "running"
+            or plan.epoch != root.execution_epoch
+        ):
+            raise ArtifactHandoffError("Artifact handoff requires a current Coordinator plan")
+        item = next((item for item in plan.decision["tasks"] if ids.get(item["key"]) == task.id), None)
+        if item is None:
+            raise ArtifactHandoffError("Worker is missing from the current plan")
+        source_key = item.get("artifact_from")
+        if source_key is None:
+            return None
+        if plan.covered_seq != root.latest_input_seq:
+            raise ArtifactHandoffError("Artifact handoff requires a current Coordinator plan")
+        source_id = ids.get(source_key)
+        if source_key not in item["depends_on"] or source_id not in task.depends_on:
+            raise ArtifactHandoffError("Artifact source must be a direct dependency")
+        source_epoch = await session.scalar(select(CoordinationTaskRow.execution_epoch).filter_by(id=source_id, owner_id=task.owner_id, parent_id=root.id, root_id=root.id, project_id=task.project_id, status=TaskStatus.SUCCEEDED))
+        result = await session.scalar(self._latest(source_id).options(load_only(Execution.id, Execution.task_id, Execution.status, Execution.epoch)))
+        if source_epoch is None or result is None or result.status != "success" or result.epoch != source_epoch:
+            raise ArtifactHandoffError("Prerequisite delivery is unavailable")
+        return result
+
+    async def _prerequisite_artifact(self, session, task, execution) -> ArtifactHandoff | None:
+        result = await self._artifact_source(session, task)
+        if result is None:
+            if execution is not None and "artifact_handoff" in (execution.decision or {}):
+                raise ArtifactHandoffError("Unexpected prerequisite artifact")
+            return None
+        files = (await session.execute(select(Artifact.id, Artifact.path, Artifact.size, Artifact.sha256).filter_by(execution_id=result.id).limit(2))).all()
+        if not files:
+            raise ArtifactHandoffError("Prerequisite presented no files")
+        if len(files) != 1:
+            raise ArtifactHandoffError("Prerequisite presented multiple files. Present exactly one file.")
+        file = files[0]
+        if file.size > MAX_PREREQUISITE_BYTES:
+            raise ArtifactHandoffError(f"Prerequisite file exceeds {MAX_PREREQUISITE_BYTES} bytes")
+        try:
+            delivered = ArtifactHandoff(source_task_id=result.task_id, source_execution_id=result.id, artifact_id=file.id, source_path=file.path, sha256=file.sha256, size=file.size)
+            if execution is None:
+                return delivered
+            pinned = ArtifactHandoff.model_validate((execution.decision or {}).get("artifact_handoff"))
+        except ValidationError as exc:
+            raise ArtifactHandoffError("Missing or invalid prerequisite artifact binding") from exc
+        if pinned.model_copy(update={"last_read_execution_id": None}) != delivered:
+            raise ArtifactHandoffError("Prerequisite artifact does not match its delivery")
+        return pinned
+
+    async def read_prerequisite_artifact[T: (bytes, str)](self, owner: str, task_id: str, execution_id: str, run_id: str, grant_id: str, *, render: Callable[[bytes], T] = bytes) -> T:
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            execution = await session.scalar(self._latest(task_id).options(defer(Execution.frozen_input)))
+            if task.status != TaskStatus.RUNNING or execution is None or execution.id != execution_id or execution.run_id != run_id or execution.epoch != task.execution_epoch or execution.status != "running":
+                raise PermissionError("Worker execution is no longer current")
+            grant = await session.get(Grant, task.root_id)
+            if not await _grant_matches(session, owner, grant, grant_id):
+                raise PermissionError("Worker authorization is no longer current")
+            worker = await session.get(Assignment, (task_id, execution.epoch))
+            run = await session.scalar(select(RunRow.metadata_json).filter_by(run_id=run_id, idempotency_key=RUN_KEY_PREFIX + execution_id, user_id=owner, thread_id=worker.thread_id, status="running", cancel_requested_at=None))
+            if not run or run.get(RUN_GRANT_METADATA) != grant_id:
+                raise PermissionError("Worker run is no longer authorized")
+            ref = await self._prerequisite_artifact(session, task, execution)
+            if ref is None:
+                raise PermissionError("No prerequisite artifact is bound to this worker")
+            query = select(Artifact.content).filter_by(id=ref.artifact_id, execution_id=ref.source_execution_id, size=ref.size, sha256=ref.sha256).where(func.length(Artifact.content) == ref.size)
+            content = await session.scalar(query)
+            if content is None or sha256(content).hexdigest() != ref.sha256:
+                raise ArtifactHandoffError("Prerequisite artifact does not match its delivery")
+            result = render(content)
+            receipt = ref.model_copy(update={"last_read_execution_id": execution_id})
+            execution.decision = {**execution.decision, "artifact_handoff": receipt.model_dump()}
+            return result
 
     async def list_artifacts(self, owner, task_id, *, limit, offset):
         async with self._sessions() as session:
@@ -769,11 +891,23 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 id=uuid4().hex,
                 task_id=task_id,
                 turn=execution.turn + 1 if execution else 1,
+                decision=_handoff_decision(execution),
                 epoch=task.execution_epoch,
                 covered_seq=previous,
                 frozen_input=frozen_input,
                 status="admitting",
             )
+            if execution.turn == 1 and task.parent_id and (task.run_settings or {}).get("allow_artifact_handoff") is True:
+                try:
+                    ref = await self._prerequisite_artifact(session, task, None)
+                except ArtifactHandoffError as exc:
+                    execution.status = "admission_failed"
+                    execution.result_text = str(exc)
+                    session.add(execution)
+                    await self._finish_locked(session, task, TaskStatus.FAILED, f"/api/coordination/tasks/{task.id}")
+                    return None
+                if ref:
+                    execution.decision = {"artifact_handoff": ref.model_dump()}
             session.add(execution)
         return worker.to_dict(), execution.to_dict(), task.project_id
 
@@ -861,6 +995,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 frozen_input=frozen_input,
                 status="admitting",
                 resume_key=key,
+                decision=_handoff_decision(previous),
             )
             session.add(execution)
         worker = await session.get(Assignment, (task.id, execution.epoch))
@@ -944,6 +1079,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     turn=previous.turn + 1,
                     epoch=previous.epoch,
                     covered_seq=previous.covered_seq,
+                    decision=_handoff_decision(previous),
                     frozen_input=frozen_input,
                     status="admitting",
                 )
@@ -975,7 +1111,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     if execution.covered_seq < task.latest_input_seq:
                         execution.status = "superseded"
                     else:
-                        execution.decision = {"pause_kind": "clarification"}
+                        execution.decision = {**(execution.decision or {}), "pause_kind": "clarification"}
                 if _waiting(execution):
                     self._record_wakeup(task, execution, "waiting_for_input")
                 _touch(task)
