@@ -336,7 +336,7 @@ class _BoundAgentRuns:
                 raise AgentRunError(409, "Recipient conversation is busy") from exc
 
     async def configuration_revision(self, *, assistant_ids: list[str], durable: bool = False) -> str:
-        from deerflow.config.agents_config import load_agent_config, load_agent_soul
+        from deerflow.config.agents_config import load_agent_definition
         from deerflow.config.app_config import get_app_config
         from deerflow.config.extensions_config import get_extensions_config
 
@@ -351,13 +351,10 @@ class _BoundAgentRuns:
                     if name == "lead_agent":
                         continue
                     try:
-                        config = load_agent_config(name, user_id=self._user_id)
+                        agent = load_agent_definition(name, user_id=self._user_id)
                     except FileNotFoundError:
-                        config = None
-                    if config is None:
-                        agents[name] = None
-                        continue
-                    agents[name] = [config.model_dump(mode="python"), load_agent_soul(name, user_id=self._user_id)]
+                        agent = None
+                    agents[name] = [agent.config.model_dump(mode="python"), agent.soul] if agent is not None else None
                 value = [get_app_config().model_dump(mode="python"), get_extensions_config().model_dump(mode="python"), names, agents]
                 # JSON-mode Pydantic dumps turn sets into arbitrarily ordered lists.
                 # Keep set identity until encoding so independent hash seeds agree,

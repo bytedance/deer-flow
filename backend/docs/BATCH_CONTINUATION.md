@@ -47,7 +47,9 @@ nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
 Stop batch workers during the metadata upgrade and upgrade all workers before
 enabling this policy. Downgrade is refused while conservative work or unknown
 outcomes remain outstanding, before changing the schema or version stamp.
-Once those guards pass, the standard Alembic `downgrade -1` returns to
+From a later revision, PostgreSQL rolls the whole downgrade back; SQLite commits
+each step and stops at `0069_batch_recovery`.
+Once those guards pass, `downgrade -1` from `0069_batch_recovery` returns to
 `0068_coordination_parent_thread`, removing only recovery columns while preserving
 upstream tables, reports, item retry generations and provider backoff, and the
 coordination parent-thread metadata and indexes. Startup can safely upgrade that
