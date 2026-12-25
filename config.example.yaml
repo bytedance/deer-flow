@@ -1592,12 +1592,10 @@ tool_artifacts:
 # ============================================================================
 # Suggestions Configuration
 # ============================================================================
-# Configure whether the agent automatically generates follow-up question
-# suggestions at the end of each response.
-
+# Show one editable next-message suggestion in the empty composer when a
+# successful reply has a clear next step.
 suggestions:
   enabled: true
-  max_suggestions: 3
 
 
 # ============================================================================
