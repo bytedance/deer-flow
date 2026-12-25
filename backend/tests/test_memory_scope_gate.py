@@ -1,5 +1,9 @@
 import copy
+import dataclasses
+import itertools
 import logging
+import uuid
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -276,14 +280,16 @@ def test_paired_removal_is_skipped_when_replacement_is_trimmed() -> None:
 
 
 @pytest.mark.parametrize("policy", ["confidence", "hybrid-v1"])
-def test_correction_at_capacity_keeps_an_unrelated_fact(policy: str) -> None:
+# At 0.71 the first trim already evicts the target; it still counts as removed.
+@pytest.mark.parametrize("editor_confidence", [0.9, 0.71])
+def test_correction_at_capacity_keeps_an_unrelated_fact(policy: str, editor_confidence: float) -> None:
     updater = _updater(fact_confidence_threshold=0.7, max_facts=2, fact_eviction_policy=policy)
     unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "category": "context", "confidence": 0.8}
-    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated])
+    current = _memory([{**_stored_fact("fact_editor", "User prefers Vim"), "confidence": editor_confidence}, unrelated])
     update = {
         "user": {},
         "history": {},
-        "newFacts": [_fact("User now prefers VS Code")],
+        "newFacts": [_fact("User now prefers VS Code", confidence=0.95)],
         "factsToRemove": [
             {
                 "id": "fact_editor",
@@ -337,8 +343,20 @@ def test_correction_at_capacity_does_not_readmit_a_trimmed_replacement() -> None
     assert shadow.policy == "hybrid-v1"
 
 
-def test_correction_at_capacity_refills_a_fact_named_by_a_rejected_removal() -> None:
-    updater = _updater(fact_confidence_threshold=0.7, max_facts=10)
+@pytest.mark.parametrize("policy", ["confidence", "hybrid-v1"])
+@pytest.mark.parametrize(
+    "rejected_removal",
+    [
+        # The scope gate rejects this removal.
+        {"id": "fact_note_0", "scope": "task", "reason": "Only true for this task", "replacementFactIndex": 1},
+        # The trim evicts the replacement, but no other fact contradicts it:
+        # the target is the replacement itself, or no stored fact.
+        {"id": "fact_zone", "scope": "user", "reason": "Restated", "replacementFactIndex": 1},
+        {"id": "fact_missing", "scope": "user", "reason": "Restated", "replacementFactIndex": 1},
+    ],
+)
+def test_correction_at_capacity_refills_a_fact_named_by_a_rejected_removal(policy: str, rejected_removal: dict[str, object]) -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=10, fact_eviction_policy=policy)
     stored = [_stored_fact("fact_editor", "User prefers Vim")]
     stored += [_stored_fact(f"fact_note_{index}", f"User keeps durable note {index}") for index in range(8)]
     stored.append({**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "category": "context", "confidence": 0.8})
@@ -353,9 +371,8 @@ def test_correction_at_capacity_refills_a_fact_named_by_a_rejected_removal() -> 
                 "reason": "User changed their durable editor preference",
                 "replacementFactIndex": 0,
             },
-            # The scope gate rejects this removal. Its replacement is not the
-            # reason, so the fact it names competes for the freed seat as usual.
-            {"id": "fact_note_0", "scope": "task", "reason": "Only true for this task", "replacementFactIndex": 1},
+            # The fact this removal names competes for the freed seat as usual.
+            rejected_removal,
         ],
     }
     capacity_decisions: list[object] = []
@@ -393,10 +410,34 @@ def test_correction_at_capacity_refills_beside_a_self_named_replacement() -> Non
     assert {fact["content"] for fact in result["facts"]} == {"User works in the UTC+9 time zone", "User drinks tea", "User now prefers VS Code"}
 
 
+def test_correction_at_capacity_refills_a_replacement_whose_target_another_correction_removes() -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=3)
+    unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8}
+    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated])
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User now prefers VS Code"), _fact("User edits config files in Helix", confidence=0.75)],
+        "factsToRemove": [
+            {"id": "fact_editor", "scope": "user", "reason": "User switched editors", "replacementFactIndex": 0},
+            # The trim evicts this replacement, so this removal is rejected,
+            # but the first one removes Vim and nothing left contradicts Helix.
+            {"id": "fact_editor", "scope": "user", "reason": "User switched editors", "replacementFactIndex": 1},
+        ],
+    }
+    capacity_decisions: list[object] = []
+
+    result = updater._apply_updates(current, update, capacity_decisions=capacity_decisions)
+
+    assert {fact["content"] for fact in result["facts"]} == {"User works in the UTC+9 time zone", "User now prefers VS Code", "User edits config files in Helix"}
+    assert capacity_decisions == []
+
+
 def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_fact(monkeypatch: pytest.MonkeyPatch) -> None:
     updater = _updater(fact_confidence_threshold=0.7, max_facts=2)
     unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8}
-    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated])
+    other = {**_stored_fact("fact_tea", "User drinks tea"), "confidence": 0.75}
+    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated, other])
     update = {
         "user": {},
         "history": {},
@@ -410,24 +451,70 @@ def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_f
             }
         ],
     }
-    select = updater._select_for_capacity
+    decide = updater._capacity_decision
     calls: list[int] = []
 
-    def select_with_shifted_usage(facts, *, agent_name, user_id):
+    def decide_with_shifted_usage(facts, *, policy, usage):
         # Usage is read again for the second selection; a concurrent recall
         # can change the ranking between the two reads.
         calls.append(len(facts))
-        kept, decision, shadow = select(facts, agent_name=agent_name, user_id=user_id)
+        decision = decide(facts, policy=policy, usage=usage)
         if len(calls) == 2:
-            kept = [fact for fact in facts if fact["content"] != "User now prefers VS Code"]
-        return kept, decision, shadow
+            decision = dataclasses.replace(decision, kept=[fact for fact in facts if fact["content"] != "User now prefers VS Code"])
+        return decision
 
-    monkeypatch.setattr(updater, "_select_for_capacity", select_with_shifted_usage)
+    monkeypatch.setattr(updater, "_capacity_decision", decide_with_shifted_usage)
 
     result = updater._apply_updates(current, update)
 
-    assert calls == [3, 2]
+    assert calls == [4, 3]
     assert [fact["content"] for fact in result["facts"]] == ["User now prefers VS Code"]
+
+
+@pytest.mark.parametrize("hybrid_accepts", [False, True])
+def test_correction_at_capacity_shadow_matches_a_hybrid_run(monkeypatch: pytest.MonkeyPatch, hybrid_accepts: bool) -> None:
+    stored = [_stored_fact("fact_editor", "User prefers Vim")]
+    stored += [_stored_fact(f"fact_note_{index}", f"User keeps durable note {index}") for index in range(8)]
+    if hybrid_accepts:
+        # Old facts score low under hybrid-v1, so it keeps the fresh replacement,
+        # accepts the correction and refills the target's seat.
+        stored.append({**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8})
+        new_facts = [_fact("User now prefers VS Code"), _fact("User reads poetry", confidence=0.75)]
+    else:
+        # Recently confirmed facts outrank the fresh replacement, so hybrid-v1
+        # rejects the correction, keeps Vim and evicts both new facts.
+        confirmed_now = datetime.now(UTC).isoformat()
+        stored.append(_stored_fact("fact_note_8", "User keeps durable note 8"))
+        stored = [{**fact, "lastConfirmedAt": confirmed_now} for fact in stored]
+        new_facts = [_fact("User now prefers VS Code", confidence=0.95), _fact("User reads poetry", confidence=0.8)]
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": new_facts,
+        "factsToRemove": [
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 0,
+            }
+        ],
+    }
+    runs = []
+    for config in ({"fact_eviction_shadow_enabled": True}, {"fact_eviction_policy": "hybrid-v1"}):
+        # Give both runs the same new fact IDs.
+        new_ids = itertools.count()
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(new_ids) << 96))
+        decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] = []
+        result = _updater(fact_confidence_threshold=0.7, max_facts=10, **config)._apply_updates(_memory(stored), copy.deepcopy(update), capacity_decisions=decisions)
+        runs.append((result, decisions))
+    [(_, [(decision, shadow)]), (hybrid_result, hybrid_decisions)] = runs
+
+    assert ("User prefers Vim" in {fact["content"] for fact in hybrid_result["facts"]}) is not hybrid_accepts
+    assert shadow is not None
+    would_evict = {item.fact_id for item in shadow.evicted}
+    assert would_evict == {item.fact_id for hybrid_decision, _ in hybrid_decisions for item in hybrid_decision.evicted}
+    assert would_evict != {item.fact_id for item in decision.evicted}
 
 
 def test_missing_classification_rejects_one_fact_without_aborting_other_updates() -> None:
