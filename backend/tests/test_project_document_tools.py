@@ -177,34 +177,43 @@ class TestReadProjectDocument:
     async def test_extension_suffix_converts_when_enabled_and_keeps_the_text_fallback(self, env, monkeypatch, load_document_converter):
         """.rtf was text-served before an extension claimed it; it must stay readable."""
         outcome = {"fail": False}
+        original = r"{\rtf1 Hello}"
+        converted = "# converted by the extension"
 
         def convert(path):
             if outcome["fail"]:
                 raise RuntimeError("damaged document")
-            return "# converted by the extension"
+            return converted
 
         load_document_converter(convert, suffixes=(".rtf", ".hwp"))
         runtime = _runtime(project_id=env.project["id"])
 
-        async def read(row):
-            return json.loads(await _read_project_document_impl(runtime, document_id=row["id"], offset=0, limit=100))
+        async def read(row, *, offset=0, limit=100):
+            return json.loads(await _read_project_document_impl(runtime, document_id=row["id"], offset=offset, limit=limit))
 
         monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
-        text_row = await _shelve(env, name="letter.rtf", data=b"{\\rtf1 Hello}")
-        assert (await read(text_row))["content"] == "{\\rtf1 Hello}"
+        text_row = await _shelve(env, name="letter.rtf", data=original.encode())
+        assert (await read(text_row))["content"] == original
         binary_row = await _shelve(env, name="report.hwp", data=b"\x00\x01binary")
         declined = await read(binary_row)
         assert "conversion" in declined["error"]
 
         monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
         outcome["fail"] = True
-        assert (await read(text_row))["content"] == "{\\rtf1 Hello}"
+        fallback = await read(text_row)
+        assert (fallback["content"], fallback["total_chars"]) == (original, len(original))
         failed = await read(binary_row)
         assert "error" in failed and "conversion" not in failed["error"]
 
         outcome["fail"] = False
-        assert (await read(text_row))["content"] == "# converted by the extension"
-        assert (await read(binary_row))["content"] == "# converted by the extension"
+        # A successful retry must allow paging past the end of the original text.
+        first = await read(text_row, limit=len(original))
+        assert first["total_chars"] == len(converted)
+        assert first["truncated"] is True
+        rest = await read(text_row, offset=first["returned_chars"])
+        assert first["content"] + rest["content"] == converted
+        assert rest["truncated"] is False
+        assert (await read(binary_row))["content"] == converted
 
     async def test_built_in_suffix_with_text_like_head_is_not_text_served_when_conversion_fails(self, env, monkeypatch, load_document_converter):
         load_document_converter(lambda path: "# unused")
