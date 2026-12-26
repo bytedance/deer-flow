@@ -19,6 +19,7 @@ import logging
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from deerflow.persistence.base import Base
@@ -70,13 +71,44 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection):
+    is_sqlite = connection.dialect.name == "sqlite"
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
         render_as_batch=True,  # Required for SQLite ALTER TABLE support
+        # Keep all revisions and their version updates in one transaction.
+        transactional_ddl=True if is_sqlite else None,
         include_object=include_object,
     )
+    migration = context.get_context()
+    destination = migration.opts.get("destination_rev")
+    # Upgrade and downgrade have a string target. Stamp takes a tuple
+    # and may purge the version table even when already at the target.
+    if is_sqlite and (destination is None or isinstance(destination, str)):
+        with context.begin_transaction():
+            # sqlite3's legacy mode does not emit BEGIN for SELECT or DDL.
+            # Let Alembic validate a no-op in the same read snapshot.
+            connection.exec_driver_sql("BEGIN")
+            if destination is None:
+                # Commands without a target can still create the version table
+                # (ensure_version) unless they explicitly forbid writes (current).
+                read_only = migration.opts.get("dont_mutate", False) or inspect(connection).has_table(
+                    migration.version_table,
+                    schema=migration.version_table_schema,
+                )
+            else:
+                target = context.get_revision_argument()
+                targets = (target,) if isinstance(target, str) else target
+                read_only = bool(targets) and migration.get_current_heads() == targets
+            if read_only:
+                context.run_migrations()
+                return
+
     with context.begin_transaction():
+        if is_sqlite:
+            # Release the probe snapshot before waiting for the writer. Alembic
+            # reads the version again under the lock before planning any DDL.
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
         context.run_migrations()
 
 
@@ -132,14 +164,7 @@ async def run_migrations_online() -> None:
 
     try:
         async with connectable.connect() as connection:
-            if config.attributes.get("sqlite_reserve_migration_writer"):
-                # Read the revision, apply DDL and stamp on the same reserved writer.
-                # A competing Gateway will then see the committed revision when it acquires the lock.
-                async with connection.begin():
-                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
-                    await connection.run_sync(do_run_migrations)
-            else:
-                await connection.run_sync(do_run_migrations)
+            await connection.run_sync(do_run_migrations)
     finally:
         # A refused strict-policy downgrade must not retain an idle client
         # after the migration worker's event loop exits.

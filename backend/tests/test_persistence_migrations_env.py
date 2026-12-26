@@ -1,4 +1,4 @@
-"""Tests for the ``include_object`` filter used by ``migrations/env.py``.
+"""Tests for the Alembic environment and its ``include_object`` filter.
 
 LangGraph checkpointer tables (``checkpoints`` and friends) live alongside
 DeerFlow's own tables in the same database. Alembic must NEVER emit DDL for
@@ -89,6 +89,52 @@ def test_env_module_wires_busy_timeout_for_sqlite() -> None:
         "env.py must set busy_timeout on its alembic-spawned engine; without it, cross-process bootstrap on SQLite fails fast instead of waiting for the file lock"
     )
     assert 'listens_for(connectable.sync_engine, "connect")' in src, "busy_timeout must be wired via an event listener so EVERY connection alembic opens gets the PRAGMA, not just one initial probe"
+
+
+def test_sqlite_ensure_version_reserves_writer_before_creating_version_table(tmp_path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from alembic import command
+    from alembic.config import Config
+
+    from deerflow.persistence import bootstrap
+
+    path = tmp_path / "migration.db"
+    config = Config()
+    config.set_main_option("script_location", str(bootstrap._MIGRATIONS_DIR))
+    config.set_main_option("sqlalchemy.url", bootstrap._escape_url_for_alembic(f"sqlite+aiosqlite:///{path}"))
+    with closing(sqlite3.connect(path, timeout=0)) as peer:
+        assert peer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        peer.execute("CREATE TABLE unrelated (id INTEGER)")
+        # Even without a version table, current must leave the writer alone.
+        with peer:
+            peer.execute("BEGIN IMMEDIATE")
+            command.current(config)
+
+        peer_errors = []
+
+        def compete(table, _connection, **_kwargs):
+            # A commit after the existence check would invalidate Alembic's WAL snapshot.
+            if table.name == "alembic_version":
+                try:
+                    with peer:
+                        peer.execute("INSERT INTO unrelated VALUES (1)")
+                except sqlite3.OperationalError as exc:
+                    peer_errors.append(exc.sqlite_errorcode)
+
+        sa.event.listen(sa.Table, "before_create", compete)
+        try:
+            command.ensure_version(config)
+        finally:
+            sa.event.remove(sa.Table, "before_create", compete)
+
+        assert peer_errors == [sqlite3.SQLITE_BUSY]
+        assert peer.execute("SELECT version_num FROM alembic_version").fetchall() == []
+        # The writer is free again, and an existing empty table needs no DDL.
+        with peer:
+            peer.execute("INSERT INTO unrelated VALUES (1)")
+            command.ensure_version(config)
 
 
 class TestExtensionOwnedTables:
