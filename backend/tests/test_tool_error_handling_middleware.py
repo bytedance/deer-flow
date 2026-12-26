@@ -217,7 +217,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     # + 1 ReadBeforeWriteMiddleware + 1 LoopDetectionMiddleware
     # + 1 TokenBudgetMiddleware (subagents.token_budget enabled by default, #3875 Phase 2)
     # + 1 SkillActivationMiddleware (allowed-tools is metadata, no policy wrapper)
-    # + 1 ModelLengthFinishReasonMiddleware
+    # + 1 TerminalResponseMiddleware + 1 ModelLengthFinishReasonMiddleware
     # + 1 SafetyFinishReasonMiddleware + 1 DurableContextMiddleware
     # + 1 SubagentDateContextMiddleware
     # + 1 SystemMessageCoalescingMiddleware + 1 ToolReceiptMiddleware
@@ -1038,6 +1038,7 @@ def test_subagent_runtime_middlewares_attach_model_length_guard_before_safety_fi
     chain: after configured extensions, before SafetyFinishReasonMiddleware."""
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 
     app_config = _make_app_config()
     app_config.extensions = ExtensionsConfig(middlewares=[f"{__name__}:ConfiguredSubagentMiddleware"])
@@ -1045,11 +1046,13 @@ def test_subagent_runtime_middlewares_attach_model_length_guard_before_safety_fi
 
     middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="test-model")
 
+    terminal_idx = [i for i, m in enumerate(middlewares) if isinstance(m, TerminalResponseMiddleware)]
     length_idx = [i for i, m in enumerate(middlewares) if isinstance(m, ModelLengthFinishReasonMiddleware)]
+    assert len(terminal_idx) == 1
     assert len(length_idx) == 1
     extension_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, ConfiguredSubagentMiddleware))
     safety_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SafetyFinishReasonMiddleware))
-    assert extension_idx < length_idx[0] < safety_idx
+    assert extension_idx < terminal_idx[0] < length_idx[0] < safety_idx
     assert middlewares[length_idx[0]] in [m for m in middlewares if hasattr(m, "consume_stop_reason")]
 
 

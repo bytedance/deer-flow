@@ -837,6 +837,14 @@ def build_subagent_runtime_middlewares(
 
     middlewares.extend(load_configured_extension_middlewares(app_config, scope="subagent"))
 
+    # Terminal fallback after model-boundary empty-response recovery and after
+    # the registered length/safety termination guards run in reverse after_model
+    # order, so post-tool empties and unhandled non-stop empty replies mark the
+    # subagent failed instead of completing silently.
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+
+    middlewares.append(TerminalResponseMiddleware())
+
     # Same provider output-length guard the lead agent uses. A subagent answer
     # cut off at the model's output limit would otherwise reach the lead as a
     # clean ``completed``, and a tool call truncated at that boundary would
