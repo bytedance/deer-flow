@@ -709,8 +709,8 @@ async def bootstrap_schema(engine: AsyncEngine, *, backend: str, postgres_schema
                 async with engine.connect() as conn:
                     await conn.run_sync(_validate_forward_schema)
             if database_revision in known_revisions:
-                if backend == "sqlite" and database_revision != head:
-                    cfg.attributes["sqlite_reserve_migration_writer"] = True
+                if backend == "sqlite":
+                    cfg.attributes["sqlite_reserve_migration_writer"] = database_revision != head
                 logger.info(
                     "bootstrap: branch=versioned revision=%s -> upgrade head (%s)",
                     database_revision,

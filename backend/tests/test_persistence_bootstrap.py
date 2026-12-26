@@ -651,8 +651,11 @@ async def test_versioned_branch_is_noop_at_head(tmp_path: Path) -> None:
         # First bootstrap takes us through the empty branch.
         await bootstrap_schema(engine, backend="sqlite")
         cols_before = await _runs_columns(engine)
-        # Second call hits the versioned branch.
-        await bootstrap_schema(engine, backend="sqlite")
+        # Neither inspection nor startup at head should need the writer.
+        async with engine.begin() as writer:
+            await writer.exec_driver_sql("BEGIN IMMEDIATE")
+            await asyncio.to_thread(command.current, _get_alembic_config(engine))
+            await bootstrap_schema(engine, backend="sqlite")
         cols_after = await _runs_columns(engine)
         assert cols_after == cols_before
         assert await _alembic_version(engine) == HEAD
