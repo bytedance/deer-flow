@@ -465,7 +465,8 @@ async def test_content_hash_and_body_preserve_embedded_null(evidence):
 
 
 @pytest.mark.asyncio
-async def test_observed_skills_survive_restart_and_event_truncation(evidence):
+@pytest.mark.parametrize("skills_root", ["/mnt/skills", "/mnt/custom/skills"])
+async def test_observed_skills_survive_restart_and_event_truncation(evidence, skills_root):
     from types import SimpleNamespace
 
     from deerflow_extension_api import EvidenceLimits
@@ -473,30 +474,34 @@ async def test_observed_skills_survive_restart_and_event_truncation(evidence):
 
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.skills_config import SkillsConfig
     from deerflow.extensions.completed_run_evidence import HostCompletedRunEvidenceReader
 
     sf, events, runs, reader = evidence
     await put_run(runs, owner_worker_id="worker")
     journal = RunJournal("r", "t-r", events, user_id="alice")
-    read = ToolErrorHandlingMiddleware()
-    budget = ToolOutputBudgetMiddleware()
+    config = AppConfig(sandbox=SandboxConfig(use="test"), skills=SkillsConfig(container_path=skills_root))
+    read = ToolErrorHandlingMiddleware(app_config=config)
+    budget = ToolOutputBudgetMiddleware.from_app_config(config)
 
     def load(path, content):
         request = SimpleNamespace(tool_call={"name": "read_file", "id": "read", "args": {"path": path}}, runtime=SimpleNamespace(context={"__run_journal": journal}))
         return budget.wrap_tool_call(request, lambda inner: read.wrap_tool_call(inner, lambda _: ToolMessage(content=content, tool_call_id="read")))
 
     try:
-        load("/mnt/skills/public/example/SKILL.md", "# Public")
-        load("/mnt/skills/custom/a/custom/nested/SKILL.md", "# Nested file")
-        load("/mnt/skills/custom/missing/SKILL.md", "Error: file missing")
-        load("/mnt/skills/custom/report/SKILL.md", "---\nname: misleading-name\n---\n# Private instructions")
-        load("/mnt/skills/custom/report/SKILL.md", "# Repeated read")
-        load("/mnt/skills/custom/analysis/SKILL.md", "# Analyze")
+        load(f"{skills_root}/public/example/SKILL.md", "# Public")
+        load(f"{skills_root}/custom/a/custom/nested/SKILL.md", "# Nested file")
+        load(f"{skills_root}/custom/missing/SKILL.md", "Error: file missing")
+        load(f"{skills_root}/custom/report/SKILL.md", "---\nname: misleading-name\n---\n# Private instructions")
+        load(f"{skills_root}/custom/report/SKILL.md", "# Repeated read")
+        load(f"{skills_root}/custom/analysis/SKILL.md", "# Analyze")
         journal.record_middleware("test", name="test", hook="test", action="test", changes={"payload": "a" * 5000})
         pending = await reader.get_snapshot(thread_id="t-r", run_id="r")
         assert pending.skill_observations == ()
         receipt = await journal.finish_evidence()
-        load("/mnt/skills/custom/late/SKILL.md", "# Late")
+        load(f"{skills_root}/custom/late/SKILL.md", "# Late")
         assert (await journal.finish_evidence()) == receipt
     finally:
         await journal.close()
@@ -526,7 +531,7 @@ async def test_skill_observations_are_owner_bound_and_revoked_on_deletion(eviden
         journal = RunJournal("r", "t-r", events, user_id=owner)
         try:
             for index in range(70):
-                journal.record_skill_usage({"category": "custom", "path": f"/workspace/custom/item-{index}/SKILL.md", "content": "body"})
+                journal.record_skill_usage({"category": "custom", "path": f"/workspace/custom/item-{index}/SKILL.md", "content": "body"}, skills_root="/workspace")
             receipt = await journal.finish_evidence()
         finally:
             await journal.close()

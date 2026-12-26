@@ -999,7 +999,7 @@ def _record_visible_skill_usage(
                 "partial": True,
             }
             message = message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, SKILL_USAGE_KEY: usage}})
-        record_skill_usage(runtime, usage)
+        record_skill_usage(runtime, usage, skills_root=skills_root)
         return message
 
     if isinstance(result, ToolMessage):
