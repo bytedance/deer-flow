@@ -294,24 +294,28 @@ async def test_child_approval_deadline_rejects_without_a_human_answer():
 
 
 class _DeadlineStore(ApprovalStore):
-    """An approval store that hides a recorded answer until the deadline passes.
+    """An approval store whose answer lands while the poll loop cannot see it.
 
-    The runtime polls the store every 0.25s. This store keeps reporting the
-    request as pending until the deadline passes, so a recorded answer is
-    only visible to the read that follows the deadline. That read is the one
-    the runtime has to make before it rejects an approval nobody answered.
+    The runtime polls the store every 0.25s and rejects an approval nobody
+    answered once the deadline passes. This store writes the answer during the
+    first read and still reports the request as pending to that read, so the
+    poll loop misses the answer and the deadline passes without it observing
+    it. The read that follows the deadline is the one the runtime has to make
+    before it rejects an approval nobody answered.
+
+    The answer is written inside the read that hides it, so the interleaving
+    is fixed by construction rather than by a timing threshold.
     """
 
-    def __init__(self, deadline):
+    def __init__(self, answer):
         super().__init__()
-        self.deadline = deadline
+        self.answer = answer
         self.gets = 0
-        self.polled = asyncio.Event()
 
     async def get(self, request_id, *, scope):
         self.gets += 1
-        self.polled.set()
-        if time.monotonic() < self.deadline - 0.05:
+        if self.gets == 1:
+            await super().decide(request_id, self.answer, scope=scope, fingerprint="operation")
             return {"request_id": request_id, "status": "pending", "response": None}
         return await super().get(request_id, scope=scope)
 
@@ -325,21 +329,18 @@ async def test_child_approval_deadline_keeps_an_answer_that_landed_first():
     read the store again before it rejects an approval nobody answered.
     """
     scope = ("owner", "thread", "incarnation")
-    timeout = 1.0
-    store = _DeadlineStore(time.monotonic() + timeout)
+    # The timeout is shorter than the poll interval, so the deadline is
+    # reached during the first sleep and the read that follows it is the
+    # runtime's re-read of the store.
+    timeout = 0.05
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
+    store = _DeadlineStore(answer)
     bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=timeout, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
     plan = {"request_id": "request", "tool_call_id": "call", "fingerprint": "operation"}
-    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
 
-    async def answer_after_the_first_poll():
-        await store.polled.wait()
-        await store.decide("request", answer, scope=scope, fingerprint="operation")
-
-    answering = asyncio.create_task(answer_after_the_first_poll())
     try:
         result = await bridge.wait_for_decision(plan, {"version": 2})
     finally:
-        await answering
         await bridge.close()
     assert result["responses"][0]["option_id"] == "approve"
 
@@ -1416,5 +1417,91 @@ async def test_an_audit_record_moves_from_pending_to_consumed(store):
         # The audit record keeps the identifiers and the assessment, not the arguments.
         assert row["payload"]["tool_name"] == "tool"
         assert "arguments" not in row["payload"]
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_the_middleware_acts_on_the_decision_that_is_in_effect():
+    """A write that lost the race does not decide the outcome of the tool call.
+
+    The store already holds a settled approve_thread grant, so the reject this
+    call writes is refused. The middleware has to act on the grant that is in
+    effect, so the tool runs instead of being denied.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    graph, config, calls = graph_fixture()
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "thread"}
+    try:
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        # The approval is already settled with a grant, e.g. by an earlier
+        # write of the same request. A later reject cannot undo it.
+        await store.create(
+            {
+                "request_id": action["request_id"],
+                "user_id": scope[0],
+                "thread_id": scope[1],
+                "incarnation": scope[2],
+                "run_id": "run",
+                "fingerprint": action["fingerprint"],
+                "kind": "audit",
+                "status": "consumed",
+                "decision": "approve_thread",
+                "payload": {},
+                "response": {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "approve_thread"}]},
+                "created_at": time.time(),
+                "expires_at": None,
+            }
+        )
+        await graph.ainvoke(Command(resume=response(paused, "reject")), config, context=context)
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["decision"] == "approve_thread"
+        # The grant is in effect, so the tool ran rather than being denied.
+        assert calls == ["original"]
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
+    """An edit that lost the race is not run with the arguments of the winner.
+
+    The recorded decision is an edit, so the arguments that belong to it are
+    the ones the row recorded. This call carries different arguments, so the
+    operation is refused rather than run with arguments nobody approved.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    graph, config, calls = graph_fixture()
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "thread"}
+    try:
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        await store.create(
+            {
+                "request_id": action["request_id"],
+                "user_id": scope[0],
+                "thread_id": scope[1],
+                "incarnation": scope[2],
+                "run_id": "run",
+                "fingerprint": action["fingerprint"],
+                "kind": "audit",
+                "status": "consumed",
+                "decision": "edit",
+                "payload": {},
+                "response": {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "edit", "args": {"value": "recorded"}}]},
+                "created_at": time.time(),
+                "expires_at": None,
+            }
+        )
+        await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["decision"] == "edit"
+        # The tool did not run, so no arguments were used that nobody approved.
+        assert calls == []
     finally:
         await bridge.close()
