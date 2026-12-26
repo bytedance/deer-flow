@@ -38,9 +38,12 @@ class _MockManager:
         raise_on_update=None,
         raise_on_delete=None,
         raise_on_search=None,
+        raise_on_get=None,
+        supports_get=True,
         supports_create=True,
         supports_update=True,
         supports_delete=True,
+        supports_agent_scoped_management=False,
     ):
         self._facts = facts if facts is not None else []
         self._search_results = search_results if search_results is not None else []
@@ -49,9 +52,12 @@ class _MockManager:
         self._raise_on_update = raise_on_update
         self._raise_on_delete = raise_on_delete
         self._raise_on_search = raise_on_search
+        self._raise_on_get = raise_on_get
+        self._supports_get = supports_get
         self._supports_create = supports_create
         self._supports_update = supports_update
         self._supports_delete = supports_delete
+        self.supports_agent_scoped_management = supports_agent_scoped_management
         self.calls = []
 
     def search(self, query, top_k=5, *, user_id=None, agent_name=None, category=None):
@@ -67,6 +73,8 @@ class _MockManager:
 
     def get_memory(self, *, user_id=None, agent_name=None):
         self.calls.append(("get_memory", user_id, agent_name))
+        if self._raise_on_get:
+            raise self._raise_on_get
         return {"facts": list(self._facts)}
 
     def create_fact(self, content, category="context", confidence=0.5, *, agent_name=None, user_id=None):
@@ -97,6 +105,8 @@ class _MockManager:
     # unsupported (the tool catches it -> JSON error). Simulate an unsupported
     # backend by replacing each op with a raiser (no more None/hasattr probing).
     def _drop_fact_ops(self):
+        if not self._supports_get:
+            self.get_memory = self._unsupported("get_memory")
         if not self._supports_create:
             self.create_fact = self._unsupported("create_fact")
         if not self._supports_update:
@@ -242,7 +252,7 @@ class TestMemoryAddTool:
     def test_uses_runtime_scope(self, monkeypatch):
         """Should pass agent_name + user_id from runtime to the manager."""
         captured = {}
-        mgr = _MockManager(facts=[], created_fact={"id": "fact_new", "content": "x"})
+        mgr = _MockManager(facts=[], created_fact={"id": "fact_new", "content": "x"}, supports_agent_scoped_management=True)
         orig_create = mgr.create_fact
 
         def spy(content, category="context", confidence=0.5, *, agent_name=None, user_id=None):
@@ -304,6 +314,38 @@ class TestMemoryAddTool:
         assert "error" in result
         assert "create_fact" in result["error"]
 
+    def test_rejects_unsupported_agent_scope_before_touching_backend(self, monkeypatch):
+        """Unscoped backends must not read or write when a named agent is active."""
+        runtime = SimpleNamespace(context={"agent_name": "research"})
+        for flag in (False, 1):
+            mgr = _install_manager(monkeypatch, _MockManager(supports_agent_scoped_management=flag))
+            result = json.loads(memory_add_tool.func(runtime, "fact"))
+            assert "does not support agent-scoped memory writes" in result["error"]
+            assert mgr.calls == []
+
+        from deerflow.agents.memory.backends.honcho.honcho_manager import HonchoMemoryManager
+
+        honcho = HonchoMemoryManager(backend_config={"base_url": "http://localhost:8000"})
+        http_calls = []
+        honcho._client = SimpleNamespace(working_representation=lambda *a, **kw: http_calls.append((a, kw)))
+        monkeypatch.setattr("deerflow.agents.memory.tools.get_memory_manager", lambda: honcho)
+        monkeypatch.setattr("deerflow.agents.memory.tools.resolve_runtime_user_id", lambda runtime: "test-user")
+        result = json.loads(memory_add_tool.func(runtime, "fact"))
+        assert "does not support agent-scoped memory writes" in result["error"]
+        assert http_calls == []
+
+    def test_skips_duplicate_precheck_only_on_get_memory_not_implemented(self, monkeypatch):
+        """Missing get_memory skips fast-path dedup, while other errors still abort."""
+        mgr = _install_manager(monkeypatch, _MockManager(supports_get=False, created_fact={"id": "fact_ok"}))
+        result = json.loads(memory_add_tool.func(SimpleNamespace(context={}), "new fact"))
+        assert result == {"fact_id": "fact_ok", "status": "added"}
+        assert any(c[0] == "create_fact" for c in mgr.calls)
+
+        failing = _install_manager(monkeypatch, _MockManager(raise_on_get=RuntimeError("read boom")))
+        result = json.loads(memory_add_tool.func(SimpleNamespace(context={}), "new fact"))
+        assert result == {"error": "read boom"}
+        assert not any(c[0] == "create_fact" for c in failing.calls)
+
 
 class TestMemoryUpdateTool:
     """Tests for memory_update tool handler."""
@@ -336,6 +378,19 @@ class TestMemoryUpdateTool:
         assert "error" in result
         assert "update_fact" in result["error"]
 
+    def test_rejects_unsupported_agent_scope_before_updating(self, monkeypatch):
+        """Named-agent update must fail closed when backend lacks scoped management."""
+        runtime = SimpleNamespace(context={"agent_name": "research"})
+        unscoped = _install_manager(monkeypatch, _MockManager(supports_agent_scoped_management=False))
+        result = json.loads(memory_update_tool.func(runtime, "fact_abc", content="x"))
+        assert "does not support agent-scoped memory writes" in result["error"]
+        assert unscoped.calls == []
+
+        scoped = _install_manager(monkeypatch, _MockManager(supports_agent_scoped_management=True))
+        result = json.loads(memory_update_tool.func(runtime, "fact_abc", content="x"))
+        assert result == {"fact_id": "fact_abc", "status": "updated"}
+        assert scoped.calls[0][5] == "research"
+
 
 class TestMemoryDeleteTool:
     """Tests for memory_delete tool handler."""
@@ -367,6 +422,19 @@ class TestMemoryDeleteTool:
         result = json.loads(result_json)
         assert "error" in result
         assert "delete_fact" in result["error"]
+
+    def test_rejects_unsupported_agent_scope_before_deleting(self, monkeypatch):
+        """Named-agent delete must fail closed when backend lacks scoped management."""
+        runtime = SimpleNamespace(context={"agent_name": "research"})
+        unscoped = _install_manager(monkeypatch, _MockManager(supports_agent_scoped_management=False))
+        result = json.loads(memory_delete_tool.func(runtime, "fact_abc"))
+        assert "does not support agent-scoped memory writes" in result["error"]
+        assert unscoped.calls == []
+
+        scoped = _install_manager(monkeypatch, _MockManager(supports_agent_scoped_management=True))
+        result = json.loads(memory_delete_tool.func(runtime, "fact_abc"))
+        assert result == {"fact_id": "fact_abc", "status": "deleted"}
+        assert scoped.calls[0][2] == "research"
 
 
 class TestModeGating:

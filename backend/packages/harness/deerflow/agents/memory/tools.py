@@ -46,6 +46,12 @@ def _memory_content_key(content: str) -> str:
     return content.strip().casefold()
 
 
+def _agent_scope_error(manager: object, agent_name: str | None, operation: str) -> str | None:
+    if agent_name is not None and getattr(manager, "supports_agent_scoped_management", False) is not True:
+        return json.dumps({"error": f"memory backend {type(manager).__name__} does not support agent-scoped memory {operation}"})
+    return None
+
+
 @tool("memory_search", parse_docstring=True)
 def memory_search_tool(
     runtime: Runtime,
@@ -101,8 +107,9 @@ def memory_get_tool(runtime: Runtime, fact_id: str) -> str:
     agent_name, user_id = _resolve_scope(runtime)
     try:
         manager = get_memory_manager()
-        if agent_name is not None and getattr(manager, "supports_agent_scoped_management", False) is not True:
-            return json.dumps({"error": f"memory backend {type(manager).__name__} does not support agent-scoped memory reads"})
+        scope_error = _agent_scope_error(manager, agent_name, "reads")
+        if scope_error is not None:
+            return scope_error
         try:
             memory = manager.get_memory(user_id=user_id, agent_name=agent_name)
         except NotImplementedError:
@@ -149,7 +156,15 @@ def memory_add_tool(
             return json.dumps({"error": "empty content"})
         content_key = _memory_content_key(normalized_content)
         manager = get_memory_manager()
-        existing_facts = manager.get_memory(agent_name=agent_name, user_id=user_id).get("facts", [])
+        scope_error = _agent_scope_error(manager, agent_name, "writes")
+        if scope_error is not None:
+            return scope_error
+        try:
+            existing_facts = manager.get_memory(agent_name=agent_name, user_id=user_id).get("facts", [])
+        except NotImplementedError:
+            # Backends that implement create_fact without get_memory skip only
+            # the fast-path pre-check and remain responsible for deduplication.
+            existing_facts = []
         # Fast-path duplicate rejection to spare a write attempt in the common
         # case. The authoritative check lives in the backend's create critical
         # section (DeerMem re-checks against a fresh snapshot on every
@@ -217,6 +232,9 @@ def memory_update_tool(
     agent_name, user_id = _resolve_scope(runtime)
     try:
         manager = get_memory_manager()
+        scope_error = _agent_scope_error(manager, agent_name, "writes")
+        if scope_error is not None:
+            return scope_error
         try:
             manager.update_fact(
                 fact_id,
@@ -255,6 +273,9 @@ def memory_delete_tool(runtime: Runtime, fact_id: str) -> str:
     agent_name, user_id = _resolve_scope(runtime)
     try:
         manager = get_memory_manager()
+        scope_error = _agent_scope_error(manager, agent_name, "writes")
+        if scope_error is not None:
+            return scope_error
         try:
             manager.delete_fact(fact_id, agent_name=agent_name, user_id=user_id)
         except NotImplementedError:
