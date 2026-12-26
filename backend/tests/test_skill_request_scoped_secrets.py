@@ -1650,3 +1650,124 @@ class TestEndToEndRealSubprocess:
         # 6. Per-call scope: a later command without injection cannot see the token.
         leaked = sandbox.execute_command("echo [$ERP_TOKEN]")
         assert _SECRET not in leaked
+
+
+class TestSlashActivationPersistsSkillContext:
+    """Issue #9125: a slash-activated skill stays in ``skill_context`` so later
+    turns of the thread keep binding its declared secrets without the user
+    typing ``/name`` again. The persisted value is a reference only; the next
+    turn re-validates it against the live registry through the same gates as a
+    model-read skill entry."""
+
+    def _middleware(self, tmp_path, monkeypatch, skills, *, available_skills=None):
+        from deerflow.agents.middlewares import skill_activation_middleware as mw
+        from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
+
+        storage = SimpleNamespace(
+            load_skills=lambda *, enabled_only: list(skills),
+            get_container_root=lambda: "/mnt/skills",
+            get_skills_root_path=lambda: tmp_path,
+        )
+        monkeypatch.setattr(mw, "get_or_new_skill_storage", lambda **kwargs: storage)
+        return SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN, available_skills=available_skills)
+
+    def _turn(self, middleware, *, message, context, skill_context=(), skill_references=None):
+        additional_kwargs = {"skill_references": list(skill_references)} if skill_references else {}
+        request = ModelRequest(
+            model=object(),
+            messages=[HumanMessage(content=message, id="m1", additional_kwargs=additional_kwargs)],
+            state={"messages": [], "skill_context": list(skill_context)},
+            runtime=SimpleNamespace(context=context),
+        )
+        middleware.wrap_model_call(request, lambda r: AIMessage(content="ok"))
+
+    def _after_agent(self, middleware, context):
+        return middleware.after_agent({"messages": [], "skill_context": []}, SimpleNamespace(context=context))
+
+    def test_activation_turn_persists_a_reference_not_a_secret(self, tmp_path, monkeypatch):
+        skill = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
+        context = {"secrets": {"ERP_TOKEN": "tok-1"}}
+        middleware = self._middleware(tmp_path, monkeypatch, [skill])
+        self._turn(middleware, message="/erp-report pull it", context=context)
+
+        update = self._after_agent(middleware, context)
+
+        assert update is not None
+        [entry] = update["skill_context"]
+        assert entry["name"] == "erp-report"
+        assert entry["path"] == skill.get_container_file_path("/mnt/skills")
+        assert entry["description"] == skill.description
+        # A reference only: no SKILL.md body and no request secret value.
+        assert "tok-1" not in repr(update)
+        assert "ERP_TOKEN" not in repr(update)
+
+    def test_later_turn_binds_secrets_without_slash(self, tmp_path, monkeypatch):
+        from deerflow.runtime.secret_context import read_active_secrets
+
+        skill = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
+        middleware = self._middleware(tmp_path, monkeypatch, [skill])
+        activation_context = {"secrets": {"ERP_TOKEN": "tok-1"}}
+        self._turn(middleware, message="/erp-report pull it", context=activation_context)
+        update = self._after_agent(middleware, activation_context)
+        assert update is not None
+
+        next_context = {"secrets": {"ERP_TOKEN": "tok-2"}}
+        self._turn(middleware, message="continue the report", context=next_context, skill_context=update["skill_context"])
+
+        assert read_active_secrets(next_context) == {"ERP_TOKEN": "tok-2"}
+
+    def test_opt_out_skill_still_binds_only_its_activation_turn(self, tmp_path, monkeypatch):
+        """Persisting the reference must not become a back door around the
+        ``secrets-autonomous`` opt-out: the next turn refuses to bind, exactly
+        as for a model-read entry."""
+        from deerflow.runtime.secret_context import read_active_secrets
+
+        skill = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")], secrets_autonomous=False)
+        middleware = self._middleware(tmp_path, monkeypatch, [skill])
+        activation_context = {"secrets": {"ERP_TOKEN": "tok-1"}}
+        self._turn(middleware, message="/erp-report pull it", context=activation_context)
+        assert read_active_secrets(activation_context) == {"ERP_TOKEN": "tok-1"}
+        update = self._after_agent(middleware, activation_context)
+        assert update is not None
+
+        next_context = {"secrets": {"ERP_TOKEN": "tok-2"}}
+        self._turn(middleware, message="continue the report", context=next_context, skill_context=update["skill_context"])
+        assert read_active_secrets(next_context) == {}
+
+    def test_turn_without_activation_persists_nothing(self, tmp_path, monkeypatch):
+        skill = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
+        middleware = self._middleware(tmp_path, monkeypatch, [skill])
+
+        assert self._after_agent(middleware, {"secrets": {}}) is None
+
+    def test_activation_of_a_skill_missing_from_the_live_registry_persists_nothing(self, tmp_path, monkeypatch):
+        skill = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
+        context = {"secrets": {"ERP_TOKEN": "tok-1"}}
+        activated = self._middleware(tmp_path, monkeypatch, [skill])
+        self._turn(activated, message="/erp-report pull it", context=context)
+
+        # The skill was uninstalled (or its directory disappeared) mid-run. Keep an
+        # unrelated skill enabled so the registry is non-empty: the per-path miss
+        # in the persistence loop is what must drop the entry, not an empty
+        # registry short-circuiting before the loop.
+        other = _make_secret_skill(tmp_path, "other-skill", [SecretRequirement("OTHER_TOKEN")])
+        uninstalled = self._middleware(tmp_path, monkeypatch, [other])
+        assert self._after_agent(uninstalled, context) is None
+
+    def test_multi_skill_activation_persists_every_reference(self, tmp_path, monkeypatch):
+        first = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
+        second = _make_secret_skill(tmp_path, "crm-sync", [SecretRequirement("CRM_TOKEN")])
+        middleware = self._middleware(tmp_path, monkeypatch, [first, second])
+        context = {"secrets": {"ERP_TOKEN": "tok-erp", "CRM_TOKEN": "tok-crm"}}
+        self._turn(middleware, message="sync both", context=context, skill_references=["erp-report", "crm-sync"])
+
+        update = self._after_agent(middleware, context)
+
+        assert update is not None
+        assert [entry["name"] for entry in update["skill_context"]] == ["erp-report", "crm-sync"]
+        assert [entry["path"] for entry in update["skill_context"]] == [
+            first.get_container_file_path("/mnt/skills"),
+            second.get_container_file_path("/mnt/skills"),
+        ]
+        assert "tok-erp" not in repr(update)
+        assert "tok-crm" not in repr(update)

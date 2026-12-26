@@ -326,7 +326,7 @@ and escapes them so each entry stays on one line. Use the original path for file
 The `issues` command excludes pull requests and follows additional pages to fill
 its requested issue limit; the `prs` command remains available for pull requests.
 
-Users can explicitly activate an enabled skill for a single turn by starting the request with `/skill-name`, for example `/data-analysis analyze uploads/foo.csv`. DeerFlow loads that skill's `SKILL.md` as hidden current-turn context while leaving the base prompt limited to skill metadata. Slash activation respects disabled skills, custom-agent skill whitelists, and existing channel commands such as `/new` and `/help`.
+Users can explicitly activate an enabled skill by starting the request with `/skill-name`, for example `/data-analysis analyze uploads/foo.csv`. DeerFlow loads that skill's `SKILL.md` as hidden context for that turn, and the reference stays active for the thread: later turns re-validate it against the live registry, list the skill in the Active-skills durable-context block, and keep binding the secrets a `secrets-autonomous` skill declares. The base prompt stays limited to skill metadata. Slash activation respects disabled skills, custom-agent skill whitelists, and existing channel commands such as `/new` and `/help`.
 
 Data-analysis Markdown exports escape table delimiters, inline Markdown syntax, and HTML in column names and values so the preview preserves the original text. Actual cell line breaks render as `<br>` so multiline data stays within its table cell.
 
