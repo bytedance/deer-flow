@@ -91,7 +91,7 @@ export async function staticApiResponse(
       data = { subagents: [] };
       break;
     case "suggestions/config":
-      data = { enabled: false, max_suggestions: 0 };
+      data = { enabled: false };
       break;
     case "memory":
     case "memory/export": {

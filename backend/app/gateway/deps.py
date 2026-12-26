@@ -36,7 +36,15 @@ from deerflow.config.channel_leader_lease_config import CHANNEL_LEADER_LEASE_FIE
 from deerflow.config.credentials_key import CREDENTIALS_KEY_ENV_VAR, CREDENTIALS_KEY_FILENAME, GENERATE_KEY_COMMAND, CredentialsKeyError, parse_credentials_keys
 from deerflow.config.deployment_config import multi_instance_declaration
 from deerflow.persistence.feedback import FeedbackRepository
-from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, RunContext, RunManager, StreamBridge
+from deerflow.runtime import (
+    ORPHAN_RECOVERY_STOP_REASON,
+    STARTUP_ORPHAN_RECOVERY_ERROR,
+    ConflictError,
+    RunContext,
+    RunManager,
+    StreamBridge,
+    ThreadOperationKind,
+)
 from deerflow.runtime.events.store.base import RunEventStore
 from deerflow.runtime.runs.store.base import RunStore
 from deerflow.utils.file_io import await_drained
@@ -58,6 +66,7 @@ _RUN_DRAIN_TIMEOUT_SECONDS = 5.0
 # its first seconds; the bound only fails a stuck startup instead of leaving
 # unattended recovery hanging, and per-record failures keep manual recovery.
 _EXTENSION_RESTORE_READY_TIMEOUT_SECONDS = 60.0
+_PERIODIC_RECOVERED_THREAD_RETRY_SECONDS = 0.1
 
 
 async def _agent_runs_host_after_install(app, installed: asyncio.Event):
@@ -846,6 +855,131 @@ async def _mark_latest_startup_recovered_threads_error(
             logger.warning("Failed to mark thread %s as error during run reconciliation", thread_id, exc_info=True)
 
 
+def _merge_periodic_recovered_thread_runs(
+    pending: dict[tuple[str, str | None], set[str]],
+    recovered_runs: list[RunRecord],
+) -> None:
+    for record in recovered_runs:
+        if record.operation_kind != ThreadOperationKind.run:
+            continue
+        pending.setdefault((record.thread_id, record.user_id), set()).add(record.run_id)
+
+
+async def _project_periodic_recovered_thread_statuses(
+    run_manager: RunManager,
+    thread_store: ThreadMetaStore,
+    pending: dict[tuple[str, str | None], set[str]],
+) -> None:
+    """Project pending periodic recoveries under the durable thread gate."""
+    for (thread_id, user_id), recovered_run_ids in list(pending.items()):
+        resolved = False
+        try:
+            async with run_manager.reserve_thread_operation(
+                thread_id,
+                kind=ThreadOperationKind.checkpoint_write,
+                user_id=user_id,
+            ):
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+                if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
+                    resolved = True
+                else:
+                    thread = await thread_store.get(thread_id, user_id=user_id)
+                    if thread is None or thread.get("status") != "running":
+                        resolved = True
+                    else:
+                        await thread_store.update_status(thread_id, "error", user_id=user_id)
+                        resolved = True
+        except ConflictError:
+            try:
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+            except Exception:
+                logger.warning(
+                    "Failed to recheck latest run after periodic thread projection conflict for %s",
+                    thread_id,
+                    exc_info=True,
+                )
+            else:
+                if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
+                    resolved = True
+                else:
+                    logger.debug(
+                        "Deferred periodic thread status projection for %s because another thread operation owns it",
+                        thread_id,
+                    )
+        except Exception:
+            logger.warning(
+                "Failed to mark thread %s as error during periodic run reconciliation",
+                thread_id,
+                exc_info=True,
+            )
+            resolved = True
+
+        if resolved:
+            pending.pop((thread_id, user_id), None)
+
+
+class _PeriodicRecoveredThreadProjector:
+    """Retain periodic recovery projections until the durable gate is available."""
+
+    def __init__(
+        self,
+        run_manager: RunManager,
+        thread_store: ThreadMetaStore,
+        *,
+        retry_delay: float = _PERIODIC_RECOVERED_THREAD_RETRY_SECONDS,
+    ) -> None:
+        self._run_manager = run_manager
+        self._thread_store = thread_store
+        self._retry_delay = max(0.0, retry_delay)
+        self._pending: dict[tuple[str, str | None], set[str]] = {}
+        self._lock = asyncio.Lock()
+        self._retry_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def project(self, recovered_runs: list[RunRecord]) -> None:
+        if self._closed:
+            return
+        _merge_periodic_recovered_thread_runs(self._pending, recovered_runs)
+        async with self._lock:
+            await _project_periodic_recovered_thread_statuses(
+                self._run_manager,
+                self._thread_store,
+                self._pending,
+            )
+        self._ensure_retry_task()
+
+    async def _retry_pending(self) -> None:
+        try:
+            while not self._closed and self._pending:
+                await asyncio.sleep(self._retry_delay)
+                async with self._lock:
+                    await _project_periodic_recovered_thread_statuses(
+                        self._run_manager,
+                        self._thread_store,
+                        self._pending,
+                    )
+        finally:
+            self._retry_task = None
+
+    def _ensure_retry_task(self) -> None:
+        if self._closed or not self._pending:
+            return
+        task = self._retry_task
+        if task is None or task.done():
+            self._retry_task = asyncio.create_task(
+                self._retry_pending(),
+                name="gateway-periodic-thread-projection",
+            )
+
+    async def close(self) -> None:
+        self._closed = True
+        task = self._retry_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._retry_task = None
+
+
 async def _terminalize_recovered_runs(
     bridge: StreamBridge,
     recovered_runs: list[RunRecord],
@@ -929,7 +1063,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     from deerflow.runtime import make_store, make_stream_bridge
     from deerflow.runtime.checkpoint_mode import freeze_checkpoint_channel_mode, freeze_checkpoint_snapshot_frequency
     from deerflow.runtime.checkpointer.async_provider import make_checkpointer
-    from deerflow.runtime.events.store import make_run_event_store
+    from deerflow.runtime.events.store import MemoryRunEventStore, make_run_event_store
 
     # ------------------------------------------------------------------
     # Multi-worker safety gate: reject SQLite when GATEWAY_WORKERS > 1.
@@ -1082,6 +1216,15 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             failed = sorted({d.source for d in getattr(app.state, "extension_diagnostics", None) or () if d.level == "error"})
             detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
             raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
+        # A db event store also resolves to memory when there is no SQL engine.
+        if isinstance(app.state.run_event_store, MemoryRunEventStore):
+            logger.warning(
+                "The Gateway keeps chat history and execution traces only in memory (run_events.backend=%s, database.backend=%s). "
+                "A restart will discard these events. Export any chats you need before restarting. "
+                "To persist future events, use run_events.backend=db with database.backend=sqlite or postgres.",
+                getattr(run_events_config, "backend", "db"),
+                config.database.backend,
+            )
         if sf is not None:
             from deerflow.persistence.run.producer import validate_producer_fencing
 
@@ -1213,6 +1356,8 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             recovered_stream_cleanup_tasks[task] = run_id
             task.add_done_callback(lambda completed: recovered_stream_cleanup_tasks.pop(completed, None))
 
+        recovered_thread_projection: Callable[[list[RunRecord]], Awaitable[None]] | None = None
+
         async def terminalize_recovered_runs(recovered_runs: list[RunRecord]) -> None:
             await _cleanup_recovered_scheduled_goals(recovered_runs, run_manager=app.state.run_manager, checkpointer=app.state.checkpointer)
             await _terminalize_recovered_runs(
@@ -1221,6 +1366,8 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 cleanup_delay=cleanup_delay,
                 on_cleanup_scheduled=track_recovered_stream_cleanup,
             )
+            if recovered_thread_projection is not None:
+                await recovered_thread_projection(recovered_runs)
 
         app.state.run_manager = RunManager(
             store=app.state.run_store,
@@ -1229,6 +1376,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             recovery_terminal_publisher=app.state.recovery_terminal_publisher,
             on_orphans_recovered=terminalize_recovered_runs,
         )
+
         # Startup recovery: mark inflight runs whose lease has expired as error.
         # In single-worker mode (SQLite / backend=memory), no run has a lease, so
         # all inflight rows are reclaimed (unchanged behaviour). In multi-worker
@@ -1247,6 +1395,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             app.state.thread_store,
             recovered_runs,
         )
+        recovered_thread_projector = _PeriodicRecoveredThreadProjector(
+            app.state.run_manager,
+            app.state.thread_store,
+        )
+        stack.push_async_callback(recovered_thread_projector.close)
+        recovered_thread_projection = recovered_thread_projector.project
 
         from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
         from app.gateway.extension_agent_runs import GatewayAgentRunsHost
@@ -1275,6 +1429,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 return
             # Claim the single drain budget before awaiting, even on cancellation.
             drained = True
+            await recovered_thread_projector.close()
             app.state.agent_runs_host.close()
             # Drain in-flight run tasks BEFORE the AsyncExitStack tears down the
             # checkpointer (and its connection pool). A run still mid-graph would

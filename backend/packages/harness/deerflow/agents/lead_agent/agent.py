@@ -59,7 +59,7 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
-from deerflow.config.agents_config import load_agent_config, validate_agent_name
+from deerflow.config.agents_config import load_agent_definition, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.memory_config import should_use_memory_tools
@@ -379,7 +379,7 @@ You have access to the `write_todos` tool to help you manage and track complex m
 - Update todos at meaningful milestones; group related status changes in one call
 - Mark a task `completed` only after it is fully finished and verified
 - Use `in_progress` only for work that is actively underway; do not keep a task active just to show progress
-- DO NOT use this tool for simple tasks (< 3 steps) - just complete them directly
+- Unless the user asks for a todo list, DO NOT use this tool for simple tasks (< 3 steps); just complete them directly
 
 **When to Use:**
 This tool is designed for complex objectives that require systematic tracking:
@@ -409,7 +409,7 @@ Writing todos takes time and tokens - use it when helpful for managing complex p
 
     tool_description = """Use this tool to create and manage a structured task list for complex work sessions.
 
-**IMPORTANT: Only use this tool for complex tasks (3+ steps). For simple requests, just do the work directly.**
+**IMPORTANT: Only use this tool for complex tasks (3+ steps) or when the user asks for a todo list. For other simple requests, just do the work directly.**
 
 ## When to Use
 
@@ -817,7 +817,17 @@ def build_middlewares(
     # request copy only. Appended last so it sees the final message list; with
     # no declared context_window it passes through and the overflow recovery
     # in LLMErrorHandlingMiddleware still applies.
-    middlewares.append(ContextBudgetMiddleware.from_model_config(model_config))
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+
+    for middleware in middlewares:
+        if isinstance(middleware, LLMErrorHandlingMiddleware):
+            middleware.enable_inner_context_budget()
 
     # Inject custom middlewares before ClarificationMiddleware
     if custom_middlewares:
@@ -1106,11 +1116,11 @@ def _assemble_lead_agent(
         resolved_app_config.database.checkpoint_channel_mode,
     )
 
-    # Resolve one authoritative identity for every user-scoped factory input.
-    # Agent Server's reserved auth fields win over ordinary client-supplied
-    # context/configurable values; the embedded Gateway path uses context.user_id.
-    from deerflow.runtime.user_context import resolve_config_user_id
+    from deerflow.runtime.user_context import resolve_config_owner, resolve_config_user_id
 
+    owner = resolve_config_owner(config)
+    # Keep the legacy storage fallback out of model and tool authorization.
+    cfg["user_id"] = owner
     resolved_user_id = resolve_config_user_id(config)
     if skill_storage is not None:
         validate_injected_skill_storage(skill_storage, container_root=resolved_app_config.skills.container_path, user_id=resolved_user_id)
@@ -1141,10 +1151,14 @@ def _assemble_lead_agent(
     pinned_agent = isinstance(agent_authority, AgentMcpAuthority) and not is_bootstrap and not cfg.get("is_subagent")
     if pinned_agent:
         agent_config = agent_authority.agent_config()
-        if agent_authority.user_id != resolved_user_id or agent_config is None or agent_config.name != agent_name:
+        if agent_authority.user_id != owner or agent_config is None or agent_config.name != agent_name:
             raise ValueError("Admitted MCP agent definition does not match this run")
+        agent_soul = agent_authority.soul
     else:
-        agent_config = load_agent_config(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        # Take tools and prompt from one definition: a share can change while the run is assembled.
+        agent_definition = load_agent_definition(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        agent_config = agent_definition.config if agent_definition is not None else None
+        agent_soul = (agent_definition.soul or "") if agent_definition is not None else None
     memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
     # Keep compatibility with lightweight AgentConfig-shaped objects used by
     # integrations that predate caller-level subagent restrictions.
@@ -1337,7 +1351,7 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id, **batch_options) + [setup_agent]
+        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=owner, **batch_options) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1493,7 +1507,7 @@ def _assemble_lead_agent(
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
     raw_tools = get_available_tools(
-        mcp_user_id=resolved_user_id,
+        mcp_user_id=owner,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
@@ -1579,7 +1593,7 @@ def _assemble_lead_agent(
         max_concurrent_subagents=max_concurrent_subagents,
         max_total_subagents=max_total_subagents,
         agent_name=agent_name,
-        agent_soul=agent_authority.soul if pinned_agent else None,
+        agent_soul=agent_soul,
         available_skills=available_skills,
         app_config=resolved_app_config,
         skill_storage=skill_storage,

@@ -825,6 +825,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         # The locked SDK only applies these sampling restrictions to GPT-5.
         for key in ("temperature", "top_p", "top_logprobs"):
             effective_model_settings.pop(key, None)
+    if model_config.request_admission is not None and model_config.request_admission.tokens_per_minute is not None:
+        from deerflow.models.request_admission import with_token_admission
+
+        model_class = with_token_admission(model_class)
     model_instance = model_class(**effective_model_settings)
 
     if translate_context_window:

@@ -293,7 +293,7 @@ class MemoryRunStore(RunStore):
         thread_run_ids = self._runs_by_thread.get(thread_id) or ()
         return {run_id: run for run_id in thread_run_ids if run_id in run_ids and (run := self._runs.get(run_id)) is not None and run.get("operation_kind", "run") == "run" and (user_id is None or run.get("user_id") == user_id)}
 
-    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, owner_worker_id=None):
+    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, pause_metadata=None, owner_worker_id=None):
         run = self._runs.get(run_id)
         if run is None:
             return False
@@ -307,6 +307,8 @@ class MemoryRunStore(RunStore):
         # is included for the rollback path (``interrupted → error`` finalize).
         if run["status"] not in ("pending", "running", "interrupted"):
             return False
+        if status == "waiting_for_input" and pause_metadata is not None:
+            run["metadata"] = copy.deepcopy(pause_metadata)
         run["status"] = status
         if error is not None:
             run["error"] = error
@@ -381,7 +383,7 @@ class MemoryRunStore(RunStore):
             removed += 1
         return removed
 
-    async def update_run_completion(self, run_id, *, status, require_terminal=False, owner_worker_id=None, recovery: RunRecovery | None = None, **kwargs):
+    async def update_run_completion(self, run_id, *, status, require_terminal=False, owner_worker_id=None, recovery: RunRecovery | None = None, pause_metadata=None, **kwargs):
         run = self._runs.get(run_id)
         if run is None:
             return False
@@ -397,6 +399,8 @@ class MemoryRunStore(RunStore):
             allowed_sources.add("interrupted")
         if current_status not in allowed_sources:
             return False
+        if not require_terminal and status == "waiting_for_input" and pause_metadata is not None:
+            run["metadata"] = copy.deepcopy(pause_metadata)
         run["status"] = status
         for key, value in kwargs.items():
             if key == "updated_at" or (require_terminal and key in ("error", "stop_reason", "goal_verdict")):
@@ -549,6 +553,7 @@ class MemoryRunStore(RunStore):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> StatusFinalization:
         run = self._runs.get(run_id)
@@ -563,6 +568,8 @@ class MemoryRunStore(RunStore):
             )
         if run["status"] not in ("pending", "running"):
             return StatusFinalization(finalized=False)
+        if status == "waiting_for_input" and pause_metadata is not None:
+            run["metadata"] = copy.deepcopy(pause_metadata)
         run["status"] = status
         if error is not None:
             run["error"] = error
