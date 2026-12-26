@@ -569,8 +569,9 @@ class _DeltaTools(_DeltaChannelState, _ToolUpdates):
 @pytest.mark.parametrize(("mode", "schema"), [("full", _FullTools), ("delta", _DeltaTools)])
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("as_dict", [False, True])
-async def test_fresh_input_preserves_completed_tool_writes_without_restarting_tools(mode, schema, partial, as_dict):
-    """Fail the step before the next checkpoint, then submit a normal follow-up."""
+@pytest.mark.parametrize("rollback", [False, True], ids=["complete", "rollback"])
+async def test_fresh_input_preserves_completed_tool_writes_without_restarting_tools(mode, schema, partial, as_dict, rollback):
+    """A follow-up must preserve completed tool writes even when rolled back."""
     saver = InMemorySaver()
     config = _run_config("interrupted-tools")
     calls = []
@@ -605,6 +606,9 @@ async def test_fresh_input_preserves_completed_tool_writes_without_restarting_to
 
     def answer(state):
         seen.append(state)
+        if rollback:
+            record.abort_action = "rollback"
+            record.abort_event.set()
         return {"messages": [AIMessage(content="done", id="answer")]}
 
     builder = StateGraph(schema)
@@ -625,12 +629,13 @@ async def test_fresh_input_preserves_completed_tool_writes_without_restarting_to
         patch.object(saver, "aput_writes", track_writes),
         pytest.raises(RuntimeError, match="tool interrupted" if partial else "checkpoint interrupted"),
     ):
-        await graph.ainvoke({"messages": [ai], "history": ["prior"]}, config, durability="sync")
+        await graph.ainvoke({"messages": [ai], "history": ["prior"], "marker": "prior"}, config, durability="sync")
 
     expected = ["batch", "result-a"] if partial else ["batch", "result-a", "result-b"]
     before = await graph.aget_state(config)
     assert _ids(before) == expected
     assert before.values["viewed_images"] == images
+    assert before.values["marker"] == "previous"
     assert before.values["history"] == (["prior", "a"] if partial else ["prior", "a", "b"])
     manager = RunManager()
     record = await manager.create("interrupted-tools")
@@ -644,16 +649,17 @@ async def test_fresh_input_preserves_completed_tool_writes_without_restarting_to
         config=_run_config("interrupted-tools"),
         stream_modes=["values"],
     )
-    assert record.status == RunStatus.success
+    assert record.status == (RunStatus.error if rollback else RunStatus.success)
     assert sorted(calls) == ["a", "b"]
     (answer_input,) = seen
     assert [m.id for m in answer_input["messages"]] == [*expected, "question"]
+    assert answer_input["marker"] == "current"
     after = await graph.aget_state(config)
-    assert _ids(after) == [*expected, "question", "answer"]
+    assert _ids(after) == (expected if rollback else [*expected, "question", "answer"])
+    assert after.values["marker"] == ("previous" if rollback else "current")
     for values in (answer_input, after.values):
         assert values["viewed_images"] == images
         assert values["history"] == before.values["history"]
-        assert values["marker"] == "current"
         assert values["source"] == "tool"
 
 
