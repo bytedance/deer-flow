@@ -450,11 +450,12 @@ function parseDisplayCron(cron: string): {
   }
   const days = new Set<Weekday>();
   for (const token of dow.split(",")) {
-    const [start, end = start] = token.split("-").map(Number);
-    if (start === undefined || end === undefined || end < start) {
+    const [start, end] = token.split("-").map(Number);
+    // croniter expands "1-1" to every day, while "1" means Monday only.
+    if (start === undefined || (end !== undefined && end <= start)) {
       return parsed;
     }
-    for (let day = start; day <= end; day++) {
+    for (let day = start; day <= (end ?? start); day++) {
       const weekday = CRON_TO_WEEKDAY[String(day)];
       if (weekday) days.add(weekday);
     }
