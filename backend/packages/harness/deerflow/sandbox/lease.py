@@ -1013,6 +1013,18 @@ class SandboxLeaseManager:
         if reset:
             sandbox.release_command_scope(owner_id)
 
+    @asynccontextmanager
+    async def _hold_async_cleanup(self, key: tuple[str, str]) -> AsyncIterator[None]:
+        # Other scopes can fill every serializer worker while waiting for
+        # capacity that this cleanup will free. Take a free lock immediately.
+        with self._serializer.try_hold(key) as acquired:
+            if acquired:
+                yield
+                return
+        # A busy scope's holder may still need the default executor to finish.
+        async with self._serializer.hold_async(key):
+            yield
+
     async def cancel_async(self, owner_id: str, *, reset: bool = False) -> None:
         with self._metadata_lock:
             binding = self._bindings_by_owner.get(owner_id)
@@ -1020,7 +1032,7 @@ class SandboxLeaseManager:
             await await_drained(self._cancel_binding_async(owner_id, binding, reset))
 
     async def _cancel_binding_async(self, owner_id: str, binding: _LeaseBinding, reset: bool) -> None:
-        async with self._serializer.hold_async(binding.thread_key):
+        async with self._hold_async_cleanup(binding.thread_key):
             await run_sync_lifecycle_operation(self._cancel_binding, owner_id, binding, reset)
 
     def _failed_returns(self, owner_id: str, expected_ref: SandboxInstanceRef | None) -> list[SandboxInstanceRef]:
@@ -1067,9 +1079,7 @@ class SandboxLeaseManager:
             with self._metadata_lock:
                 binding = self._bindings_by_owner.get(owner_id)
             if binding is not None:
-                # The current holder may need the default executor to finish
-                # acquiring or rolling back. Never occupy it waiting for the lock.
-                async with self._serializer.hold_async(binding.thread_key):
+                async with self._hold_async_cleanup(binding.thread_key):
                     await run_sync_lifecycle_operation(self._release_bound_owner, owner_id, binding.thread_key, expected_ref)
 
     async def release_async(self, owner_id: str, *, expected_ref: SandboxInstanceRef | None = None) -> None:

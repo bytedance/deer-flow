@@ -40,8 +40,9 @@ run; portable string assertions do not replace it.
   one. A restored ID is not proof of permission.
 - **Leases.** Cross-instance ownership decides which Gateway may reap a container.
   `SandboxLeaseManager` releases only after the last local user leaves. Async
-  release and cancellation use `hold_async` to keep the default executor free
-  for acquisition and rollback.
+  release and cancellation use `try_hold` first so a free scope can return
+  capacity even when other scopes occupy all serializer workers. On contention,
+  `hold_async` keeps the default executor free for acquisition and rollback.
 - **`get()` and `get_scoped()` never block.** They run on the event loop and read
   process memory only. Store and network calls belong in the acquire path.
 - **Shutdown can be retried.** A provider whose shutdown failed stays registered so
