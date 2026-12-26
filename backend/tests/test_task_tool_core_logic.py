@@ -1370,7 +1370,7 @@ def test_task_tool_emits_running_and_completed_events(monkeypatch):
     # by SubagentExecutor and injected as conversation items (Codex pattern).
     assert captured["executor_kwargs"]["config"].system_prompt == "Base system prompt"
 
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True, mcp_user_id="test-user-autouse")
+    get_available_tools.assert_called_once_with(app_config=None, model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True, mcp_user_id="test-user-autouse")
 
     event_types = [e["type"] for e in events]
     assert event_types == ["task_started", "task_running", "task_running", "task_completed"]
@@ -1659,7 +1659,9 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
     # The key assertion: groups should be propagated from parent metadata
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, mcp_user_id="alice", **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {}))
+    get_available_tools.assert_called_once_with(
+        app_config=None, model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, mcp_user_id="alice", **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {})
+    )
 
 
 def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
@@ -1709,6 +1711,7 @@ def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     get_available_tools.assert_called_once_with(
+        app_config=None,
         model_name="vision-subagent-model",
         groups=None,
         subagent_enabled=False,
@@ -1852,7 +1855,7 @@ def test_task_tool_no_tool_groups_passes_none(monkeypatch):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: ok"
     # No tool_groups in metadata → groups=None (default behavior preserved)
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False, mcp_user_id="test-user-autouse")
+    get_available_tools.assert_called_once_with(app_config=None, model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False, mcp_user_id="test-user-autouse")
 
 
 def test_task_tool_runtime_none_passes_groups_none(monkeypatch):
@@ -4458,7 +4461,7 @@ def test_preflight_rejects_unknown_context_mode(monkeypatch):
 
 
 def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: False)
+    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda config=None: False)
 
     config, error = _preflight(subagent_type="bash")
 
@@ -4468,7 +4471,7 @@ def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):
 
 def test_preflight_allows_bash_when_host_bash_is_enabled(monkeypatch):
     resolved = _make_subagent_config(name="bash")
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: True)
+    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda config=None: True)
     monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **kwargs: ["bash"])
     monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: resolved)
 

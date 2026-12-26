@@ -143,19 +143,13 @@ def _preflight_delegation_checks(
     if context_mode not in {"isolated", "snapshot"}:
         return None, f"Unknown context_mode '{context_mode}'. Use isolated or snapshot."
 
-    if subagent_type == "bash":
-        host_bash_allowed = is_host_bash_allowed(runtime_app_config) if runtime_app_config is not None else is_host_bash_allowed()
-        if not host_bash_allowed:
-            return None, LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
+    if subagent_type == "bash" and not is_host_bash_allowed(runtime_app_config):
+        return None, LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
 
     # Catalog discovery only after the cheapest guards pass: an invalid
     # context_mode must not reach the managed-subagent store lookup.
-    if allowed_subagents is None:
-        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config) if runtime_app_config is not None else get_available_subagent_names()
-    else:
-        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents) if runtime_app_config is not None else get_available_subagent_names(allowed_subagents=allowed_subagents)
-
-    config = get_subagent_config(subagent_type, app_config=runtime_app_config) if runtime_app_config is not None else get_subagent_config(subagent_type)
+    available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents)
+    config = get_subagent_config(subagent_type, app_config=runtime_app_config)
     if config is None or subagent_type not in available_subagent_names:
         if available_subagent_names:
             available = ", ".join(available_subagent_names)
@@ -1259,6 +1253,7 @@ async def _delegate_task(
     # that state channel is present. Non-standard callers without the channel
     # remain fail-closed instead of misclassifying current uploads as history.
     available_tools_kwargs = {
+        "app_config": resolved_app_config,
         "model_name": effective_model,
         "groups": parent_tool_groups,
         "subagent_enabled": False,
@@ -1267,8 +1262,6 @@ async def _delegate_task(
     }
     if metadata.get("mcp_plugins") is not None:
         available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]
-    if resolved_app_config is not None:
-        available_tools_kwargs["app_config"] = resolved_app_config
     # Assemble off-loop: tool assembly may block on MCP cache initialization,
     # which must not stall the calling event loop (issue #5172).
     if run_extensions is not None:
@@ -1281,6 +1274,7 @@ async def _delegate_task(
     executor_kwargs = {
         "config": config,
         "tools": tools,
+        "app_config": resolved_app_config,
         "parent_model": parent_model,
         "sandbox_state": sandbox_state,
         "thread_data": thread_data,
@@ -1330,8 +1324,6 @@ async def _delegate_task(
         executor_kwargs["tool_promotion_recorder"] = middleware_recorder
         executor_kwargs["tool_progress_recorder"] = middleware_recorder
         executor_kwargs["guardrail_recorder"] = middleware_recorder
-    if resolved_app_config is not None:
-        executor_kwargs["app_config"] = resolved_app_config
     if run_extensions is not None:
         executor_kwargs["extensions"] = run_extensions
     if explicit_capacity is not None:
