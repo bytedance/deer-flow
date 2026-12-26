@@ -262,6 +262,32 @@ def test_rendered_default_matches_the_previous_single_replica_deployment() -> No
     assert not any(document.get("kind") == "PodDisruptionBudget" for document in documents)
 
 
+@pytest.mark.parametrize(
+    ("settings", "delay", "period"),
+    [
+        ((), "5", "5"),
+        (("initialDelaySeconds=0",), "0", "5"),
+        (("periodSeconds=2",), "5", "2"),
+        (("initialDelaySeconds=1", "periodSeconds=1"), "1", "1"),
+    ],
+)
+def test_rendered_sandbox_readiness(settings, delay, period) -> None:
+    documents = _render_chart(*(f"provisioner.sandboxReadinessProbe.{setting}" for setting in settings))
+    deployment = _by_kind(documents, "Deployment", "-provisioner")
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    assert env["SANDBOX_READINESS_INITIAL_DELAY_SECONDS"] == delay
+    assert env["SANDBOX_READINESS_PERIOD_SECONDS"] == period
+    assert container["readinessProbe"]["initialDelaySeconds"] == 5
+    assert container["readinessProbe"]["periodSeconds"] == 10
+
+
+@pytest.mark.parametrize("setting", ["initialDelaySeconds=-1", "periodSeconds=0", "periodSeconds=1.5", "initialDelaySeconds=true", "periodSeconds=2147483648", "unknown=1"])
+def test_invalid_sandbox_readiness_fails_schema_validation(setting: str) -> None:
+    error = _render_failure("--set", f"provisioner.sandboxReadinessProbe.{setting}")
+    assert "sandboxReadinessProbe" in error
+
+
 def test_rendered_provisioner_passes_sandbox_resources_as_strings() -> None:
     documents = _render_chart("provisioner.sandboxResources.limits.cpu=2", "provisioner.sandboxResources.requests.ephemeral-storage=0")
     deployment = _by_kind(documents, "Deployment", "-provisioner")

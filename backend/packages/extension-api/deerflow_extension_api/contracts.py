@@ -279,8 +279,11 @@ RunEventStoreFactory = Callable[[Any], Any]
 class ExtensionRegistry(Protocol):
     """The write-only registration surface handed to ``install()``.
 
-    Structural and minimal on purpose. Every method has a default so additive
-    contract releases remain compatible with older registry implementations.
+    Structural and minimal on purpose. Defaults on existing methods preserve
+    compatibility for subclasses, not for independent structural registries.
+    Keep the existing methods stable during the current compatibility window.
+    Prefer a separate opt-in capability protocol and typed lookup for new
+    contributions; adding a baseline method requires a host-wide justification.
     The host's concrete registry additionally carries host-only machinery
     (attribution, positional rollback, build) that is deliberately absent here.
     """
@@ -349,7 +352,9 @@ ExtensionInstall = Callable[[ExtensionRegistry, Mapping[str, Any]], None]
 
 
 def extension(*, api: str, name: str | None = None) -> Callable[[F], F]:
-    """Stamp an install function with the API version it was written against.
+    """Stamp an install function with the minimum API version it supports.
+
+    A guarded optional capability must not increase this minimum version.
 
     Optional. pip's dependency resolution is the primary compatibility
     mechanism; this covers `--no-deps` installs and editable monorepo checkouts

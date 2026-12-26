@@ -680,11 +680,7 @@ export interface Translations {
     reasoningEffortMaxDescription: string;
     surpriseMe: string;
     surpriseMePrompt: string;
-    followupLoading: string;
-    followupConfirmTitle: string;
-    followupConfirmDescription: string;
-    followupConfirmAppend: string;
-    followupConfirmReplace: string;
+    acceptSuggestion: string;
     suggestionPlaceholderRequired: string;
     goalCommandDescription: string;
     compactCommandDescription: string;
@@ -1062,6 +1058,12 @@ export interface Translations {
     title: string;
     description: string;
     followUpPending: string;
+    followUpUnknown: string;
+    outcomeUnknown: string;
+    outcomeUnknownCount: (count: number) => string;
+    outcomeUnknownHint: string;
+    errorDetails: string;
+    attemptId: string;
     followUpStopped: string;
     workerUnavailable: string;
     empty: string;
@@ -1739,6 +1741,7 @@ export interface Translations {
     reconnect: string;
     addConnection: string;
     reconnectForNotifications: string;
+    linkPrivateChat: string;
     unlinkMyAccount: string;
     accountUnlinked: string;
     channelAdministration: string;
@@ -1836,6 +1839,8 @@ export interface Translations {
     descriptions: Record<string, string>;
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
+      dingtalkPrivateBinding: string;
+      dingtalkRestricted: string;
       supported: string;
       supportedAfterConnect: string;
       unsupported: string;
@@ -2538,6 +2543,7 @@ export interface Translations {
           wecom: string;
           wechat: string;
           qq: string;
+          dingtalk: string;
         };
         toggleLabel: (provider: string) => string;
         eventsTitle: string;

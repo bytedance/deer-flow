@@ -26,6 +26,7 @@ import time
 from collections.abc import Mapping
 from html import escape as html_escape
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -221,6 +222,46 @@ def check_provisioner_environment(environment: dict[str, str]) -> None:
             raise ValueError(f"sandbox.environment value for {name!r} contains a NUL byte")
         if len(value) > _PROVISIONER_MAX_ENVIRONMENT_VALUE_CHARS:
             raise ValueError(f"sandbox.environment value for {name!r} exceeds {_PROVISIONER_MAX_ENVIRONMENT_VALUE_CHARS} characters")
+
+
+def validate_aio_sandbox_config(sandbox_config: Any, effective_options: Mapping[str, Any]) -> None:
+    """Lazy descriptor hook validating AIO remote-provisioner configuration.
+
+    Runs only when ``sandbox.provisioner_url`` selects remote provisioner mode
+    and ``sandbox.environment`` is non-empty. Raises ``SandboxConfigValidationError``
+    (a ``ValueError`` subclass) whose messages name only setting paths and keys,
+    never raw values.
+    """
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError
+
+    _ = effective_options
+    provisioner_url = sandbox_config.get("provisioner_url") if isinstance(sandbox_config, Mapping) else getattr(sandbox_config, "provisioner_url", None)
+    # Match AioSandboxProvider._load_config() / _create_backend() and the
+    # documented SandboxConfig.provisioner_url contract: any non-empty string
+    # selects remote provisioner mode; only None or "" selects local mode.
+    if not isinstance(provisioner_url, str) or not provisioner_url:
+        return
+    raw_environment = sandbox_config.get("environment") if isinstance(sandbox_config, Mapping) else getattr(sandbox_config, "environment", None)
+    if raw_environment is None:
+        return
+    if not isinstance(raw_environment, Mapping):
+        raise SandboxConfigValidationError("sandbox.environment must be a mapping")
+    if not raw_environment:
+        return
+    environment: dict[str, str] = {}
+    for name, value in raw_environment.items():
+        if not isinstance(name, str):
+            raise SandboxConfigValidationError("sandbox.environment keys must be strings")
+        if not isinstance(value, str):
+            raise SandboxConfigValidationError(f"sandbox.environment value for {name!r} must be a string")
+        environment[name] = value
+    env_error: str | None = None
+    try:
+        check_provisioner_environment(operator_provisioner_environment(environment))
+    except ValueError as exc:
+        env_error = str(exc)
+    if env_error is not None:
+        raise SandboxConfigValidationError(env_error)
 
 
 def _normalize_skills_container_path(container_path: str) -> str:
