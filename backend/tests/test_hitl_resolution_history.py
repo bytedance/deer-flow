@@ -28,7 +28,6 @@ from test_hitl_approval_api import (  # noqa: F401
     _run_body,
     _run_tool_result_call_ids,
     _wait_for_approval,
-    _wait_run_status,
     _wait_run_terminal,
     isolated_app,
     isolated_deer_flow_home,
@@ -37,6 +36,22 @@ from test_hitl_approval_api import (  # noqa: F401
 from deerflow.runtime.runs.worker import _hitl_action_calls, _pending_hitl_resume_actions
 
 pytestmark = pytest.mark.no_auto_user
+
+
+def _run_until_approval(client, csrf, tid, prompt):
+    initial = _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": prompt}]}))
+    assert initial.status_code == 200, initial.text
+    run_id = initial.json()["run_id"]
+    _wait_for_approval(client, tid)
+
+    # Both the interrupt and waiting_for_input can be visible before the worker
+    # persists the pause. Join the original run before submitting a decision.
+    run_url = f"/api/threads/{tid}/runs/{run_id}"
+    joined = client.get(f"{run_url}/join")
+    assert joined.status_code == 200, joined.text
+    paused = client.get(run_url)
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["status"] == "waiting_for_input", paused.text
 
 
 def _feed_tool_results(client, tid):
@@ -55,8 +70,7 @@ def test_resolved_call_reaches_the_history_feed_once(isolated_app, decision):  #
     with patch(_MODEL_PATCH, new=_fake_model), TestClient(isolated_app) as client:
         csrf = _register_user(client)
         tid = _create_thread(client, csrf)
-        _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write"}]}))
-        _wait_for_approval(client, tid)
+        _run_until_approval(client, csrf, tid, "write")
         resumed = _resume(client, csrf, tid, decision, value="do not write" if decision == "reject" else None)
         assert resumed.status_code == 200, resumed.text
         resume_run_id = resumed.json()["run_id"]
@@ -78,8 +92,7 @@ def test_mixed_decision_keeps_both_results_in_the_history_feed(isolated_app):  #
     with patch(_MODEL_PATCH, new=_fake_two_target_model), TestClient(isolated_app) as client:
         csrf = _register_user(client)
         tid = _create_thread(client, csrf)
-        rid = _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write twice"}]})).json()["run_id"]
-        _wait_run_status(client, tid, rid, "waiting_for_input")
+        _run_until_approval(client, csrf, tid, "write twice")
         responses = [
             {"option_id": "approve", "tool_call_id": "call_hitl_1", "request_id": _approval_request_id(client, tid, "call_hitl_1")},
             {"option_id": "reject", "tool_call_id": "call_hitl_2", "request_id": _approval_request_id(client, tid, "call_hitl_2"), "value": "skip the second"},
