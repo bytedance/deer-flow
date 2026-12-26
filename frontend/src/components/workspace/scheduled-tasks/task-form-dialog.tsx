@@ -41,6 +41,7 @@ import type {
   ScheduledTaskUpdatePayload,
 } from "@/core/scheduled-tasks/api";
 import {
+  DEFAULT_CRON,
   editedZonedLocalToUtcIso,
   hasScheduleSpec,
   onceRunAtInstant,
@@ -90,7 +91,7 @@ export type TaskFormState = {
 
 const DEFAULT_SCHEDULE: ScheduleValue = {
   schedule_type: "cron",
-  schedule_spec: { cron: "0 9 * * *" },
+  schedule_spec: { cron: DEFAULT_CRON },
   timezone: "",
 };
 

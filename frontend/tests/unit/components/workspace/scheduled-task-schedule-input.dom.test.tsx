@@ -113,6 +113,40 @@ describe("ScheduledTaskScheduleInput", () => {
     return emitted;
   }
 
+  test.each([
+    ["Daily", "15 9 * * *"],
+    ["Weekly", "15 9 * * 1"],
+    ["Monthly", "15 9 1 * *"],
+  ])(
+    "previews the default time when switching from Hourly to %s",
+    async (preset, cron) => {
+      const emitted = renderCron("15 * * * *");
+
+      await selectPreset(preset);
+
+      expect(screen.getByLabelText("Time")).toHaveProperty("value", "09:15");
+      expect(emitted.at(-1)?.schedule_spec).toEqual({ cron });
+      expect(screen.getByTestId("schedule-preview").textContent).toContain(
+        "09:15",
+      );
+    },
+  );
+
+  test("keeps 00:15 when set explicitly on a daily schedule", async () => {
+    const emitted = renderCron("15 * * * *");
+
+    await selectPreset("Daily");
+    fireEvent.change(screen.getByLabelText("Time"), {
+      target: { value: "00:15" },
+    });
+
+    expect(screen.getByLabelText("Time")).toHaveProperty("value", "00:15");
+    expect(screen.getByTestId("schedule-preview").textContent).toContain(
+      "00:15",
+    );
+    expect(emitted.at(-1)?.schedule_spec).toEqual({ cron: "15 0 * * *" });
+  });
+
   test.each(["15 * * * *", "30 14 * * *", "30 14 * * 1,3,5", "30 14 21 * *"])(
     "keeps %s when opening the custom cron editor",
     async (cron) => {
