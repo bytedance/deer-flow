@@ -116,15 +116,40 @@ token_budget:
 # ============================================================================
 # Recursion Limits
 # ============================================================================
-# A run's recursion_limit caps the number of LangGraph super-steps (each is at
-# least one LLM call). Clients may override the default per request; invalid or
-# non-positive client values fall back to this configured default.
+# LangGraph's recursion_limit counts super-steps (graph node executions), NOT
+# model/tool turns. create_agent compiles each middleware hook into its own
+# node, so one turn can spend many super-steps.
+#
+# Lead Agent runs default to lead_agent.max_turns below, converted to
+# super-steps from the actually assembled middleware chain. A valid explicit
+# recursion_limit in a run request overrides that default and is treated as a
+# raw super-step budget (clamped by max_recursion_limit).
+#
+# recursion_limit is the raw super-step fallback used when lead_agent.max_turns
+# is null (or the run uses a bare graph) and the request supplies no explicit
+# recursion_limit. Invalid or non-positive request values fall back to this
+# configured default.
 recursion_limit: 100
 
-# The Gateway never trusts a configured or client-supplied value above this
-# ceiling, preventing runaway API cost / DoS. Raise it only if you legitimately
-# run very deeply nested subagent graphs.
+# Hard server-side ceiling for raw recursion_limit values (this fallback and
+# explicit request values). Values above it are clamped. It does not clamp the
+# budget resolved from lead_agent.max_turns; a resolved budget above this
+# ceiling logs a warning and is honored.
 max_recursion_limit: 1000
+
+# ============================================================================
+# Lead Agent Budget
+# ============================================================================
+# Operator-facing turn budget for Lead Agent runs: one turn = one model call
+# plus the tools it runs. Default 50 preserves the historical effective
+# ~50-60 turns while staying under max_recursion_limit; raise it explicitly for
+# longer tasks (cost and runaway-loop exposure grow with it).
+# Set null to disable the turn budget and fall back to recursion_limit above.
+# Unmigrated configs that customize recursion_limit / max_recursion_limit and
+# omit lead_agent.max_turns load with the turn budget disabled so their raw
+# limits keep governing; set lead_agent.max_turns explicitly to opt in.
+lead_agent:
+  max_turns: 50
 
 
 # ============================================================================

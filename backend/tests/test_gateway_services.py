@@ -1872,6 +1872,38 @@ def test_build_run_config_clamps_recursion_limit_with_context(_stub_app_config):
     assert config["recursion_limit"] == 1000
 
 
+def test_build_run_config_marks_a_valid_request_recursion_limit_explicit(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    config = build_run_config("thread-1", {"recursion_limit": 250}, None)
+
+    assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is True
+
+
+def test_build_run_config_marks_default_and_invalid_recursion_limits_non_explicit(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    assert build_run_config("thread-1", None, None)[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False
+    for bad in (0, -5, "1000", 3.5, True, None):
+        config = build_run_config("thread-1", {"recursion_limit": bad}, None)
+        assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False, bad
+
+
+def test_build_run_config_overwrites_a_caller_supplied_explicit_marker(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    config = build_run_config(
+        "thread-1",
+        {RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: True},
+        None,
+    )
+
+    assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False
+
+
 # ---------------------------------------------------------------------------
 # Regression tests for issue #1644:
 # assistant_id not mapped to agent_name → custom agent SOUL.md never loaded

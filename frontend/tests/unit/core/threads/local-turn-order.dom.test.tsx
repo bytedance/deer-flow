@@ -1106,6 +1106,10 @@ test("anchors an unchanged edit replay without carrying over conversation refere
       }),
     }),
   );
+  const replaySubmitOptions = (
+    streamMockState.submit.mock.calls[0] as unknown[] | undefined
+  )?.[1] as { config?: Record<string, unknown> } | undefined;
+  expect(replaySubmitOptions?.config?.recursion_limit).toBeUndefined();
 
   // The superseded turn is masked; the replacement human from the prepare
   // response is shown optimistically with its server-assigned identity.

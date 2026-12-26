@@ -190,13 +190,15 @@ test("resume keeps paused send context, clears stale pending state, and never su
     checkpoint: null,
     streamResumable: true,
     streamMode: ["values"],
-    config: { recursion_limit: 1000 },
     context: {
       model_name: "paused-model",
       conversation_references: ["authorized-thread"],
     },
   });
   expect("streamSubgraphs" in options!).toBe(false);
+  expect(
+    (options as { config?: Record<string, unknown> }).config?.recursion_limit,
+  ).toBeUndefined();
   expect(rendered.result.current.hasPendingApproval).toBe(false);
   expect(rendered.result.current.approvalRequests).toEqual([]);
   expect(mocks.useStreamOptions).toMatchObject({ assistantId: "custom-agent" });
