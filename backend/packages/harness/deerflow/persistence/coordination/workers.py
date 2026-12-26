@@ -888,6 +888,20 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Worker has no pending clarification" if clarification else "Worker has no pending interrupt")
             return turn
 
+    async def resumes_checkpoint_run(self, owner, task_id, execution, checkpoint_run):
+        """A retry can point to another failed reply before reaching the original pause."""
+        async with self._sessions() as session:
+            task = await self._lookup(session, owner, task_id)
+            while is_interrupt_resume(execution):
+                # Older replies only recorded the turn, which is unique within a task.
+                previous = await session.scalar(select(Execution).filter_by(task_id=task_id, epoch=task.execution_epoch, turn=execution["turn"] - 1, status="waiting_for_input"))
+                if previous is None or execution["frozen_input"].get("resumed_execution_id", previous.id) != previous.id:
+                    return False
+                if previous.run_id == checkpoint_run:
+                    return True
+                execution = previous.to_dict()
+            return False
+
     async def abort_unadmitted_resume(self, owner, task_id, execution_id):
         """Remove an interrupt-resume execution rejected before native run admission."""
         async with self._write() as session:

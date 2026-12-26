@@ -215,6 +215,7 @@ async def runtime(host, monkeypatch, tmp_path):
                 {
                     "kind": "hitl_approval",
                     "version": 2,
+                    "request_id": "project-approval",
                     "pending_tool_call_ids": ["project-tool"],
                     "allowed_decisions": ["approve", "reject"],
                     "actions": [{"tool_call_id": "project-tool", "request_id": "project-approval", "tool_name": "write_file", "reason": "Review the change"}],
@@ -2047,13 +2048,9 @@ async def test_worker_recovers_question_saved_before_run_shutdown(worker_gateway
         await _assert_worker_reply_order(worker_gateway, task_id, thread, followup, answer_id)
 
 
-@pytest.mark.asyncio
-async def test_worker_retries_answer_that_failed_before_graph_entry(worker_gateway, monkeypatch):
+def _fail_next_worker_assembly(monkeypatch):
     from app.gateway import services
 
-    client, runs, _, _, _ = worker_gateway
-    task_id, thread, _, followup = await _queue_behind_worker_question(worker_gateway)
-    await _assert_worker_question_pending(worker_gateway, task_id, thread)
     assemble = services.resolve_agent_factory("lead_agent")
     failed = []
 
@@ -2064,6 +2061,15 @@ async def test_worker_retries_answer_that_failed_before_graph_entry(worker_gatew
         return assemble(config=config)
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: fail_once)
+    return failed
+
+
+@pytest.mark.asyncio
+async def test_worker_retries_answer_that_failed_before_graph_entry(worker_gateway, monkeypatch):
+    client, runs, _, _, _ = worker_gateway
+    task_id, thread, _, followup = await _queue_behind_worker_question(worker_gateway)
+    await _assert_worker_question_pending(worker_gateway, task_id, thread)
+    failed = _fail_next_worker_assembly(monkeypatch)
     answer_id = await _answer_worker(client, thread)
     run = await runs.wait_coordination_worker(thread_id=thread, run_id=answer_id)
     assert failed == [run.run_id] and run.status == "error"
@@ -2072,6 +2078,142 @@ async def test_worker_retries_answer_that_failed_before_graph_entry(worker_gatew
     retry_id = await _answer_worker(client, thread, key="retry")
     assert retry_id != answer_id
     await _assert_worker_reply_order(worker_gateway, task_id, thread, followup, retry_id)
+
+
+def _project_approval(decision):
+    return {"responses": [{"request_id": "project-approval", "tool_call_id": "project-tool", "option_id": decision}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["approve project tool"], indirect=True)
+async def test_worker_approval_recovery_requires_the_same_interrupt_and_actions(worker_gateway, waiting_background_worker):
+    _, runs, state, _, owner = worker_gateway
+    _, waiting = waiting_background_worker
+    task_id, thread = waiting["task"]["id"], waiting["assignment"]["thread_id"]
+    checkpoint = (await runs.get_state(thread_id=thread))["checkpoint_id"]
+    repo = state.coordination_workers.repo
+    first = waiting["execution"]
+    _, execution, _ = await repo.resume(owner, task_id, key="reply", value=_project_approval("reject"), expected_execution_id=first["id"], expected_interrupt_id=first["pending_input"]["interrupt_id"])
+    reply = execution["frozen_input"]
+    assert not await repo.resumes_checkpoint_run(owner, task_id, execution, "another-run")
+    assert not await repo.resumes_checkpoint_run(owner, task_id, {**execution, "frozen_input": {**reply, "resumed_execution_id": "other"}}, first["run_id"])
+    assert await repo.resumes_checkpoint_run(owner, task_id, {**execution, "frozen_input": {"command": reply["command"]}}, first["run_id"])
+    assert await runs.coordination_approval_pending(thread_id=thread, checkpoint_id=checkpoint, frozen_input=reply)
+    assert not await runs.coordination_approval_pending(thread_id=thread, checkpoint_id=checkpoint, frozen_input={**reply, "resumed_interrupt_id": "stale"})
+    reply["command"]["resume"]["responses"][0]["request_id"] = "previous-approval"
+    assert not await runs.coordination_approval_pending(thread_id=thread, checkpoint_id=checkpoint, frozen_input=reply)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["approve project tool"], indirect=True)
+@pytest.mark.parametrize("queued", [True, False])
+async def test_worker_recovers_approval_before_graph_entry(worker_gateway, waiting_background_worker, monkeypatch, queued):
+    import asyncio
+
+    from deerflow.config.app_config import get_app_config
+
+    client, runs, state, _, owner = worker_gateway
+    _, waiting = waiting_background_worker
+    task_id, thread = waiting["task"]["id"], waiting["assignment"]["thread_id"]
+    first = waiting["execution"]
+    url = f"/api/coordination/tasks/{task_id}"
+    if queued:
+        (await client.post(f"{url}/inputs", json={"request_id": "follow-up", "content": "Review the results"})).raise_for_status()
+    get_app_config().hitl_approval.enabled = True
+    failed = _fail_next_worker_assembly(monkeypatch)
+    body = {"request_id": "decision", "value": _project_approval("approve"), "expected_execution_id": first["id"], "expected_interrupt_id": "project-approval"}
+    reply = (await client.post(f"{url}/resume", json=body)).raise_for_status().json()["execution"]
+    run = await runs.wait_coordination_worker(thread_id=thread, run_id=reply["run_id"])
+    assert failed == [run.run_id] and run.status == "error"
+    workers = state.coordination_workers
+    if driver := workers._drivers.get((owner, task_id)):
+        await asyncio.wait_for(asyncio.shield(driver), 10)
+    recovered = (await client.get(url)).raise_for_status().json()["execution"]
+    assert recovered["status"] == "waiting_for_input" and recovered["id"] == reply["id"]
+    assert recovered["pending_input"] == first["pending_input"] and recovered["covered_seq"] == 0
+    assert await workers.repo.wakeup_event(owner, task_id, f"{first['id']}:waiting_for_input") is None
+    assert await workers.repo.wakeup_event(owner, task_id, f"{reply['id']}:waiting_for_input")
+    assert (await client.post(f"{url}/resume", json=body)).raise_for_status().json()["execution"] == recovered
+    assert (await client.post(f"{url}/resume", json={**body, "expected_execution_id": reply["id"]})).status_code == 409
+    if queued:
+        (receipt,) = (await client.get(f"{url}/inputs")).raise_for_status().json()
+        assert receipt["status"] == "pending" and receipt["run_id"] is None
+
+    # The native run already acknowledged the decision. Checkpoint-only recovery allows all-reject.
+    retry = {"request_id": "retry", "value": _project_approval("reject"), "expected_execution_id": reply["id"], "expected_interrupt_id": first["pending_input"]["interrupt_id"]}
+    resumed = (await client.post(f"{url}/resume", json=retry)).raise_for_status().json()["execution"]
+    assert resumed["turn"] == 3 and resumed["covered_seq"] == 0
+    final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert final["execution"]["turn"] == (4 if queued else 3)
+    if queued:
+        (receipt,) = (await client.get(f"{url}/inputs")).raise_for_status().json()
+        assert receipt["status"] == "admitted" and receipt["run_id"] == final["execution"]["run_id"]
+        messages = (await runs.get_state(thread_id=thread))["values"]["messages"]
+        assert [m["content"] for m in messages if m["type"] == "human"] == ["approve project tool", "Review the results"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [True, False])
+async def test_worker_does_not_reopen_consumed_approval_on_same_node_error(worker_gateway, queued):
+    from langchain_core.messages import AIMessage
+
+    from deerflow.config.app_config import get_app_config
+
+    client, runs, state, _, _ = worker_gateway
+    get_app_config().hitl_approval.enabled = True
+    first = (await client.post("/api/coordination/tasks", json={"request_id": "approval", "objective": "approve project tool"})).raise_for_status().json()
+    task_id, thread = first["task"]["id"], first["assignment"]["thread_id"]
+    await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    if queued:
+        (await client.post(f"/api/coordination/tasks/{task_id}/inputs", json={"request_id": "follow-up", "content": "Review the results"})).raise_for_status()
+    # Fail in the interrupted node after interrupt() returns, before a new checkpoint is saved.
+    state.chat_model = SimpleNamespace(ainvoke=AsyncMock(side_effect=[RuntimeError("failed after approval"), AIMessage(content="Reviewed")]))
+    reply = (await client.post(f"/api/threads/{thread}/runs", json={"command": {"resume": _project_approval("approve")}})).raise_for_status().json()
+    run = await runs.wait_coordination_worker(thread_id=thread, run_id=reply["run_id"])
+    assert run.status == "error" and "failed after approval" in run.error
+    final = await _wait_for_worker(client, task_id, "task", "status", "succeeded" if queued else "failed")
+    assert final["execution"]["turn"] == (3 if queued else 2) and not final["waiting_for_input"]
+
+
+@pytest.mark.asyncio
+async def test_worker_recovers_approval_on_shutdown_before_graph_entry(worker_gateway, monkeypatch):
+    import asyncio
+
+    from app.gateway import services
+    from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
+
+    client, _, state, _, owner = worker_gateway
+    first = (await client.post("/api/coordination/tasks", json={"request_id": "approval", "objective": "approve project tool"})).raise_for_status().json()
+    task_id, thread = first["task"]["id"], first["assignment"]["thread_id"]
+    await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    entered, release = asyncio.Event(), asyncio.Event()
+    run_agent = services.run_agent
+
+    async def pause_before_graph(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        await run_agent(*args, **kwargs)
+
+    monkeypatch.setattr(services, "run_agent", pause_before_graph)
+    url = f"/api/threads/{thread}/runs"
+    body = {"command": {"resume": _project_approval("reject")}}
+    try:
+        reply = (await client.post(url, json=body, headers={"Idempotency-Key": "reply"})).raise_for_status().json()
+        await asyncio.wait_for(entered.wait(), 10)
+        await _restart_coordination(state)
+    finally:
+        release.set()
+    assert (await state.run_store.get(reply["run_id"], user_id=owner))["stop_reason"] == WORKER_SHUTDOWN
+    recovered = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input", after_execution_id=first["execution"]["id"])
+    assert recovered["execution"]["run_id"] == reply["run_id"]
+    assert (await client.post(url, json=body, headers={"Idempotency-Key": "reply"})).raise_for_status().json()["run_id"] == reply["run_id"]
+    # A second early failure still points through the first failed reply to the same checkpoint.
+    failed = _fail_next_worker_assembly(monkeypatch)
+    retry = (await client.post(url, json=body, headers={"Idempotency-Key": "retry"})).raise_for_status().json()
+    again = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input", after_execution_id=recovered["execution"]["id"])
+    assert failed == [retry["run_id"]] and again["execution"]["pending_input"] == recovered["execution"]["pending_input"]
+    (await client.post(url, json=body, headers={"Idempotency-Key": "final"})).raise_for_status()
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
 
 
 @pytest.mark.asyncio

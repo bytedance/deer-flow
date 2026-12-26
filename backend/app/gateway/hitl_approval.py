@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from app.gateway.checkpoint_lineage import hitl_approval_payloads
+from app.gateway.checkpoint_lineage import hitl_approval_payloads, is_hitl_approval_payload
 from deerflow.approvals.protocol import combine_approval_payloads
 from deerflow.runtime.checkpoint_history import recent_checkpoint_history
 
@@ -92,22 +92,26 @@ async def _selected_checkpoint_ancestry(checkpointer: Any, read_config: dict[str
         current = getattr(checkpoint, "parent_config", None)
 
 
+def _interrupts_from_writes(writes: list[Any]) -> dict[str, list[Any]] | None:
+    """None means no marker. An empty mapping means the pause was consumed."""
+    grouped: dict[str, list[Any]] = {}
+    for write in writes:
+        if len(write) >= 2 and write[1] == "__resume__":
+            return {}
+        if len(write) >= 3 and write[1] == "__interrupt__":
+            interrupts = write[2] if isinstance(write[2], (list, tuple)) else (write[2],)
+            grouped.setdefault(str(write[0]), []).extend(interrupts)
+    return grouped or None
+
+
 async def _pending_interrupts_from_checkpoint_history(checkpointer: Any, read_config: dict[str, Any], *, start_config: dict[str, Any] | None = None) -> dict[str, list[Any]]:
     """Read pending interrupts without materializing a graph state snapshot."""
 
     history = _selected_checkpoint_ancestry(checkpointer, read_config, start_config=start_config) if start_config is not None else recent_checkpoint_history(checkpointer, read_config)
     async for checkpoint in history:
         writes = list(getattr(checkpoint, "pending_writes", ()) or ())
-        if any(len(write) >= 2 and write[1] == "__resume__" for write in writes):
-            return {}
-        interrupt_writes = [write for write in writes if len(write) >= 3 and write[1] == "__interrupt__"]
-        if not interrupt_writes:
-            continue
-        grouped: dict[str, list[Any]] = {}
-        for write in interrupt_writes:
-            interrupts = write[2] if isinstance(write[2], (list, tuple)) else (write[2],)
-            grouped.setdefault(str(write[0]), []).extend(interrupts)
-        return grouped
+        if (pending := _interrupts_from_writes(writes)) is not None:
+            return pending
     return {}
 
 
@@ -281,6 +285,28 @@ def _approval_request_ids(payload: dict[str, Any]) -> dict[str, str]:
     if set(expected_request_ids) != expected_set:
         raise _error(422, "invalid_approval_response", "pending approval has invalid actions")
     return expected_request_ids
+
+
+def matches_unconsumed_approval(checkpoint: Any, command: Any, interrupt_id: str | None) -> bool:
+    """A failed node can leave both the old interrupt and its resume on the same checkpoint."""
+    responses = _responses_of(command)
+    if not responses:
+        return False
+    pending = _interrupts_from_writes(list(checkpoint.pending_writes or ()))
+    if not pending:
+        return False
+    approvals = [item for items in pending.values() for item in items if is_hitl_approval_payload(item.value)]
+    if not approvals:
+        return False
+    payload = combine_approval_payloads([item.value for item in approvals])
+    try:
+        expected = _approval_request_ids(payload)
+    except HTTPException:
+        return False
+    if interrupt_id is not None and interrupt_id not in expected.values() and not any(interrupt_id in (item.id, item.value.get("request_id")) for item in approvals):
+        return False
+    answered = {item["tool_call_id"]: item.get("request_id") for item in responses if isinstance(item, Mapping) and isinstance(item.get("tool_call_id"), str)}
+    return len(responses) == len(expected) and answered == expected
 
 
 async def current_approval_request_ids(
