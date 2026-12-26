@@ -124,6 +124,15 @@ async def _channel(monkeypatch, *, mode="normal", shutdown_gate=None):
     def builder():
         return original().base_url(f"http://127.0.0.1:{port}/bot").request(Request(httpx_kwargs={"trust_env": False})).get_updates_request(Request(httpx_kwargs={"trust_env": False}))
 
+    # The channel installs its own bounded request on the builder; route that
+    # through the gated Request too so both clients are observed on shutdown.
+    from app.channels import telegram as telegram_module
+
+    monkeypatch.setattr(
+        telegram_module._BoundedRetryAfterRequest,
+        "build",
+        lambda **kwargs: Request(httpx_kwargs={"trust_env": False}),
+    )
     monkeypatch.setattr(ext, "ApplicationBuilder", builder)
     channel = TelegramChannel(MessageBus(), {"bot_token": "12345:offline-test-token"})
     owned = []
