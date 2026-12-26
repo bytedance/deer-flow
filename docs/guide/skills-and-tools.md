@@ -284,6 +284,7 @@ still prints URLs for the charts that succeeded, then exits with status 1.
 The `tool` field must be a string naming a registered chart tool. The CLI rejects
 inherited names like `constructor` and arrays like `["generate_spreadsheet"]`
 before making a request.
+Pass the chart spec as inline JSON or the path to a UTF-8 JSON file. Both forms accept a leading byte order mark (BOM).
 
 When deferred skill discovery is enabled, `describe_skill` ranks installed skills by bounded, Unicode-normalized intent-term coverage across names and descriptions. Natural multi-term requests can therefore find a relevant skill without requiring one exact phrase, while exact `select:` and required-name `+prefix` lookups remain available. Ranked searches use up to 256 characters and return up to five results; exact `select:` lists are not truncated and return all requested catalog matches.
 
