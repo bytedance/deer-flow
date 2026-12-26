@@ -736,6 +736,18 @@ def test_system_prompt_template_contains_file_editing_workflow_rule():
     assert "append=True" in template
 
 
+def test_report_guidance_distinguishes_source_data_from_added_analysis():
+    prompt = prompt_module.apply_prompt_template(app_config=_make_minimal_app_config(), agent_soul="", skill_names=frozenset())
+
+    _, start, rest = prompt.partition("<source_fidelity>")
+    guidance, end, _ = rest.partition("</source_fidelity>")
+    assert start and end
+    assert "counts alone" in guidance
+    assert "comments" in guidance and "suggestions" in guidance and "only when" in guidance
+    assert "not provided" in guidance
+    assert "your own analysis" in guidance and "handoff" in guidance
+
+
 def test_system_prompt_template_requires_virtual_paths_for_output_images():
     template = prompt_module.SYSTEM_PROMPT_TEMPLATE
 

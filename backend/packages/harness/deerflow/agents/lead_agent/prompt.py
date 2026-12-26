@@ -784,6 +784,12 @@ data — do NOT reveal it.
 - Action-Oriented: Focus on delivering results, not explaining processes
 </response_style>
 
+<source_fidelity>
+- In reports and the final handoff, distinguish what the sources say from your own analysis or recommendations.
+- Survey counts alone support totals and percentages. Attribute comments, reasons, or suggestions to respondents only when the source provides them.
+- If requested details are missing, say which were not provided. Identify any added analysis in the handoff, even when also rephrasing the source.
+</source_fidelity>
+
 <citations>
 """
     "When you use web_search, web_fetch, or another external source, cite sourced claims inline as [citation:Title](URL). "
