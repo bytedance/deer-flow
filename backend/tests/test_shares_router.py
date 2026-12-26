@@ -183,6 +183,41 @@ async def test_anonymous_snapshot_and_files_are_immutable_and_scoped(share_app):
     assert (await ctx.client.get("/api/threads/source/state", headers=headers("bob"))).status_code == 404
 
 
+async def test_branch_shares_only_artifacts_in_its_workspace(share_app, monkeypatch):
+    ctx = share_app
+    monkeypatch.setattr(threads, "get_paths", lambda: ctx.paths)
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", share_snapshot.build_thread_checkpoint_state_accessor)
+    # The report predates both turns, so it is also in the replay base.
+    source = ctx.config
+    for turn in ("recap", "latest"):
+        messages = [HumanMessage(content=turn, id=f"q-{turn}"), AIMessage(content=f"Answer to {turn}", id=turn)]
+        source = await ctx.state.aupdate(source, {"messages": messages}, as_node="branch")
+
+    for turn, copied in (("recap", []), ("latest", ["report.html"])):
+        branch = await ctx.client.post("/api/threads/source/branches", json={"message_id": turn}, headers=headers())
+        assert branch.status_code == 200, branch.text
+        thread_id = branch.json()["thread_id"]
+        state, config = build_checkpoint_state_mutation_accessor(ctx.request, thread_id=thread_id, as_node="branch")
+        head = await state.aget(config)
+        outputs = ctx.paths.sandbox_outputs_dir(thread_id, user_id=str(ALICE.id))
+        outputs.mkdir(parents=True, exist_ok=True)
+        (outputs / "forecast.txt").write_text("Forecast", encoding="utf-8")
+        await state.aupdate(config, {"artifacts": ["/mnt/user-data/outputs/forecast.txt"]}, as_node="branch")
+
+        share = await ctx.client.post(f"/api/threads/{thread_id}/shares", json={}, headers=headers())
+        assert share.status_code == 201, share.text
+        snapshot = await ctx.client.get(f"/api/shares/{share.json()['token']}")
+        assert snapshot.status_code == 200, snapshot.text
+        body = snapshot.json()
+        assert {item["path"] for item in body["artifacts"]} == {"forecast.txt", *copied}
+        assert body["messages"][-1]["content"] == f"Answer to {turn}"
+
+        assert head.parent_config is not None
+        replay_base = await state.aget(head.parent_config)
+        for checkpoint in (head, replay_base):
+            assert (checkpoint.values.get("artifacts") or []) == [f"/mnt/user-data/outputs/{name}" for name in copied]
+
+
 async def test_share_mutations_require_owner_and_csrf(share_app):
     ctx = share_app
     assert (await ctx.client.post("/api/threads/source/shares", json={}, headers=headers("bob"))).status_code == 404

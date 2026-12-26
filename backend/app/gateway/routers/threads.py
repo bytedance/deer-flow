@@ -1370,6 +1370,10 @@ async def _branch_thread_with_reservation(
         for key, value in source_values.items():
             if key in _BRANCH_EXCLUDED_CHANNELS:
                 continue
+            # Historical branches skip the workspace copy. Inheriting artifact
+            # paths in either checkpoint would break sharing, even after replay.
+            if key == "artifacts" and not branch_from_latest_turn:
+                continue
             if key == "messages" and isinstance(value, list) and branch_provenance is not None:
                 value = mark_imported(value, branch_provenance[1])
             if key in branch_reducer_fields:
