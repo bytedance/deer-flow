@@ -694,7 +694,8 @@ async def _deliver_reminder(store, scenario="deliver"):
     channel._running = True
     transport = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(bot_api)})
     async with Bot("456:fixture", request=transport) as bot:
-        channel._application = SimpleNamespace(bot=bot, running=True)
+        channel._application = SimpleNamespace(running=True)
+        channel._download_bot = bot
         channel._tg_loop = asyncio.get_running_loop()
         resolver = None if scenario == "no_resolver" else store.connections.list_connections
         worker = NotificationDeliveryWorker(delivery_repo=store.outbox, resolve_channel=lambda _: channel, resolve_connections=resolver)
@@ -703,7 +704,9 @@ async def _deliver_reminder(store, scenario="deliver"):
             channel._application.running = False
             await worker.run_once(now=store.due)
             assert not attempts
-            assert (await _reminder_rows(store))[0].parked_attempts == 1
+            (parked,) = await _reminder_rows(store)
+            assert parked.parked_attempts == 1
+            assert parked.payload_json["text"] == store.body and parked.payload_json["binding_id"]
             channel._running = True
             channel._application.running = True
         await worker.run_once(now=store.due + timedelta(hours=1))
@@ -912,6 +915,24 @@ async def test_reminder_cancel_after_enqueue(reminder, scenario):
         assert "error" not in updated
     assert not await _deliver_reminder(reminder, scenario)
     assert (await _reminder_rows(reminder))[0].status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "status"), [("deliver", "sent"), ("disallowed", "failed")])
+async def test_reminder_deletion_scrubs_terminal_payload_but_keeps_receipt(reminder, scenario, status):
+    await reminder.service.run_once(now=reminder.due)
+    (queued,) = await _reminder_rows(reminder)
+    assert queued.payload_json["text"] == reminder.body and queued.payload_json["binding_id"]
+    sent = await _deliver_reminder(reminder, scenario)
+    assert len(sent) == int(status == "sent")
+    (before,) = await _reminder_rows(reminder)
+    assert before.status == status
+    assert before.payload_json == queued.payload_json
+    assert "error" not in await reminder.capability.manage(action="delete", request={"task_id": reminder.task_id})
+    assert await reminder.tasks.get(reminder.task_id, user_id="alice") is None
+    (after,) = await _reminder_rows(reminder)
+    assert after.payload_json == {}
+    assert (after.id, after.status, after.sent_at, after.last_error, after.claim_token) == (before.id, before.status, before.sent_at, before.last_error, before.claim_token)
 
 
 @pytest.mark.asyncio

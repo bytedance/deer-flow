@@ -400,25 +400,24 @@ class ScheduledTaskRepository:
                 run.lease_owner = None
                 run.lease_expires_at = None
             if task.reminder_binding_id is not None:
-                await self._cancel_pending_reminders(session, task, reason="reminder_deleted")
+                await self._cancel_reminders(session, task, deleting=True)
             await session.delete(task)
             await session.commit()
             return "deleted"
 
     @staticmethod
-    async def _cancel_pending_reminders(session: AsyncSession, task: ScheduledTaskRow, *, reason: str) -> None:
-        await session.execute(
-            update(NotificationDeliveryRow)
-            .where(
-                NotificationDeliveryRow.task_id == task.id,
-                NotificationDeliveryRow.owner_user_id == task.user_id,
-                NotificationDeliveryRow.event == "static_reminder",
-                NotificationDeliveryRow.status.in_(("pending", "sending")),
-            )
-            # Failed rows cannot be sent again. Preserve the token only so an
-            # already acknowledged send can finish recording its receipt.
-            .values(status="failed", last_error=reason, payload_json={})
+    async def _cancel_reminders(session: AsyncSession, task: ScheduledTaskRow, *, deleting: bool) -> None:
+        deliveries = update(NotificationDeliveryRow).where(
+            NotificationDeliveryRow.task_id == task.id,
+            NotificationDeliveryRow.owner_user_id == task.user_id,
+            NotificationDeliveryRow.event == "static_reminder",
         )
+        # Preserve the token so an in-flight sender can record its receipt.
+        reason = "reminder_deleted" if deleting else "reminder_rescheduled"
+        await session.execute(deliveries.where(NotificationDeliveryRow.status.in_(("pending", "sending"))).values(status="failed", last_error=reason, payload_json={}))
+        if deleting:
+            # Also forget earlier deliveries, preserving their receipt and error.
+            await session.execute(deliveries.where(NotificationDeliveryRow.status.in_(("sent", "failed"))).values(payload_json={}))
 
     async def update(
         self,
@@ -491,7 +490,7 @@ class ScheduledTaskRepository:
                 row.unmet_streak_after_seq = row.last_occurrence_seq
             if reactivating:
                 if row.reminder_binding_id is not None:
-                    await self._cancel_pending_reminders(session, row, reason="reminder_rescheduled")
+                    await self._cancel_reminders(session, row, deleting=False)
                 # Single choke point for every reactivation (REST resume, PATCH
                 # re-arm, chat update/resume). Renewal fields were applied
                 # above, so raising max_runs or moving end_at in the same
