@@ -799,38 +799,34 @@ async def test_tpm_dispatch_uses_estimated_snapshot(admission_models, clock, mon
     tools = [{"type": "function", "function": {"name": "search"}}]
     cost = count_tokens_approximately([message], tools=tools)
     model, _, requests = admission_models("search", tokens_per_minute=cost)
-    parked, resume = asyncio.Event(), asyncio.Event()
 
-    async def pause(delay):
-        parked.set()
-        await resume.wait()
-
-    monkeypatch.setattr(admission, "asyncio", SimpleNamespace(sleep=pause))
-    task = None
-    try:
-        if path == "queue":
-            model.rate_limiter.defer_for(1)
-            task = asyncio.create_task(model.ainvoke([message], tools=tools))
-            await asyncio.wait_for(parked.wait(), 2)
-        else:
-            stream = getattr(model, path)([message], tools=tools)
+    def mutate_before_dispatch():
+        assert clock[0] == 0
         assert not requests
         message.content[0]["text"] = "x" * 2400
         tools[0]["function"]["name"] = "changed"
         clock[0] = 1
-        resume.set()
-        if task is not None:
-            assert (await asyncio.wait_for(task, 2)).content == "done"
-        elif path == "stream":
+
+    async def advance(delay):
+        assert len(model.rate_limiter._waiters) == 1
+        mutate_before_dispatch()
+
+    if path == "queue":
+        # Mutate during the admission wait without timing the SDK's first request.
+        monkeypatch.setattr(admission, "asyncio", SimpleNamespace(sleep=advance))
+        model.rate_limiter.defer_for(1)
+        assert (await model.ainvoke([message], tools=tools)).content == "done"
+    else:
+        stream = getattr(model, path)([message], tools=tools)
+        mutate_before_dispatch()
+        if path == "stream":
             assert "".join(chunk.content for chunk in stream) == "done"
         else:
             assert "".join([chunk.content async for chunk in stream]) == "done"
-    finally:
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+
     assert len(requests) == 1
-    body = requests[0][1]
+    sent_at, body = requests[0]
+    assert sent_at == 1
     assert body["messages"][0]["content"] == [{"type": "text", "text": "a"}]
     assert body["tools"][0]["function"]["name"] == "search"
     assert model.rate_limiter._reserved == cost
