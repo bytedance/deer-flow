@@ -389,7 +389,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--report-url",
-        default=os.environ.get("REPORT_URL", DEFAULT_REPORT_URL),
+        default=os.environ.get("REPORT_URL") or DEFAULT_REPORT_URL,
         help="Compatibility report URL (default: the registry publication)",
     )
     parser.add_argument(
