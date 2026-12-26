@@ -435,3 +435,152 @@ def test_corner_quoted_artifact_resolves_after_source_message_is_gone(tmp_path, 
     assert reads == [real_ref]
     assert result.content == "report contents"
     assert registry[0]["display_name"] == filename
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "view_image_directory",
+        "present_files_workspace_path",
+        "string_error_return",
+        "json_error_return",
+        "bash_nonzero_exit",
+        "failed_subagent_task",
+        "http_404_fetch",
+    ],
+)
+async def test_normalized_tool_failures_create_no_artifacts_before_or_after_compaction(tmp_path, case_name):
+    from typing import Annotated
+
+    from langchain_core.tools import InjectedToolCallId
+    from langgraph.types import Command
+
+    from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+    from deerflow.tools.builtins.present_file_tool import present_file_tool
+
+    uploads = tmp_path / "uploads"
+    outputs = tmp_path / "outputs"
+    workspace = tmp_path / "workspace"
+    uploads.mkdir()
+    outputs.mkdir()
+    workspace.mkdir()
+
+    if case_name == "view_image_directory":
+        (uploads / "folder.png").mkdir()
+        active_tool = view_image_tool
+        tool_call = {"name": "view_image", "args": {"image_path": "/mnt/user-data/uploads/folder.png"}, "id": "call_fail"}
+    elif case_name == "present_files_workspace_path":
+        active_tool = present_file_tool
+        tool_call = {"name": "present_files", "args": {"filepaths": ["/mnt/user-data/workspace/draft.md"]}, "id": "call_fail"}
+    elif case_name == "string_error_return":
+
+        @tool("str_replace")
+        def failing_str_replace(path: str) -> str:
+            """Fail to edit a missing file."""
+            return f"Error: File not found: {path}"
+
+        active_tool = failing_str_replace
+        tool_call = {"name": "str_replace", "args": {"path": "/mnt/user-data/workspace/missing.py"}, "id": "call_fail"}
+    elif case_name == "json_error_return":
+
+        @tool("export_csv")
+        def failing_export(target: str) -> str:
+            """Return a structured JSON error mentioning the uncreated target path."""
+            return json.dumps({"error": f"Failed to export {target}"})
+
+        active_tool = failing_export
+        tool_call = {"name": "export_csv", "args": {"target": "/mnt/user-data/outputs/export.csv"}, "id": "call_fail"}
+    elif case_name == "bash_nonzero_exit":
+
+        @tool("bash")
+        def failing_bash(command: str) -> str:
+            """Simulate a shell command that fails after echoing an output path."""
+            return "cp: cannot create regular file '/mnt/user-data/outputs/final.pdf': No such file or directory\nExit Code: 1"
+
+        active_tool = failing_bash
+        tool_call = {"name": "bash", "args": {"command": "cp a.pdf /mnt/user-data/outputs/final.pdf"}, "id": "call_fail"}
+    elif case_name == "failed_subagent_task":
+
+        @tool("task")
+        def failing_task(prompt: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+            """Simulate a failed subagent delegation whose error mentions a target path."""
+            err = "could not generate /mnt/user-data/outputs/report.pdf"
+            msg = ToolMessage(
+                content=f"Task Failed. Error: {err}",
+                tool_call_id=tool_call_id,
+                name="task",
+                additional_kwargs=make_subagent_additional_kwargs("failed", error=err),
+            )
+            return Command(update={"messages": [msg]})
+
+        active_tool = failing_task
+        tool_call = {"name": "task", "args": {"prompt": "generate report"}, "id": "call_fail"}
+    else:
+
+        @tool("web_fetch")
+        def failing_fetch(url: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> ToolMessage:
+            """Simulate an HTTP 404 fetch echoing the requested document URL."""
+            return ToolMessage(
+                content=f"HTTP 404 Not Found while fetching {url}",
+                tool_call_id=tool_call_id,
+                name="web_fetch",
+                artifact={"deerflow_http_response": {"status_code": 404}},
+            )
+
+        active_tool = failing_fetch
+        tool_call = {"name": "web_fetch", "args": {"url": "https://files.example/report.pdf"}, "id": "call_fail"}
+
+    summary = "The earlier attempt failed."
+    model = RecordingToolCallingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[tool_call]),
+            AIMessage(content="The tool call failed."),
+            AIMessage(content="Continuing cleanly."),
+        ],
+    )
+    agent = create_agent(
+        model=model,
+        tools=[active_tool],
+        middleware=[
+            ToolErrorHandlingMiddleware(),
+            ArtifactCaptureMiddleware(),
+            DurableContextMiddleware(),
+            DeerFlowSummarizationMiddleware(
+                model=FakeMessagesListChatModel(responses=[AIMessage(content=summary)]),
+                trigger=("messages", 5),
+                keep=("messages", 2),
+                token_counter=len,
+            ),
+        ],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    context = {"thread_id": THREAD_ID}
+    await agent.ainvoke(
+        {
+            "messages": [HumanMessage(content="Run the tool.")],
+            "thread_data": {
+                "uploads_path": str(uploads),
+                "outputs_path": str(outputs),
+                "workspace_path": str(workspace),
+            },
+        },
+        config,
+        context=context,
+    )
+    before = (await agent.aget_state(config)).values
+    stored_result = next(message for message in before["messages"] if isinstance(message, ToolMessage))
+    assert stored_result.status == "success"
+    assert stored_result.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert not before.get("tool_artifacts")
+    assert before.get("tool_artifact_processed")
+
+    await agent.ainvoke({"messages": [HumanMessage(content="Proceed to the next request.")]}, config, context=context)
+    after = (await agent.aget_state(config)).values
+    compacted_request = model.received[-1]
+    assert after["summary_text"] == summary
+    assert not any(isinstance(message, ToolMessage) for message in [*after["messages"], *compacted_request])
+    assert not after.get("tool_artifacts")
+    assert not any("[available]" in str(message.content) for message in compacted_request)
