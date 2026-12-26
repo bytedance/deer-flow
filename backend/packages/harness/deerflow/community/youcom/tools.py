@@ -160,8 +160,8 @@ def _snippet(result: dict) -> str:
     return description if isinstance(description, str) else ""
 
 
-@tool("web_search", parse_docstring=True)
-async def web_search_tool(query: str, max_results: int | None = None) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+async def web_search_tool(query: str, max_results: int | None = None) -> tuple[str, dict | None]:
     """Search the web for information using You.com.
 
     Each result carries extracted snippets from the page, not just a meta
@@ -175,7 +175,7 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
         api_key, configured_max_results, include, exclude = await asyncio.to_thread(_resolve_tool_settings, "web_search")
     except _DomainFilterError as exc:
         logger.error("Invalid You.com domain filters: %s", exc)
-        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False), None
 
     # Honor the caller-supplied max_results; fall back to config only when omitted.
     if max_results is None:
@@ -186,22 +186,19 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
         data = await _search(api_key, query, count)
     except httpx.HTTPStatusError as e:
         status = e.response.status_code
-        logger.error("You.com API returned HTTP %s: %s", status, e.response.text)
+        logger.error("You.com API returned HTTP %s", status)
         hint = _STATUS_HINTS.get(status)
         message = f"You.com API error: HTTP {status}"
         if hint:
             message = f"{message} ({hint})"
-        return json.dumps({"error": message, "query": query}, ensure_ascii=False)
+        return json.dumps({"error": message, "query": query}, ensure_ascii=False), {"deerflow_http_response": {"status_code": status}}
     except Exception as e:
         logger.error("You.com search failed: %s: %s", type(e).__name__, e)
-        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False)
+        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False), None
 
     if not isinstance(data, dict):
         logger.error("You.com returned an unexpected payload type: %s", type(data).__name__)
-        return json.dumps(
-            {"error": "You.com returned an unexpected response format", "query": query},
-            ensure_ascii=False,
-        )
+        return json.dumps({"error": "You.com returned an unexpected response format", "query": query}, ensure_ascii=False), None
 
     sections = data.get("results")
     if not isinstance(sections, dict):
@@ -210,7 +207,7 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
     # results lead; the merged list is trimmed back to what the caller asked for.
     results = [r for section in ("web", "news") for r in (sections.get(section) or []) if isinstance(r, dict)]
     if not results and not (include or exclude):
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False), None
 
     # Filter before the combined limit so matching news can replace excluded web hits.
     if results and (include or exclude):
@@ -224,4 +221,4 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
         }
         for r in results[:count]
     ]
-    return json.dumps(normalized_results, indent=2, ensure_ascii=False)
+    return json.dumps(normalized_results, indent=2, ensure_ascii=False), None
