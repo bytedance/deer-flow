@@ -11,6 +11,8 @@ consumers read the structured facts carried inside
   that still produced a final answer stays ``status=completed`` and carries
   the cap here; a capped run with no usable output is ``status=failed`` +
   ``stop_reason``. Old frontends ignore the unknown field.
+- ``subagent_approval_denied`` (optional): distinguishes an approval denial
+  from an ordinary cancellation that can be retried with a changed plan.
 - ``subagent_error`` (optional): the human-readable error blob the
   backend recorded.
 - ``subagent_result_brief`` / ``subagent_result_sha256`` (optional):
@@ -51,6 +53,7 @@ from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acc
 
 SUBAGENT_STATUS_KEY = "subagent_status"
 SUBAGENT_STOP_REASON_KEY = "subagent_stop_reason"
+SUBAGENT_APPROVAL_DENIED_KEY = "subagent_approval_denied"
 SUBAGENT_ERROR_KEY = "subagent_error"
 SUBAGENT_RESULT_BRIEF_KEY = "subagent_result_brief"
 SUBAGENT_RESULT_SHA256_KEY = "subagent_result_sha256"
@@ -135,6 +138,7 @@ class StructuredSubagentResult(TypedDict):
     stop_reason: NotRequired[SubagentStopReasonValue]
     result_brief: NotRequired[str]
     result_sha256: NotRequired[str]
+    approval_denied: NotRequired[bool]
     error: NotRequired[str]
     tool_receipts: NotRequired[list[dict[str, Any]]]
     receipt_verdict: NotRequired[ReceiptVerdict]
@@ -160,6 +164,7 @@ def make_subagent_additional_kwargs(
     *,
     result: str | None = None,
     error: str | None = None,
+    approval_denied: bool = False,
     stop_reason: SubagentStopReasonValue | None = None,
     model_name: str | None = None,
     token_usage: Mapping[str, object] | None = None,
@@ -185,6 +190,8 @@ def make_subagent_additional_kwargs(
     if stop_reason is not None and stop_reason not in SUBAGENT_STOP_REASON_VALUES:
         raise ValueError(f"invalid subagent stop_reason {stop_reason!r}; expected one of {SUBAGENT_STOP_REASON_VALUES}")
     payload: dict[str, object] = {SUBAGENT_STATUS_KEY: status}
+    if status == "cancelled" and approval_denied:
+        payload[SUBAGENT_APPROVAL_DENIED_KEY] = True
     if status in _RESULT_BEARING_STATUSES and isinstance(result, str) and result.strip():
         payload[SUBAGENT_RESULT_BRIEF_KEY] = _bound_metadata_text(result)
         payload[SUBAGENT_RESULT_SHA256_KEY] = hashlib.sha256(result.encode("utf-8")).hexdigest()
@@ -312,6 +319,8 @@ def read_subagent_result_metadata(
     raw_result = additional_kwargs.get(SUBAGENT_RESULT_BRIEF_KEY)
     raw_hash = additional_kwargs.get(SUBAGENT_RESULT_SHA256_KEY)
     raw_error = additional_kwargs.get(SUBAGENT_ERROR_KEY)
+    if status == "cancelled" and additional_kwargs.get(SUBAGENT_APPROVAL_DENIED_KEY) is True:
+        payload["approval_denied"] = True
     if status in _RESULT_BEARING_STATUSES and isinstance(raw_result, str) and raw_result.strip():
         payload["result_brief"] = _bound_metadata_text(raw_result)
         if isinstance(raw_hash, str) and _SHA256_HEX_RE.fullmatch(raw_hash):

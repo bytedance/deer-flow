@@ -47,7 +47,12 @@ def denial(request, reason: str, *, execution_uncertain: bool = False, feedback:
         # in_progress; the ledger never infers status from result text.
         from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
-        additional_kwargs = make_subagent_additional_kwargs("cancelled", error=f"{reason} {feedback}".rstrip())
+        # Keep both instructions in the ledger's visible prefix, even for long feedback.
+        summary = "Earlier execution unknown. Check side effects." if execution_uncertain else "Not executed on this attempt."
+        error = f"{summary} Retry requires fresh approval. {reason}"
+        if feedback:
+            error += f" User feedback: {feedback}"
+        additional_kwargs = make_subagent_additional_kwargs("cancelled", error=error, approval_denied=True)
     outcome = "The outcome of any earlier execution is unknown. Check for side effects before retrying." if execution_uncertain else "The tool was not executed on this attempt."
     detail = f" User feedback: {feedback}" if feedback else ""
     return ToolMessage(
