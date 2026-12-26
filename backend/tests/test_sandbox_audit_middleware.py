@@ -687,6 +687,10 @@ class TestClassifyCommand:
             "cat file | zsh --emulate sh -c 'cat'",
             "cat file | emulate sh",
             "cat file | { cat }; zsh -c true",
+            # `||` is a logical OR, not a pipe: the shell word after it reads no stdin.
+            "echo x || sh script.sh",
+            "make || bash fallback.sh",
+            "ls || sh -c 'echo ok'",
         ],
     )
     def test_pipe_to_shell_lookalikes_classified_as_pass(self, cmd):
