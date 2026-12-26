@@ -33,6 +33,8 @@ interface AuthContextType {
   user: User | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  /** False when the last auth refresh failed and the session is unknown. */
+  authKnown?: boolean;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   applyUser: (user: User | null) => void;
@@ -71,7 +73,18 @@ export function AuthProvider({
 }: AuthProviderProps) {
   const [user, setUser] = useState<User | null>(initialUser);
   const [authKnown, setAuthKnown] = useState(!initialAuthUnknown);
-  const authQueryScope = authKnown ? (user?.id ?? null) : undefined;
+  // Keep the last confirmed query scope through an unknown-auth refresh so a
+  // transient failure does not remount the workspace and its dialogs. A
+  // confirmed logout or account switch still updates the scope as usual.
+  const confirmedQueryScope = React.useRef<string | null | undefined>(
+    initialAuthUnknown ? undefined : (initialUser?.id ?? null),
+  );
+  const authQueryScope = authKnown
+    ? (user?.id ?? null)
+    : confirmedQueryScope.current;
+  useEffect(() => {
+    if (authKnown) confirmedQueryScope.current = user?.id ?? null;
+  }, [authKnown, user]);
   useArtifactDraftOwner(authQueryScope);
   const [isLoading, setIsLoading] = useState(false);
   // Logout and externally confirmed users supersede pending auth refreshes.
@@ -253,6 +266,7 @@ export function AuthProvider({
     user,
     isAuthenticated,
     isLoading,
+    authKnown,
     logout,
     refreshUser,
     applyUser,
