@@ -612,6 +612,16 @@ class _BoundAgentRuns:
             # A stopped Run can have no readable checkpoint after restart.
             return None
 
+    async def coordination_approval_pending(self, *, thread_id, checkpoint_id, frozen_input):
+        from app.gateway.deps import get_checkpointer
+        from app.gateway.hitl_approval import matches_unconsumed_approval
+
+        async with self._request("threads:read", thread_id) as request:
+            head = await get_checkpointer(request).aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+            if head is None or head.checkpoint["id"] != checkpoint_id:
+                return False
+            return matches_unconsumed_approval(head, frozen_input["command"], frozen_input.get("resumed_interrupt_id"))
+
     async def coordination_artifacts(self, *, thread_id, run_id):
         from app.gateway.artifact_archive import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES
         from app.gateway.deps import get_run_event_store
