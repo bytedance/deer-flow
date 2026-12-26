@@ -1720,6 +1720,504 @@ def test_acquire_takes_over_ownership_so_a_thread_can_move_instances():
     assert shared.owner("thread01") == "worker-b"
 
 
+@pytest.mark.parametrize("race", ["reap-before-take", "reap-during-status", "peer-takeover", "lease-expired", "local-teardown", "newer-acquire"])
+def test_cold_handoff_protects_final_status_from_previous_owner(monkeypatch, tmp_path, race):
+    """Pause at each side of the handoff, including after a healthy status was captured."""
+    import requests
+
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    now = 0
+    shared = _make_shared_ownership_store(time_source=lambda: now)
+    previous = _make_provider_for_reconciliation(worker_id="previous", store=shared)
+    incoming = _make_provider_for_reconciliation(worker_id="incoming", store=shared)
+    previous._backend = RemoteSandboxBackend("http://provisioner.test")
+    incoming._backend = RemoteSandboxBackend("http://provisioner.test")
+    incoming._quarantine = SandboxQuarantine(tmp_path / "quarantine", "handoff")
+    monkeypatch.setattr(incoming, "_lark_integration_active", lambda *_args: False)
+    sid = "handoff"
+    status_url = f"http://provisioner.test/api/sandboxes/{sid}"
+    pod = dict(sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", pod_ready=True, container_id="pod-a", service_pod_uid="pod-a", sandbox_crash_looping=False, lark_cli_broker=False)
+    events = []
+
+    def send(adapter, request, **kwargs):
+        nonlocal now
+        code, payload = 200, {}
+        if request.method == "DELETE":
+            assert request.url == status_url
+            events.append("delete")
+        elif request.method == "GET" and request.url == status_url:
+            if "delete" in events:
+                code = 404
+            else:
+                payload = dict(pod)
+            events.append("status")
+            if events.count("status") == 2:
+                if race == "reap-during-status":
+                    previous._reap_expired_warm(idle_timeout=1)
+                elif race == "peer-takeover":
+                    previous._publish_ownership(sid)
+                elif race == "lease-expired":
+                    now += 601
+                elif race == "newer-acquire":
+                    incoming._publish_ownership(sid)
+                elif race == "local-teardown":
+                    assert incoming._reserve_local_teardown(sid, lambda: True)
+                    assert incoming._claim_ownership(sid, for_destroy=True)
+        elif request.method == "GET" and request.url == f"{status_url}/presence":
+            events.append("presence")
+            payload = {"sandbox_id": sid, "exists": "delete" not in events}
+        else:
+            assert (request.method, request.url) == ("GET", "http://sandbox.test/v1/sandbox")
+            events.append("probe")
+        response = requests.Response()
+        response.status_code = code
+        response.request = request
+        response.url = request.url
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    previous._publish_ownership(sid)
+    info = incoming._backend.discover(sid)
+    previous._warm_pool[sid] = (info, time.monotonic() - 60)
+    take = incoming._ownership.take
+
+    def handoff(sandbox_id):
+        if race == "reap-before-take":
+            previous._reap_expired_warm(idle_timeout=1)
+            assert shared.owner(sid) is None
+        events.append("take")
+        return take(sandbox_id)
+
+    monkeypatch.setattr(incoming._ownership, "take", handoff)
+    client = incoming._new_client(info)
+    monkeypatch.setattr(incoming, "_new_client", lambda candidate: client)
+    try:
+        if race == "reap-during-status":
+            assert incoming._register_discovered_sandbox("t1", info, user_id="u") == sid
+            assert incoming.get(sid) is client
+            assert shared.owner(sid) == "incoming"
+            assert sid in previous._warm_pool
+        else:
+            with pytest.raises((SandboxRecoveryDeferredError, SandboxBeingDestroyedError)):
+                incoming._register_discovered_sandbox("t1", info, user_id="u")
+            assert incoming.get(sid) is None
+            assert client._closed
+            if race == "local-teardown":
+                assert not previous._ownership.take(sid)
+            elif race == "newer-acquire":
+                assert shared.owner(sid) == "incoming"
+            else:
+                assert shared.owner(sid) == ("previous" if race == "peer-takeover" else None)
+        if race == "reap-before-take":
+            assert events == ["status", "probe", "delete", "take", "status", "presence"]
+        elif race == "newer-acquire":
+            assert events == ["status", "probe", "take", "status", "take"]
+        else:
+            assert events == ["status", "probe", "take", "status"]
+    finally:
+        client.close()
+        shared.close()
+
+
+@pytest.fixture
+def cold_gateways(monkeypatch, tmp_path):
+    """Two real remote clients, one ownership clock and a shared quarantine directory."""
+    from types import SimpleNamespace
+
+    import requests
+
+    from deerflow.community.aio_sandbox import aio_sandbox_provider
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.config.paths import Paths
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    monkeypatch.setattr(aio_sandbox_provider, "get_paths", lambda: Paths(base_dir=tmp_path))
+    sid = aio_sandbox_provider.AioSandboxProvider._deterministic_sandbox_id("t1", "u")
+    pod = dict(
+        sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", pod_ready=True, container_id="pod-a", service_pod_uid="pod-a", sandbox_crash_looping=False, lark_cli_broker=False, max_shell_sessions=10, max_bash_sessions=50
+    )
+    state = SimpleNamespace(sid=sid, pod=pod, now=0, events=[], status_hook=None, probe_status=200, deleted=False, before_presence=None, on_probe=None)
+    shared = _make_shared_ownership_store(time_source=lambda: state.now)
+    state.previous = _make_provider_for_reconciliation(worker_id="previous", store=shared)
+    state.incoming = _make_provider_for_reconciliation(worker_id="incoming", store=shared)
+    workers = (state.previous, state.incoming)
+    for worker in workers:
+        worker._backend = RemoteSandboxBackend("http://provisioner.test", required_shell_sessions=5, max_bash_sessions=50)
+        worker._quarantine = SandboxQuarantine(tmp_path / "quarantine", "shared")
+        monkeypatch.setattr(worker, "_lark_integration_active", lambda *_args: False)
+        monkeypatch.setattr(worker, "_ensure_skills_projection", lambda *_args: None)
+
+    status_url = f"http://provisioner.test/api/sandboxes/{sid}"
+
+    def send(adapter, request, **kwargs):
+        code, payload = 200, {}
+        if request.method == "DELETE":
+            assert request.url == f"{status_url}/recovery?pod_uid=pod-a"
+            assert shared.owner(sid) == "incoming"
+            assert not state.previous._ownership.take(sid)
+            state.deleted = True
+            state.events.append("delete")
+        elif request.method == "GET" and request.url == "http://provisioner.test/api/sandboxes":
+            state.events.append("list")
+            payload = {"count": 0, "sandboxes": []}
+        elif request.method == "GET" and request.url == status_url:
+            state.events.append("status")
+            if state.deleted:
+                code = 404
+            elif state.status_hook:
+                code, payload = state.status_hook(state.events.count("status"))
+            else:
+                payload = pod
+        elif request.method == "GET" and request.url == f"{status_url}/presence":
+            state.events.append("presence")
+            if state.before_presence:
+                state.before_presence()
+            payload = dict(sandbox_id=sid, exists=not state.deleted, container_id=None if state.deleted else pod["container_id"])
+        else:
+            assert (request.method, request.url) == ("GET", pod["sandbox_url"] + "/v1/sandbox")
+            state.events.append("probe")
+            if state.on_probe:
+                state.on_probe()
+            code = state.probe_status
+        response = requests.Response()
+        response.request, response.url, response.status_code = request, request.url, code
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    try:
+        yield state
+    finally:
+        for worker in workers:
+            for client in worker._sandboxes.values():
+                client.close_transport()
+            discard_sandbox_lease_manager(worker)
+            worker._acquire_serializer.close()
+            worker._acquire_worker_executor.shutdown()
+        shared.close()
+
+
+@pytest.mark.parametrize("failure", ["probe", "final-status", "success"])
+def test_cold_handoff_renewal_preserves_executing_client(cold_gateways, failure):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    previous._register_discovered_sandbox("t1", previous._backend.discover(sid), user_id="u")
+    client = previous.get(sid)
+    manager = get_sandbox_lease_manager(previous)
+    manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+    state.events.clear()
+
+    def status(count):
+        if count == 2:
+            assert previous._ownership.owner(sid) == "incoming"
+            previous._renew_owned_leases()
+            if failure == "final-status":
+                return 503, {}
+        return 200, state.pod
+
+    state.status_hook = status
+    if failure == "probe":
+        state.probe_status = 503
+    try:
+        candidate = incoming._discover_for_acquire(sid, user_id="u")
+        if failure == "success":
+            assert incoming._register_discovered_sandbox("t1", candidate, user_id="u") == sid
+        else:
+            with pytest.raises(SandboxRecoveryDeferredError):
+                incoming._register_discovered_sandbox("t1", candidate, user_id="u")
+            assert incoming.get(sid) is None
+        assert state.events == (["status", "probe"] if failure == "probe" else ["status", "probe", "status"])
+        assert manager.bound_instance("running", sid) is client and not client._closed
+        assert previous.get(sid) is (client if failure == "probe" else None)
+        previous._renew_owned_leases()
+        assert previous._ownership.owner(sid) == ("incoming" if failure == "success" else "previous")
+        assert not client._closed
+    finally:
+        manager.release("running")
+    previous._renew_owned_leases()
+    if failure == "success":
+        assert previous.get(sid) is None and client._closed
+    elif failure == "final-status":
+        # Reclaiming the lease after a failed handoff does not verify the endpoint.
+        assert previous.get(sid) is None
+        state.status_hook = None
+        state.events.clear()
+        assert previous.acquire_instance("t1", user_id="u").sandbox is not client
+        assert client._closed and state.events == ["status", "probe", "status"]
+    else:
+        assert previous.get(sid) is client and not client._closed
+
+
+def test_cold_handoff_waits_for_direct_sdk_operations(cold_gateways):
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    previous._register_discovered_sandbox("t1", previous._backend.discover(sid), user_id="u")
+    client = previous.get(sid)
+    with client._admit_operation() as admitted:
+        assert admitted
+        incoming._register_discovered_sandbox("t1", incoming._backend.discover(sid), user_id="u")
+        previous._renew_owned_leases()
+        assert previous.get(sid) is None and not client._closed
+    previous._renew_owned_leases()
+    assert previous.get(sid) is None and client._closed
+    assert incoming._ownership.owner(sid) == "incoming"
+
+
+@pytest.mark.parametrize("holder", ["execution", "sdk", "late-failure"])
+def test_cold_handoff_reacquires_successor_before_next_renewal(cold_gateways, monkeypatch, holder):
+    from contextlib import ExitStack
+
+    import httpx
+
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+    from deerflow.sandbox.recovery import SandboxFailureEvidence
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    downloads = []
+
+    def download(transport, request):
+        downloads.append((request.method, request.url.host, request.url.path))
+        return httpx.Response(200, content=b"result")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", download)
+    original = previous.acquire_instance("t1", user_id="u")
+    old = original.sandbox
+    with ExitStack() as stack:
+        if holder == "execution":
+            manager = get_sandbox_lease_manager(previous)
+            manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+            stack.callback(manager.release, "running")
+        else:
+            assert stack.enter_context(old._admit_operation())
+        state.pod.update(container_id="pod-b", service_pod_uid="pod-b", sandbox_url="http://successor.test")
+        incoming.acquire_instance("t1", user_id="u")
+        previous._renew_owned_leases()
+        if holder == "late-failure":
+            previous.report_failure(original, SandboxFailureEvidence.SUSPECT)
+        assert previous.get(sid) is None
+        assert previous.get_scoped(sid, thread_id="t1", user_id="u") is None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            previous.acquire_instance("t1", user_id="u")
+        assert not old._closed
+        assert previous._ownership.owner(sid) == "incoming"
+
+    state.events.clear()
+    current = previous.acquire_instance("t1", user_id="u").sandbox
+    assert current.download_file("/mnt/user-data/outputs/result.txt") == b"result"
+    assert downloads == [("GET", "successor.test", "/v1/file/download")]
+    assert state.events == ["status", "probe", "status"]
+    assert old._closed and current is not old
+
+
+def test_cold_handoff_lost_during_cached_health_check(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    old = previous.acquire_instance("t1", user_id="u").sandbox
+    incoming.acquire_instance("t1", user_id="u")
+
+    def status(count):
+        previous._renew_owned_leases()
+        return 200, state.pod
+
+    state.status_hook = status
+    with old._admit_operation() as admitted:
+        assert admitted
+        with pytest.raises(SandboxRecoveryDeferredError):
+            previous.acquire_instance("t1", user_id="u")
+        assert previous.get(sid) is None and not old._closed
+        assert incoming._ownership.owner(sid) == "incoming"
+
+
+@pytest.mark.parametrize("fence", ["current", "stale", "unknown"])
+def test_cold_quarantine_checks_generation_and_grace_before_cleanup(cold_gateways, fence):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    info = previous._backend.discover(sid)
+    previous._register_discovered_sandbox("t1", info, user_id="u")
+    manager = get_sandbox_lease_manager(previous)
+    manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+    generation = {"current": "pod-a", "stale": "retired", "unknown": None}[fence]
+    previous._quarantine.mark(SandboxInfo(sid, "", container_id=generation))
+    state.events.clear()
+    try:
+        if fence == "stale":
+            candidate = incoming._discover_for_acquire(sid, user_id="u")
+            assert candidate.generation == "pod-a"
+            assert previous._ownership.owner(sid) == "previous"
+            assert state.events == ["presence", "status"]
+            return
+        state.now += 601
+        assert previous._ownership.owner(sid) is None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            incoming._discover_for_acquire(sid, user_id="u")
+        assert not state.deleted
+        previous._renew_owned_leases()
+        assert previous._ownership.owner(sid) == "previous"
+        with pytest.raises(SandboxRecoveryDeferredError):
+            incoming._discover_for_acquire(sid, user_id="u")
+        assert sid not in incoming._unowned_since
+    finally:
+        manager.release("running")
+    previous._ownership.release(sid)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert not state.deleted
+    if fence == "current":
+        incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, info.generation)
+        assert incoming._discover_for_acquire(sid, user_id="u") is None
+        assert state.events.count("delete") == 1
+        assert not incoming._quarantine.contains(info)
+
+
+@pytest.mark.parametrize("peer_returns", [False, True])
+def test_cold_quarantine_grace_survives_service_only_enumeration(cold_gateways, peer_returns):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    incoming._quarantine.mark(SandboxInfo(sid, "", container_id="pod-a"))
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    timer = incoming._unowned_since[sid]
+    if peer_returns:
+        state.previous._publish_ownership(sid)
+    incoming._reconcile_orphans()
+    assert state.events == ["presence", "list"]
+    if peer_returns:
+        assert sid not in incoming._unowned_since
+        assert not state.deleted
+    else:
+        assert incoming._unowned_since[sid] == timer
+        incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, timer[1])
+        assert incoming._discover_for_acquire(sid, user_id="u") is None
+        assert state.deleted
+
+
+def test_cold_create_cannot_resume_a_newly_fenced_live_pod_without_grace(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    state.deleted = True
+    assert incoming._discover_for_acquire(sid, user_id="u") is None
+    state.deleted = False
+    info = SandboxInfo(sid, "", container_id="pod-a")
+    incoming._quarantine.mark(info)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._create_sandbox("t1", sid, user_id="u")
+    assert state.events == ["status", "presence", "presence"]
+    assert incoming._quarantine.contains_generation(info)
+    assert incoming._ownership.owner(sid) is None
+
+
+@pytest.mark.parametrize("loss", ["peer", "expired", "unknown"])
+def test_cold_replacement_checks_lease_before_quarantine(cold_gateways, monkeypatch, loss):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    client = previous.acquire_instance("t1", user_id="u").sandbox
+    incoming._backend = RemoteSandboxBackend("http://provisioner.test", required_shell_sessions=20, max_bash_sessions=50)
+    state.now += 601
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+    state.events.clear()
+
+    def lose_lease():
+        assert incoming._ownership.owner(sid) == "incoming"
+        if loss == "unknown":
+            monkeypatch.setattr(incoming._ownership, "owner", MagicMock(side_effect=OwnershipBackendError("unavailable")))
+        else:
+            state.now += 601
+            if loss == "peer":
+                previous._renew_owned_leases()
+                assert previous._ownership.owner(sid) == "previous"
+
+    state.on_probe = lose_lease
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert "probe" in state.events
+    assert not previous._quarantine.contains(SandboxInfo(sid, ""))
+    assert previous.acquire_instance("t1", user_id="u").sandbox is client
+    assert not state.deleted and previous._ownership.owner(sid) == "previous"
+
+
+def test_cold_replacement_stops_if_lease_lost_during_inspection(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    state.pod["max_shell_sessions"] = 1
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+
+    def takeover():
+        if state.events.count("presence") == 2:
+            state.now += 601
+            state.previous._publish_ownership(sid)
+
+    state.before_presence = takeover
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert not state.deleted and incoming._ownership.owner(sid) == "previous"
+    assert incoming._quarantine.contains_generation(SandboxInfo(sid, "", container_id="pod-a"))
+
+
+@pytest.mark.parametrize("change", ["healthy", "unbound", "not-ready", "address", "failed", "broker", "unknown-capacity", "new-fence", "probe-fence", "stable"])
+def test_cold_policy_replacement_requires_fresh_evidence(cold_gateways, change):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    state.pod["max_shell_sessions"] = 1
+    changes = {
+        "healthy": {"max_shell_sessions": 10},
+        "unbound": {"service_pod_uid": None},
+        "not-ready": {"pod_ready": False},
+        "address": {"sandbox_url": "http://other.test"},
+        "failed": {"status": "Failed", "pod_ready": False},
+        "broker": {"lark_cli_broker": True},
+        "unknown-capacity": {"max_shell_sessions": None},
+        "new-fence": {},
+        "probe-fence": {},
+        "stable": {},
+    }
+
+    def status(count):
+        if count == 2 and change == "new-fence":
+            incoming._quarantine.mark(SandboxInfo(sid, ""))
+        return 200, state.pod if count == 1 else {**state.pod, **changes[change]}
+
+    state.status_hook = status
+    if change == "probe-fence":
+        state.on_probe = lambda: incoming._quarantine.mark(SandboxInfo(sid, ""))
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+    if change == "stable":
+        assert incoming._discover_for_acquire(sid, user_id="u") is None
+        assert state.events.count("delete") == 1
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError):
+            incoming._discover_for_acquire(sid, user_id="u")
+        assert state.events == (["status", "status", "probe"] if change == "probe-fence" else ["status", "status"])
+        assert not incoming._quarantine.contains_generation(SandboxInfo(sid, "", container_id="pod-a"))
+        assert incoming._quarantine.contains(SandboxInfo(sid, "")) is (change in ("new-fence", "probe-fence"))
+    assert incoming._ownership.owner(sid) is None
+
+
 def test_store_losing_all_state_does_not_evict_live_sandboxes():
     """A Redis restart must not drop every in-flight sandbox fleet-wide.
 
