@@ -33,6 +33,9 @@ dependencies = [
     "slack-sdk>=3.33.0",
     "python-telegram-bot>=21.0",
     "langgraph-sdk>=0.1.51",
+    # LangGraph and LangSmith still import orjson. The extra redirects those
+    # imports to Trail of Bits' temporary fork (supported through May 2027).
+    "meteorjson[orjson]>=3.13.0,<4",
     "markdown-to-mrkdwn>=0.3.1",
     "wecom-aibot-python-sdk>=0.1.6",
     "dingtalk-stream>=0.24.3",
@@ -122,6 +125,9 @@ default-groups = ["dev", "extensions"]
 # the `openai[realtime]` or `slack-sdk[optional]` extras would conflict (they
 # also cap websockets<16).
 override-dependencies = ["websockets==16.0"]
+# The import alias alone leaves the vulnerable wheel installed (CVE-2026-120506).
+# Remove both settings once the dependency chain no longer needs orjson.
+exclude-dependencies = ["orjson"]
 
 [tool.uv.workspace]
 members = ["packages/harness", "packages/extension-api"]
