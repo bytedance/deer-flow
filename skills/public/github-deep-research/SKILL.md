@@ -56,6 +56,7 @@ python /path/to/skill/scripts/github_api.py <owner> <repo> tree
 - prs
 - releases
 
+The `summary` command reports the number of open issues in `open_issues`, excluding pull requests. If the search fails or returns incomplete results, this field is `null`. Treat this value as unknown when writing the report.
 The `issues` command returns repository issues only, excluding pull requests. It follows additional pages when needed to fill the requested issue limit; use `prs` to research pull requests separately.
 The `tree` command marks results truncated by GitHub or by its own output limit; inspect subdirectories separately before drawing conclusions from an incomplete tree.
 

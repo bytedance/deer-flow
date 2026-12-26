@@ -277,7 +277,7 @@ class GitHubAPI:
             "url": info.get("html_url"),
             "stars": info.get("stargazers_count"),
             "forks": info.get("forks_count"),
-            "open_issues": info.get("open_issues_count"),
+            "open_issues": None,
             "language": info.get("language"),
             "license": info.get("license", {}).get("spdx_id")
             if info.get("license")
@@ -288,6 +288,15 @@ class GitHubAPI:
             "default_branch": info.get("default_branch"),
             "topics": info.get("topics", []),
         }
+
+        # Repository metadata counts open pull requests as issues. Only use a
+        # complete issue search, leaving the count unknown if search is unavailable.
+        try:
+            issues = self.search_issues(owner, repo, "is:issue is:open", limit=1)
+            if not issues.get("incomplete_results"):
+                summary["open_issues"] = issues.get("total_count")
+        except Exception:
+            pass
 
         # Add languages
         try:
