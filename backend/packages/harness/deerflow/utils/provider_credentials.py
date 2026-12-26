@@ -68,6 +68,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-feishu-app-secret",
         "your-fernet-key",
         "your-firecrawl-api-key",
+        "your-fluence-api-key",
         "your-gemini-api-key",
         "your-github-token",
         "your-image-generation-api-key",

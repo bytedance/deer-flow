@@ -183,6 +183,13 @@ YAML 同名模型优先，已有任务保留原配置快照。托管模型使用
        api_key: $OPPER_API_KEY
        base_url: https://api.opper.ai/v3/compat
 
+     - name: fluence-deepseek-v4.1-flash
+       display_name: DeepSeek V4.1 Flash (Fluence)
+       use: langchain_openai:ChatOpenAI
+       model: deepseek/deepseek-v4.1-flash
+       api_key: $FLUENCE_API_KEY
+       base_url: https://api.fluence.cloud/v1
+
      - name: nvidia-nemotron-3.5-super-vl
        display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
        use: langchain_openai:ChatOpenAI
