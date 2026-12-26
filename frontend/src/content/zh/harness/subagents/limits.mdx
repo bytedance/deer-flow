@@ -40,6 +40,8 @@ import { Callout } from "nextra/components";
 [SUBAGENT LIMIT REACHED] The subagent delegation limit for this run has been reached. Continue using the subagent results already collected, execute remaining simple work directly, or summarize the remaining work instead of launching more subagents.
 ```
 
+如果去掉之后该响应里没有任何工具调用，本 run 会再调用模型一次，让它用已收集的结果作答。如果它仍然只请求 `task`，run 就以上面这段提示结束。
+
 这两道闸依赖账本，账本由 `DurableContextMiddleware` 写入。直接用 `create_deerflow_agent` 搭建的图现在也会自动装上它，见[开发者与集成](/docs/harness/subagents/developers)。
 
 `batch_task` 不计入每 run 总量，它有自己的 `max_live_items` 与 `max_running_items`。

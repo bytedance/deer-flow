@@ -40,6 +40,8 @@ The four `subagent_runtime` fields are frozen at Gateway startup and need a rest
 [SUBAGENT LIMIT REACHED] The subagent delegation limit for this run has been reached. Continue using the subagent results already collected, execute remaining simple work directly, or summarize the remaining work instead of launching more subagents.
 ```
 
+If that leaves the response without any tool call, the model is called one more time in the run so it can answer from the results already collected. If it still only asks for `task`, the run ends with the notice above.
+
 Both gates depend on the ledger, which `DurableContextMiddleware` writes. Graphs built directly with `create_deerflow_agent` now include it automatically; see [Developers and Integration](/docs/harness/subagents/developers).
 
 `batch_task` does not count against the per-run total; it has its own `max_live_items` and `max_running_items`.

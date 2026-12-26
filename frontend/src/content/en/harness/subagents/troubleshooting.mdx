@@ -63,7 +63,7 @@ The delegation waited longer than `subagent_runtime.queue_timeout_seconds`. Eith
 
 ### The assistant message ends with `[SUBAGENT LIMIT REACHED]`
 
-The run's delegation total (`subagents.max_total_per_run`, default 6) is exhausted ([#4115](https://github.com/bytedance/deer-flow/pull/4115)). This is a deliberate backstop against the Lead Agent launching a fresh legal-sized batch at every planning checkpoint. Only the current run counts; older thread history does not consume the allowance. Raise the value (up to 50) when more is needed.
+The run's delegation total (`subagents.max_total_per_run`, default 6) is exhausted ([#4115](https://github.com/bytedance/deer-flow/pull/4115)). This is a deliberate backstop against the Lead Agent launching a fresh legal-sized batch at every planning checkpoint. Only the current run counts; older thread history does not consume the allowance. The Lead Agent gets one more model call to answer from the results it already has; seeing the notice as the last message means it asked for another delegation instead. Raise the value (up to 50) when more is needed.
 
 ### Only one subagent at a time is wanted, but two run
 
