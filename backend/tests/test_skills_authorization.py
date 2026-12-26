@@ -10,6 +10,7 @@ Covers Layer 1 enforcement:
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -3087,6 +3088,35 @@ def test_sync_chain_none_still_uses_synchronous_api():
 
     assert middleware._activation_allowed("demo-skill", activation_decisions=None) is True
     assert provider.sync_calls == ["demo-skill"]
+
+
+@pytest.mark.parametrize("allow", ["false", "deny", 1], ids=["string-false", "string-deny", "int-one"])
+@pytest.mark.parametrize("fail_closed", [True, False], ids=["fail-closed", "fail-open"])
+def test_skill_activation_malformed_allow_follows_fail_policy(allow, fail_closed):
+    """A verdict without a real bool allow carries no decision, not an activation."""
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.authz.skill_filter import (
+        ResolvedSkillAuthorization,
+        skill_activation_allowed,
+        skill_activation_allowed_async,
+    )
+
+    class _MalformedProvider:
+        name = "malformed"
+
+        def authorize(self, request):
+            return AuthzDecision(allow=allow)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return list(candidates)
+
+    authorization = ResolvedSkillAuthorization(provider=_MalformedProvider(), principal=None, fail_closed=fail_closed)
+    expected = not fail_closed
+    assert skill_activation_allowed(authorization, "demo-skill") is expected
+    assert asyncio.run(skill_activation_allowed_async(authorization, "demo-skill")) is expected
 
 
 def posixpath_normpath(path: str) -> str:
