@@ -213,9 +213,11 @@ class TestCreateFilesMessage:
 
     def test_omitted_files_summary(self, tmp_path):
         mw = _middleware(tmp_path)
-        omitted = [self._new_file("extra.txt"), self._new_file("more.txt")]
+        omitted = [self._new_file(f"data.part{i:02}") for i in range(25)]
         msg = mw._create_files_message([self._new_file()], omitted_files=omitted)
-        assert "2 more file(s) from this message omitted from this context" in msg
+        assert "25 more file(s) from this message omitted from this context" in msg
+        assert "1 .part21, 3 other\n" in msg
+        assert ".part22" not in msg
 
     def test_neutralizes_blocked_tags_in_omitted_extension_label(self, tmp_path):
         """Extension labels from omitted files must be neutralized."""

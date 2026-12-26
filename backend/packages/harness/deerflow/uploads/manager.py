@@ -11,7 +11,8 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -42,6 +43,7 @@ UPLOAD_STAGING_SUFFIX = ".part"
 UPLOAD_STAGING_MIN_AGE = timedelta(hours=24)
 
 _MAX_FILENAME_BYTES = 255
+_MAX_TYPE_SUMMARY_CHARS = 256
 
 # Multi-segment archive suffixes that must be treated as a single extension
 # when deduplicating, so ``report.tar.gz`` becomes ``report_1.tar.gz`` instead
@@ -853,6 +855,25 @@ def output_artifact_url(thread_id: str, filename: str) -> str:
 def output_virtual_path(filename: str) -> str:
     """Build the virtual path for a file in the outputs directory."""
     return f"{VIRTUAL_PATH_PREFIX}/outputs/{filename}"
+
+
+def format_omitted_file_types(labels: Iterable[str]) -> str:
+    """Summarize normalized extension labels without splitting a label or losing file counts."""
+    counts = Counter(labels)
+    remaining = counts.total()
+    summary = ""
+    fallback = f"{remaining} other"
+    for label, count in sorted(counts.items()):
+        part = f"{count} {label}"
+        summary = f"{summary}, {part}" if summary else part
+        if len(summary) > _MAX_TYPE_SUMMARY_CHARS:
+            return fallback
+        remaining -= count
+        # Keep the longest prefix that also leaves room for the remaining count.
+        shortened = f"{summary}, {remaining} other"
+        if len(shortened) <= _MAX_TYPE_SUMMARY_CHARS:
+            fallback = shortened
+    return summary
 
 
 def enrich_file_listing(result: dict, thread_id: str) -> dict:

@@ -72,9 +72,13 @@ class TestFormatOmittedSummary:
         assert "2 .txt" in summary
 
     def test_mixed_types(self):
-        summary = _format_omitted_summary(["a.txt", "b.pdf", "c.txt"])
-        assert ".pdf" in summary
-        assert ".txt" in summary
+        assert _format_omitted_summary(["a.TXT", "b.pdf", "c.txt", "README"]) == "1 (no extension), 1 .pdf, 2 .txt"
+
+    def test_many_types_keep_whole_labels_and_count_remaining_files(self):
+        names = [f"data.part{i:02}" for i in range(25)] + ["a.zip", "b.zip"]
+        summary = _format_omitted_summary(names)
+        assert len(summary) <= 256
+        assert summary == ", ".join([f"1 .part{i:02}" for i in range(22)] + ["5 other"])
 
 
 # ---------------------------------------------------------------------------
