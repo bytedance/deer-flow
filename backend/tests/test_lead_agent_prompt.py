@@ -1,3 +1,4 @@
+import re
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -736,16 +737,20 @@ def test_system_prompt_template_contains_file_editing_workflow_rule():
     assert "append=True" in template
 
 
-def test_report_guidance_distinguishes_source_data_from_added_analysis():
-    prompt = prompt_module.apply_prompt_template(app_config=_make_minimal_app_config(), agent_soul="", skill_names=frozenset())
+def test_interactive_and_scheduled_reports_share_source_fidelity_guidance():
+    def guidance_for(mode):
+        prompt = prompt_module.apply_prompt_template(
+            app_config=_make_minimal_app_config(),
+            agent_soul="",
+            skill_names=frozenset(),
+            interaction_policy=RunInteractionPolicy(mode),
+        )
+        sections = re.findall(r"<source_fidelity>(.*?)</source_fidelity>", prompt, re.DOTALL)
+        assert len(sections) == 1
+        assert sections[0].strip()
+        return sections[0]
 
-    _, start, rest = prompt.partition("<source_fidelity>")
-    guidance, end, _ = rest.partition("</source_fidelity>")
-    assert start and end
-    assert "counts alone" in guidance
-    assert "comments" in guidance and "suggestions" in guidance and "only when" in guidance
-    assert "not provided" in guidance
-    assert "your own analysis" in guidance and "handoff" in guidance
+    assert guidance_for(RunInteractionMode.INTERACTIVE) == guidance_for(RunInteractionMode.SCHEDULED)
 
 
 def test_system_prompt_template_requires_virtual_paths_for_output_images():

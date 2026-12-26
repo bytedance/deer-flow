@@ -76,6 +76,29 @@ class TestLiveBasicChat:
         assert "56" in response
         print(f"  math response: {response}")
 
+    @pytest.mark.parametrize(
+        ("ratings", "feedback", "percent", "suggestions"),
+        [
+            ("20 responses, 16 satisfied and 4 neutral", "", 80, []),
+            ("20 responses, 16 satisfied and 4 neutral", 'One respondent wrote "More practice time."', 80, ["More practice time."]),
+            ("0 responses", "", None, []),
+            ("12 satisfied, total unknown", "The organizer suggests a longer Q&A.", None, []),
+        ],
+        ids=["counts-only", "one-comment", "no-responses", "organizer-only"],
+    )
+    def test_workshop_report_uses_only_supplied_feedback(self, client, ratings, feedback, percent, suggestions):
+        """Keep the organizer's suggestions separate from participant feedback."""
+        response = client.chat(
+            "Summarize this workshop survey inline without tools or files. Reply with only a JSON object containing "
+            "satisfaction_percent (100 times satisfied divided by total responses, or null for a missing or zero total) and respondent_suggestions "
+            "(an array of verbatim participant suggestions). "
+            f"Workshop data: {ratings}. {feedback}"
+        )
+        assert response.strip()
+        report = json.loads(response.strip().removeprefix("```json").removesuffix("```"))
+        assert report["satisfaction_percent"] == percent
+        assert report["respondent_suggestions"] == suggestions
+
 
 # ===========================================================================
 # Scenario 2: Streaming — events arrive in correct order
