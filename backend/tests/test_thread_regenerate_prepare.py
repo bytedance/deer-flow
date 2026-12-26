@@ -743,6 +743,177 @@ def test_prepare_regenerate_payload_skips_non_user_control_human_messages(
     assert response.input["messages"][0]["id"] == "human-1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["regenerate", "edit-regenerate"])
+@pytest.mark.parametrize("case", ["notification", "stopped-before-wakeup", "no-stamps", "journal-only"])
+async def test_replay_cannot_cross_a_hidden_run(edit, case):
+    from app.gateway.routers import thread_runs
+
+    stopped = case == "stopped-before-wakeup"
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "original"})
+    control = HumanMessage(id="update", content="background update", additional_kwargs={"hide_from_ui": True, "run_id": "update"})
+    original = SimpleNamespace(run_id="original", thread_id="thread-1", status=RunStatus.interrupted if stopped else RunStatus.success)
+    update = SimpleNamespace(run_id="update", thread_id="thread-1", status=RunStatus.success)
+    events = _event_store_for_ai("first answer", run_id=original.run_id)
+    if stopped:
+        # The stopped reply only reached the journal. The wakeup has no terminal text yet.
+        messages = [human, control]
+        target = "ai-1"
+    else:
+        messages = [human, AIMessage(id="ai-1", content="first answer"), control, AIMessage(id="ai-2", content="report")]
+        if case == "no-stamps":
+            human.additional_kwargs.clear()
+            control.additional_kwargs = {"hide_from_ui": True, "untrusted_input": True}
+        if case == "journal-only":
+            messages.remove(control)
+            events.rows.insert(0, {"run_id": original.run_id, "event_type": "llm.human.input", "content": human.model_dump()})
+        events.rows.extend(_event_store_for_ai("report", message_id="ai-2", run_id=update.run_id).rows)
+        target = "ai-2"
+    checkpointer = FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])])
+    request = _request(checkpointer, events, run_manager=FakeRunManager([update, original]))
+
+    with pytest.raises(HTTPException) as exc:
+        if edit:
+            await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+        else:
+            await thread_runs._prepare_regenerate_payload("thread-1", target, request)
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["regenerate", "edit-regenerate"])
+async def test_replay_keeps_same_run_controls_and_summaries(edit):
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "run-old"})
+    messages = [
+        human,
+        AIMessage(id="progress", content="Still working"),
+        HumanMessage(id="summary", name="summary", content="summary"),
+        HumanMessage(id="goal", content="continue", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True, "run_id": "run-old"}),
+        AIMessage(id="ai-1", content="answer v1"),
+    ]
+    events, manager = _answer_run_fixtures()
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), events, run_manager=manager)
+    if edit:
+        prepared = await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+        assert prepared.source_message_ids == [message.id for message in messages]
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request)
+        assert prepared.input["messages"][0]["id"] == human.id
+    assert prepared.checkpoint["checkpoint_id"] == "base"
+    assert prepared.target_run_id == "run-old"
+
+
+@pytest.mark.asyncio
+async def test_edit_replay_allows_confirmed_hidden_reply_in_the_user_turn():
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "original"})
+    reply = HumanMessage(id="choice", content="yes", additional_kwargs={"hide_from_ui": True, "human_input_response": _human_input_response("yes", request_id="confirm"), "run_id": "run-old"})
+    messages = [human, reply, AIMessage(id="ai-1", content="answer v1")]
+    events, manager = _answer_run_fixtures()
+    events.rows[:0] = [{"run_id": m.additional_kwargs["run_id"], "event_type": "llm.human.input", "content": m.model_dump()} for m in (human, reply)]
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), events, run_manager=manager)
+    prepared = await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+    assert prepared.source_message_ids == [human.id, reply.id, "ai-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_branch_wakeup", [False, True], ids=["seeded-wakeup-only", "new-wakeup-after-branch"])
+async def test_branch_seed_allows_inherited_wakeup_regenerate_until_new_cross_run_update(new_branch_wakeup):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run-1"})
+    first_ai = AIMessage(id="ai-1", content="first answer")
+    inherited_wakeup = HumanMessage(id="wakeup-1", content="worker update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "parent-run-2"})
+    report_ai = AIMessage(id="ai-2", content="report")
+    messages = [human, first_ai, inherited_wakeup, report_ai]
+    seed_events = build_branch_history_seed_events(messages, thread_id="branch-1", run_id_prefix="branch-seed-branch-1", parent_thread_id="parent-1")
+    if new_branch_wakeup:
+        messages = [*messages, HumanMessage(id="wakeup-2", content="later update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "branch-run-3"})]
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(seed_events), run_manager=FakeRunManager([]))
+
+    if new_branch_wakeup:
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert exc.value.status_code == 409
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert prepared.target_run_id == "branch-seed-branch-1-1"
+        assert prepared.checkpoint["checkpoint_id"] == "base"
+        assert prepared.input["messages"][0]["id"] == "human-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "branch-seed-long-turn",
+        "checkpoint-seed-long-turn",
+        "new-wakeup-after-long-seeded-turn",
+        "journal-only-cross-run-beyond-window",
+    ],
+)
+async def test_resolve_target_run_pages_prompt_ownership_beyond_recent_window(case: str):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events, build_checkpoint_history_seed_events
+
+    pair_count = (thread_runs.REGENERATE_HISTORY_SCAN_LIMIT // 2) + 5
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run-1"})
+    tool_steps: list[object] = []
+    for idx in range(pair_count):
+        tool_steps.append(AIMessage(id=f"tool-call-{idx}", content="", tool_calls=[{"name": "bash", "args": {"cmd": "echo"}, "id": f"call-{idx}"}]))
+        tool_steps.append(ToolMessage(id=f"tool-res-{idx}", content="ok", tool_call_id=f"call-{idx}"))
+    inherited_wakeup = HumanMessage(id="wakeup-1", content="worker update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "parent-run-2"})
+    report_ai = AIMessage(id="ai-2", content="report")
+
+    if case == "journal-only-cross-run-beyond-window":
+        messages = [human, *tool_steps, report_ai]
+        events = [
+            {"run_id": "run-1", "event_type": "llm.human.input", "category": "message", "content": human.model_dump(), "metadata": {"caller": "lead_agent"}},
+            *[
+                {
+                    "run_id": "run-1",
+                    "event_type": "llm.ai.response" if isinstance(msg, AIMessage) else "llm.tool.result",
+                    "category": "message",
+                    "content": msg.model_dump(),
+                    "metadata": {"caller": "lead_agent"},
+                }
+                for msg in tool_steps
+            ],
+            {"run_id": "run-2", "event_type": "llm.ai.response", "category": "message", "content": report_ai.model_dump(), "metadata": {"caller": "lead_agent"}},
+        ]
+        request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(events), run_manager=FakeRunManager([]))
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("thread-1", "ai-2", request)
+        assert exc.value.status_code == 409
+        return
+
+    messages = [human, *tool_steps, inherited_wakeup, report_ai]
+    if case == "checkpoint-seed-long-turn":
+        seed_events = build_checkpoint_history_seed_events(messages, thread_id="branch-1", run_id_prefix="ckpt-seed-branch-1")
+        expected_run_id = "ckpt-seed-branch-1-1"
+    else:
+        seed_events = build_branch_history_seed_events(messages, thread_id="branch-1", run_id_prefix="branch-seed-branch-1", parent_thread_id="parent-1")
+        expected_run_id = "branch-seed-branch-1-1"
+
+    if case == "new-wakeup-after-long-seeded-turn":
+        messages = [*messages, HumanMessage(id="wakeup-2", content="later update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "branch-run-3"})]
+
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(seed_events), run_manager=FakeRunManager([]))
+    if case == "new-wakeup-after-long-seeded-turn":
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert exc.value.status_code == 409
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert prepared.target_run_id == expected_run_id
+        assert prepared.checkpoint["checkpoint_id"] == "base"
+        assert prepared.input["messages"][0]["id"] == "human-1"
+
+
 def test_prepare_regenerate_payload_preserves_latest_thread_title():
     from app.gateway.routers import thread_runs
 

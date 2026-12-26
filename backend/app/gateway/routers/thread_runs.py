@@ -101,7 +101,7 @@ from deerflow.runtime.secret_context import redact_config_secrets, redact_metada
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
 
@@ -181,6 +181,7 @@ THREAD_MESSAGE_PAGE_SCAN_BATCH = 201
 _artifact_archive_slots = asyncio.Semaphore(4)
 _MISSING_REGENERATE_BASE_DETAIL = "Could not find an addressable checkpoint before the target user message"
 _UNSAFE_REGENERATE_LINEAGE_DETAIL = "Could not safely resolve the checkpoint before the target user message"
+_CROSS_RUN_REPLAY_DETAIL = "Cannot replay a turn that spans multiple runs. Send a new message instead."
 THREAD_MESSAGE_LEGACY_SCAN_BATCH = 201
 MAX_EVENT_TYPE_FILTERS = 100
 _LEGACY_IDEMPOTENCY_REQUEST_KEY = "idempotency_request"
@@ -643,6 +644,28 @@ def _is_visible_ai_message(message: Any) -> bool:
     return _message_type(message) == "ai" and not _is_hidden_or_control_message(message)
 
 
+def _check_replay_turn(messages: list[Any], source_human: Any, *, seeded_until: int | None = None) -> None:
+    """A replay rewinds to the prompt but hides only one run in history."""
+    source_run_id = _message_additional_kwargs(source_human).get("run_id")
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message is source_human or (seeded_until is not None and index <= seeded_until):
+            return
+        if _message_type(message) != "human" or _message_name(message) == "summary" or _is_regenerate_human_message(message):
+            continue
+        # Check the whole tail, even if a stopped reply only reached the journal.
+        # Without ThreadDataMiddleware stamps, worker and batch wakeups still
+        # carry the external-input marker, unlike in-run goal continuations.
+        extra = _message_additional_kwargs(message)
+        control_run_id = extra.get("run_id")
+        if source_run_id and control_run_id:
+            if source_run_id == control_run_id:
+                continue
+        elif extra.get(UNTRUSTED_INPUT_KEY) is not True:
+            continue
+        raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
+
+
 def _checkpoint_messages(snapshot: Any) -> list[Any]:
     return checkpoint_messages(snapshot)
 
@@ -907,13 +930,13 @@ async def _replay_hidden_run_ids(run_mgr: RunManager, thread_id: str, *, user_id
     return superseded_ids | hidden_source_ids | failed_attempt_ids
 
 
-async def _find_target_run_id(
+async def _resolve_target_run(
     thread_id: str,
     message_id: str,
     target_message: Any,
     source_human: Any,
     request: Request,
-) -> str:
+) -> tuple[str, bool]:
     user_id = await _run_scope_user_id(request, thread_id)
     run_mgr = get_run_manager(request)
     hidden_run_ids = await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
@@ -936,11 +959,36 @@ async def _find_target_run_id(
         if _event_message_id(row) == message_id:
             run_id = row.get("run_id")
             if isinstance(run_id, str) and run_id and run_id not in hidden_run_ids:
-                return run_id
+                # A control input can be absent from the checkpoint. Check the
+                # latest journaled prompt, including confirmed card replies.
+                prompt = next((item for item in reversed(rows) if _is_regenerate_human_message(item.get("content"))), None)
+                human_id = strip_injected_user_message_id_suffix(_message_id(source_human))
+                if prompt is None and human_id and len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
+                    older_prompts, _ = await _scan_visible_thread_messages(
+                        thread_id,
+                        limit=1,
+                        before_seq=rows[0]["seq"],
+                        after_seq=None,
+                        event_store=event_store,
+                        user_id=user_id,
+                        hidden_run_ids=hidden_run_ids,
+                        include_middleware=False,
+                        include_extra=False,
+                        batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
+                        message_filter=lambda item: _is_regenerate_human_message(item.get("content")),
+                    )
+                    prompt = older_prompts[-1] if older_prompts else None
+                if prompt and human_id and strip_injected_user_message_id_suffix(_event_message_id(prompt)) == human_id:
+                    if prompt.get("run_id") != run_id:
+                        raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
+                    metadata = row.get("metadata") or {}
+                    same_seeded_run = metadata.get("branch_seed") is True or metadata.get("checkpoint_history_seed") is True
+                    return run_id, same_seeded_run
+                return run_id, False
 
     source_run_id = _message_additional_kwargs(source_human).get("run_id")
     if isinstance(source_run_id, str) and source_run_id and source_run_id not in hidden_run_ids:
-        return source_run_id
+        return source_run_id, False
 
     records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=REGENERATE_RUN_FALLBACK_LIMIT)
     fallback_record = next(
@@ -948,7 +996,7 @@ async def _find_target_run_id(
         None,
     )
     if fallback_record is not None:
-        return fallback_record.run_id
+        return fallback_record.run_id, False
     if len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
         logger.warning(
             "Could not find source run for regenerate message %s in recent run events for thread %s (limit=%s)",
@@ -957,6 +1005,17 @@ async def _find_target_run_id(
             REGENERATE_HISTORY_SCAN_LIMIT,
         )
     raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
+
+
+async def _find_target_run_id(
+    thread_id: str,
+    message_id: str,
+    target_message: Any,
+    source_human: Any,
+    request: Request,
+) -> str:
+    run_id, _ = await _resolve_target_run(thread_id, message_id, target_message, source_human, request)
+    return run_id
 
 
 async def _find_base_checkpoint_before_human(
@@ -1149,6 +1208,7 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
 
     messages = _checkpoint_messages(latest_checkpoint)
     target_index = next((i for i, message in enumerate(messages) if _message_id(message) == message_id), None)
+    seeded_until: int | None = None
     if target_index is None:
         # A response interrupted during an LLM call can be visible in the live
         # stream without ever reaching a checkpoint. The server-stamped run ID
@@ -1170,21 +1230,23 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
             raise HTTPException(status_code=409, detail="Only the latest assistant message can be regenerated")
 
         previous_human = next((message for message in reversed(messages[:target_index]) if _is_regenerate_human_message(message)), None)
-        target_run_id = (
-            await _find_target_run_id(
+        if previous_human is not None:
+            target_run_id, same_seeded_run = await _resolve_target_run(
                 thread_id,
                 message_id,
                 target_message,
                 previous_human,
                 request,
             )
-            if previous_human is not None
-            else None
-        )
+            if same_seeded_run:
+                seeded_until = target_index
+        else:
+            target_run_id = None
     if previous_human is None:
         raise HTTPException(status_code=409, detail="Could not find the user message for this assistant response")
     if target_run_id is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
+    _check_replay_turn(messages, previous_human, seeded_until=seeded_until)
     await _reject_multi_input_replay(target_run_id, request, user_id=await _run_scope_user_id(request, thread_id))
     previous_human_id = _message_id(previous_human)
     if not previous_human_id:
@@ -1291,8 +1353,12 @@ async def _prepare_edit_regenerate_payload(
         request,
         head_checkpoint=latest_checkpoint,
     )
+    seeded_until: int | None = None
     if target_run_id is None:
-        target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request)
+        target_run_id, same_seeded_run = await _resolve_target_run(thread_id, source_ai_id, source_ai, source_human, request)
+        if same_seeded_run:
+            seeded_until = last_ai_index
+    _check_replay_turn(messages, source_human, seeded_until=seeded_until)
     source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
     source_metadata = getattr(source_record, "metadata", None) or {}
