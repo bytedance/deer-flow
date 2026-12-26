@@ -679,6 +679,12 @@ Budget exhaustion is logged separately while the tool returns the last error.
 Extra requests may consume quota or incur cost. See
 [Serper retries](../../backend/docs/CONFIGURATION.md#serper-retries).
 
+When Serper returns a 4xx or 5xx response, `web_search` and `image_search`
+record only the final HTTP status code in the tool artifact. Failures also
+carry `error_type` values such as `auth`, `rate_limited` or `transient` for
+progress and loop detection. Successful responses, empty result lists,
+malformed payloads and transport errors carry no status artifact.
+
 When using Tavily for `web_fetch`, extracted pages without a title use their URL
 as the heading; their content remains available to the agent.
 For providers that use the shared Readability extractor, Readability.js is
