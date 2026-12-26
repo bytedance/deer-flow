@@ -30,8 +30,9 @@ def _clear_langfuse_env(monkeypatch):
     reset_tracing_config()
 
 
-def test_strip_markdown_code_fence_removes_wrapping():
-    text = '```json\n["a"]\n```'
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_strip_markdown_code_fence_removes_wrapping(fence: str):
+    text = f'{fence}json\n["a"]\n{fence}'
     assert suggestions._strip_markdown_code_fence(text) == '["a"]'
 
 

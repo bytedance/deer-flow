@@ -219,40 +219,109 @@ def test_strip_think_blocks_handles_many_unclosed_tags_in_bounded_time(tag: str,
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~"])
 @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
-def test_strip_markdown_code_fence_unwraps_language_fence(line_ending: str) -> None:
+def test_strip_markdown_code_fence_unwraps_language_fence(fence: str, line_ending: str) -> None:
     payload = '{"a": 1, "text": "first\u0085second\u2028third\u2029last"}'
-    assert strip_markdown_code_fence(f"```json{line_ending}{payload}{line_ending}```") == payload
+    assert strip_markdown_code_fence(f"{fence}json{line_ending}{payload}{line_ending}{fence}") == payload
 
 
-def test_strip_markdown_code_fence_unwraps_bare_fence() -> None:
-    assert strip_markdown_code_fence("```\nhello\n```") == "hello"
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_strip_markdown_code_fence_unwraps_bare_fence(fence: str) -> None:
+    assert strip_markdown_code_fence(f"{fence}\nhello\n{fence}") == "hello"
 
 
-def test_strip_markdown_code_fence_ignores_surrounding_whitespace() -> None:
-    assert strip_markdown_code_fence("  ```json\n{}\n```  ") == "{}"
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_strip_markdown_code_fence_ignores_surrounding_whitespace(fence: str) -> None:
+    assert strip_markdown_code_fence(f"  {fence}json\n{{}}\n  {fence}  ") == "{}"
 
 
-def test_strip_markdown_code_fence_preserves_multiline_body() -> None:
-    fenced = "```python\ndef f():\n    return 1\n```"
-    assert strip_markdown_code_fence(fenced) == "def f():\n    return 1"
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_strip_markdown_code_fence_preserves_multiline_body(fence: str) -> None:
+    fenced = f"{fence}python\r\ndef f():\r\n    return 1\r\n{fence}"
+    assert strip_markdown_code_fence(fenced) == "def f():\r\n    return 1"
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+def test_strip_markdown_code_fence_preserves_body_whitespace(line_ending: str) -> None:
+    body = f"    x=1{line_ending}    y=2  "
+    assert strip_markdown_code_fence(f"~~~markdown{line_ending}{body}{line_ending}~~~") == body
+
+
+@pytest.mark.parametrize(
+    ("fenced", "expected"),
+    [
+        ("~~~markdown\n```python\ndef f():\n    return 1\n```\n~~~", "```python\ndef f():\n    return 1\n```"),
+        ("```markdown\n~~~\ninner\n~~~\n```", "~~~\ninner\n~~~"),
+        ("~~~~markdown\n~~~\ninner\n~~~\n~~~~", "~~~\ninner\n~~~"),
+        ("````markdown\n```\ninner\n```\n````", "```\ninner\n```"),
+        ("~~~text\nhello\n~~~~", "hello"),
+        ("```text\nhello\n````", "hello"),
+        ("~~~foo`bar~baz\nhello\n~~~", "hello"),
+        ("```markdown\nexample:\n    ```\nstill code\n```", "example:\n    ```\nstill code"),
+    ],
+)
+def test_strip_markdown_code_fence_unwraps_commonmark_outer_fences(fenced: str, expected: str) -> None:
+    assert strip_markdown_code_fence(fenced) == expected
 
 
 def test_strip_markdown_code_fence_returns_plain_text_unchanged() -> None:
     assert strip_markdown_code_fence("plain text") == "plain text"
 
 
-def test_strip_markdown_code_fence_ignores_inline_backticks() -> None:
-    assert strip_markdown_code_fence("see `code` here") == "see `code` here"
+@pytest.mark.parametrize("text", ["see `code` here", "see ~tilde~ here"])
+def test_strip_markdown_code_fence_ignores_inline_delimiters(text: str) -> None:
+    assert strip_markdown_code_fence(text) == text
 
 
-def test_strip_markdown_code_fence_leaves_lone_fence_line_unchanged() -> None:
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_strip_markdown_code_fence_leaves_lone_fence_line_unchanged(fence: str) -> None:
     # Fewer than three lines cannot be an opening + body + closing fence.
-    assert strip_markdown_code_fence("```json") == "```json"
+    assert strip_markdown_code_fence(f"{fence}json") == f"{fence}json"
+    assert strip_markdown_code_fence(f"{fence}\n{fence}") == f"{fence}\n{fence}"
 
 
-def test_strip_markdown_code_fence_leaves_unterminated_fence_unchanged() -> None:
-    assert strip_markdown_code_fence("```\ncontent") == "```\ncontent"
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_strip_markdown_code_fence_leaves_unterminated_fence_unchanged(fence: str) -> None:
+    assert strip_markdown_code_fence(f"{fence}\ncontent") == f"{fence}\ncontent"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```json\n{}\n~~~",
+        "~~~json\n{}\n```",
+        "````json\n{}\n```",
+        "~~~~json\n{}\n~~~",
+        "```json\n{}\n```python",
+        "~~~json\n{}\n~~~ extra",
+        "```foo`bar\nhello\n```",
+        "```json\n{}\n    ```",
+        "~~~json\n{}\n\t~~~",
+        "```python\na = 1\n```\n\nand\n\n```python\nb = 2\n```",
+        "~~~python\na = 1\n~~~\n\nand\n\n~~~python\nb = 2\n~~~",
+        "```json\u2028hello\n```",
+        "```json\nhello\u2028```",
+        "~~~json\u0085hello\n~~~",
+    ],
+)
+def test_strip_markdown_code_fence_leaves_invalid_or_multi_block_fences_unchanged(text: str) -> None:
+    assert strip_markdown_code_fence(text) == text
+
+
+@pytest.mark.parametrize("text", ["    ~~~text\nexample\n~~~", "~~~text\nexample\n~~~\u2028"])
+def test_strip_markdown_code_fence_validates_before_trimming(text: str) -> None:
+    assert strip_markdown_code_fence(text) == text.strip()
+
+
+@pytest.mark.parametrize("delimiter", ["`", "~"])
+def test_strip_markdown_code_fence_handles_adversarial_inputs_in_bounded_time(delimiter: str) -> None:
+    long_line = delimiter * 50_000 + "json\nhello\n" + delimiter * 50_000
+    many_lines = f"{delimiter * 4}text\n" + f"{delimiter * 3}\n" * 10_000 + f"{delimiter * 4}"
+    start = time.perf_counter()
+    assert strip_markdown_code_fence(long_line) == "hello"
+    assert strip_markdown_code_fence(many_lines) == f"{delimiter * 3}\n" * 9_999 + delimiter * 3
+    assert time.perf_counter() - start < 1.0
 
 
 # ---------------------------------------------------------------------------
