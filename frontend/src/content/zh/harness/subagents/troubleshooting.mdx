@@ -47,7 +47,7 @@ import { Callout } from "nextra/components";
 
 ### 状态是 `failed`，错误为 `Reached max_turns=N`
 
-轮次用尽且最后一条助手消息没有可用文本，结果正文为 `Task failed (capped: turn budget). Error: Reached max_turns=N`。处理办法同上。
+轮次用尽且最后一条助手消息没有可用文本，结果正文为 `Task failed (capped: turn budget). Error: Reached max_turns=N`。配置多轮时，通常是模型在最后一轮没有按提示写报告，而是继续调用工具。`max_turns: 1` 的子 Agent 不会收到提示，只要这一轮的回复只有工具调用，就会出现这个错误。处理办法同上。
 
 ## 容量与限制
 

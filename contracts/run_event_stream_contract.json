@@ -515,7 +515,7 @@
     {
       "id": "middleware-coverage",
       "status": "partial",
-      "notes": "Loop-detection, deferred-tool promotion, and tool-progress events cover lead-agent and ordinary task-tool subagent runs. Durable batch subagents have no parent run journal and do not currently emit these events."
+      "notes": "Guardrail, loop-detection, deferred-tool promotion, and tool-progress events cover lead-agent and ordinary task-tool subagent runs. Durable batch subagents have no parent run journal and do not currently emit these events."
     },
     {
       "id": "run-scoped-observation-context",

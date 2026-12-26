@@ -928,8 +928,12 @@ async def test_retry_generation_migration_preserves_legacy_failed_item(batch_rep
     async with engine.connect() as connection:
         columns = await connection.run_sync(lambda sync: inspect(sync).get_columns("subagent_batch_items"))
         assert all(column["name"] != "retry_generation" for column in columns)
-    # Upgrade to head, not to the revision that added the column: every later
-    # revision must also be replayed for the row reads below to work.
+    await asyncio.to_thread(command.upgrade, config, "0065_batch_item_retry_generation")
+    async with engine.connect() as connection:
+        legacy = (await connection.execute(text("SELECT status, attempt, error, retry_generation FROM subagent_batch_items WHERE id=:id"), {"id": item["id"]})).one()
+        assert tuple(legacy) == ("failed", 1, "permanent", None)
+    # Current repositories require the complete current schema, including
+    # recovery metadata introduced after the retry-generation revision.
     await asyncio.to_thread(command.upgrade, config, "head")
     legacy = await item_state(repo._sf, item["id"])
     assert (legacy["status"], legacy["attempt"], legacy["error"], legacy["retry_generation"]) == ("failed", 1, "permanent", None)
@@ -1085,12 +1089,13 @@ def test_backoff_doubles_per_outage_and_stops_at_the_ceiling() -> None:
 
 
 @pytest.mark.asyncio
-async def test_outage_requeues_with_a_wait_and_keeps_the_attempt(tmp_path) -> None:
-    repo = await _repo(tmp_path)
+async def test_outage_requeues_with_a_wait_and_keeps_the_attempt(batch_repository) -> None:
+    repo = batch_repository
     await _create(repo, count=1, max_live=1, max_running=1)
     now = datetime.now(UTC)
     first = (await _claim_one(repo, now))[0]
     assert first["attempt"] == 1
+    assert await repo.mark_item_dispatch_started(first["id"], lease_owner="worker-1", now=now)
 
     assert await repo.requeue_item_after_provider_outage(
         first["id"],
@@ -1102,6 +1107,7 @@ async def test_outage_requeues_with_a_wait_and_keeps_the_attempt(tmp_path) -> No
     waiting = await item_state(repo._sf, first["id"])
     assert (waiting["status"], waiting["attempt"], waiting["provider_retries"]) == ("pending", 0, 1)
     assert waiting["not_before"] is not None
+    assert waiting["attempt_id"] is None and waiting["dispatch_started_at"] is None
 
     # The scheduler ticks during the wait and must leave the item alone.
     assert await _claim_one(repo, now + timedelta(seconds=1), owner="worker-2") == []
@@ -1111,6 +1117,31 @@ async def test_outage_requeues_with_a_wait_and_keeps_the_attempt(tmp_path) -> No
     second = (await _claim_one(repo, now + timedelta(seconds=31), owner="worker-2"))[0]
     assert second["id"] == first["id"]
     assert second["attempt"] == 1
+    assert second["attempt_id"] != first["attempt_id"]
+
+
+@pytest.mark.asyncio
+async def test_backoff_waits_need_only_one_poll_query(batch_repository) -> None:
+    repo = batch_repository
+    await _create(repo, count=1, max_live=1, max_running=1)
+    now = datetime(2040, 1, 1, tzinfo=UTC)
+    (item,) = await _claim_one(repo, now)
+    assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker-1", error="502 Bad Gateway", now=now)
+    statements = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    engine = get_engine().sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        for seconds in (1, 2, 29):
+            statements.clear()
+            assert await _claim_one(repo, now + timedelta(seconds=seconds)) == []
+            assert len(statements) == 1, statements
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert len(await _claim_one(repo, now + timedelta(seconds=30))) == 1
 
 
 @pytest.mark.asyncio
@@ -1377,14 +1408,14 @@ async def test_a_rate_limit_does_not_clear_the_streak_a_real_outage_built(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_that_lands_mid_outage_ends_like_any_other_cancel(tmp_path) -> None:
+async def test_a_cancel_that_lands_mid_outage_ends_like_any_other_cancel(batch_repository) -> None:
     """One terminal shape for a cancelled item, whichever path saw the cancel.
 
     ``finalize_item`` clears the wait and the outage count together; the requeue
     an outage goes through has to agree, or the same cancelled item keeps a
     leftover count depending on which writer got there first.
     """
-    repo = await _repo(tmp_path)
+    repo = batch_repository
     await _create(repo, count=1, max_live=1, max_running=1)
     at = datetime.now(UTC)
     item = (await _claim_one(repo, at))[0]
@@ -1395,6 +1426,8 @@ async def test_a_cancel_that_lands_mid_outage_ends_like_any_other_cancel(tmp_pat
     # requeue's cancelled branch (a batch cancel clears the lease first).
     later = at + timedelta(seconds=31)
     second = (await _claim_one(repo, later))[0]
+    assert await repo.mark_item_dispatch_started(second["id"], lease_owner="worker-1", now=later)
+    dispatched = await item_state(repo._sf, second["id"])
     async with repo._sf() as session:
         row = await session.get(SubagentBatchItemRow, second["id"])
         row.cancel_requested_at = later
@@ -1404,20 +1437,24 @@ async def test_a_cancel_that_lands_mid_outage_ends_like_any_other_cancel(tmp_pat
 
     done = await item_state(repo._sf, second["id"])
     assert (done["status"], done["not_before"], done["provider_retries"]) == ("cancelled", None, 0)
+    assert done["attempt_id"] == dispatched["attempt_id"]
+    assert done["dispatch_started_at"] == dispatched["dispatch_started_at"]
 
 
 @pytest.mark.asyncio
-async def test_an_attempt_that_ran_a_tool_is_charged_instead_of_refunded(tmp_path) -> None:
+async def test_an_attempt_that_ran_a_tool_is_charged_instead_of_refunded(batch_repository) -> None:
     """A tool that already ran costs the attempt, so the budget still binds.
 
     With ``max_attempts=1`` the refunded shape let the item come back and write
     the same record a second time: the tool had run, but the outage handed the
     attempt back as if the try had never happened.
     """
-    repo = await _repo(tmp_path)
+    repo = batch_repository
     await _create(repo, count=1, max_live=1, max_running=1, max_attempts=1)
     now = datetime.now(UTC)
     item = (await _claim_one(repo, now))[0]
+    assert await repo.mark_item_dispatch_started(item["id"], lease_owner="worker-1", now=now)
+    dispatched = await item_state(repo._sf, item["id"])
 
     assert await repo.requeue_item_after_provider_outage(
         item["id"],
@@ -1437,6 +1474,8 @@ async def test_an_attempt_that_ran_a_tool_is_charged_instead_of_refunded(tmp_pat
     done = await item_state(repo._sf, item["id"])
     # The attempt that ran its tool is the item's one attempt.
     assert (done["status"], done["attempt"], done["not_before"]) == ("failed", 1, None)
+    assert done["attempt_id"] == dispatched["attempt_id"]
+    assert done["dispatch_started_at"] == dispatched["dispatch_started_at"]
     # A spent attempt is not a wait: nothing is claimable afterwards.
     assert await _claim_one(repo, now + timedelta(hours=1), owner="worker-2") == []
 

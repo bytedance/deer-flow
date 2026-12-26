@@ -2336,6 +2336,37 @@ class TestStagnationCycleAndJitterDetection:
         assert len(warnings) == 1
         assert "Unconverged error churn" in str(warnings[0])
 
+    @pytest.mark.parametrize(("diff_changes", "stop_reason"), [(False, "loop_capped"), (True, None)], ids=["same-diff", "new-diff"])
+    def test_parallel_success_resets_cross_edit_churn_only_while_it_is_new(self, diff_changes, stop_reason):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        errors = ["TypeError", "KeyError", "ValueError", "NameError", "IndexError", "ZeroDivisionError", "AttributeError", "OSError"]
+        edits = []
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            edits.append(new_str)
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            if command == "git diff":
+                return f"+{edits[-1]}" if diff_changes else "+same line"
+            return f"Error: {errors[len(edits) - 1]}: failure"
+
+        responses = []
+        for i in range(len(errors)):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"pe{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"a{i}", "new_str": f"b{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"pt{i}", "name": "bash", "args": {"command": "pytest"}}, {"id": f"pd{i}", "name": "bash", "args": {"command": "git diff"}}]))
+        responses.append(AIMessage(content="Done."))
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "pchurn-t", "run_id": "pchurn-r"})
+
+        assert mw.consume_stop_reason("pchurn-r") == stop_reason
+
     def test_extract_error_signature_ignores_trailing_warning_noise(self):
         content = "\n".join(
             [
@@ -2498,6 +2529,80 @@ class TestStagnationCycleAndJitterDetection:
         assert "zip -r outputs.zip ." in ran
         assert mw.consume_stop_reason("mix-r") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    @pytest.mark.parametrize("one_page_succeeds", [True, False])
+    def test_parallel_fetches_only_stop_when_the_whole_batch_keeps_failing(self, one_page_succeeds):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        rounds = 6
+        fetched: list[str] = []
+
+        @as_tool
+        def web_fetch(url: str) -> str:
+            """Fetch URL."""
+            if url.endswith("/blocked"):
+                return "Error: HTTP 403 Forbidden"
+            fetched.append(url)
+            return f"article at {url}"
+
+        paths = ["blocked", "article"] if one_page_succeeds else ["blocked", "other/blocked"]
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": f"f{i}-{n}", "name": "web_fetch", "args": {"url": f"https://site{i}.example/{path}"}} for n, path in enumerate(paths)],
+            )
+            for i in range(rounds)
+        ] + [AIMessage(content="Research complete.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_fetch], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Research these sites")]}, context={"thread_id": "par-t", "run_id": "par-r"})
+
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        if one_page_succeeds:
+            assert len(fetched) == rounds
+            assert result["messages"][-1].content == "Research complete."
+            assert mw.consume_stop_reason("par-r") is None
+            assert warnings == []
+        else:
+            assert mw.consume_stop_reason("par-r") == "loop_capped"
+            assert warnings
+
+    @pytest.mark.parametrize(
+        ("window_size", "reads_between"),
+        [
+            pytest.param(20, 0, id="every-batch-in-window"),
+            pytest.param(5, 0, id="first-success-evicted"),
+            pytest.param(20, 3, id="first-success-evicted-by-other-calls"),
+        ],
+    )
+    def test_repeated_success_does_not_hide_a_failing_parallel_sibling(self, window_size, reads_between):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            return "/workspace" if command == "pwd" else "Error: ModuleNotFoundError: No module named 'x'"
+
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            return f"text of {path}"
+
+        scripts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+        responses = []
+        for i, name in enumerate(scripts):
+            bad = {"id": f"bad{i}", "name": "bash", "args": {"command": f"python {name}.py"}}
+            pwd = {"id": f"pwd{i}", "name": "bash", "args": {"command": "pwd"}}
+            responses.append(AIMessage(content="", tool_calls=[bad, pwd]))
+            for n in range(reads_between):
+                responses.append(AIMessage(content="", tool_calls=[{"id": f"read{i}-{n}", "name": "read_file", "args": {"path": f"/{name}{n}.txt"}}]))
+        responses.append(AIMessage(content="done"))
+        mw = LoopDetectionMiddleware(window_size=window_size)
+        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[bash, read_file], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "run them")]}, context={"thread_id": "rep-t", "run_id": "rep-r"})
+
+        assert mw.consume_stop_reason("rep-r") == "loop_capped"
 
     def test_successful_batch_commands_on_distinct_files_are_not_stopped(self):
         ran: list[str] = []

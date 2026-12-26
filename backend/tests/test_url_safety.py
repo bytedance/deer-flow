@@ -4,7 +4,13 @@ import ipaddress
 
 import pytest
 
-from deerflow.community.url_safety import is_blocked_address, validate_delegated_backend_url, validate_hosted_fetch_url, validate_public_http_url
+from deerflow.community.url_safety import (
+    is_blocked_address,
+    resolve_public_addresses,
+    validate_delegated_backend_url,
+    validate_hosted_fetch_url,
+    validate_public_http_url,
+)
 
 
 @pytest.mark.parametrize(
@@ -219,3 +225,106 @@ def test_public_validator_rejects_malformed_url_before_bypassing_private_checks(
 @pytest.mark.parametrize("url", ["http://[::1/api", "http://[@[::1]/"])
 def test_delegated_backend_validator_rejects_malformed_url_before_isolation_bypass(url):
     assert validate_delegated_backend_url(url, network_isolation_confirmed=True) == "Error: Backend URL could not be parsed"
+
+
+def _must_not_resolve_blocked_host(_host):
+    raise AssertionError("blocked hosts and IP literals must be rejected before DNS resolution")
+
+
+_BLOCKED_HOSTNAME_AND_LITERAL_URLS = [
+    "http://app.localhost/",
+    "http://app.localhost./",
+    "http://app\u3002localhost/",
+    "http://metadata\u3002google\u3002internal/",
+    "http://metadata\uff0egoogle\uff0einternal/",
+    "http://127\u30020\u30020\u30021/",
+    "http://169\uff0e254\uff0e169\uff0e254/",
+    "http://0x7f000001/",
+    "http://2130706433/",
+    "http://0177.0.0.1/",
+    "http://127.1/",
+]
+
+
+@pytest.mark.parametrize("url", _BLOCKED_HOSTNAME_AND_LITERAL_URLS)
+def test_public_validator_blocks_localhost_subdomains_idna_dots_and_noncanonical_ipv4_without_dns(url):
+    error = validate_public_http_url(url, resolver=_must_not_resolve_blocked_host)
+
+    assert error is not None
+    assert error.startswith("Error: Refusing to fetch ")
+
+
+@pytest.mark.parametrize("url", _BLOCKED_HOSTNAME_AND_LITERAL_URLS)
+def test_delegated_backend_validator_blocks_localhost_subdomains_idna_dots_and_noncanonical_ipv4_without_dns(url):
+    error = validate_delegated_backend_url(url, resolver=_must_not_resolve_blocked_host)
+
+    assert error is not None
+    assert "network_isolation_confirmed" in error
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "app.localhost",
+        "app.localhost.",
+        "app\u3002localhost",
+        "metadata\u3002google\u3002internal",
+        "127\u30020\u30020\u30021",
+        "0x7f000001",
+        "2130706433",
+        "0177.0.0.1",
+        "127.1",
+    ],
+)
+def test_resolve_public_addresses_blocks_localhost_subdomains_idna_dots_and_noncanonical_ipv4_without_dns(hostname):
+    with pytest.raises(ValueError, match="Refusing to connect to "):
+        resolve_public_addresses(hostname, resolver=_must_not_resolve_blocked_host)
+
+
+@pytest.mark.parametrize("hostname", ["localhost.example", "notlocalhost.example"])
+def test_resolve_public_addresses_allows_domains_merely_containing_localhost(hostname):
+    public = [ipaddress.ip_address("93.184.216.34")]
+
+    assert resolve_public_addresses(hostname, resolver=lambda _host: public) == public
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "2002:7f00:1::",  # 6to4 -> 127.0.0.1
+        "2002:a9fe:a9fe::",  # 6to4 -> 169.254.169.254
+        "2002:6464:64c8::",  # 6to4 -> 100.100.100.200
+        "::169.254.169.254",  # deprecated IPv4-compatible -> 169.254.169.254
+    ],
+)
+def test_embedded_ipv4_in_ipv6_is_blocked(address):
+    assert is_blocked_address(ipaddress.ip_address(address))
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "134_744_072",
+        "8.8.8_8",
+        "0x08_08_08_08",
+        "0x_08080808",
+        "0_10.8.8.8",
+        "+134744072",
+        "8.+8.8.8",
+        "\uff11\uff13\uff14\uff17\uff14\uff14\uff10\uff17\uff12",
+        "0x",
+        "8..8.8",
+    ],
+)
+def test_malformed_numeric_hostnames_are_not_decoded_as_ipv4_literals(hostname):
+    looked_up = []
+    resolved = [ipaddress.ip_address("93.184.216.34")]
+
+    def resolver(host):
+        looked_up.append(host)
+        return resolved
+
+    assert resolve_public_addresses(hostname, resolver=resolver) == resolved
+    assert looked_up == [hostname]
+    with pytest.raises(ValueError, match="URL host could not be resolved"):
+        resolve_public_addresses(hostname, resolver=lambda _host: [])
