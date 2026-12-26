@@ -220,12 +220,15 @@ class Sandbox(ABC):
             The content of the file. A provider that reports a failed read as
             text returns ``ReadFailureText`` and sets ``marks_read_failures``;
             a bare ``"Error: ..."`` string cannot be told apart from content.
+            Providers that translate virtual paths inside agent-written text
+            restore those paths here, so the model never sees host paths; the
+            same restored text is what :meth:`download_file` returns as bytes.
         """
         pass
 
     @abstractmethod
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
-        """Download the binary content of a file.
+        """Download the content of a file.
 
         Args:
             path: The absolute path of the file to download.
@@ -239,16 +242,20 @@ class Sandbox(ABC):
                 reads; callers must not retry without it on TypeError.
 
         Returns:
-            Raw file bytes.
+            The file bytes. A provider that rewrites virtual paths inside
+            agent-written text restores them here too, so a download matches
+            :meth:`read_file` and no host path reaches the model. Binary/
+            non-UTF-8 content and files the agent did not write stay
+            byte-identical.
 
         Raises:
             ValueError: If max_bytes is not a non-negative integer or None.
             PermissionError: If path traversal is detected or the path is outside
                 the allowed virtual prefix.
             OSError: If the file cannot be read or does not exist, or with
-                errno.EFBIG if it exceeds the effective byte limit. Both local
-                and remote implementations must raise ``OSError`` so callers
-                have a single exception type to handle.
+                errno.EFBIG if the file on disk or the returned bytes would
+                exceed the effective byte limit. Both local and remote implementations must raise
+                ``OSError`` so callers have a single exception type to handle.
         """
         pass
 
