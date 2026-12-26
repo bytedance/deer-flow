@@ -674,7 +674,7 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
             "title": {"enabled": False, "max_words": 3},
             "summarization": {"enabled": True},
             "memory": {"enabled": False, "max_facts": 50},
-            "subagents": {"timeout_seconds": 42, "agents": {"reviewer": {"max_turns": 2}}},
+            "subagents": {"timeout_seconds": 42, "independent_mcp_enabled": True, "agents": {"reviewer": {"max_turns": 2, "mcp_plugins": []}}},
             "tool_search": {"enabled": True},
             "guardrails": {"enabled": True, "fail_closed": False},
             "checkpointer": {"type": "memory"},
@@ -693,6 +693,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
         assert get_summarization_config().enabled is True
         assert get_memory_config().enabled is False
         assert get_subagents_app_config().timeout_seconds == 42
+        assert get_subagents_app_config().independent_mcp_enabled is True
+        assert get_subagents_app_config().agents["reviewer"].mcp_plugins == []
         assert get_tool_search_config().enabled is True
         assert get_guardrails_config().enabled is True
         assert get_checkpointer_config() is not None
@@ -708,6 +710,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
         assert get_summarization_config().enabled is False
         assert get_memory_config().enabled is True
         assert get_subagents_app_config().timeout_seconds == 1800
+        assert get_subagents_app_config().independent_mcp_enabled is False
+        assert previous.subagents.agents["reviewer"].mcp_plugins == []
         assert get_tool_search_config().enabled is False
         assert get_guardrails_config().enabled is False
         assert get_checkpointer_config() is None

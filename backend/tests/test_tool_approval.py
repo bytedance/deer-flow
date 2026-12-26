@@ -220,6 +220,23 @@ def test_grant_identity_includes_exact_arguments_tool_schema_and_source():
         action_fingerprint(descriptor, {"bad": float("nan")}, "policy-v1")
 
 
+def test_task_approval_recognizes_the_host_callable_pair_across_schema_copies():
+    from deerflow.approvals.policy import is_routine_tool
+    from deerflow.models.selection import bind_selected_task_model
+    from deerflow.tools.builtins.task_tool import bind_task_tool, task_tool
+
+    bound = bind_task_tool(app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}))
+    selected = bind_selected_task_model([bound], "child")[0]
+    assert selected.args_schema is not bound.args_schema
+    assert selected.args_schema.model_fields["model_name"].default == "child"
+    for host in (task_tool, bound, selected):
+        assert is_routine_tool(tool_descriptor(host), host)
+    other = bind_task_tool()
+    for entry in ("func", "coroutine"):
+        mixed = bound.model_copy(update={entry: getattr(other, entry)})
+        assert not is_routine_tool(tool_descriptor(mixed), mixed)
+
+
 def test_remote_read_hint_and_forged_function_name_do_not_exempt_tools():
     from deerflow.approvals.policy import is_routine_tool, permits_thread_grant
     from deerflow.sandbox.tools import read_file_tool
@@ -522,6 +539,29 @@ def response(paused, option, **extra):
     payload = paused["__interrupt__"][0].value
     action = payload["actions"][0]
     return {"responses": [{"tool_call_id": action["tool_call_id"], "request_id": action["request_id"], "option_id": option, **extra}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_custom_task_still_requires_approval(decision):
+    calls = []
+
+    @tool("task")
+    def custom_task(value: str) -> str:
+        """Run an application-defined task."""
+        calls.append(value)
+        return "done"
+
+    policy = HitlApprovalConfig(enabled=True)
+    approval = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy))
+    model = build_single_tool_call_model(tool_name="task", tool_args={"value": "original"})
+    graph = create_agent(model, tools=[custom_task], middleware=[approval], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "custom-task"}}
+    paused = await graph.ainvoke({"messages": [("user", "delegate")]}, config)
+    assert not calls
+    result = await graph.ainvoke(Command(resume=response(paused, decision)), config)
+    assert not result.get("__interrupt__")
+    assert calls == (["original"] if decision == "approve" else [])
 
 
 @pytest.mark.asyncio

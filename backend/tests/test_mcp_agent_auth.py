@@ -543,15 +543,20 @@ def test_gateway_admits_owner_and_assembles_the_verified_snapshot(agent_auth_env
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delegation", ["task", "batch_task"])
+@pytest.mark.parametrize(
+    ("delegation", "independent"),
+    [("task", False), ("task", True), ("batch_task", False), ("batch_task", True)],
+    ids=["task", "task-independent", "batch_task", "batch_task-independent"],
+)
 @pytest.mark.parametrize("revoked", [False, True])
-async def test_delegation_inherits_parent_identity_including_durable_recovery(agent_auth_env, agent_mcp_transport, real_subagents, tmp_path, monkeypatch, delegation, revoked):
+async def test_delegation_inherits_parent_identity_including_durable_recovery(agent_auth_env, agent_mcp_transport, real_subagents, tmp_path, monkeypatch, delegation, independent, revoked):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
     from langchain_core.messages import AIMessage
     from langgraph.graph import END, START, StateGraph
     from langgraph.prebuilt import ToolNode
 
     from deerflow.agents.thread_state import ThreadState
+    from deerflow.capabilities.runtime import installation_id
     from deerflow.config.database_config import DatabaseConfig
     from deerflow.config.extensions_config import reset_extensions_config
     from deerflow.config.model_config import ModelConfig
@@ -570,6 +575,16 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
     env.config.summarization.enabled = False
     env.config.title.enabled = False
     env.config.subagent_batches.enabled = True
+    metadata = {"model_name": "offline", "tool_groups": ["mcp"], "available_skills": []}
+    context = {"user_id": "alice", "thread_id": "t-delegate", "run_id": "r-delegate"}
+    if independent:
+        from deerflow.config.subagents_config import SubagentsAppConfig
+
+        tickets = [installation_id("tickets", {})]
+        selection = tickets if delegation == "task" else []
+        env.config.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": selection}})
+        metadata["mcp_plugins"] = [] if delegation == "task" else tickets
+        context["app_config"] = env.config
     # A child with its own admin binding must still use its caller's identity.
     child_binding = env.config.mcp_agent_auth["research-tickets"].model_copy(deep=True)
     child_binding.agent = "general-purpose"
@@ -611,8 +626,8 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
         result = await asyncio.wait_for(
             graph.compile().ainvoke(
                 {"messages": [AIMessage(content="", tool_calls=[{"name": delegation, "args": args, "id": "delegate-1", "type": "tool_call"}])]},
-                config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "available_skills": []}},
-                context={"user_id": "alice", "thread_id": "t-delegate", "run_id": "r-delegate", AGENT_AUTH_CONTEXT_KEY: authority},
+                config={"metadata": metadata},
+                context={**context, AGENT_AUTH_CONTEXT_KEY: authority},
             ),
             timeout=30,
         )
