@@ -655,6 +655,145 @@ def test_no_extraction_from_error_result():
     assert entries == []
 
 
+@pytest.mark.parametrize(
+    "message_factory",
+    [
+        pytest.param(
+            lambda: ToolMessage(
+                content="Error: File not found: /mnt/user-data/workspace/missing.py",
+                tool_call_id="call-err-meta",
+                name="str_replace",
+                additional_kwargs={"deerflow_tool_meta": {"status": "error", "source": "tool_return"}},
+            ),
+            id="deerflow-tool-meta-text-error",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content="cp: cannot create '/mnt/user-data/outputs/final.pdf'\nExit Code: 1",
+                tool_call_id="call-err-bash",
+                name="bash",
+                additional_kwargs={"deerflow_tool_meta": {"status": "error", "source": "content_analysis"}},
+            ),
+            id="deerflow-tool-meta-bash-exit",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content=[
+                    {"type": "text", "text": "Failed writing /mnt/user-data/outputs/out.pdf"},
+                    create_file_block(url="https://files.example/out.pdf", mime_type="application/pdf"),
+                    create_image_block(url="https://files.example/chart.png", mime_type="image/png"),
+                ],
+                tool_call_id="call-err-structured",
+                name="mcp_export",
+                artifact={
+                    "structured_content": {"file": "/mnt/user-data/outputs/structured.pdf", "task_id": "job-99"},
+                    "resource_links": [{"name": "out", "uri": "https://files.example/link.pdf", "mime_type": "application/pdf"}],
+                },
+                additional_kwargs={"deerflow_tool_meta": {"status": "error", "source": "tool_return"}},
+            ),
+            id="deerflow-tool-meta-structured-and-blocks",
+        ),
+        *[
+            pytest.param(
+                lambda sub_status=sub_status: ToolMessage(
+                    content="Task Failed. Error: could not write /mnt/user-data/outputs/report.pdf",
+                    tool_call_id="call-err-subagent",
+                    name="task",
+                    additional_kwargs={"subagent_status": sub_status},
+                ),
+                id=f"subagent-status-{sub_status}",
+            )
+            for sub_status in ("failed", "cancelled", "timed_out", "polling_timed_out")
+        ],
+        pytest.param(
+            lambda: ToolMessage(
+                content="HTTP 404 while downloading https://files.example/report.pdf",
+                tool_call_id="call-err-http",
+                name="web_fetch",
+                artifact={"deerflow_http_response": {"status_code": 404}},
+            ),
+            id="http-404-response-artifact",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content="Failed writing /mnt/user-data/outputs/receipt_err.pdf",
+                tool_call_id="call-err-receipt",
+                name="write_file",
+                additional_kwargs={
+                    "deerflow_tool_receipt": {
+                        "tool_call_id": "call-err-receipt",
+                        "tool_name": "write_file",
+                        "status": "error",
+                        "args_sha256": "0" * 16,
+                        "output_sha256": "1" * 16,
+                        "output_bytes": 53,
+                        "created_at": "2026-12-26T00:00:00+00:00",
+                    }
+                },
+            ),
+            id="stamped-error-receipt",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content="cp: cannot create '/mnt/user-data/outputs/legacy.pdf'\nExit Code: 1",
+                tool_call_id="call-err-legacy-bash",
+                name="bash",
+                additional_kwargs={"deerflow_tool_meta": {"status": "success", "source": "content_analysis"}},
+            ),
+            id="legacy-bash-content-analysis-nonzero-exit",
+        ),
+    ],
+)
+def test_no_extraction_from_structured_error_metadata(message_factory):
+    result = message_factory()
+    assert result.status == "success"
+    assert extract_artifacts_from_result(result, thread_id="thread-1") == []
+
+
+def test_extraction_preserves_partial_success_and_tolerates_malformed_metadata():
+    partial = ToolMessage(
+        content="Wrote /mnt/user-data/outputs/partial.md with warnings",
+        tool_call_id="call-partial",
+        name="export_tool",
+        additional_kwargs={"deerflow_tool_meta": {"status": "partial_success", "source": "tool_return"}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(partial, thread_id="thread-1")] == ["/mnt/user-data/outputs/partial.md"]
+
+    read_doc = ToolMessage(
+        content="Error: example documented in /mnt/user-data/outputs/guide.md",
+        tool_call_id="call-read-doc",
+        name="read_file",
+        additional_kwargs={"deerflow_tool_meta": {"status": "success", "source": "tool_return"}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(read_doc, thread_id="thread-1")] == ["/mnt/user-data/outputs/guide.md"]
+
+    http_ok = ToolMessage(
+        content="Fetched https://files.example/report.pdf",
+        tool_call_id="call-http-200",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 200}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(http_ok, thread_id="thread-1")] == ["https://files.example/report.pdf"]
+
+    corrupt = ToolMessage.model_construct(
+        content="Saved /mnt/user-data/outputs/recovered.md",
+        tool_call_id="call-corrupt",
+        name="write_file",
+        status="success",
+        artifact="not-a-dict",
+        additional_kwargs="not-a-dict",
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(corrupt, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered.md"]
+
+    corrupt_nested = ToolMessage(
+        content="Saved /mnt/user-data/outputs/recovered2.md",
+        tool_call_id="call-corrupt-nested",
+        name="write_file",
+        additional_kwargs={"deerflow_tool_meta": "corrupt", "deerflow_tool_receipt": "corrupt"},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(corrupt_nested, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered2.md"]
+
+
 def test_no_extraction_from_plain_text_without_refs():
     result = ToolMessage(content="All done", tool_call_id="call-6", name="mcp_server_analyze")
     entries = extract_artifacts_from_result(result, thread_id="thread-1")

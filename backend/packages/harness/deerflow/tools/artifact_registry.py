@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,7 +23,14 @@ from urllib.parse import urlsplit
 from langchain_core.messages import ToolMessage
 from markdown_it.helpers import parseLinkDestination
 
+from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, is_valid_receipt
+from deerflow.agents.middlewares.tool_result_meta import (
+    _SUBAGENT_FAILURE_STATUSES,
+    TOOL_META_KEY,
+    _http_error_category,
+)
 from deerflow.agents.thread_state import ArtifactEntry
+from deerflow.utils.bash_exit import BASH_TOOL_NAMES, bash_exit_status
 
 _HANDLE_PREFIX = "art_"
 _HANDLE_LENGTH = 8
@@ -473,6 +481,53 @@ class _EntrySink:
         return entry
 
 
+def _is_error_tool_result(result: ToolMessage) -> bool:
+    """Return whether *result* carries structured error status or failure metadata.
+
+    ``ToolErrorHandlingMiddleware`` normalizes non-exception failures (``Error:``
+    returns, JSON ``{"error": ...}`` payloads, non-zero ``bash`` exits, HTTP
+    4xx/5xx responses, and non-completed ``task`` subagent runs) into
+    ``additional_kwargs["deerflow_tool_meta"]`` while leaving
+    ``ToolMessage.status`` at ``"success"``. Validate persisted metadata shapes
+    defensively so untrusted checkpoints cannot raise during capture.
+    """
+    if result.status == "error":
+        return True
+    kwargs = result.additional_kwargs if isinstance(result.additional_kwargs, Mapping) else {}
+    tool_meta = kwargs.get(TOOL_META_KEY)
+    if isinstance(tool_meta, Mapping):
+        meta_status = tool_meta.get("status")
+        if meta_status == "error":
+            return True
+        if meta_status in {"success", "partial_success"}:
+            if (
+                meta_status == "success"
+                and tool_meta.get("source") == "content_analysis"
+                and result.name in BASH_TOOL_NAMES
+                and isinstance(result.content, str)
+                and (bash_status := bash_exit_status(result.content)) is not None
+                and bash_status[0] == "error"
+            ):
+                return True
+            return False
+    receipt = kwargs.get(TOOL_RECEIPT_KEY)
+    if is_valid_receipt(receipt) and receipt["status"] == "error":
+        return True
+    subagent_status = kwargs.get("subagent_status")
+    if isinstance(subagent_status, str) and subagent_status in _SUBAGENT_FAILURE_STATUSES:
+        return True
+    artifact = result.artifact if isinstance(result.artifact, Mapping) else None
+    if artifact is not None:
+        response = artifact.get("deerflow_http_response")
+        if isinstance(response, Mapping) and _http_error_category(response.get("status_code")) is not None:
+            return True
+    if result.name in BASH_TOOL_NAMES and isinstance(result.content, str):
+        bash_status = bash_exit_status(result.content)
+        if bash_status is not None and bash_status[0] == "error":
+            return True
+    return False
+
+
 def extract_artifacts_from_result(
     result: ToolMessage,
     *,
@@ -507,7 +562,7 @@ def extract_artifacts_from_result(
     placeholder text the conversion layer wrote for the same link) is kept
     only from the first source, so one resource never gets two handles.
     """
-    if result.status == "error":
+    if _is_error_tool_result(result):
         return []
 
     now = _utc_now_iso()
