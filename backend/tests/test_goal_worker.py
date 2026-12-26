@@ -1319,6 +1319,83 @@ def test_stand_down_reason_uses_documented_default_caps_when_missing():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["transport", "stream-rejected", "step-cap"])
+async def test_run_agent_errors_when_committed_goal_values_cannot_be_published(monkeypatch, scenario):
+    from langgraph.graph import END, START, StateGraph
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from deerflow.agents.thread_state import get_thread_state_schema
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+    from deerflow.runtime.stream_bridge import MemoryStreamBridge
+
+    saver = InMemorySaver()
+    thread_id = "goal-values-publication-error"
+    model_invocations = []
+    failure_message = "Could not publish the committed goal snapshot"
+    failure_type = RuntimeError if scenario == "stream-rejected" else RedisConnectionError
+    capped = scenario == "step-cap"
+
+    async def model_turn(state):
+        model_invocations.append(len(state["messages"]))
+        return {"messages": [AIMessage(content="I made progress but still have more work.")]}
+
+    builder = StateGraph(get_thread_state_schema("full"))
+    builder.add_node("agent", model_turn)
+    builder.add_edge(START, "agent")
+    builder.add_edge("agent", "agent" if capped else END)
+    graph = builder.compile(checkpointer=saver)
+
+    class FailingGoalValuesBridge(MemoryStreamBridge):
+        failed_snapshots = 0
+
+        async def publish(self, run_id, event, data):
+            goal = data.get("goal") if event == "values" and isinstance(data, dict) else None
+            verdict = goal.get("last_evaluation") if isinstance(goal, dict) else None
+            if verdict is not None:
+                self.failed_snapshots += 1
+                raise failure_type(failure_message)
+            await super().publish(run_id, event, data)
+
+    async def fixed_evaluator(*args, **kwargs):
+        return GoalEvaluation(satisfied=False, blocker="goal_not_met_yet", reason="More work remains.", evidence_summary="One step done.")
+
+    monkeypatch.setattr(worker, "create_goal_evaluator_model", lambda **kwargs: object())
+    monkeypatch.setattr(worker, "evaluate_goal_completion", fixed_evaluator)
+    manager = RunManager(store=MemoryRunStore())
+    bridge = FailingGoalValuesBridge()
+    record = await manager.create(thread_id)
+    try:
+        await worker.run_agent(
+            bridge,
+            manager,
+            record,
+            ctx=worker.RunContext(checkpointer=saver),
+            agent_factory=lambda **kwargs: graph,
+            graph_input={"messages": [HumanMessage(content="Finish the task")], "goal": build_goal_state("Finish the task")},
+            config={"configurable": {"thread_id": thread_id}, "recursion_limit": 2},
+        )
+        assert bridge.failed_snapshots == 1
+        assert record.status is RunStatus.error
+        goal = await read_thread_goal(saver, thread_id)
+        assert goal is not None and goal["status"] == "active"
+        if capped:
+            assert record.stop_reason == "recursion_capped"
+            assert "step limit" in record.error
+            assert goal["continuation_count"] == 0
+        else:
+            assert len(model_invocations) == 1
+            assert record.error == failure_message
+            assert goal["continuation_count"] == 1
+            events = [event async for event in bridge.subscribe(record.run_id)]
+            [failure] = [event.data for event in events if event.event == "error"]
+            assert failure["name"] == failure_type.__name__
+    finally:
+        await manager.shutdown()
+        await bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_run_agent_does_not_stream_continuation_after_abort(monkeypatch):
     class FakeAgent:
         def __init__(self) -> None:
