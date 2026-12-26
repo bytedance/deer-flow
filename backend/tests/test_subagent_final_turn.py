@@ -1,13 +1,16 @@
-"""A subagent that runs out of turns still reports what it gathered.
+"""A subagent that runs out of turns or time still reports what it gathered.
 
 These cases run the real executor with its full middleware chain; only the model
 is scripted.
 """
 
+import asyncio
 import importlib.util
 import re
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -18,8 +21,9 @@ from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 from deerflow.config.app_config import AppConfig
+from deerflow.subagents import final_turn
 from deerflow.subagents.config import SubagentConfig
-from deerflow.subagents.final_turn import FINAL_TURN_NOTICE
+from deerflow.subagents.final_turn import FINAL_TURN_NOTICE, TIME_LIMIT_NOTICE, report_start_time
 
 
 @pytest.fixture
@@ -73,11 +77,11 @@ class _ResearchModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=message)])
 
     def was_told(self) -> list[bool]:
-        """For each request, whether it ended with the final-turn notice."""
-        return [request[-1].content == FINAL_TURN_NOTICE for request in self.requests]
+        """For each request, whether it ended with a request for the report."""
+        return [request[-1].content in (FINAL_TURN_NOTICE, TIME_LIMIT_NOTICE) for request in self.requests]
 
 
-async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None, input_budget=None):
+async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None, input_budget=None, timeout_seconds=None, tools=None):
     monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
     window = {"context_window": input_budget + 1000, "max_tokens": 1000} if input_budget else {}
     app_config = AppConfig.model_validate(
@@ -90,15 +94,32 @@ async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=N
         }
     )
     executor = executor_module.SubagentExecutor(
-        config=SubagentConfig(name="researcher", description="d", system_prompt="s", max_turns=max_turns),
-        tools=[lookup],
+        config=SubagentConfig(name="researcher", description="d", system_prompt="s", max_turns=max_turns, timeout_seconds=timeout_seconds or 900),
+        tools=tools or [lookup],
         app_config=app_config,
         parent_model="offline",
         thread_id="thread",
         run_id="run",
         user_id="user",
     )
-    return await executor._aexecute("Research every item")
+    if timeout_seconds is None:
+        return await executor._aexecute("Research every item")
+    # The background entry point applies the timeout.
+    execution_id = executor.execute_async("Research every item")
+    execution = executor_module.get_background_task_result(execution_id)
+    assert await asyncio.to_thread(execution.execution_done_event.wait, timeout_seconds + 10)
+    return execution
+
+
+class _Clock:
+    """Advances only when a tool runs, and leaves the real timers alone."""
+
+    def __init__(self, monkeypatch, executor_module):
+        self.elapsed = 0.0
+        real = time.monotonic
+        clock = SimpleNamespace(monotonic=lambda: real() + self.elapsed)
+        monkeypatch.setattr(executor_module, "time", clock)
+        monkeypatch.setattr(final_turn, "time", clock)
 
 
 @pytest.mark.asyncio
@@ -195,3 +216,67 @@ async def test_a_guard_that_fires_on_the_last_turn_keeps_its_reason(executor_mod
 
     assert model.was_told() == [False, False, False, True]
     assert result.stop_reason == "token_capped"
+
+
+def _slow_lookup(clock, seconds):
+    @tool("lookup")
+    def slow_lookup(item: int) -> str:
+        """Look up one item."""
+        clock.elapsed += seconds
+        return f"fact-{item}"
+
+    return slow_lookup
+
+
+@pytest.mark.asyncio
+async def test_time_that_is_almost_up_is_spent_on_the_report(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=100, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27)])
+
+    # Lookups end at 27, 54 and 81 seconds, and the report is due from 80.
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == "report: fact-1 fact-2 fact-3"
+    assert result.stop_reason == "time_capped"
+    assert model.was_told() == [False, False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_finishing_in_time_is_not_marked_as_capped(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=2, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27)])
+
+    assert result.result == "report: fact-1 fact-2"
+    assert result.stop_reason is None
+    assert model.was_told() == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_ignoring_the_notice_still_times_out(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=4, obeys_notice=False, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27)])
+
+    assert result.status == executor_module.SubagentStatus.TIMED_OUT
+    assert result.result is None
+    assert result.stop_reason is None
+
+
+@pytest.mark.asyncio
+async def test_the_last_turn_is_marked_turn_capped_when_time_is_also_almost_up(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=100, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=2, timeout_seconds=100, tools=[_slow_lookup(clock, 85)])
+
+    assert model.requests[-1][-1].content == FINAL_TURN_NOTICE
+    assert result.stop_reason == "turn_capped"
+
+
+@pytest.mark.parametrize(("timeout_seconds", "reserved"), [(60, 12), (300, 60), (900, 180), (1800, 180)])
+def test_time_reserved_for_the_report(timeout_seconds, reserved):
+    assert report_start_time(5000, timeout_seconds) == 5000 - reserved

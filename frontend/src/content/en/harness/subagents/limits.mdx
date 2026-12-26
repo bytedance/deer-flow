@@ -58,6 +58,8 @@ On its last turn the subagent is told to stop calling tools and write its report
 
 The execution timeout starts when the capacity controller grants a slot and includes result finalization. Queue wait has its own limit, `queue_timeout_seconds`. Once the execution timeout elapses, the subagent reports `timed_out` even if it was about to publish a successful result. Turns and timeout are independent axes: when you raise `max_turns`, usually raise `timeout_seconds` too, or the failure merely moves from turns to timeout.
 
+In the last fifth of the timeout, up to 3 minutes, every model call of the subagent asks for the report in the same way as on the last turn, and a report delivered in time is marked `time_capped`. The clock is read before each model call, so a single tool call or reply that is still running at the deadline is cut off, and the result is `timed_out` without the gathered work.
+
 ## Runaway guards
 
 The subagent middleware chain mirrors four Lead Agent guards:
