@@ -846,6 +846,74 @@ async def test_branch_seed_allows_inherited_wakeup_regenerate_until_new_cross_ru
         assert prepared.input["messages"][0]["id"] == "human-1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "branch-seed-long-turn",
+        "checkpoint-seed-long-turn",
+        "new-wakeup-after-long-seeded-turn",
+        "journal-only-cross-run-beyond-window",
+    ],
+)
+async def test_resolve_target_run_pages_prompt_ownership_beyond_recent_window(case: str):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events, build_checkpoint_history_seed_events
+
+    pair_count = (thread_runs.REGENERATE_HISTORY_SCAN_LIMIT // 2) + 5
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run-1"})
+    tool_steps: list[object] = []
+    for idx in range(pair_count):
+        tool_steps.append(AIMessage(id=f"tool-call-{idx}", content="", tool_calls=[{"name": "bash", "args": {"cmd": "echo"}, "id": f"call-{idx}"}]))
+        tool_steps.append(ToolMessage(id=f"tool-res-{idx}", content="ok", tool_call_id=f"call-{idx}"))
+    inherited_wakeup = HumanMessage(id="wakeup-1", content="worker update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "parent-run-2"})
+    report_ai = AIMessage(id="ai-2", content="report")
+
+    if case == "journal-only-cross-run-beyond-window":
+        messages = [human, *tool_steps, report_ai]
+        events = [
+            {"run_id": "run-1", "event_type": "llm.human.input", "category": "message", "content": human.model_dump(), "metadata": {"caller": "lead_agent"}},
+            *[
+                {
+                    "run_id": "run-1",
+                    "event_type": "llm.ai.response" if isinstance(msg, AIMessage) else "llm.tool.result",
+                    "category": "message",
+                    "content": msg.model_dump(),
+                    "metadata": {"caller": "lead_agent"},
+                }
+                for msg in tool_steps
+            ],
+            {"run_id": "run-2", "event_type": "llm.ai.response", "category": "message", "content": report_ai.model_dump(), "metadata": {"caller": "lead_agent"}},
+        ]
+        request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(events), run_manager=FakeRunManager([]))
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("thread-1", "ai-2", request)
+        assert exc.value.status_code == 409
+        return
+
+    messages = [human, *tool_steps, inherited_wakeup, report_ai]
+    if case == "checkpoint-seed-long-turn":
+        seed_events = build_checkpoint_history_seed_events(messages, thread_id="branch-1", run_id_prefix="ckpt-seed-branch-1")
+        expected_run_id = "ckpt-seed-branch-1-1"
+    else:
+        seed_events = build_branch_history_seed_events(messages, thread_id="branch-1", run_id_prefix="branch-seed-branch-1", parent_thread_id="parent-1")
+        expected_run_id = "branch-seed-branch-1-1"
+
+    if case == "new-wakeup-after-long-seeded-turn":
+        messages = [*messages, HumanMessage(id="wakeup-2", content="later update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "branch-run-3"})]
+
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(seed_events), run_manager=FakeRunManager([]))
+    if case == "new-wakeup-after-long-seeded-turn":
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert exc.value.status_code == 409
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert prepared.target_run_id == expected_run_id
+        assert prepared.checkpoint["checkpoint_id"] == "base"
+        assert prepared.input["messages"][0]["id"] == "human-1"
+
+
 def test_prepare_regenerate_payload_preserves_latest_thread_title():
     from app.gateway.routers import thread_runs
 

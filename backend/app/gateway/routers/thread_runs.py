@@ -963,6 +963,21 @@ async def _resolve_target_run(
                 # latest journaled prompt, including confirmed card replies.
                 prompt = next((item for item in reversed(rows) if _is_regenerate_human_message(item.get("content"))), None)
                 human_id = strip_injected_user_message_id_suffix(_message_id(source_human))
+                if prompt is None and human_id and len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
+                    older_prompts, _ = await _scan_visible_thread_messages(
+                        thread_id,
+                        limit=1,
+                        before_seq=rows[0]["seq"],
+                        after_seq=None,
+                        event_store=event_store,
+                        user_id=user_id,
+                        hidden_run_ids=hidden_run_ids,
+                        include_middleware=False,
+                        include_extra=False,
+                        batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
+                        message_filter=lambda item: _is_regenerate_human_message(item.get("content")),
+                    )
+                    prompt = older_prompts[-1] if older_prompts else None
                 if prompt and human_id and strip_injected_user_message_id_suffix(_event_message_id(prompt)) == human_id:
                     if prompt.get("run_id") != run_id:
                         raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
