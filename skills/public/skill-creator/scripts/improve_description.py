@@ -202,10 +202,10 @@ def main():
         print(f"Error: No SKILL.md found at {skill_path}", file=sys.stderr)
         sys.exit(1)
 
-    eval_results = json.loads(Path(args.eval_results).read_text(encoding="utf-8"))
+    eval_results = json.loads(Path(args.eval_results).read_text(encoding="utf-8-sig"))
     history = []
     if args.history:
-        history = json.loads(Path(args.history).read_text(encoding="utf-8"))
+        history = json.loads(Path(args.history).read_text(encoding="utf-8-sig"))
 
     try:
         name, _, content = parse_skill_md(skill_path)
