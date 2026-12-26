@@ -432,6 +432,21 @@ def test_safety_text_only_stop_policy_changes_assembly_identity(monkeypatch):
     assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
 
 
+def test_counting_replayed_reasoning_changes_assembly_identity():
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+    from deerflow.models.patched_mimo import PatchedChatMiMo
+
+    model = PatchedChatMiMo(model="test-model", api_key="dummy")
+    current = DeerFlowSummarizationMiddleware(model=model)
+    # Passing the default counter explicitly reproduces the pre-replay policy.
+    previous = DeerFlowSummarizationMiddleware(model=model, token_counter=count_tokens_approximately)
+
+    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
+    assert _middleware_fingerprint(current) == _middleware_fingerprint(DeerFlowSummarizationMiddleware(model=model.bind()))
+
+
 def _continuity_summarizer(config):
     from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 
