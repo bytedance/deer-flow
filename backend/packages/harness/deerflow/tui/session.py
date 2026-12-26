@@ -35,37 +35,43 @@ class Session:
         return None
 
     def resolve_ref(self, ref: str) -> str:
-        """Resolve a thread reference (id or title) to a thread id.
-
-        An exact existing id wins over a title match. The title search covers the
-        most recently active threads, matching ``--continue``; checking the id
-        independently keeps a listed id from resolving to a newer thread whose
-        title happens to equal that id.
-        """
-        lookup_error = None
+        """Prefer an existing ID, then the most recently active exact title match, then a valid literal ID."""
         try:
             if self._thread_exists(ref):
                 return ref
-        except Exception as exc:  # noqa: BLE001 - try the bounded list after a direct read failure
-            lookup_error = exc
+        except Exception as exc:  # noqa: BLE001 - only a listed ID can confirm a failed direct read
+            return self._resolve_recent_ref(ref, id_error=exc)
+
+        find_by_title = getattr(self.client, "find_thread_id_by_title", None)
+        if find_by_title is None:
+            return self._resolve_recent_ref(ref)
         try:
-            threads = self.client.list_threads(limit=100, sort_by="updated_at").get("thread_list", [])
+            thread_id = find_by_title(ref)
+        except Exception as exc:  # noqa: BLE001 - a recent match can still confirm the title
+            return self._resolve_recent_ref(ref, title_error=exc)
+        return thread_id or self._validated_literal_ref(ref)
+
+    def _resolve_recent_ref(self, ref: str, *, id_error: Exception | None = None, title_error: Exception | None = None) -> str:
+        try:
+            threads = self.recent_threads(limit=100)
         except Exception:  # noqa: BLE001 - resolution is best-effort
             threads = []
         if any(thread.get("thread_id") == ref for thread in threads):
             return self._validated_literal_ref(ref)
-        if lookup_error is not None:
+        if id_error is not None:
             # The bounded list cannot establish that an unlisted id is absent.
-            raise ValueError(f"Could not verify saved thread ID {ref!r}. Please retry.") from lookup_error
+            raise ValueError(f"Could not verify saved thread ID {ref!r}. Please retry.") from id_error
         for thread in threads:
-            if (thread.get("title") or "") == ref:
-                return thread.get("thread_id") or self._validated_literal_ref(ref)
+            if (thread.get("title") or "") == ref and thread.get("thread_id"):
+                return thread["thread_id"]
+        if title_error is not None:
+            raise ValueError(f"Could not verify saved thread title {ref!r}. Please retry.") from title_error
         return self._validated_literal_ref(ref)
 
     def _thread_exists(self, ref: str) -> bool:
         """Whether *ref* is an existing root-namespace thread id.
 
-        Clients with only a listing API use the bounded fallback in ``resolve_ref``.
+        Clients with only a listing API use the recent-thread fallback.
         """
         from deerflow.utils.thread_id import validate_thread_id
 
