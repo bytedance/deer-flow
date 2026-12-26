@@ -304,3 +304,16 @@ def test_decoded_empty_audio_has_distinct_diagnostic(monkeypatch, tmp_path):
     spec.write_text('{"prompt":"jazz"}', encoding="utf-8")
     with pytest.raises(ValueError, match="^MiniMax audio decoded to empty bytes$"):
         mus.generate_music(str(spec), str(tmp_path / "song.mp3"))
+
+
+def test_bom_prefixed_spec_is_read(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    captured = {}
+    monkeypatch.setattr(mus.requests, "post", _post_ok(captured))
+    spec = tmp_path / "s.json"
+    spec.write_text('{"prompt":"lofi beats","is_instrumental":true}', encoding="utf-8-sig")
+
+    mus.generate_music(str(spec), str(tmp_path / "o.mp3"))
+
+    assert captured["json"]["prompt"] == "lofi beats"
+    assert captured["json"]["is_instrumental"] is True
