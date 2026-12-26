@@ -359,7 +359,8 @@ class TestLeadAgentAssembly:
 
         guard_descriptor = next(mw for mw in updated.descriptor.middlewares if mw.name == "HarnessGuardMiddleware")
         assert "probed" not in guard_descriptor.policy_parameters
-        assert guard_descriptor.policy_parameters == {"config": app_config.harness_guard.model_dump(mode="python")}
+        assert guard_descriptor.policy_parameters["config"] == app_config.harness_guard.model_dump(mode="python")
+        assert guard_descriptor.policy_parameters["single_str_replace_syntax_check"]["source"] == "locked_snapshot"
         assert baseline.descriptor.fingerprint != updated.descriptor.fingerprint
 
 

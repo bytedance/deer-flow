@@ -1,6 +1,9 @@
 """Unit tests for HarnessGuardMiddleware."""
 
+import ast
 import json
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -794,7 +797,7 @@ def _last_tool_message(state):
 def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=True):
     from _agent_e2e_helpers import build_single_tool_call_model
 
-    target, _, writes, state = batch_file
+    target, reads, writes, state = batch_file
     target = target.with_suffix(suffix)
     target.write_bytes(source)
     path = f"{WORKSPACE}/{target.name}"
@@ -811,6 +814,7 @@ def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=
         assert message.content == "OK"
         writes.assert_called_once()
     assert target.read_bytes() == expected
+    assert reads.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -833,6 +837,67 @@ def test_batch_syntax_guard_checks_only_the_complete_edit(batch_file, monkeypatc
     if blocking and source == b"value = (1)\n":
         checks.append(f"value = [1{closing_replacement}\n")
     assert [call.args for call in syntax.call_args_list] == [(f"{WORKSPACE}/test.py", text) for text in checks]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source", "old", "new", "expected"),
+    [
+        (".py", b"value = 1\r\n", "1", "2", b"value = 2\r\n"),
+        (".py", b"value = 1\r\n", "1", "(", b"value = 1\r\n"),
+        (".py", b"value = (\nother = (\n", "value = (", "value = 1", b"value = 1\nother = (\n"),
+        (".json", b'{"value": 1}\r\n', "1", "2", b'{"value": 2}\r\n'),
+        (".json", b'{"value": 1}\n', "1", "[", b'{"value": 1}\n'),
+    ],
+    ids=["python-valid", "python-invalid", "python-partial-repair", "json-valid", "json-invalid"],
+)
+def test_single_syntax_guard_checks_the_written_candidate(batch_file, suffix, source, old, new, expected):
+    _check_guarded_edit(batch_file, suffix, source, {"old_str": old, "new_str": new}, expected)
+
+
+@pytest.mark.parametrize("edit", ["repair-source", "executable-candidate", "candidate-at-parser-limit"])
+def test_single_edit_handles_python_parser_depth(batch_file, edit):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+    target, reads, writes, state = batch_file
+    target = target.with_suffix(".py")
+    path = f"{WORKSPACE}/{target.name}"
+    simple = "value = 1"
+    term_count = 2_980 if edit == "executable-candidate" else 10_000
+    deep = "value = " + " + ".join(["1"] * term_count)
+    source, candidate = (deep, simple) if edit == "repair-source" else (simple, deep)
+    candidate_bytes = f"{candidate}\r\n".encode()
+    if edit == "executable-candidate":
+        # A fresh interpreter keeps pytest's stack depth out of the executability check.
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", "import sys\nexec(sys.stdin.buffer.read())\nprint(value)"],
+            input=candidate_bytes,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert result.stdout.strip() == str(term_count).encode()
+    else:
+        with pytest.raises(RecursionError):
+            ast.parse(deep)
+    target.write_bytes(f"{source}\r\n".encode())
+
+    gate = ReadBeforeWriteMiddleware()
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    context = {"thread_id": "guard-test"}
+    reader = build_single_tool_call_model(tool_name="read_file", tool_args={"path": path})
+    read_state = edit_agent(reader, gate, guard).invoke(state, context=context)
+    reads.reset_mock()
+
+    editor = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": source, "new_str": candidate})
+    result = edit_agent(editor, gate, guard).invoke(read_state, context=context)
+
+    assert _last_tool_message(result).content == "OK"
+    assert target.read_bytes() == candidate_bytes
+    reads.assert_called_once()
+    writes.assert_called_once()
 
 
 @pytest.mark.parametrize("edit_mode", ["empty-batch", "valid-batch", "empty-single"])
