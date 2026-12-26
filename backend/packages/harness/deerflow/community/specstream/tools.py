@@ -11,6 +11,7 @@ required. Sign up at https://specstream.ai to get one.
 import json
 import logging
 import os
+from typing import Self
 
 import httpx
 from langchain.tools import tool
@@ -31,6 +32,26 @@ _SPECSTREAM_MAX_QUERY_CHARS = 2000
 _SPECSTREAM_TIMEOUT = 60
 _SPECSTREAM_FETCH_MAX_CHARS = 4096
 _api_key_warned: set[str] = set()
+
+
+class SpecStreamHTTPFailure(str):
+    """Keep the client error string contract while carrying the SpecStream HTTP status."""
+
+    status_code: int
+
+    def __new__(cls, message: str, status_code: int) -> Self:
+        failure = super().__new__(cls, message)
+        failure.status_code = status_code
+        return failure
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.status_code
+
+
+def _provider_failure_artifact(error: str) -> dict | None:
+    if isinstance(error, SpecStreamHTTPFailure) and isinstance(error.status_code, int) and not isinstance(error.status_code, bool) and 400 <= error.status_code <= 599:
+        return {"deerflow_http_response": {"status_code": error.status_code}}
+    return None
 
 
 def _get_api_key(tool_name: str) -> str | None:
@@ -63,7 +84,7 @@ def _specstream_request(method: str, path: str, api_key: str, *, params: dict | 
         body = response.json()
     except httpx.HTTPStatusError as e:
         logger.error("SpecStream API returned HTTP %s: %s", e.response.status_code, (e.response.text or "")[:500])
-        return None, f"SpecStream API error: HTTP {e.response.status_code}"
+        return None, SpecStreamHTTPFailure(f"SpecStream API error: HTTP {e.response.status_code}", e.response.status_code)
     except Exception as e:
         logger.error("SpecStream request failed: %s: %s", type(e).__name__, str(e)[:500])
         return None, str(e)[:500]
@@ -106,8 +127,8 @@ def _normalize_answer(answer: object) -> dict | None:
     }
 
 
-@tool("web_search", parse_docstring=True)
-def web_search_tool(query: str, max_results: int | None = None) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+def web_search_tool(query: str, max_results: int | None = None) -> tuple[str, dict | None]:
     """Search the web for information. Use this tool to find current information, news, articles, and facts from the internet.
 
     Args:
@@ -123,18 +144,18 @@ def web_search_tool(query: str, max_results: int | None = None) -> str:
 
     api_key = _get_api_key("web_search")
     if not api_key:
-        return json.dumps({"error": _missing_key_message("web_search"), "query": query}, ensure_ascii=False)
+        return json.dumps({"error": _missing_key_message("web_search"), "query": query}, ensure_ascii=False), None
 
     data, error = _specstream_request("GET", _SPECSTREAM_SEARCH_PATH, api_key, params={"q": query.strip()[:_SPECSTREAM_MAX_QUERY_CHARS]})
     if error is not None:
-        return json.dumps({"error": error, "query": query}, ensure_ascii=False)
+        return json.dumps({"error": str(error), "query": query}, ensure_ascii=False), _provider_failure_artifact(error)
 
     sources = _response_objects(data, "sources")
     if sources is None:
-        return json.dumps({"error": "SpecStream returned an unexpected response format", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "SpecStream returned an unexpected response format", "query": query}, ensure_ascii=False), None
     answer = _normalize_answer(data.get("answer"))
     if not sources and answer is None:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False), None
 
     output: dict[str, object] = {"query": query}
     if answer is not None:
@@ -149,11 +170,11 @@ def web_search_tool(query: str, max_results: int | None = None) -> str:
     ]
     output["total_results"] = len(results)
     output["results"] = results
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return json.dumps(output, indent=2, ensure_ascii=False), None
 
 
-@tool("web_fetch", parse_docstring=True)
-def web_fetch_tool(url: str) -> str:
+@tool("web_fetch", parse_docstring=True, response_format="content_and_artifact")
+def web_fetch_tool(url: str) -> tuple[str, dict | None]:
     """Fetch the contents of a web page at a given URL.
     Only fetch EXACT URLs that have been provided directly by the user or have been returned in results from the web_search and web_fetch tools.
     This tool can NOT access content that requires authentication, such as private Google Docs or pages behind login walls.
@@ -165,30 +186,30 @@ def web_fetch_tool(url: str) -> str:
     """
     target_error = validate_hosted_fetch_url(url)
     if target_error:
-        return target_error
+        return target_error, None
     api_key = _get_api_key("web_fetch")
     if not api_key:
-        return f"Error: {_missing_key_message('web_fetch')}"
+        return f"Error: {_missing_key_message('web_fetch')}", None
 
     data, error = _specstream_request("POST", _SPECSTREAM_EXTRACT_PATH, api_key, payload={"urls": [url], "format": "markdown"})
     if error is not None:
-        return f"Error: {error}"
+        return f"Error: {error}", _provider_failure_artifact(error)
 
     results = _response_objects(data, "results")
     if results is None:
-        return "Error: SpecStream returned an unexpected response format"
+        return "Error: SpecStream returned an unexpected response format", None
     if not results:
-        return "Error: No results found"
+        return "Error: No results found", None
 
     result = results[0]
     status = result.get("status")
     if status != "ok":
-        return f"Error: SpecStream could not read the page ({status or 'unknown status'})"
+        return f"Error: SpecStream could not read the page ({status or 'unknown status'})", None
 
     content = result.get("text")
     content = content[:_SPECSTREAM_FETCH_MAX_CHARS] if isinstance(content, str) else ""
     if not content:
-        return "Error: No content found"
+        return "Error: No content found", None
 
     title = result.get("title") or "Untitled"
-    return f"# {title}\n\n{content}"
+    return f"# {title}\n\n{content}", None
