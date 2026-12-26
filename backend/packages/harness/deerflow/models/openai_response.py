@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from typing import Any, Self
 
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
+from pydantic import model_validator
 
+from deerflow.models.openai_connections import per_loop_client_for
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
 
 
@@ -102,7 +104,14 @@ def _openai_tool_schema(tool: Any) -> Any:
 
 
 class GuardedChatOpenAI(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, ChatOpenAI):
-    """ChatOpenAI with typed handling for empty choices and truncated tool-call streams."""
+    """ChatOpenAI with connections per event loop, and typed handling for empty choices and truncated tool-call streams."""
+
+    @model_validator(mode="after")
+    def _separate_connections_per_loop(self) -> Self:
+        if (client := per_loop_client_for(self)) is not None:
+            self.root_async_client = self.root_async_client.with_options(http_client=client)
+            self.async_client = self.root_async_client.chat.completions
+        return self
 
     def _get_request_payload(self, input_: LanguageModelInput, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
