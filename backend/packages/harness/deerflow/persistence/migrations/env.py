@@ -79,15 +79,26 @@ def do_run_migrations(connection):
         transactional_ddl=True if is_sqlite else None,
         include_object=include_object,
     )
+    migration = context.get_context()
+    destination = migration.opts.get("destination_rev")
+    # Upgrade and downgrade have a string target. Stamp takes a tuple
+    # and may purge the version table even when already at the target.
+    if is_sqlite and isinstance(destination, str):
+        target = context.get_revision_argument()
+        targets = (target,) if isinstance(target, str) else target
+        with context.begin_transaction():
+            # sqlite3's legacy mode does not emit BEGIN for SELECT or DDL.
+            # Let Alembic validate a no-op in the same read snapshot.
+            connection.exec_driver_sql("BEGIN")
+            if targets and migration.get_current_heads() == targets:
+                context.run_migrations()
+                return
+
     with context.begin_transaction():
         if is_sqlite:
-            # sqlite3's legacy mode does not emit BEGIN for SELECT or DDL.
-            # Reserve the writer before reading the version for upgrade,
-            # downgrade and stamp. Inspections and startup at head can read
-            # alongside a writer without taking the lock.
-            has_target = "destination_rev" in context.get_context().opts
-            reserve_writer = has_target and config.attributes.get("sqlite_reserve_migration_writer", True)
-            connection.exec_driver_sql("BEGIN IMMEDIATE" if reserve_writer else "BEGIN")
+            # Release the probe snapshot before waiting for the writer. Alembic
+            # reads the version again under the lock before planning any DDL.
+            connection.exec_driver_sql("BEGIN IMMEDIATE" if destination is not None else "BEGIN")
         context.run_migrations()
 
 

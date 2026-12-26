@@ -11,7 +11,9 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.util import CommandError
 from sqlalchemy import Table, event, inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from support.postgres import asyncpg_test_url
@@ -35,6 +37,49 @@ def sqlite_sharing_db(tmp_path):
     with closing(sqlite3.connect(path, timeout=0)) as peer:
         assert peer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         yield config, peer
+
+
+def test_sqlite_noop_migrations_can_read_beside_a_wal_writer(sqlite_sharing_db):
+    config, peer = sqlite_sharing_db
+    with peer:
+        peer.execute("BEGIN IMMEDIATE")
+        command.upgrade(config, "0070_group_shared_agents")
+        command.downgrade(config, "0070_group_shared_agents")
+        assert peer.in_transaction
+
+
+def test_sqlite_stamp_purge_rewrites_an_already_current_version(sqlite_sharing_db):
+    config, peer = sqlite_sharing_db
+    peer.execute("CREATE TABLE removed_versions (revision TEXT)")
+    peer.execute("""
+        CREATE TRIGGER record_purge AFTER DELETE ON alembic_version
+        BEGIN INSERT INTO removed_versions VALUES (OLD.version_num); END
+    """)
+    command.stamp(config, "0070_group_shared_agents", purge=True)
+    assert peer.execute("SELECT revision FROM removed_versions").fetchall() == [("0070_group_shared_agents",)]
+    assert peer.execute("SELECT version_num FROM alembic_version").fetchall() == [("0070_group_shared_agents",)]
+
+
+def test_sqlite_upgrade_rechecks_version_after_acquiring_writer(sqlite_sharing_db):
+    config, peer = sqlite_sharing_db
+    command.downgrade(config, "0069_batch_recovery")
+
+    # A newer binary publishes its revision just before we acquire the writer.
+    # We must not run the upgrade planned from the previous committed version.
+    def publish_revision(_conn, _cursor, statement, *_args):
+        if statement == "BEGIN IMMEDIATE":
+            peer.commit()
+
+    with peer:
+        peer.execute("UPDATE alembic_version SET version_num='9999_future'")
+        event.listen(Engine, "before_cursor_execute", publish_revision)
+        try:
+            with pytest.raises(CommandError, match="9999_future"):
+                command.upgrade(config, "head")
+        finally:
+            event.remove(Engine, "before_cursor_execute", publish_revision)
+        assert not peer.in_transaction
+    assert TABLES.isdisjoint(name for (name,) in peer.execute("SELECT name FROM sqlite_master WHERE type='table'"))
 
 
 def test_sqlite_downgrade_reserves_writer_and_hides_partial_schema(sqlite_sharing_db):

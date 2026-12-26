@@ -1130,6 +1130,15 @@ power loss there.
 - Other SQLite files keep their own settings: the DeerMem search index, the task history archive and the sandbox network policy database.
 - Restart the Gateway after a change. Until then, its connections can use different levels.
 
+### SQLite schema migrations
+
+Gateway startup and `alembic upgrade head` can check an up-to-date database
+while another connection holds the write lock. When the schema needs to change,
+Alembic acquires the write lock and reads the version again so it sees any
+migration that finished while it waited. It commits all revisions in the command
+together. Other writers must wait until it commits or rolls back. `alembic stamp`
+also takes the write lock, even when stamping the current revision.
+
 ### Agent Storage
 
 Custom agent **definitions** (`config.yaml` + `SOUL.md`) are stored per-user on
