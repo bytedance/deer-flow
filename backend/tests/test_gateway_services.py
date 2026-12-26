@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from types import SimpleNamespace
 
 import pytest
@@ -106,12 +106,14 @@ async def test_sse_consumer_emits_gap_without_cancelling_run():
     record = await run_manager.create("thread-gap", on_disconnect=DisconnectMode.cancel)
     await run_manager.set_status(record.run_id, RunStatus.running)
 
-    await bridge.publish(record.run_id, "event-1", {"step": 1})
-    evicted_id = bridge._streams[record.run_id].events[0].id
-    await bridge.publish(record.run_id, "event-2", {"step": 2})
-    await bridge.publish(record.run_id, "event-3", {"step": 3})
-    await bridge.publish(record.run_id, "event-4", {"step": 4})
-    retained = bridge._streams[record.run_id].events
+    async with aclosing(bridge.subscribe(record.run_id)) as live:
+        await bridge.publish(record.run_id, "event-1", {"step": 1})
+        evicted_id = (await anext(live)).id
+    for step in range(2, 6):
+        await bridge.publish(record.run_id, f"event-{step}", {"step": step})
+    async with aclosing(bridge.subscribe(record.run_id)) as replay:
+        first, last = await anext(replay), await anext(replay)
+        assert [first.event, last.event] == ["event-4", "event-5"]
 
     worker_started = asyncio.Event()
 
@@ -148,8 +150,8 @@ async def test_sse_consumer_emits_gap_without_cancelling_run():
             "code": "stream_replay_gap",
             "run_id": record.run_id,
             "requested_event_id": evicted_id,
-            "earliest_available_event_id": retained[0].id,
-            "latest_available_event_id": retained[-1].id,
+            "earliest_available_event_id": first.id,
+            "latest_available_event_id": last.id,
             "recovery": "reload_durable_state",
         }
         assert record.status == RunStatus.running

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import weakref
+from contextlib import aclosing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -61,7 +62,10 @@ async def _attach_behind_retirement(bridge, run_id, stream, operation, monkeypat
 async def test_attachment_queued_behind_retirement_reports_gap(monkeypatch, operation, ended, with_cursor, capacity):
     bridge = MemoryStreamBridge(queue_maxsize=capacity)
     await bridge.publish("attach-window", "messages", "earlier")
-    cursor = bridge._streams["attach-window"].events[0].id if with_cursor else None
+    cursor = None
+    if with_cursor:
+        async with aclosing(bridge.subscribe("attach-window")) as initial:
+            cursor = (await anext(initial)).id
     # With capacity one, this makes the cursor the exact last evicted event.
     await bridge.publish("attach-window", "messages", "unread")
     if ended:
@@ -471,7 +475,8 @@ async def test_publish_queued_behind_cleanup_is_discarded_from_the_retired_gener
         await bridge.publish(run_id, "fresh", {"value": "fresh"})
         current = bridge._streams[run_id]
         assert current is not stream
-        assert current.events[0].id.rsplit("-", 1)[-1] == "0"
+        async with aclosing(bridge.subscribe(run_id)) as fresh:
+            assert (await anext(fresh)).id.rsplit("-", 1)[-1] == "0"
     finally:
         await bridge.close()
 
