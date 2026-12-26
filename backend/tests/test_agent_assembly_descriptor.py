@@ -250,12 +250,12 @@ class TestLeadAgentAssembly:
 
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
-        from deerflow.config.agents_config import AgentConfig
+        from deerflow.config.agents_config import AgentConfig, AgentDefinition
         from deerflow.extensions import bind_agent_build_extensions
 
         self._isolate_from_the_ambient_config(monkeypatch)
         agent_config = AgentConfig(name="custom", allowed_subagents=["general-purpose"])
-        monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+        monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
 
         prompt_calls = []
 
@@ -285,12 +285,12 @@ class TestLeadAgentAssembly:
         subagents policy allowlist and runtime limits to allowed_subagents."""
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
-        from deerflow.config.agents_config import AgentConfig
+        from deerflow.config.agents_config import AgentConfig, AgentDefinition
         from deerflow.extensions import bind_agent_build_extensions
 
         self._isolate_from_the_ambient_config(monkeypatch)
         agent_config = AgentConfig(name="custom", allowed_subagents=["general-purpose"])
-        monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+        monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
 
         with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
             assembly = assemble_lead_agent(
@@ -676,14 +676,14 @@ class TestCustomAgentModelSettingsReachTheDescriptor:
     def test_temperature_override_on_a_custom_agent_changes_the_fingerprint(self, monkeypatch):
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
-        from deerflow.config.agents_config import AgentConfig, AgentModelSettings
+        from deerflow.config.agents_config import AgentConfig, AgentDefinition, AgentModelSettings
         from deerflow.extensions import bind_agent_build_extensions
 
         TestLeadAgentAssembly._isolate_from_the_ambient_config(monkeypatch)
 
         def assemble(temperature):
             agent_config = AgentConfig(name="custom", model_settings=AgentModelSettings(temperature=temperature))
-            monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, user_id=None: agent_config)
+            monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, user_id=None: AgentDefinition(agent_config))
             with bind_agent_build_extensions(TestLeadAgentAssembly._extensions_with_an_agent_assembly_observer()):
                 return assemble_lead_agent({"configurable": {"thread_id": "t-model-settings", "agent_name": "custom"}})
 

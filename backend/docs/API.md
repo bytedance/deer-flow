@@ -414,6 +414,9 @@ its first event, `/wait` returns the durable status after completion, not the
 status at admission time. The original creating `/wait` still
 reads the checkpoint identified by its worker, even if a later run finishes first.
 If that checkpoint is unavailable, it returns the run status and error.
+Stateless `/api/runs/wait` returns that same durable status payload for a reused
+or store-backed run instead of a checkpoint, refreshing store-backed state and
+waiting on cross-process streams the same way.
 Retrying a finished run whose SSE log is gone emits a `gap` frame
 (`stream_replay_gap`, `recovery: reload_durable_state`) on the creating
 `/runs/stream` endpoint and closes without an `end` frame; reload durable
@@ -858,6 +861,37 @@ the existing Agent. Import is create-only and never restores runtime state.
   }
 }
 ```
+
+### Sharing Custom Agents with groups
+
+`PUT /api/agents/{name}/shares` shares one of the caller's own Custom Agents with
+identity-provider groups. `GET` on the same path returns the current list.
+
+```json
+{"shares": [{"provider": "keycloak", "group": "/team"}]}
+```
+
+Both need an administrator's browser session (not a PAT), `agent_storage.backend: db`,
+and a provider with [`groups_claim`](SSO.md#groups). `PUT` replaces the whole
+list, and an empty list ends sharing.
+
+- Group members see the agent in `GET /api/agents` with `"shared": true` and can
+  read, export, chat with and schedule it. Their runs, threads and agent memory
+  are their own. An edit by the owner applies to the next run of every member.
+- Members get `403` when they update or delete it, and `update_agent` refuses in
+  chat. A member's own agent of the same name takes precedence.
+- A share counts only while its owner is an enabled administrator. After that,
+  another administrator can share an agent of the same name with the group. This
+  replaces the old share, which does not return if its owner is reinstated.
+- A group can get only one agent per name; a second owner receives `409`. If two
+  groups of one user bring different agents of the same name, the older one is
+  used.
+- An unknown provider, one without `groups_claim`, or a group name that no login
+  can carry (blank, or with a NUL character) returns `422`. An agent the
+  caller does not own returns `404`, and the file backend returns `409`.
+
+Sharing a definition grants no credentials: [MCP agent grants](MCP_SERVER.md#runtime-grants)
+still list each user as an owner.
 
 ### Custom Agent errors
 
@@ -2135,8 +2169,9 @@ stripped from client-supplied messages and state updates.
 **IM notices ("scheduled task updates").** With `channel_connections.enabled`,
 each item of `GET /api/channels/providers` carries
 `proactive_notifications` (bool): whether scheduled-task updates are pushed to
-that app. Only providers with proactive push (WeCom, Feishu/Lark, WeChat and QQ private chat today) get notices; the
-others get none, and Settings says so. An occurrence sends at most one message,
+that app. WeCom, Feishu/Lark, WeChat, QQ private chat and opt-in DingTalk private
+chat support proactive push. Settings shows which apps support it.
+An occurrence queues at most one notice per target,
 in the owner's `locale` preference (see Account Preferences), else
 `channel_connections.notification_locale`. Notices carry no IDs and no links;
 see `backend/docs/CONFIGURATION.md` for the events and the merge rule.
@@ -2584,11 +2619,16 @@ Both require `X-Expected-User-Id` matching the authenticated viewer; a stale
 account returns 409. Session mutations retain normal CSRF protection. The local
 auth-disabled default identity is supported without creating an auth account.
 
-GET and PATCH return `{ "feishu": true, "wecom": true, "wechat": true, "qq": true }`
-with the owner's effective booleans. PATCH accepts only supplied provider fields,
-strict booleans or `null` (reset to enabled); other fields are rejected. Missing
-preferences preserve the existing connected-channel default. Browser notification
-preferences and chat connection state remain independent.
+With no overrides, GET and PATCH return `{ "feishu": true, "wecom": true, "wechat": true, "qq": true, "dingtalk": false }`.
+PATCH accepts strict booleans or `null` for known provider and event fields.
+Resetting DingTalk switches it off and cancels its pending notices. Other
+providers reset to on. Ordinary tasks and goals also require the matching
+event preference (`run_completed`, `run_failed` or `human_input_requested`),
+which defaults to off. For DingTalk, `GET /api/channels/providers` reports
+`private_notification_ready` separately from runtime connection status.
+`private_notification_restricted` is `true` when a private chat is linked but
+the robot's `allowed_users` excludes it.
+Browser notification preferences and chat connection state remain independent.
 
 Opt-out and cancellation of that owner's pending/sending outbox rows for the
 provider commit together; the internal terminal reason is `disabled_by_owner`.

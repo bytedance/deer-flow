@@ -130,14 +130,18 @@ export function addUsage(base: TokenUsage, delta: TokenUsage): TokenUsage {
 }
 
 export function selectHeaderTokenUsage({
+  activeUsage,
   backendUsage,
   messages,
   pendingMessages = [],
 }: {
+  activeUsage?: TokenUsage | null;
   backendUsage?: TokenUsage | null;
   messages: Message[];
   pendingMessages?: Message[];
 }): TokenUsage | null {
+  // The active snapshot already covers the whole thread, including this turn.
+  if (activeUsage) return activeUsage;
   if (hasNonZeroUsage(backendUsage)) {
     const pendingUsage = accumulateUsage(pendingMessages);
     return pendingUsage ? addUsage(backendUsage, pendingUsage) : backendUsage;

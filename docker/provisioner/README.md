@@ -48,6 +48,11 @@ the K8s client path is also made async or explicitly offloaded.
 
 Host machine with a running Kubernetes cluster (Docker Desktop K8s, OrbStack, minikube, kind, etc.)
 
+Upgrade the provisioner before the Gateway. A provisioner rollback that removes
+the cold-adoption fields makes new Gateways defer cold acquisition until the
+compatible provisioner is restored. Cold discovery requires no additional RBAC
+permissions.
+
 ### Enable Kubernetes in Docker Desktop
 1. Open Docker Desktop settings
 2. Go to "Kubernetes" tab
@@ -90,6 +95,13 @@ Create a new sandbox Pod + Service.
 
 `user_id` is optional for backwards compatibility and defaults to `default`. When `USERDATA_PVC_NAME` is set, the provisioner uses it to isolate PVC-backed user-data directories.
 
+Create responses include the same observed readiness and binding fields as
+single-sandbox status responses. A new Service carries the UID returned by this
+request's successful Pod creation. An AlreadyExists response, a retained Service
+or a same-name replacement can leave that proof missing or stale. POST preserves
+existing Service annotations and reports an unverified binding as null. Pod
+adoption marks and creation rollback protections retain their existing behavior.
+
 When the Gateway mounts that same storage at its DeerFlow home and the PVC
 subpaths align, set `sandbox.thread_data_mounts: true` in the Gateway's
 `config.yaml` to skip redundant upload-time sandbox acquire/sync. Leave the
@@ -115,11 +127,42 @@ Get status and URL of a specific sandbox.
 {
   "sandbox_id": "abc-123",
   "sandbox_url": "http://host.docker.internal:32123",
-  "status": "Running"
+  "status": "Running",
+  "container_id": "pod-uid-a",
+  "service_pod_uid": "pod-uid-a",
+  "pod_ready": true,
+  "sandbox_crash_looping": false
 }
 ```
 
-**Status Values**: `Pending`, `Running`, `Succeeded`, `Failed`, `Unknown`, `NotFound`
+A Pod with a deletion timestamp reports `Terminating`. For `pod_ready` to be
+true, the Pod must be Running with a true Ready condition and a ready
+`sandbox` container outside a crash loop. The Service must select this
+sandbox, match the observed Pod's labels and carry its matching creation-time
+`deer-flow/pod-uid` annotation for cold adoption. Both single-sandbox GET and
+list requests are read-only. URL and binding come from one Service snapshot,
+and readiness and Pod identity come from one Pod snapshot. An unverified binding
+is reported as null. Status reads never derive or overwrite a binding from a
+current Pod observation.
+
+For new and repeated creates, the provisioner uses the first usable Service
+snapshot for both the URL and binding. Once it has that snapshot, only a Pod
+lookup returning 404 can send a repeated create down the creation path.
+New creates retry transient Service reads within the URL wait.
+
+Missing response fields require a provisioner-first upgrade. Missing or stale
+creation proof requires operator-coordinated draining and replacement of the
+affected Pod and Service, respecting active users and ownership leases. Retrying
+status reads leaves that proof unchanged and can continue to defer cold
+acquisition. Uncertainty does not authorize creation or deletion.
+Pod Ready remains required
+even when the sandbox container alone is ready, including while a broker sidecar
+is starting. The full cold-admission gate does not cover Gateway warm-pool
+reclaim or startup batch adoption.
+
+A 404 can mean the Service has no usable URL or the Pod is gone.
+`GET /api/sandboxes/{sandbox_id}/presence` checks the Pod independently.
+Only a confirmed absence allows a cold caller to create a new Pod.
 
 ### `DELETE /api/sandboxes/{sandbox_id}`
 Destroy a sandbox Pod + Service.
@@ -211,6 +254,8 @@ The provisioner is configured via environment variables (set in [docker-compose-
 | `K8S_NAMESPACE` | `deer-flow` | Kubernetes namespace for sandbox resources |
 | `SANDBOX_IMAGE` | `enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest` | AIO-compatible container image for sandbox Pods |
 | `SANDBOX_CONTAINER_PORT` | `8080` | Sandbox container port the image listens on. Values below 1024 add the safe `net.ipv4.ip_unprivileged_port_start=0` Pod sysctl, which the cluster must allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+), because the container drops `NET_BIND_SERVICE` |
+| `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | `5` | Seconds before the first [sandbox readiness check](../../docs/guide/sandbox.md#kubernetes-sandbox-readiness) (minimum 0) |
+| `SANDBOX_READINESS_PERIOD_SECONDS` | `5` | Seconds between sandbox readiness checks (minimum 1) |
 | `LARK_CLI_INIT_IMAGE` | empty (feature off) | Optional lark-cli init image (Pattern A). When set, sandbox Pods requesting the lark-cli runtime get an init container + shared `emptyDir` that provisions `lark-cli`, instead of a hostPath/PVC runtime mount. See [`docker/lark-cli-init`](../lark-cli-init/README.md) |
 | `LARK_CLI_BROKER_IMAGE` | empty (feature off) | Optional lark-cli broker image (Pattern B, issue #4338). When set, sandbox Pods requesting the broker get a shim init container + a `lark-cli-broker` sidecar that holds the credentials; the plaintext `config`/`data` are mounted into the **sidecar only**, never the sandbox. Supersedes `LARK_CLI_INIT_IMAGE` when both are set. See [`docker/lark-cli-broker`](../lark-cli-broker/README.md) |
 | `THREADS_HOST_PATH` | - | **Host machine** path to threads data directory (must be absolute) |

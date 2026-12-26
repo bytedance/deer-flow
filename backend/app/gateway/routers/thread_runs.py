@@ -72,6 +72,7 @@ from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
     RUN_FAILED_FALLBACK_MESSAGE,
     STEP_LIMIT_FALLBACK_MESSAGE,
+    _refresh_store_backed_run,
     build_thread_checkpoint_state_accessor,
     format_step_limit_fallback_message,
     read_wait_run_result,
@@ -218,36 +219,6 @@ def _scope_http_run_idempotency_key(request: Request, thread_id: str, key: str |
         return "internal-run:" + hashlib.sha256(f"{owner_id}\0{key}".encode()).hexdigest()
     digest = hashlib.sha256(f"{owner_id}\0{thread_id}\0{key}".encode()).hexdigest()
     return f"http-run:{digest}"
-
-
-async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
-    if not getattr(record, "store_only", False):
-        return record
-    store = getattr(run_mgr, "_store", None)
-    get = getattr(store, "get", None)
-    if get is None:
-        return record
-    try:
-        row = get(record.run_id)
-        if hasattr(row, "__await__"):
-            row = await row
-    except Exception:
-        logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
-        return record
-    if not isinstance(row, dict):
-        return record
-    raw_status = row.get("status")
-    if raw_status:
-        try:
-            record.status = RunStatus(raw_status)
-        except ValueError:
-            pass
-    if "error" in row:
-        record.error = row.get("error")
-    if "stop_reason" in row:
-        record.stop_reason = row.get("stop_reason")
-    return record
 
 
 def _is_duration_only_checkpoint(checkpoint_tuple: Any, history_index: dict[tuple[str, str], Any], versions=None, parent_versions=None) -> bool:
@@ -448,6 +419,11 @@ class ThreadContextUsage(BaseModel):
 
 class ThreadTokenUsageResponse(BaseModel):
     thread_id: str
+    active_usage_tracked: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="For include_active requests, whether the run journal records token usage.",
+    )
     total_tokens: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -2358,10 +2334,13 @@ async def thread_token_usage(
     """Thread-level token usage aggregation."""
     run_store = get_run_store(request)
     scope_user_id = await _run_scope_user_id(request, thread_id)
+    active_usage_tracked = None
     if include_active:
+        run_events = getattr(request.app.state, "run_events_config", None)
+        active_usage_tracked = getattr(run_events, "track_token_usage", True)
         agg = await run_store.aggregate_tokens_by_thread(thread_id, include_active=True, user_id=scope_user_id)
     else:
         agg = await run_store.aggregate_tokens_by_thread(thread_id, user_id=scope_user_id)
     agg = await _add_batch_item_usage(request, agg, thread_id, scope_user_id)
     context_usage = await build_context_usage(request, thread_id, run_store, user_id=scope_user_id)
-    return ThreadTokenUsageResponse(thread_id=thread_id, context_usage=context_usage, **agg)
+    return ThreadTokenUsageResponse(thread_id=thread_id, context_usage=context_usage, active_usage_tracked=active_usage_tracked, **agg)

@@ -706,6 +706,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__run_loop_detection_recorder",
             "__run_tool_promotion_recorder",
             "__run_tool_progress_recorder",
+            "__run_guardrail_recorder",
             # The Gateway pins the run's project snapshot under this key at
             # admission (spec §7.1); a caller-supplied value in
             # ``config['context']`` must never be merged (§12).

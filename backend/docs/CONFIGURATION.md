@@ -168,6 +168,24 @@ Run `make config-upgrade` to merge new fields into your config.
 
 ## Configuration Sections
 
+### Follow-up suggestions
+
+```yaml
+suggestions:
+  enabled: true
+```
+
+After a successful reply, the web client can request one editable next
+message for the empty composer. It sends the six most recent nonempty,
+visible user and assistant messages to the selected chat model. The
+request excludes the unsent draft. The composer keeps its usual
+placeholder when there is no clear next step.
+
+Set `suggestions.enabled` to `false` to turn off suggestions and reload open
+chat pages. Existing `max_suggestions` settings and request counts (`n`) are
+ignored. The suggestions endpoint still returns an array with zero or one
+entry. The configuration endpoint returns only `enabled`.
+
 ### Extensions
 
 MCP servers and skill enabled states live in `extensions_config.json`, separate
@@ -935,7 +953,7 @@ Notes:
 - Manual trigger uses the same scheduled-task resource and run lifecycle.
 - Scheduled task definitions and task-run history are persisted in the application database.
 - With `channel_connections.enabled: true`, the scheduler sends IM notices ("scheduled task updates") to the task owner's connected identities. A delivery worker (same poll cadence as the scheduler) pushes them.
-  - **Which apps:** only providers whose channel implements proactive push get notices; today those are WeCom, Feishu/Lark, WeChat and QQ (`proactive_notifications` in `app/channels/capabilities.py`, also returned by `GET /api/channels/providers`). Other providers get no outbox rows, and unsupported queued rows end as `failed` without retries.
+  - **Which apps:** only providers whose channel implements proactive push get notices; today those are WeCom, Feishu/Lark, WeChat, QQ and opt-in DingTalk private chat (`proactive_notifications` in `app/channels/capabilities.py`, also returned by `GET /api/channels/providers`). Other providers get no outbox rows, and unsupported queued rows end as `failed` without retries.
   - **Optional group:** each task may select one additional owner-bound Feishu, QQ or WeCom group through the task form or `notification_group_connection_id` in REST. No group is selected automatically; personal delivery is retained. QQ/WeCom bindings take an owner-chosen group name; Feishu can read names with `im:chat:read`. A new private binding never authorizes an unbound group. [Group setup and delivery](IM_CHANNEL_CONNECTIONS.md#group-notifications).
   - **Events:** `run_completed`, `run_failed`, `run_unmet` (goal missed), `task_paused` (automatic pause after three missed goals), `task_stopped` (paused by the agent because its stop condition was met) and `task_finished` (all `max_runs` done or `end_at` reached).
   - **One message per occurrence:** when one occurrence produces several events, only the first of `task_stopped` > `task_paused` > `task_finished` > `run_failed` > `run_unmet` > `run_completed` is sent, and that message still says how the last run went ("The last run failed." / "didn't meet the goal"). A one-time task sends only its run's outcome, never a separate `task_finished`.
@@ -1931,7 +1949,54 @@ time, so parallel tool calls can wait for a slow runtime health check.
 Recovery verifies the runtime's identity and retires a confirmed failure under
 the ownership lease before acquiring a replacement.
 
-Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
+For remote AIO, a cold acquire that misses the active and warm pools verifies
+an existing Pod before the first tool call. It checks the Pod UID, Service
+binding and readiness, probes `GET /v1/sandbox`, then takes the ownership lease
+before rechecking that the same ready Pod still serves that URL. This blocks
+the previous Gateway's idle reaper during the final check. If verification
+fails or the lease lapses or changes hands, the Gateway discards the client
+and defers acquisition. A missing Service permits creation only after the provisioner
+confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
+reclaim or startup orphan adoption, which retain their existing liveness policy.
+
+During a handoff, the previous Gateway keeps the remote connection open for
+existing executions and SDK operations. Once it observes ownership loss, it
+stops lending that client to new callers. Acquisitions defer until existing
+work drains, then verify the Pod and endpoint through cold discovery. This
+also applies if the previous Gateway reclaims a lapsed lease after a failed
+handoff.
+
+Cold replacement rechecks the Pod's failure or policy mismatch under the
+teardown lease. The Gateway checks ownership immediately before recording
+the Pod UID in shared quarantine and again before sending DELETE.
+Enabled shell and Bash capacity checks require positive
+integer limits. Missing or invalid limits defer acquisition. Resuming a
+quarantined Pod deletion requires a record for its exact UID and follows
+the same cross-Gateway recovery grace as a new replacement. If the Service
+has already disappeared, periodic Service listings preserve that grace
+while the UID remains quarantined and unowned. A record for an older UID
+does not prevent adoption of a verified successor.
+
+Upgrade the [provisioner](../../docker/provisioner/README.md) before the Gateway.
+Single-sandbox status and list requests are read-only. Service binding proof
+comes from the UID returned during Pod creation. Status reads and idempotent
+creates preserve existing Service annotations. A missing or stale binding
+requires operator-coordinated draining and replacement of the affected Pod and
+Service, respecting active users and ownership leases. Repeated reads leave
+that proof unchanged. Cold discovery requires no additional RBAC permissions.
+
+Missing cold-adoption fields report the required provisioner-first upgrade;
+an unverified binding identifies the missing creation proof and controlled replacement;
+a false readiness value reports the Pod's readiness wait. Missing evidence
+still defers cold adoption when automatic restart is disabled. Retrying never
+turns an uncertain observation into permission to create or delete a Pod.
+
+The schema check precedes phase-specific deferrals, so older provisioners also
+report the upgrade hint for Pending or Terminating Pods. Debug logs for the
+check after probing identify changes to presence, generation, URL, broker mode
+or replacement state using field names only, with snapshot values omitted.
+
+Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing
 client still go through recovery. Restart the Gateway to apply this setting.
 A command that was already submitted is never replayed automatically.
@@ -1970,9 +2035,10 @@ Use the matching provisioner image for crash-loop detection and generation-fence
 recovery. An indeterminate health result alone permits cached reuse. A Pending
 or Terminating Pod, or a Pod without a ready Service, defers reuse. Recovery
 deletes the verified Pod UID and removes a Service only when it is bound to
-that UID. An unbound Service can be reused by the replacement Pod. If the Pod
-delete fails after Service removal, the next acquire uses Pod presence to
-resume the recorded teardown.
+that UID. Recovery preserves an unbound Service. Retaining missing or stale
+creation proof can defer later cold adoption until operator-coordinated
+replacement. If the Pod delete fails after Service removal, the next acquire
+uses Pod presence to resume the recorded teardown.
 
 ```yaml
 sandbox:

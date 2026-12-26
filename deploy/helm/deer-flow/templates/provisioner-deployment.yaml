@@ -53,6 +53,16 @@ spec:
               value: {{ include "deer-flow.namespace" . | quote }}
             - name: SANDBOX_IMAGE
               value: {{ .Values.provisioner.sandboxImage | quote }}
+            {{- with .Values.provisioner.sandboxReadinessProbe }}
+            {{- if hasKey . "initialDelaySeconds" }}
+            - name: SANDBOX_READINESS_INITIAL_DELAY_SECONDS
+              value: {{ .initialDelaySeconds | int64 | quote }}
+            {{- end }}
+            {{- if hasKey . "periodSeconds" }}
+            - name: SANDBOX_READINESS_PERIOD_SECONDS
+              value: {{ .periodSeconds | int64 | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.provisioner.sandboxResources }}
             {{- range $resource, $quantity := .requests }}
             - name: SANDBOX_{{ $resource | replace "-" "_" | upper }}_REQUEST

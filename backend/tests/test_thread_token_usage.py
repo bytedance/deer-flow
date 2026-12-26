@@ -70,16 +70,20 @@ def test_thread_token_usage_returns_stable_shape(monkeypatch: pytest.MonkeyPatch
     build_context_usage.assert_awaited_once()
 
 
-def test_thread_token_usage_can_include_active_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tracked", [True, False])
+def test_thread_token_usage_can_include_active_runs(monkeypatch: pytest.MonkeyPatch, tracked: bool) -> None:
     run_store = _make_run_store()
     build_context_usage = AsyncMock(return_value=None)
     monkeypatch.setattr(thread_runs, "build_context_usage", build_context_usage)
     app = _make_app(run_store)
 
+    app.state.run_events_config = SimpleNamespace(track_token_usage=tracked)
     with TestClient(app) as client:
         response = client.get("/api/threads/thread-1/token-usage?include_active=true")
 
     assert response.status_code == 200
+    assert response.json()["active_usage_tracked"] is tracked
+    assert response.json()["total_tokens"] == 150
     run_store.aggregate_tokens_by_thread.assert_awaited_once_with("thread-1", include_active=True, user_id=None)
 
 
