@@ -812,6 +812,19 @@ def _sanitize_error(error: Exception, runtime: Runtime | None = None) -> str:
     return msg
 
 
+def _initialize_tool_sandbox(runtime: Runtime, *, action: str) -> tuple[Sandbox | None, str | None]:
+    """Initialize the sandbox without disguising setup failures as path errors."""
+    try:
+        sandbox = ensure_sandbox_initialized(runtime)
+        ensure_thread_directories_exist(runtime)
+    except SandboxError:
+        raise
+    except Exception as exc:
+        logger.warning("Sandbox initialization failed before %s", action, exc_info=True)
+        return None, f"Error: Sandbox initialization failed before {action}: {_sanitize_error(exc, runtime)}"
+    return sandbox, None
+
+
 def _truncate_write_file_error_detail(detail: str, max_chars: int) -> str:
     """Middle-truncate write_file error details, preserving the head and tail."""
     if max_chars == 0:
@@ -3263,15 +3276,16 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str | ToolMes
         path: The **absolute** path to the directory to list.
         description: Optional short explanation of this listing shown in the UI.
     """
+    requested_path = path
     try:
         user_id = resolve_runtime_user_id(runtime)
         # Block access to disabled skill directories
         if _is_disabled_skill_path(path, user_id=user_id):
             skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
             return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
-        sandbox = ensure_sandbox_initialized(runtime)
-        ensure_thread_directories_exist(runtime)
-        requested_path = path
+        sandbox, setup_error = _initialize_tool_sandbox(runtime, action="listing directory")
+        if setup_error is not None:
+            return setup_error
         thread_data = None
         user_data_dirs = None
         if is_local_sandbox(runtime):
@@ -3347,15 +3361,16 @@ def glob_tool(
         include_dirs: Whether matching directories should also be returned. Default is False.
         max_results: Maximum number of paths to return. Default is 200.
     """
+    requested_path = path
     try:
         user_id = resolve_runtime_user_id(runtime)
         # Block access to disabled skill directories
         if _is_disabled_skill_path(path, user_id=user_id):
             skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
             return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
-        sandbox = ensure_sandbox_initialized(runtime)
-        ensure_thread_directories_exist(runtime)
-        requested_path = path
+        sandbox, setup_error = _initialize_tool_sandbox(runtime, action="searching paths")
+        if setup_error is not None:
+            return setup_error
         effective_max_results = _resolve_max_results(
             "glob",
             max_results,
@@ -3435,15 +3450,16 @@ def grep_tool(
         case_sensitive: Whether matching is case-sensitive. Default is False.
         max_results: Maximum number of matching lines to return. Default is 100.
     """
+    requested_path = path
     try:
         user_id = resolve_runtime_user_id(runtime)
         # Block access to disabled skill directories
         if _is_disabled_skill_path(path, user_id=user_id):
             skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
             return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
-        sandbox = ensure_sandbox_initialized(runtime)
-        ensure_thread_directories_exist(runtime)
-        requested_path = path
+        sandbox, setup_error = _initialize_tool_sandbox(runtime, action="searching file contents")
+        if setup_error is not None:
+            return setup_error
         effective_max_results = _resolve_max_results(
             "grep",
             max_results,
@@ -4294,6 +4310,7 @@ def str_replace_tool(
     file. If it does not match, call read_file before retrying with the actual
     text.
     """
+    requested_path = path
     error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
     if error is not None:
         return error
@@ -4305,10 +4322,10 @@ def str_replace_tool(
             logger.error("str_replace stopped because its batch %s check did not match the tool call", name)
             return "Error: Could not verify the str_replace batch guards. No changes were written."
     try:
-        requested_path = path
         _reject_readonly_virtual_write_path(path)
-        sandbox = ensure_sandbox_initialized(runtime)
-        ensure_thread_directories_exist(runtime)
+        sandbox, setup_error = _initialize_tool_sandbox(runtime, action="replacing text in file")
+        if setup_error is not None:
+            return setup_error
         is_local = is_local_sandbox(runtime)
         if is_local:
             thread_data = get_thread_data(runtime)
