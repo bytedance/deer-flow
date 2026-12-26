@@ -52,7 +52,7 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemM
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger
+from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_sections
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_content, redact_text
 from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context, render_skill_context_entry
@@ -151,6 +151,7 @@ def _render_durable_sections(
     artifacts: list | None = None,
     *,
     goal_objective: str | None = None,
+    active_result_refs: set[str] | None = None,
 ) -> dict[str, str]:
     """Render each durable field as its own section, in display order.
 
@@ -169,9 +170,7 @@ def _render_durable_sections(
         bounded_summary = _bound_text(str(summary_text), _SUMMARY_RENDER_CHAR_BUDGET)
         sections["summary"] = f"## Conversation summary so far\n{escape(bounded_summary, quote=False)}"
 
-    ledger_block = render_delegation_ledger(ledger or [])
-    if ledger_block:
-        sections["delegations"] = ledger_block
+    sections.update(render_delegation_sections(ledger or [], active_result_refs=active_result_refs))
 
     skill_block = render_skill_context(skills or [])
     if skill_block:
@@ -739,7 +738,11 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             updates["skill_context"] = skills
         return updates or None
 
-    def _durable_sections(self, state: AgentState, runtime: Runtime | None) -> dict[str, str]:
+    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage]) -> dict[str, str]:
+        active_result_refs = None
+        if state.get("summary_text") and state.get("delegations"):
+            # result_ref uses the tool message id, falling back to the provider call id.
+            active_result_refs = {ref for message in messages if isinstance(message, ToolMessage) for ref in (message.id, message.tool_call_id) if ref}
         artifacts = []
         if self._inject_tool_artifacts:
             for entry in state.get("tool_artifacts") or []:
@@ -760,6 +763,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             state.get("task_history") if self._task_continuity_enabled else None,
             artifacts=artifacts,
             goal_objective=redact_text(_active_goal_objective(state.get("goal")), self._pii_redaction_config),
+            active_result_refs=active_result_refs,
         )
 
     def _plan_emission(self, state: AgentState, messages: list[AnyMessage], runtime: Runtime | None) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
@@ -774,7 +778,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         appended after the whole latest turn, so the request stream keeps
         growing instead of diverging.
         """
-        sections = self._durable_sections(state, runtime)
+        sections = self._durable_sections(state, runtime, messages)
         digests = {name: _section_digest(text) for name, text in sections.items()}
         snapshot = state.get("durable_context_snapshot")
         anchor_write: dict | None = None
