@@ -1058,6 +1058,111 @@ class TestBuildPatchedMessagesPatching:
         assert json.loads(_convert_message_to_dict(patched[0])["tool_calls"][0]["function"]["arguments"]) == {}
         assert ai_message.invalid_tool_calls[0]["args"] == _invalid_tc()["args"]
 
+    @pytest.mark.parametrize("raw_container", [42, "not-a-list", {"id": "not-a-list"}])
+    def test_non_list_raw_tool_calls_container_is_stripped_without_error(self, raw_container):
+        mw = DanglingToolCallMiddleware()
+        msgs = [
+            AIMessage(
+                content="corrupted container",
+                additional_kwargs={"tool_calls": raw_container},
+            )
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert len(patched) == 1
+        assert "tool_calls" not in patched[0].additional_kwargs
+        payload = _convert_message_to_dict(patched[0])
+        assert "tool_calls" not in payload
+
+    @pytest.mark.parametrize(
+        "malformed_raw_calls",
+        [
+            [{"id": "oops", "type": "function", "function": None}],
+            [{"id": "oops"}],
+            [{"id": "oops", "type": "custom", "function": {"name": "bash", "arguments": "{}"}}],
+        ],
+    )
+    def test_malformed_raw_tool_calls_dropped_along_with_orphan_results(self, malformed_raw_calls):
+        mw = DanglingToolCallMiddleware()
+        msgs = [
+            AIMessage.model_construct(
+                content="malformed raw call",
+                type="ai",
+                tool_calls=[],
+                invalid_tool_calls=[],
+                additional_kwargs={"tool_calls": malformed_raw_calls},
+                response_metadata={},
+            ),
+            ToolMessage(content="stale result", tool_call_id="oops", name="bash"),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert len(patched) == 1
+        assert isinstance(patched[0], AIMessage)
+        assert "tool_calls" not in patched[0].additional_kwargs
+        payload = _convert_message_to_dict(patched[0])
+        assert "tool_calls" not in payload
+
+    def test_mixed_valid_and_malformed_entries_strip_bad_siblings_before_pairing(self):
+        mw = DanglingToolCallMiddleware()
+        mixed_invalid = AIMessage.model_construct(
+            content="",
+            type="ai",
+            tool_calls=[],
+            invalid_tool_calls=[
+                _invalid_tc(name="write_file", tc_id="call_valid_invalid"),
+                None,
+                {"id": "missing_name_and_args"},
+                {"id": "missing_args", "name": "write_file"},
+            ],
+            additional_kwargs={},
+            response_metadata={},
+        )
+        mixed_raw = AIMessage.model_construct(
+            content="",
+            type="ai",
+            tool_calls=[],
+            invalid_tool_calls=[],
+            additional_kwargs={
+                "tool_calls": [
+                    {"id": "call_valid_raw", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                    None,
+                    {"id": "oops", "type": "function", "function": None},
+                    {"id": "only_id"},
+                ]
+            },
+            response_metadata={},
+        )
+        mixed_struct = AIMessage.model_construct(
+            content="",
+            type="ai",
+            tool_calls=[
+                _tc("bash", "call_valid_struct"),
+                None,
+                {"id": "bad_struct"},
+            ],
+            invalid_tool_calls=[],
+            additional_kwargs={},
+            response_metadata={},
+        )
+
+        for ai_msg, expected_id in (
+            (mixed_invalid, "call_valid_invalid"),
+            (mixed_raw, "call_valid_raw"),
+            (mixed_struct, "call_valid_struct"),
+        ):
+            patched = mw._build_patched_messages([ai_msg])
+            assert patched is not None
+            assert len(patched) == 2
+            payload = _convert_message_to_dict(patched[0])
+            assert [tc["id"] for tc in payload["tool_calls"]] == [expected_id]
+            assert isinstance(patched[1], ToolMessage)
+            assert patched[1].tool_call_id == expected_id
+
 
 class TestMalformedToolCallIdRecovery:
     """Empty/missing tool-call ids get the same recovery as empty names (#4008).
