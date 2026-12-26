@@ -1,6 +1,12 @@
 import { throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
+import {
+  buildWorkerReferenceMetadata,
+  readWorkerReferences,
+  shiftWorkerReferenceSpans,
+  WORKER_REFERENCES_KWARG,
+} from "@/core/coordination/references";
 
 export type ModelControlScope = "task" | "turn" | "conversation";
 export type ModelControlDecision = {
@@ -15,6 +21,7 @@ export type ModelControlDecision = {
 export function modelTaskInput(
   text: string,
   choice: ModelControlDecision | null,
+  additionalKwargs?: Record<string, unknown>,
 ) {
   if (
     !choice ||
@@ -23,10 +30,21 @@ export function modelTaskInput(
   )
     return { text, additionalKwargs: {} };
   const body = Array.from(text).slice(choice.task_offset).join("").trim();
+  const control = { version: 1, original_text: text, execution_text: body };
+  const workers = readWorkerReferences(additionalKwargs, text);
+  if (!workers.length)
+    return { text: body, additionalKwargs: { model_control: control } };
+
+  // The resolver counts code points. Spans count UTF-16 units, including any
+  // whitespace trimmed before the body but excluding trailing whitespace.
+  const offset = text.trimEnd().length - body.length;
   return {
     text: body,
     additionalKwargs: {
-      model_control: { version: 1, original_text: text, execution_text: body },
+      model_control: { ...control, worker_span_offset: offset },
+      [WORKER_REFERENCES_KWARG]: buildWorkerReferenceMetadata(
+        shiftWorkerReferenceSpans(workers, body, -offset),
+      ),
     },
   };
 }
