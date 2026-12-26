@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
+from deerflow.agents.memory.backends.deermem.deermem.core import updater as updater_module
 from deerflow.agents.memory.backends.deermem.deermem.core.eviction import FactEvictionDecision
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater, _extract_text, _normalize_memory_update_data
@@ -489,19 +490,19 @@ def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_f
             }
         ],
     }
-    decide = updater._capacity_decision
+    select = updater_module.select_facts_for_capacity
     calls: list[int] = []
 
-    def decide_with_a_changed_ranking(facts, *, policy, usage, now=None):
+    def select_with_a_changed_ranking(facts, **kwargs):
         # Both passes share one scoring snapshot, so this cannot happen today;
         # the guard keeps the replacement if the ranking ever changes.
         calls.append(len(facts))
-        decision = decide(facts, policy=policy, usage=usage, now=now)
+        decision = select(facts, **kwargs)
         if len(calls) == 2:
             decision = dataclasses.replace(decision, kept=[fact for fact in facts if fact["content"] != "User now prefers VS Code"])
         return decision
 
-    monkeypatch.setattr(updater, "_capacity_decision", decide_with_a_changed_ranking)
+    monkeypatch.setattr(updater_module, "select_facts_for_capacity", select_with_a_changed_ranking)
 
     result = updater._apply_updates(current, update)
 
@@ -545,23 +546,22 @@ def test_correction_at_capacity_refill_ignores_a_search_between_the_passes(monke
         ],
     }
 
-    updater = MemoryUpdater(config, storage, llm=None)
-    decide = updater._capacity_decision
+    select = updater_module.select_facts_for_capacity
     clocks: list[object] = []
 
-    def decide_and_record_clock(facts, *, policy, usage, now=None):
-        clocks.append(now)
-        return decide(facts, policy=policy, usage=usage, now=now)
+    def select_and_record_clock(facts, **kwargs):
+        clocks.append(kwargs.get("now"))
+        return select(facts, **kwargs)
 
-    monkeypatch.setattr(updater, "_capacity_decision", decide_and_record_clock)
+    monkeypatch.setattr(updater_module, "select_facts_for_capacity", select_and_record_clock)
 
-    result = updater._apply_updates(_memory(stored), update, agent_name="default", user_id="user-1")
+    result = MemoryUpdater(config, storage, llm=None)._apply_updates(_memory(stored), update, agent_name="default", user_id="user-1")
 
+    assert len(result["facts"]) == 10
+    assert "User now prefers VS Code" in {fact["content"] for fact in result["facts"]}
     # Both passes score against one usage read and one clock.
     assert storage.usage_reads == 1
     assert len(clocks) == 2 and clocks[0] is not None and clocks[0] is clocks[1]
-    assert len(result["facts"]) == 10
-    assert "User now prefers VS Code" in {fact["content"] for fact in result["facts"]}
 
 
 @pytest.mark.parametrize("hybrid_accepts", [False, True])
