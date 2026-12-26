@@ -1847,6 +1847,30 @@ class TestWrapModelCall:
         assert "omitted" in msg.content
         assert len(msg.content) < len(oversized.content) + 150
 
+    @pytest.mark.parametrize("prefix_id", ["resp_call", "msg_call"])
+    def test_responses_replays_budgeted_tool_output(self, prefix_id):
+        from langchain_openai import ChatOpenAI
+
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+        mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(fallback_max_chars=500, fallback_head_chars=100, fallback_tail_chars=50))
+        messages = [
+            AIMessage(content="", tool_calls=[{"name": "tool", "args": {}, "id": "tc-1"}], response_metadata={"id": prefix_id}),
+            _tm("q" * 1000),
+            AIMessage(content="done", response_metadata={"id": "resp_done", "model_name": "gpt-4.1"}),
+            HumanMessage(content="continue"),
+        ]
+        request = ModelRequest(model=model, messages=messages, tools=[], state={})
+        forwarded = mw.wrap_model_call(request, lambda req: req.messages)
+        payload = model._get_request_payload(forwarded)
+
+        assert payload.get("previous_response_id") == ("resp_call" if prefix_id == "resp_call" else None)
+        outputs = [(item["call_id"], item["output"]) for item in payload["input"] if item.get("type") == "function_call_output"]
+        assert outputs == [("tc-1", forwarded[1].content)]
+        assert len(forwarded[1].content) < 500
+        assert forwarded[2].response_metadata == {"model_name": "gpt-4.1"}
+        assert messages[1].content == "q" * 1000
+        assert model._get_request_payload(messages)["previous_response_id"] == "resp_done"
+
     def test_small_historical_messages_unchanged(self):
         config = ToolOutputConfig(fallback_max_chars=1000)
         mw = ToolOutputBudgetMiddleware(config=config)

@@ -46,7 +46,7 @@ from langgraph.types import Command
 
 from deerflow.agents.middlewares.skill_context import _tool_call_path, build_skill_entry_metadata_from_read
 from deerflow.agents.middlewares.skill_usage import MAX_SKILL_SNAPSHOT_CHARS, SKILL_USAGE_KEY, record_skill_usage
-from deerflow.agents.middlewares.tool_call_args import ToolCallOccurrence, pair_tool_call_results, rewrite_messages_tool_call_args
+from deerflow.agents.middlewares.tool_call_args import ToolCallOccurrence, pair_tool_call_results, rewrite_messages_tool_call_args, sanitize_response_metadata
 from deerflow.agents.middlewares.tool_output_synopsis import render_tool_output_preview
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform, tool_content_fingerprint
@@ -1044,7 +1044,9 @@ def _patch_model_messages(messages: list[Any], config: ToolOutputConfig) -> list
                 changed = True
             updated.append(patched)
         else:
-            updated.append(msg)
+            # A later Responses ID would resume the original tool output and
+            # skip the budgeted copy. The unchanged prefix can still chain.
+            updated.append(sanitize_response_metadata(msg, clear_chain_id=changed))
     return updated if changed else None
 
 
