@@ -107,7 +107,7 @@ from deerflow_extension_api.testing import TestRegistry
 
 #: Contract version. Before 1.0, minors may break and patches are additive.
 #: From 1.0 on, bump the major for breaking changes.
-API_VERSION = "0.2.16"
+API_VERSION = "0.2.17"
 
 __all__ = [
     "AGENT_RUNS_CONTEXT_KEY",

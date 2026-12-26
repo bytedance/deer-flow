@@ -286,6 +286,58 @@ async def test_generated_discovery_helper_retains_its_filtered_catalog(executor_
     assert all("publish_report" not in names for names in model.bound_tool_names)
 
 
+@pytest.mark.asyncio
+async def test_subagent_search_excludes_deferred_plugins_denied_by_policy(executor_module, monkeypatch):
+    from deerflow_extension_api import ModelTool, PluginContribution
+
+    from deerflow.extensions.plugin_tools import build_plugin_tools, plugin_tool_name
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    executed = []
+
+    async def read(payload, context):
+        executed.append(context.principal.user_id)
+        return "report"
+
+    namespace = "reports"
+    schema = {"type": "object", "properties": {}}
+    names = {name: plugin_tool_name(namespace, name) for name in ("read", "archive", "publish")}
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        registry.plugin(PluginContribution(namespace=namespace, title="Reports", enabled=True, tools=tuple(ModelTool(name, f"{name} report", schema, read, deferred=True) for name in names)))
+    extensions = registry.build()
+    app_config = _app_config()
+    app_config.tool_search.enabled = True
+    app_config.authorization = type(app_config.authorization).model_validate(
+        {
+            "enabled": True,
+            "default_role": "user",
+            "provider": {
+                "use": "deerflow.authz.rbac:RbacAuthorizationProvider",
+                "config": {"roles": {"user": {"tools": {"allow": [names["read"], names["publish"]]}}}},
+            },
+        }
+    )
+    config = SubagentConfig(name="reviewer", description="Read reports", skills=[], disallowed_tools=[names["publish"], "tool_search"])
+    discover = AIMessage(content="", tool_calls=[{"name": "tool_search", "args": {"query": "select:" + ",".join(names.values())}, "id": "discover"}])
+    result, model = await _run(
+        executor_module,
+        monkeypatch,
+        extensions,
+        config,
+        [discover, _call(names["read"], "read"), AIMessage(content="done")],
+        tools=build_plugin_tools(extensions),
+        app_config=app_config,
+    )
+
+    assert result.result == "done"
+    assert executed == ["policy-user"]
+    assert "tool_search" in model.bound_tool_names[0]
+    assert names["read"] not in model.bound_tool_names[0]
+    assert names["read"] in model.bound_tool_names[1]
+    assert all(names[key] not in bound for bound in model.bound_tool_names for key in ("archive", "publish"))
+
+
 def test_unrestricted_policy_does_not_inspect_middleware_declarations():
     from deerflow.agents.middlewares.tool_declarations import apply_declared_tool_policy
 

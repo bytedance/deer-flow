@@ -9,7 +9,7 @@ from langchain_core.tools import StructuredTool
 
 from deerflow.tools.builtins import tool_search as search_module
 from deerflow.tools.builtins.tool_search import MAX_REGEX_FIELD_CHARS, MAX_REGEX_PATTERN_CHARS, DeferredToolCatalog, ToolSearchLimitError, build_tool_search_tool
-from deerflow.tools.mcp_metadata import tag_mcp_tool
+from deerflow.tools.mcp_metadata import MCP_TOOL_METADATA_KEY, tag_mcp_tool
 
 
 def make_tool(name="aaa_tool", description="ordinary"):
@@ -95,9 +95,12 @@ def test_tool_reports_limit_without_promoting_partial_matches():
     assert message.tool_call_id == "tc-limit"
 
 
-def test_oversized_description_reports_source_and_actionable_retry(caplog):
+@pytest.mark.parametrize("host_tagged", [True, False])
+def test_oversized_description_reports_source_and_actionable_retry(caplog, host_tagged):
     oversized = make_tool("mcp_catalog_lookup", "a" * (MAX_REGEX_FIELD_CHARS + 1))
     tag_mcp_tool(oversized, server_name="catalog-server", transport="stdio")
+    if not host_tagged:
+        del oversized.metadata[MCP_TOOL_METADATA_KEY]
     catalog = DeferredToolCatalog((make_tool(), oversized))
     tool = build_tool_search_tool(catalog)
     result = tool.invoke({"type": "tool_call", "name": "tool_search", "args": {"query": "aaa"}, "id": "tc-field-limit"})
@@ -108,7 +111,7 @@ def test_oversized_description_reports_source_and_actionable_retry(caplog):
     assert "keywords:" in content
     assert "select:" in content
     assert "simpler" not in content
-    assert "catalog-server" in caplog.text
+    assert ("mcp:catalog-server" in caplog.text) is host_tagged
     assert "mcp_catalog_lookup" in caplog.text
     assert "description" in caplog.text
     assert str(MAX_REGEX_FIELD_CHARS + 1) in caplog.text
