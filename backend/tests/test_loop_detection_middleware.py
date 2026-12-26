@@ -114,6 +114,290 @@ def _bash_call(cmd="ls"):
     return {"name": "bash", "id": f"call_{cmd}", "args": {"command": cmd}}
 
 
+def _named_call(name, value):
+    return {"name": name, "id": f"call_{name}_{value}", "args": {"value": value}}
+
+
+class TestCycleDetection:
+    """Layer 3: short repeating tool-name cycles with varying arguments."""
+
+    @staticmethod
+    def _mw(**kwargs):
+        # Small budgets keep the sequences short: warn at 6 calls, stop at 8.
+        return LoopDetectionMiddleware(cycle_warn_calls=6, cycle_hard_calls=8, **kwargs)
+
+    def test_detect_cycle_helper(self):
+        detect = LoopDetectionMiddleware._detect_cycle
+        a, b, c = ("a",), ("b",), ("c",)
+        assert detect([], 2, 4, 6) is None
+        assert detect([a, b], 2, 4, 2) is None
+        assert detect([a, b] * 2, 2, 4, 2) == ((a, b), 4)
+        assert detect([a, b] * 2, 2, 4, 6) is None
+        assert detect([a, b] * 3, 2, 4, 6) == ((a, b), 6)
+        assert detect([a, b, a, c, a, b], 2, 4, 6) is None
+        # A budget of 7 responses needs 9 to match a three-response cycle.
+        assert detect([a, b, c] * 2 + [a], 2, 4, 7) is None
+        assert detect([a, b, c] * 3, 2, 4, 7) == ((a, b, c), 9)
+        assert detect([("a", "b")] * 12, 2, 4, 6) is None
+
+    def test_cycle_key_matches_rotations(self):
+        key = LoopDetectionMiddleware._cycle_key
+        a, b, c = ("a",), ("b", "c"), ("d",)
+        assert key((a, b)) == key((b, a))
+        assert key((a, b, c)) == key((b, c, a)) == key((c, a, b))
+        assert key((a, b, c)) != key((a, c, b))
+
+    def test_default_cycle_hard_stop_is_disabled(self):
+        mw = LoopDetectionMiddleware()
+        assert mw.cycle_warn_calls == mw.tool_freq_warn
+        assert mw.cycle_hard_calls is None
+        assert mw.release_policy_parameters()["cycle_hard_calls"] is None
+        # The name history is sized from the warning budget when the stop is off.
+        assert mw._cycle_window == max(mw.cycle_warn_calls + mw.cycle_max_len, 2 * mw.cycle_max_len)
+
+    @pytest.mark.parametrize("budgets", [{}, {"cycle_warn_calls": 6, "cycle_hard_calls": 8}], ids=["default", "small"])
+    def test_single_parallel_batch_does_not_trigger_cycle(self, budgets):
+        mw = LoopDetectionMiddleware(**budgets)
+        calls = [_named_call(name, i) for i in range(25) for name in ("get_record", "set_label")]
+
+        assert mw._apply(_make_state(tool_calls=calls), _make_runtime()) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+    def test_response_without_tools_breaks_cycle(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, name in enumerate(["a", "b", "a", None, "b", "a", "b"]):
+            calls = [_named_call(name, i)] if name else []
+            assert mw._apply(_make_state(tool_calls=calls), runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+    @pytest.mark.parametrize("batches", [(("web_search",), ("web_fetch",)), (("a", "b"), ("c", "d"))])
+    def test_cycle_budgets_count_responses(self, batches):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate(batches * 4, start=1):
+            state = _make_state(tool_calls=[_named_call(name, i) for name in batch])
+            decision = mw._track_and_check(state, runtime)
+            if i in (6, 8):
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == ("warn" if i == 6 else "hard_stop")
+                assert decision.count == decision.threshold == i
+            else:
+                assert decision is None
+
+    def test_permuted_parallel_batch_order_does_not_trigger_cycle(self):
+        mw = LoopDetectionMiddleware(cycle_hard_calls=50)
+        runtime = _make_runtime()
+        batches = (("get_record", "get_label"), ("get_label", "get_record"))
+        for i in range(mw.cycle_hard_calls + 10):
+            batch = batches[i % 2]
+            state = _make_state(tool_calls=[_named_call(name, i) for name in batch])
+            assert mw._apply(state, runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+        assert mw.consume_stop_reason("test-run") is None
+
+    @pytest.mark.parametrize(
+        "sequence",
+        [
+            (("a", "b"), ("c",)) * 4,
+            (("a", "b"), ("c",), ("b", "a"), ("c",)) * 2,
+        ],
+        ids=["same-order", "permuted-order"],
+    )
+    def test_alternating_distinct_batches_still_triggers_cycle(self, sequence):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate(sequence, start=1):
+            state = _make_state(tool_calls=[_named_call(name, i) for name in batch])
+            decision = mw._track_and_check(state, runtime)
+            if i == 6:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "warn"
+                assert decision.count == decision.threshold == 6
+                assert "[a, b]→c" in decision.message
+            elif i == 8:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "hard_stop"
+                assert decision.count == decision.threshold == 8
+            else:
+                assert decision is None
+
+    def test_one_tool_batch_size_changes_do_not_trigger_cycle(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate((("a", "a"), ("a",)) * 8, start=1):
+            state = _make_state(tool_calls=[_named_call(name, f"{i}_{j}") for j, name in enumerate(batch)])
+            decision = mw._track_and_check(state, runtime)
+            assert decision is None or decision.detection_layer != "tool_cycle"
+
+    def test_duplicate_tool_names_in_batch_stay_distinct(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate((("a", "a", "b"), ("a", "b")) * 4, start=1):
+            state = _make_state(tool_calls=[_named_call(name, f"{i}_{j}") for j, name in enumerate(batch)])
+            decision = mw._track_and_check(state, runtime)
+            if i == 6:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "warn"
+                assert decision.count == decision.threshold == 6
+                assert "[a, a, b]→[a, b]" in decision.message
+            elif i == 8:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "hard_stop"
+                assert decision.count == decision.threshold == 8
+            else:
+                assert decision is None
+
+    def test_explicit_cycle_hard_calls_still_hard_stops(self):
+        # Alternating two tools keeps each under Layer 2's per-tool count.
+        # The cycle hard stop is opt-in and still fires at the configured budget.
+        mw = LoopDetectionMiddleware(cycle_hard_calls=50)
+        runtime = _make_runtime()
+        result = None
+        for i, name in enumerate(["web_search", "web_fetch"] * 25):
+            result = mw._apply(_make_state(tool_calls=[_named_call(name, i)]), runtime)
+            if result is not None:
+                break
+        assert i == 49
+        assert _HARD_STOP_MSG in result["messages"][0].content
+
+    def test_alternating_research_topics_warn_once_and_never_hard_stop(self):
+        """60 new-argument search/fetch responses warn once and never hard-stop by default."""
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime()
+        decisions: list = []
+        track = mw._track_and_check
+
+        def track_and_check(state, runtime):
+            decision = track(state, runtime)
+            decisions.append(decision)
+            return decision
+
+        mw._track_and_check = track_and_check
+        for topic in range(30):
+            search = {"name": "web_search", "id": f"call_web_search_{topic}", "args": {"query": f"topic {topic}"}}
+            fetch = {"name": "web_fetch", "id": f"call_web_fetch_{topic}", "args": {"url": f"https://example.com/{topic}"}}
+            for call in (search, fetch):
+                assert mw._apply(_make_state(tool_calls=[call]), runtime) is None
+
+        assert len(decisions) == 60
+        assert all(decision is None or decision.action != "hard_stop" for decision in decisions)
+        warnings = [decision for decision in decisions if decision is not None]
+        assert len(warnings) == 1
+        assert warnings[0].action == "warn"
+        assert warnings[0].detection_layer == "tool_cycle"
+        queued = mw._pending_warnings[_pending_key()]
+        assert len(queued) == 1
+        assert "web_search→web_fetch" in queued[0]
+
+    def test_short_edit_test_loop_is_not_stopped_by_default(self):
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime()
+        for i in range(8):
+            read = {"name": "read_file", "id": f"call_read_{i}", "args": {"path": f"/tmp/file_{i}.py"}}
+            assert mw._apply(_make_state(tool_calls=[read]), runtime) is None
+            assert mw._apply(_make_state(tool_calls=[_bash_call(f"pytest -k case_{i}")]), runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+    def test_exact_warning_precedes_tool_cycle_on_the_same_response(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, cycle_warn_calls=6)
+        runtime = _make_runtime()
+        for i in range(6):
+            # Only the fetch repeats its arguments. Its third call also completes the cycle.
+            call = _named_call("web_search", i) if i % 2 == 0 else _named_call("web_fetch", "same")
+            decision = mw._track_and_check(_make_state(tool_calls=[call]), runtime)
+        assert decision is not None
+        assert decision.detection_layer == "identical_call_set"
+        assert decision.action == "warn"
+        assert not mw._cycle_warned.get(_scope_key())
+
+    def test_alternating_tools_queue_warning_at_budget(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        sequence = ["web_search", "web_fetch"] * 3
+
+        for i, name in enumerate(sequence[:-1]):
+            assert mw._apply(_make_state(tool_calls=[_named_call(name, i)]), runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+        result = mw._apply(_make_state(tool_calls=[_named_call(sequence[-1], len(sequence))]), runtime)
+        assert result is None
+        warning = mw._pending_warnings[_pending_key()][0]
+        assert "LOOP DETECTED" in warning
+        assert "6 model responses" in warning
+        # The cycle warning names the alternation instead of reusing the
+        # identical-call-set text.
+        assert "web_search→web_fetch" in warning
+        assert "repeating the same tool calls" not in warning
+
+    def test_cycle_warning_queued_once(self):
+        mw = LoopDetectionMiddleware(cycle_warn_calls=6, cycle_hard_calls=20)
+        runtime = _make_runtime()
+        for i, name in enumerate(["web_search", "web_fetch"] * 5):
+            mw._apply(_make_state(tool_calls=[_named_call(name, i)]), runtime)
+        assert len(mw._pending_warnings[_pending_key()]) == 1
+
+    def test_alternating_tools_hard_stop_at_budget(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        sequence = ["web_search", "web_fetch"] * 4
+
+        for i, name in enumerate(sequence[:-1]):
+            assert mw._apply(_make_state(tool_calls=[_named_call(name, i)]), runtime) is None
+
+        result = mw._apply(_make_state(tool_calls=[_named_call(sequence[-1], len(sequence))]), runtime)
+        assert result is not None
+        msg = result["messages"][0]
+        assert isinstance(msg, AIMessage)
+        assert msg.tool_calls == []
+        assert _HARD_STOP_MSG in msg.content
+
+    def test_three_tool_cycle_hard_stops(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        sequence = ["a", "b", "c"] * 3
+
+        for i, name in enumerate(sequence[:-1]):
+            assert mw._apply(_make_state(tool_calls=[_named_call(name, i)]), runtime) is None
+
+        result = mw._apply(_make_state(tool_calls=[_named_call(sequence[-1], len(sequence))]), runtime)
+        assert result is not None
+        assert _HARD_STOP_MSG in result["messages"][0].content
+
+    def test_mixed_pattern_does_not_trigger(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, name in enumerate(["a", "b", "a", "c", "a", "b"]):
+            assert mw._apply(_make_state(tool_calls=[_named_call(name, i)]), runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+    def test_cycle_state_is_scoped_by_run(self):
+        mw = self._mw()
+        run_a = _make_runtime(run_id="run-A")
+        run_b = _make_runtime(run_id="run-B")
+        for i, name in enumerate(["web_search", "web_fetch"] * 2):
+            mw._apply(_make_state(tool_calls=[_named_call(name, i)]), run_a)
+            mw._apply(_make_state(tool_calls=[_named_call(name, i)]), run_b)
+        # Interleaving two runs must not stitch their names into one cycle.
+        assert list(mw._cycle_name_history[_scope_key(run_id="run-A")]) == [("web_search",), ("web_fetch",)] * 2
+        assert not mw._pending_warnings.get(_pending_key(run_id="run-A"))
+
+    def test_cycle_state_cleared_on_eviction_and_reset(self):
+        mw = self._mw(max_tracked_threads=1)
+        mw._apply(_make_state(tool_calls=[_named_call("a", 0)]), _make_runtime("thread-0"))
+        mw._apply(_make_state(tool_calls=[_named_call("a", 1)]), _make_runtime("thread-1"))
+        assert _scope_key("thread-0") not in mw._cycle_name_history
+        assert _scope_key("thread-1") in mw._cycle_name_history
+
+        mw.reset("thread-1")
+        assert _scope_key("thread-1") not in mw._cycle_name_history
+        assert _scope_key("thread-1") not in mw._cycle_warned
+
+
 class TestHashToolCalls:
     def test_same_calls_same_hash(self):
         a = _hash_tool_calls([_bash_call("ls")])
@@ -1855,6 +2139,21 @@ class TestFromConfig:
         assert mw.max_tracked_threads == 50
         assert mw.tool_freq_warn == 20
         assert mw.tool_freq_hard_limit == 40
+
+    def test_cycle_fields_mapped(self):
+        config = self._config(cycle_min_len=3, cycle_max_len=6, cycle_warn_calls=100, cycle_hard_calls=200)
+        mw = LoopDetectionMiddleware.from_config(config)
+        assert mw.cycle_min_len == 3
+        assert mw.cycle_max_len == 6
+        assert mw.cycle_warn_calls == 100
+        assert mw.cycle_hard_calls == 200
+
+    def test_from_config_passes_disabled_cycle_hard_stop(self):
+        config = self._config()
+        assert config.cycle_hard_calls is None
+        mw = LoopDetectionMiddleware.from_config(config)
+        assert mw.cycle_hard_calls is None
+        assert mw.release_policy_parameters()["cycle_hard_calls"] is None
 
     def test_overrides_converted_to_tuples(self):
         config = self._config(tool_freq_overrides={"bash": {"warn": 50, "hard_limit": 100}})

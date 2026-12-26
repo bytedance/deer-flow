@@ -46,7 +46,7 @@ completed results remain in the repetition window.
 
 ## Detection layers
 
-Three layers report through `_LoopDecision.detection_layer`, and each one keeps
+Four layers report through `_LoopDecision.detection_layer`, and each one keeps
 its own thresholds:
 
 | Layer | Catches | Warn | Hard stop |
@@ -54,8 +54,11 @@ its own thresholds:
 | `identical_call_set` | the same tool call and the same result, again | 3 occurrences | configured `hard_limit` |
 | `pingpong_cycle` | a period-2/3 pattern that returns to an earlier state | 2 cycles | 3 cycles |
 | `jitter_stagnation` | one tool called with near-identical arguments and no new information | 3 calls | 5 calls |
+| `tool_cycle` | repeating batches of tool names even when arguments and results change | 30 responses | disabled unless `cycle_hard_calls` is set |
 
-Layers are evaluated in that order and the first triggered decision wins.
+A hard stop takes precedence over a warning. When several layers warn on the
+same response, the first warning wins. Disabling the tool-name hard stop leaves
+the result-based stagnation checks in place.
 
 ## Ping-pong cycles
 
