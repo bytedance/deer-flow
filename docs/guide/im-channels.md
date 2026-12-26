@@ -283,13 +283,15 @@ In a DingTalk rich-text message, DeerFlow joins the text fragments in order
 and collects inline images separately. An image with a null or non-string
 `text` field keeps its attachment and contributes no caption text.
 
-DingTalk's Markdown fallback converts same-line code spans with equal-length
-backtick delimiters to bold. For spans with non-space content, it removes one
-ASCII space from each end when both ends are padded. Tables display as labeled
-blockquotes, preserving escaped pipes (`\|`) within cells and empty leading or
-trailing cells so values stay under the correct column labels.
-Each delimiter cell requires hyphens with optional alignment colons and accepts
-space or tab padding. Malformed delimiter rows are left as text.
+DingTalk's Markdown fallback normalizes CRLF and lone CR line endings before
+adapting, so fenced code blocks are recognized and their contents stay literal.
+It converts same-line code spans with equal-length backtick delimiters to bold.
+For spans with non-space content, it removes one ASCII space from each end when
+both ends are padded. Tables display as labeled blockquotes, preserving escaped
+pipes (`\|`) within cells and empty leading or trailing cells so values stay
+under the correct column labels. Each delimiter cell requires hyphens with
+optional alignment colons and accepts space or tab padding. Malformed delimiter
+rows are left as text.
 
 
 DingTalk token caching uses a two-hour fallback when the provider's token lifetime is invalid or no longer than the five-minute refresh margin, avoiding a refresh on every request.

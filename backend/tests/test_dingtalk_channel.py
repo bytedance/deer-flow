@@ -1265,6 +1265,20 @@ class TestAdaptMarkdownForDingtalk:
         assert "```" not in result
         assert "> plain code" in result
 
+    @pytest.mark.parametrize("line_break", ["\r\n", "\r"], ids=["crlf", "cr"])
+    def test_fenced_code_block_with_cr_line_endings_to_blockquote(self, line_break):
+        text = line_break.join(["Hello", "```python", "def foo():", "    return 1", "```", "Done"])
+        result = _adapt_markdown_for_dingtalk(text)
+        assert result == "Hello\n> **python**\n> def foo():\n>     return 1\n\nDone"
+
+    @pytest.mark.parametrize("line_break", ["\r\n", "\r"], ids=["crlf", "cr"])
+    def test_table_and_rule_in_cr_fenced_code_remain_literal(self, line_break):
+        text = line_break.join(["```text", "| A | B |", "|---|---|", "| 1 | 2 |", "---", "```"])
+        assert _adapt_markdown_for_dingtalk(text) == "> **text**\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n> ---\n"
+
+    def test_crlf_horizontal_rule_to_unicode(self):
+        assert _adapt_markdown_for_dingtalk("Above\r\n---\r\nBelow") == "Above\n───────────\nBelow"
+
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
