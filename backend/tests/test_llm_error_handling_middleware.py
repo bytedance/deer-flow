@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -4212,6 +4213,60 @@ def test_fallback_switch_applies_the_fallbacks_own_window() -> None:
     # fallback call is not rejected for length.
     assert len(seen) == 1
     assert [message.content for message in seen[0]] == ["current question"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("wiring", ["standalone", "inner"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_later_fallback_calls_stay_within_the_fallbacks_own_window(mode: str, wiring: str, caplog: pytest.LogCaptureFixture) -> None:
+    from deerflow.agents.middlewares import context_budget_middleware
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+    from deerflow.models.fallbacks import ModelFallback
+
+    fallback = ModelFallback("backup", _FallbackModel("backup"), context_window=4000)
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (fallback,)
+    inner_budget = None
+    if wiring == "inner":
+        middleware.enable_inner_context_budget()
+        inner_budget = ContextBudgetMiddleware(200_000, output_reserve_tokens=4096, fallback_models=(fallback,))
+    runtime = SimpleNamespace(context={})
+    old = HumanMessage(content="word " * 3000)
+    questions = [HumanMessage(content="first question"), HumanMessage(content="follow-up")]
+    seen: list[_FallbackRequest] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request)
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    async def async_handler(request: _FallbackRequest) -> AIMessage:
+        return handler(request)
+
+    def run_sync(request: _FallbackRequest) -> AIMessage:
+        if inner_budget is None:
+            return middleware.wrap_model_call(request, handler)
+        return middleware.wrap_model_call(request, lambda r: inner_budget.wrap_model_call(r, handler))
+
+    async def run_async(request: _FallbackRequest) -> AIMessage:
+        if inner_budget is None:
+            return await middleware.awrap_model_call(request, async_handler)
+        return await middleware.awrap_model_call(request, lambda r: inner_budget.awrap_model_call(r, async_handler))
+
+    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
+    for question in questions:
+        request = _FallbackRequest(model=_FallbackModel("primary"), messages=[old, question], runtime=runtime)
+        if mode == "sync":
+            result = run_sync(request)
+        else:
+            result = await run_async(request)
+        assert result.content == "ok"
+
+    assert [call.model.model_name for call in seen] == ["primary", "backup", "backup"]
+    assert [call.messages for call in seen[1:]] == [[question] for question in questions]
+    assert [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__] == [logging.WARNING, logging.DEBUG]
 
 
 def test_release_policy_lists_the_fallback_chain_without_credentials() -> None:
