@@ -80,6 +80,7 @@ def next_run_at(
     timezone_name: str,
     *,
     now: datetime,
+    consumed_at: datetime | None = None,
 ) -> datetime | None:
     validate_timezone(timezone_name)
     if now.tzinfo is None:
@@ -102,31 +103,48 @@ def next_run_at(
 
     if schedule_type == "cron":
         cron_expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
-        zone = ZoneInfo(timezone_name)
-        local_now = now.astimezone(zone)
-        it = croniter(cron_expr, local_now)
-        next_local = it.get_next(datetime)
+        return _next_cron_run(cron_expr, ZoneInfo(timezone_name), now, consumed_at)
+    if schedule_type == "interval":
+        every_seconds = parse_interval_seconds(schedule_spec)
+        return now.astimezone(UTC) + timedelta(seconds=every_seconds)
+
+    raise ValueError(f"Unsupported schedule_type: {schedule_type}")
+
+
+def _next_cron_run(cron_expr: str, zone: ZoneInfo, now: datetime, consumed_at: datetime | None) -> datetime:
+    # croniter samples random fields when parsing the expression. Keep the
+    # same selection when checking a pending run and advancing past it.
+    it = croniter(cron_expr, now.astimezone(zone))
+
+    def next_after(start: datetime) -> datetime:
+        next_local = it.get_next(datetime, start_time=start.astimezone(zone))
         if next_local.tzinfo is None:
             next_local = next_local.replace(tzinfo=zone)
 
-        # During a daylight-saving fall-back (e.g. 03:00 -> 02:00), an ambiguous
-        # wall-clock hour repeats twice. croniter returns both occurrences (the
-        # first with fold=0, the second with fold=1). For fixed-time tasks
-        # (where neither minute nor hour contains '*'), running twice on the
-        # same calendar day violates the cron contract (Vixie cron / POSIX
-        # behavior). Skip the second occurrence (fold=1) to preserve once-per-day
-        # semantics while letting wildcard schedules (e.g. '0 * * * *') fire each hour.
+        # During a DST fall-back, skip the second occurrence for fixed-time
+        # tasks. Hourly schedules still fire in both occurrences of the hour.
         if next_local.fold == 1 and _is_fixed_time_cron(cron_expr) and _is_ambiguous_datetime(next_local):
             next_local = it.get_next(datetime)
             if next_local.tzinfo is None:
                 next_local = next_local.replace(tzinfo=zone)
 
         return next_local.astimezone(UTC)
-    if schedule_type == "interval":
-        every_seconds = parse_interval_seconds(schedule_spec)
-        return now.astimezone(UTC) + timedelta(seconds=every_seconds)
 
-    raise ValueError(f"Unsupported schedule_type: {schedule_type}")
+    candidate = next_after(now)
+    minute, hour, *_ = cron_expr.split()
+    if consumed_at is None or not (minute.isdecimal() and hour.isdecimal()):
+        return candidate
+
+    # The cursor stores UTC only. Match the nearest nominal day across
+    # small timezone changes, even when the local date crosses midnight.
+    # A late poll can consume yesterday's run, so use the saved due time.
+    due = consumed_at if consumed_at.tzinfo is not None else consumed_at.replace(tzinfo=UTC)
+    if due <= now and timedelta(0) < candidate - due < timedelta(hours=12):
+        # A skipped local date can put two valid runs minutes apart.
+        # Keep both if the saved instant still matches the rule.
+        if next_after(due - timedelta(seconds=1)) == candidate:
+            return next_after(candidate)
+    return candidate
 
 
 def stored_next_run_at(
@@ -148,28 +166,7 @@ def stored_next_run_at(
     instead.
     """
     try:
-        candidate = next_run_at(schedule_type, schedule_spec, timezone_name, now=now)
-        if schedule_type != "cron" or candidate is None or consumed_at is None:
-            return candidate, None
-
-        # Only literal hours and minutes identify a fixed slot. Re-evaluating
-        # a random minute (R) would draw a different time.
-        minute, hour, *_ = str(schedule_spec["cron"]).split()
-        if not (minute.isdecimal() and hour.isdecimal()):
-            return candidate, None
-
-        # The cursor stores UTC only. Match the nearest nominal day across
-        # small timezone changes, even when the local date crosses midnight.
-        # A late poll can consume yesterday's run, so use the saved due time.
-        due = consumed_at if consumed_at.tzinfo is not None else consumed_at.replace(tzinfo=UTC)
-        launched = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
-        if due <= launched and timedelta(0) < candidate - due < timedelta(hours=12):
-            # If the saved instant is still a valid occurrence, keep both.
-            # A skipped local date can put two valid runs minutes apart.
-            first = next_run_at(schedule_type, schedule_spec, timezone_name, now=due - timedelta(seconds=1))
-            if first == candidate:
-                candidate = next_run_at(schedule_type, schedule_spec, timezone_name, now=candidate)
-        return candidate, None
+        return next_run_at(schedule_type, schedule_spec, timezone_name, now=now, consumed_at=consumed_at), None
     except (ValueError, OverflowError, AttributeError) as exc:
         return None, f"{UNSCHEDULABLE_ERROR_PREFIX}{exc}"
 

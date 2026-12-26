@@ -257,6 +257,15 @@ def test_stored_cron_preserves_random_minutes(monkeypatch):
     assert stored_next_run_at("cron", {"cron": "R 9 * * *"}, "UTC", now=due, consumed_at=due) == (due + timedelta(minutes=15), None)
 
 
+def test_stored_cron_keeps_the_selected_day_when_the_offset_changes(monkeypatch):
+    # croniter selects the 15th, then the 1st if the expression is parsed again.
+    draws = iter([56, 0, 72])
+    monkeypatch.setattr("random.randint", lambda *_: next(draws))
+    due = datetime(2027, 7, 15, 8, 30, tzinfo=UTC)
+    spec = {"cron": "30 9 R * *"}
+    assert stored_next_run_at("cron", spec, "UTC", now=due, consumed_at=due) == (datetime(2027, 8, 15, 9, 30, tzinfo=UTC), None)
+
+
 def test_stored_next_run_at_reports_instead_of_raising():
     now = datetime(2026, 11, 8, tzinfo=UTC)
 
