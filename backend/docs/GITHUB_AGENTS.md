@@ -313,6 +313,11 @@ sequenceDiagram
     Mgr->>Mgr: _buffer_followup(thread_id, msg)<br/>(deduped by delivery_id, capped at 20)
     Mgr-->>C2: THREAD_BUSY_MESSAGE (log-only on GitHub)
 
+    opt Watcher falls behind retained progress events
+        SB-->>Mgr: StreamGap
+        Mgr->>SB: subscribe(run-1, last_event_id=latest_available_event_id)
+    end
+
     Note over SB: run-1 completes
     SB-->>Mgr: END_SENTINEL
     Mgr->>Mgr: _drain_followups_for_thread()<br/>(pop up to 10, oldest first)
@@ -320,6 +325,12 @@ sequenceDiagram
     Client-->>Mgr: {run_id: run-2, status: pending}
     Mgr->>SB: subscribe(run-2) (watch again — chains if >10 queued)
 ```
+
+The watcher only needs the end of the run. If it misses progress events, it
+resumes at the latest retained event and keeps waiting. If the stream has
+already been cleaned up or the cursor cannot advance, the manager checks the
+original run's status once before submitting queued comments. If completion
+cannot be confirmed, the comments stay buffered for a later watched run.
 
 Key properties:
 
