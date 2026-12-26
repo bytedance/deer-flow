@@ -129,6 +129,8 @@ def extract_delegations(messages: list[AnyMessage]) -> list[DelegationEntry]:
         if structured is None:
             continue
         entry["status"] = structured["status"]
+        if structured.get("approval_denied"):
+            entry["approval_denied"] = True
         stop_reason = structured.get("stop_reason")
         if stop_reason:
             entry["stop_reason"] = stop_reason
@@ -181,7 +183,10 @@ def _render_entry_line(entry: DelegationEntry) -> str:
     description = _escape_context_text(entry["description"])
     subagent_type = _escape_context_text(entry["subagent_type"])
     acceptance_verdict = validate_acceptance_verdict(entry.get("acceptance_verdict"))
-    guidance = _status_guidance(entry["status"], entry.get("stop_reason"), acceptance_verdict)
+    if entry["status"] == "cancelled" and entry.get("approval_denied") is True:
+        guidance = "approval denied"
+    else:
+        guidance = _status_guidance(entry["status"], entry.get("stop_reason"), acceptance_verdict)
     line = f"- [{status}] {description} (via {subagent_type}; {guidance})"
     result_brief = entry.get("result_brief")
     if result_brief:
