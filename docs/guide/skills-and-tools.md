@@ -753,7 +753,12 @@ Then make sure DeerFlow is running (default at `http://localhost:2026`) and use 
 DEERFLOW_URL=http://localhost:2026            # Unified proxy base URL
 DEERFLOW_GATEWAY_URL=http://localhost:2026    # Gateway API
 DEERFLOW_LANGGRAPH_URL=http://localhost:2026/api/langgraph  # LangGraph API
+DEERFLOW_TOKEN=dfp_...                        # Personal access token, needed when authentication is on
+export DEERFLOW_TOKEN
 ```
+
+Export these variables before starting Claude Code or running the skill's scripts; a plain
+shell assignment is not passed on to them.
 
 See [`skills/public/claude-to-deerflow/SKILL.md`](../../skills/public/claude-to-deerflow/SKILL.md) for the full API reference.
 
