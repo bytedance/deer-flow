@@ -114,8 +114,10 @@ def _default_config() -> ToolOutputConfig:
 def _split_budgetable_content(content: Any) -> tuple[str | None, list[Any]]:
     """Render text/JSON for budgeting, retaining other blocks for the provider.
 
-    JSON blocks count even when mixed with media. Legacy text/image results
-    without JSON keep their existing pass-through behavior.
+    Only standard text blocks and legacy untyped text dicts are budgeted;
+    media, reasoning and unknown blocks stay retained even when they carry a
+    ``text`` field. JSON blocks count even when mixed with media. Legacy
+    text/image results without JSON keep their existing pass-through behavior.
     """
     if isinstance(content, str):
         return content, []
@@ -133,7 +135,7 @@ def _split_budgetable_content(content: Any) -> tuple[str | None, list[Any]]:
                     pieces.append(json.dumps(part["json"], ensure_ascii=False))
                 except (TypeError, ValueError):
                     pieces.append(str(part["json"]))
-            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            elif isinstance(part, dict) and part.get("type") in (None, "text") and isinstance(part.get("text"), str):
                 pieces.append(part["text"])
             else:
                 retained.append(part)

@@ -143,6 +143,20 @@ class TestMessageText:
     def test_list_with_image_returns_none(self):
         assert _message_text([{"type": "image", "data": "..."}]) is None
 
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+            {"type": "reasoning", "text": "x" * 100},
+            {"type": "unknown_block", "text": "x" * 100},
+            {"type": "output_text", "text": "x" * 100},
+        ],
+        ids=["captioned-image", "reasoning", "unknown", "provider-output-text"],
+    )
+    def test_non_text_blocks_keep_their_text_field_retained(self, block):
+        assert _message_text([{"type": "text", "text": "x" * 100}, block]) is None
+        assert _message_text([block]) is None
+
     def test_empty_list(self):
         assert _message_text([]) is None
 
@@ -196,6 +210,33 @@ class TestStructuredJsonMindIEBudget:
         assert "Full query_rows output saved to" in visible
         assert "BINARY_SENTINEL" not in visible
         assert "x" * 10_000 not in visible
+        assert message.content[0]["json"] == payload
+
+    def test_mixed_json_and_captioned_image_externalizes_without_losing_media(self, tmp_path):
+        payload = {"rows": ["x" * 10_000], "answer": "TAIL_SENTINEL"}
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,BINARY_SENTINEL"},
+            "text": "caption",
+        }
+        message = ToolMessage(
+            content=[{"type": "json", "json": payload}, image],
+            name="query_rows",
+            tool_call_id="call_rows_caption",
+        )
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=100, preview_head_chars=20, preview_tail_chars=10))
+
+        result = middleware.wrap_tool_call(_make_request(tool_name="query_rows", outputs_path=str(tmp_path)), lambda _: message)
+
+        assert result is not message
+        assert isinstance(result.content, list)
+        assert image in result.content
+        texts = [part["text"] for part in result.content if isinstance(part, dict) and part.get("type") == "text"]
+        assert len(texts) == 1
+        assert "Full query_rows output saved to" in texts[0]
+        assert "caption" not in texts[0]
+        assert "BINARY_SENTINEL" not in texts[0]
+        assert "x" * 10_000 not in texts[0]
         assert message.content[0]["json"] == payload
 
     @pytest.mark.anyio
@@ -571,6 +612,33 @@ class TestNeedsBudget:
     def test_multimodal_does_not_need_budget(self):
         config = ToolOutputConfig(externalize_min_chars=10)
         msg = ToolMessage(content=[{"type": "image", "data": "x" * 100}], name="tool", tool_call_id="tc-1")
+        assert _needs_budget(msg, config) is False
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "x" * 100},
+            {"type": "reasoning", "text": "x" * 100},
+            {"type": "unknown_block", "text": "x" * 100},
+            {"type": "output_text", "text": "x" * 100},
+        ],
+        ids=["captioned-image", "reasoning", "unknown", "provider-output-text"],
+    )
+    def test_non_text_blocks_with_text_field_do_not_need_budget(self, block):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        msg = ToolMessage(content=[block], name="tool", tool_call_id="tc-1")
+        assert _needs_budget(msg, config) is False
+
+    def test_mixed_text_and_captioned_image_does_not_need_budget(self):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        msg = ToolMessage(
+            content=[
+                {"type": "text", "text": "x" * 100},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+            ],
+            name="tool",
+            tool_call_id="tc-1",
+        )
         assert _needs_budget(msg, config) is False
 
     def test_structured_json_output_needs_budget(self):
@@ -1584,6 +1652,25 @@ class TestWrapToolCallCommand:
         result = mw.wrap_tool_call(_make_request(), lambda _: command)
         assert result is command
 
+    def test_command_with_captioned_image_is_unchanged(self, tmp_path):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        mw = ToolOutputBudgetMiddleware(config=config)
+        tool_msg = ToolMessage(
+            content=[
+                {"type": "text", "text": "x" * 100},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+            ],
+            name="present_files",
+            tool_call_id="tc-cmd-mix",
+        )
+        command = Command(update={"messages": [tool_msg]})
+        req = _make_request(tool_name="present_files", outputs_path=str(tmp_path))
+
+        result = mw.wrap_tool_call(req, lambda _: command)
+
+        assert result is command
+        assert not (tmp_path / config.storage_subdir).exists()
+
 
 class TestWrapToolCallEdgeCases:
     def test_none_content_passes_through(self):
@@ -1729,6 +1816,28 @@ class TestMCPContentAndArtifact:
         result = mw.wrap_tool_call(req, lambda _: msg)
 
         assert result is msg
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+            {"type": "reasoning", "text": "x" * 100},
+            {"type": "unknown_block", "text": "x" * 100},
+            {"type": "output_text", "text": "x" * 100},
+        ],
+        ids=["captioned-image", "reasoning", "unknown", "provider-output-text"],
+    )
+    def test_mixed_text_and_non_text_block_with_text_field_is_skipped(self, block, tmp_path):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        mw = ToolOutputBudgetMiddleware(config=config)
+        content = [{"type": "text", "text": "x" * 100}, block]
+        msg = ToolMessage(content=content, name="mcp_tool", tool_call_id="tc-mix-text")
+        req = _make_request(tool_name="mcp_tool", outputs_path=str(tmp_path))
+
+        result = mw.wrap_tool_call(req, lambda _: msg)
+
+        assert result is msg
+        assert not (tmp_path / config.storage_subdir).exists()
 
     def test_small_text_blocks_pass_through(self):
         config = ToolOutputConfig(externalize_min_chars=1000)
@@ -2298,6 +2407,21 @@ class TestPatchModelMessages:
         assert result is not None
         assert isinstance(result[0].content, str)
         assert "omitted" in result[0].content
+
+    def test_mixed_text_and_captioned_image_history_is_unchanged(self):
+        config = ToolOutputConfig(fallback_max_chars=50, fallback_head_chars=20, fallback_tail_chars=10)
+        messages = [
+            ToolMessage(
+                content=[
+                    {"type": "text", "text": "x" * 100},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+                ],
+                name="tool",
+                tool_call_id="tc-1",
+            )
+        ]
+
+        assert _patch_model_messages(messages, config) is None
 
 
 # ===========================================================================
