@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import io
 import json
 import logging
@@ -79,7 +80,7 @@ from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_reco
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
 from deerflow.sandbox.search import GrepCoverage, GrepMatch, normalize_sandbox_path
-from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
+from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE, host_bash_disabled_message
 from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import await_drained
@@ -2617,6 +2618,16 @@ def _sandbox_capacity_result(runtime: Runtime, error: SandboxCapacityExceededErr
     )
 
 
+def _host_bash_disabled_message(sandbox: Sandbox, runtime: Runtime) -> str | None:
+    """Return the refusal message when host bash is disallowed for the active sandbox."""
+    if isinstance(sandbox, LocalSandbox) or is_local_sandbox(runtime):
+        return LOCAL_HOST_BASH_DISABLED_MESSAGE
+    provider = get_initialized_sandbox_provider()
+    if provider is not None and inspect.getattr_static(provider, "supports_isolated_bash", None) is False:
+        return host_bash_disabled_message(type(provider).__name__)
+    return None
+
+
 async def _run_sync_tool_after_async_sandbox_init(
     func: Callable[..., str | ToolMessage] | None,
     runtime: Runtime,
@@ -2631,6 +2642,11 @@ async def _run_sync_tool_after_async_sandbox_init(
             if func is None:
                 text = "Error: Tool implementation not available"
                 return _error_result(text, None) if _error_result else text
+
+            if func is bash_tool.func:
+                disabled_message = _host_bash_disabled_message(sandbox, runtime)
+                if disabled_message is not None:
+                    return f"Error: {disabled_message}"
 
             owner = sandbox_tool_owner(runtime)
             signal_cancel = None
@@ -3181,8 +3197,9 @@ def bash_tool(runtime: Runtime, command: str, description: str = "") -> str | To
     redaction_env = None
     try:
         sandbox = ensure_sandbox_initialized(runtime)
-        if isinstance(sandbox, LocalSandbox) or is_local_sandbox(runtime):
-            return f"Error: {LOCAL_HOST_BASH_DISABLED_MESSAGE}"
+        disabled_message = _host_bash_disabled_message(sandbox, runtime)
+        if disabled_message is not None:
+            return f"Error: {disabled_message}"
         # Only the active skill's explicitly resolved secrets belong here.
         injected_env = read_active_secrets(getattr(runtime, "context", None)) or None
         identity_prefix = _channel_identity_prefix(runtime)
