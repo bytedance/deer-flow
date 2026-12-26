@@ -2382,8 +2382,7 @@ async def test_first_tool_requires_a_serving_pod(cold_pod, managed, asynchronous
             return await tools.ensure_sandbox_initialized_async(runtime)
         return await asyncio.to_thread(tools.ensure_sandbox_initialized, runtime)
 
-    token = tools._SANDBOX_AUTHORIZATION_CHECKED.set(True)
-    try:
+    async with tools.sandbox_authorization_scope_async(runtime):
         if case == "healthy":
             client = await first_tool()
             assert client is not None and client is state.provider.get("cold-pod")
@@ -2397,8 +2396,6 @@ async def test_first_tool_requires_a_serving_pod(cold_pod, managed, asynchronous
             assert await first_tool() is state.provider.get("cold-pod")
             assert state.probes == ["a", "b"]
         assert state.sdk_requests == []
-    finally:
-        tools._SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 @pytest.mark.asyncio
@@ -2465,8 +2462,7 @@ async def test_cold_tools_wait_for_successor_after_service_disappears_and_return
             return await tools.ensure_sandbox_initialized_async(runtime)
         return await asyncio.to_thread(tools.ensure_sandbox_initialized, runtime)
 
-    token = tools._SANDBOX_AUTHORIZATION_CHECKED.set(True)
-    try:
+    async with tools.sandbox_authorization_scope_async(runtime):
         with pytest.raises(SandboxRecoveryDeferredError):
             await acquire()
         service_present = True
@@ -2491,8 +2487,6 @@ async def test_cold_tools_wait_for_successor_after_service_disappears_and_return
         assert len(state.sdk_requests) == 2
         await acquire()
         assert len(state.sdk_requests) == 2
-    finally:
-        tools._SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 @pytest.mark.parametrize(
