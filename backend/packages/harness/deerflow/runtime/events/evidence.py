@@ -11,3 +11,5 @@ class JournalSealReceipt:
     event_count: int
     retention_revision: int
     session_factory: object
+    skill_observations: tuple[str, ...] = ()
+    skill_owner_id: str | None = None

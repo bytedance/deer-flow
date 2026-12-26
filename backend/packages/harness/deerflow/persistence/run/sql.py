@@ -196,7 +196,7 @@ class RunRepository(RunStore):
 
     @staticmethod
     def _row_to_dict(row: RunRow) -> dict[str, Any]:
-        d = row.to_dict()
+        d = row.to_dict(exclude={"evidence_skill_observations"})
         # Remap JSON columns to match RunStore interface
         d["metadata"] = d.pop("metadata_json", {})
         d["kwargs"] = d.pop("kwargs_json", {})
@@ -317,13 +317,21 @@ class RunRepository(RunStore):
                 .where(
                     RunRow.run_id == run_id,
                     RunRow.thread_id == receipt.thread_id,
+                    RunRow.user_id == receipt.skill_owner_id if receipt.skill_observations else True,
                     RunRow.owner_worker_id == owner_worker_id,
                     or_(RunRow.lease_expires_at.is_(None), RunRow.lease_expires_at > datetime.now(UTC)),
                     RunRow.evidence_retention_revision == receipt.retention_revision,
                     RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
                     RunRow.evidence_seal_state == "pending",
                 )
-                .values(evidence_seal_state="sealed", evidence_revision=uuid4().hex, evidence_upper_seq=receipt.upper_event_seq, evidence_event_count=receipt.event_count, change_seq=change_seq)
+                .values(
+                    evidence_seal_state="sealed",
+                    evidence_revision=uuid4().hex,
+                    evidence_upper_seq=receipt.upper_event_seq,
+                    evidence_event_count=receipt.event_count,
+                    evidence_skill_observations=list(receipt.skill_observations) or None,
+                    change_seq=change_seq,
+                )
             )
             await session.commit()
             return result.rowcount != 0

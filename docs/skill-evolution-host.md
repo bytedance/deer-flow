@@ -52,6 +52,29 @@ Ordinary host logs omit candidate contents and raw model errors. Security scans
 still send candidate text to the configured model, and operator-enabled tracing
 may retain its prompts; apply your provider and tracing data-retention policies.
 
+## Discover custom skills loaded during a run
+
+For a sealed run, read `CompletedRunSnapshot.skill_observations` before
+inspecting individual events. For example, a lead agent that loads
+`/csv-report` and then reads the same skill again yields
+`("csv-report",)`. A chat message mentioning the name alone yields no
+observation. The host uses the custom directory name even when the display
+name in the file differs.
+
+The journal records successful explicit activations and configured skill
+reads, including partial reads. It retains the first 64 distinct skill paths
+across categories. Only unambiguous direct custom skill names enter this
+projection, once each in load order. The worker seals them alongside the
+event bounds, so a truncated event preview or a restart cannot hide a
+recorded name. Deleting run evidence invalidates the snapshot and clears
+the names. This projection stores no additional skill bodies or paths.
+
+Treat an empty tuple as unknown. Earlier hosts, partial runs, shell reads,
+subagents and loads beyond the journal cap can leave no observations.
+A load does not prove that the model followed the skill or that the current
+revision matches what it saw. Check the evidence and call `read_skill` under
+the extension's own grant before proposing a change.
+
 ## Integrate a plugin
 
 Acquire the two optional dependencies in the extension service's `start(deps)`.

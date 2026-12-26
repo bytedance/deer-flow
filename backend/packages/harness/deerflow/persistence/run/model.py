@@ -78,6 +78,8 @@ class RunRow(Base):
     evidence_revision: Mapped[str | None] = mapped_column(String(64), nullable=True, default=lambda: uuid4().hex)
     evidence_upper_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     evidence_event_count: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Custom skill directory names in first-load order, bound to the evidence seal.
+    evidence_skill_observations: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     evidence_retention_revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
     # Server-owned origin kind of the run (``deerflow_origin``: schedule,
     # im_channel, github, extension, mcp_notification). NULL means an

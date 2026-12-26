@@ -14,7 +14,7 @@ from support.postgres import asyncpg_test_url
 from deerflow.persistence import bootstrap
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
-HEAD = "0070_group_shared_agents"
+HEAD = "0071_skill_observations"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISIONS = ("0067_batch_item_provider_backoff", UPSTREAM_HEAD)

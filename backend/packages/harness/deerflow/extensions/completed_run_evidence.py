@@ -140,6 +140,7 @@ class HostCompletedRunEvidenceReader:
             RunRow.evidence_revision,
             RunRow.evidence_upper_seq,
             RunRow.evidence_event_count,
+            RunRow.evidence_skill_observations,
             RunRow.evidence_retention_revision,
             RunRow.lease_expires_at,
         ]
@@ -212,6 +213,7 @@ class HostCompletedRunEvidenceReader:
                 seal_error=run.evidence_seal_error,
                 upper_event_seq=upper or 0,
                 event_count=count or 0,
+                skill_observations=tuple(run.evidence_skill_observations or ()) if seal == "sealed" else (),
             )
             if _size(snap) > limits.max_bytes:
                 raise HostCapabilityError("LIMIT_EXCEEDED", "snapshot envelope exceeds byte budget")

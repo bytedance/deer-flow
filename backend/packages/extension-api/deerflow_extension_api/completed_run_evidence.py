@@ -43,6 +43,8 @@ class CompletedRunSnapshot:
         "Skill loading and actual content hashes are unknown unless recorded.",
     )
     expires_at: str | None = None
+    # Best-effort custom skill directory names, in first-load order. Empty
+    # includes unknown coverage. Each read or mutation still needs its own grant.
     skill_observations: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

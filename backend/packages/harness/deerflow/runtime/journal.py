@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, cast
@@ -937,7 +938,7 @@ class RunJournal(BaseCallbackHandler):
         No event-store or other loop-bound work happens on this producer path.
         """
         with self._skill_usage_lock:
-            if self._closed:
+            if self._closed or not self._accepting_evidence:
                 return
             path = usage.get("path")
             content = usage.get("content")
@@ -950,6 +951,21 @@ class RunJournal(BaseCallbackHandler):
                 snapshot["content"] = content[:MAX_SKILL_SNAPSHOT_CHARS]
                 snapshot["partial"] = True
             self._skill_usages[path] = snapshot
+
+    def _observed_custom_skills(self) -> tuple[str, ...]:
+        """Project only host-recorded loads. A display name can come from YAML."""
+        names: dict[str, None] = {}
+        with self._skill_usage_lock:
+            for path, usage in self._skill_usages.items():
+                if usage.get("category") != "custom":
+                    continue
+                # Only direct custom directories identify mutation targets.
+                # Reject ambiguous nested paths rather than guessing an owner.
+                _, _, relative = path.partition("/custom/")
+                name, _, filename = relative.partition("/")
+                if filename == "SKILL.md" and len(name) <= 64 and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+                    names[name] = None
+        return tuple(names)
 
     @staticmethod
     def _message_identity(message: BaseMessage) -> str | None:
@@ -1960,6 +1976,10 @@ class RunJournal(BaseCallbackHandler):
                 receipt = await self._store.evidence_receipt(self.thread_id, self.run_id)
                 if self._abandoned:
                     raise RuntimeError(f"RunJournal for run {self.run_id} was force-closed during evidence bounds capture")
+                if receipt is not None and isinstance(self._evidence_owner_id, str):
+                    names = self._observed_custom_skills()
+                    if names:
+                        return replace(receipt, skill_observations=names, skill_owner_id=self._evidence_owner_id)
                 return receipt
             return None
 
