@@ -33,6 +33,10 @@ try:
     # Capture these before callers (and tests) can substitute the module name.
     _duckdb_extract_statements = getattr(duckdb, "extract_statements", None)
     _DuckDBStatementType = getattr(duckdb, "StatementType", None)
+    # DuckDB 2.x con.sql() returns a relation for every statement (including
+    # DDL/DML counts and RETURNING); 1.x returns None for statements without a
+    # query result.
+    _DUCKDB_COMMAND_RELATIONS = int(duckdb.__version__.split(".", 1)[0]) >= 2
 except ImportError:
     raise SystemExit(
         "Missing duckdb. Prepare this Python environment with: python -m pip install duckdb openpyxl"
@@ -533,6 +537,7 @@ def action_query(
 ) -> str:
     """Execute a SQL query and return/export results."""
     relation = None
+    result = None
     rows = None
     try:
         # A previous unfinished result would make con.sql fail while binding a
@@ -553,11 +558,11 @@ def action_query(
             else None
         )
         query = sql
-        is_select = False
+        use_relation = _DUCKDB_COMMAND_RELATIONS
         if statements is not None:
             if len(statements) > 1:
                 # Run every leading statement once, then validate and fetch the
-                # final statement through the single-SELECT path below.
+                # final statement through the relation path below.
                 for statement in statements[:-1]:
                     prefix_result = con.execute(statement.query)
                     complete = getattr(con, "complete", None)
@@ -568,23 +573,27 @@ def action_query(
             if statements:
                 final_statement = statements[-1]
                 query = final_statement.query
-                is_select = final_statement.type == _DuckDBStatementType.SELECT
-        if is_select:
+                use_relation = _DUCKDB_COMMAND_RELATIONS or (
+                    final_statement.type == _DuckDBStatementType.SELECT
+                )
+        if use_relation:
             relation = con.sql(query)
+            if relation is None:
+                raise ValueError("SQL statement produced no result relation")
             columns = [desc[0] for desc in relation.description]
             column_types = [desc[1] for desc in relation.description]
         else:
-            # Commands such as COPY and CREATE return no relation from con.sql();
-            # execute them through the cursor path once, without retrying.
+            # DuckDB 1.x con.sql() returns None for commands and most non-SELECT
+            # statements after executing them; use the cursor path so COPY/CREATE
+            # keep their Count result and the statement runs once.
             result = con.execute(query)
             columns = [desc[0] for desc in result.description]
             column_types = [desc[1] for desc in result.description]
-            rows = result.fetchall()
     except Exception as e:
         _raise_sql_query_error(e, con, table_map)
 
-    if relation is not None:
-        try:
+    try:
+        if relation is not None:
             if (
                 output_file
                 and os.path.splitext(output_file)[1].lower() == ".json"
@@ -595,10 +604,25 @@ def action_query(
                 )
             else:
                 rows = relation.fetchall()
-        except ValueError:
-            raise
-        except Exception as e:
-            _raise_sql_query_error(e, con, table_map)
+        else:
+            if (
+                output_file
+                and os.path.splitext(output_file)[1].lower() == ".json"
+                and len(set(columns)) == len(columns)
+                and any(_infinite_map_key_type(t) for t in column_types)
+            ):
+                # DuckDB 1.x cannot probe a non-SELECT cursor result without
+                # re-executing the statement; fail closed before fetching it.
+                raise ValueError(
+                    "JSON export cannot verify infinite MAP keys for this "
+                    "statement result before fetching on DuckDB 1.x. "
+                    "Use map_entries(<column>) or CAST the MAP keys to VARCHAR."
+                )
+            rows = result.fetchall()
+    except ValueError:
+        raise
+    except Exception as e:
+        _raise_sql_query_error(e, con, table_map)
 
     # Format output
     if output_file:
@@ -891,15 +915,13 @@ def _has_unnamed_fields(column_type: object) -> bool:
     return any(_has_unnamed_fields(child) for _, child in children)
 
 
-def _has_unnamed_rows(column_type: object) -> bool:
-    """Whether a type contains an unnamed ROW (STRUCT or TUPLE)."""
+def _has_unnamed_structs(column_type: object) -> bool:
+    """Whether a type contains an unnamed STRUCT (DuckDB 1.x ROW)."""
     type_id = getattr(column_type, "id", None)
     children = _type_children(column_type)
-    if type_id == "tuple" or (
-        type_id == "struct" and any(not name for name, _ in children)
-    ):
+    if type_id == "struct" and any(not name for name, _ in children):
         return True
-    return any(_has_unnamed_rows(child) for _, child in children)
+    return any(_has_unnamed_structs(child) for _, child in children)
 
 
 def _unnamed_field_prefix(children: Sequence[tuple[str, object]]) -> str:
@@ -915,7 +937,7 @@ def _materializable_type_sql(column_type: object) -> str:
     """Describe a type that DuckDB can store in a temporary table."""
     type_id = getattr(column_type, "id", None)
     children = _type_children(column_type)
-    if type_id in ("struct", "tuple") and _has_unnamed_rows(column_type):
+    if type_id == "struct" and _has_unnamed_structs(column_type):
         prefix = _unnamed_field_prefix(children)
         fields = ", ".join(
             f"{_quote_identifier(name or f'{prefix}{index}')} "
@@ -923,14 +945,14 @@ def _materializable_type_sql(column_type: object) -> str:
             for index, (name, child_type) in enumerate(children)
         )
         return f"STRUCT({fields})"
-    if type_id in ("list", "array") and children and _has_unnamed_rows(column_type):
+    if type_id in ("list", "array") and children and _has_unnamed_structs(column_type):
         return f"{_materializable_type_sql(children[0][1])}[]"
-    if type_id == "map" and len(children) >= 2 and _has_unnamed_rows(column_type):
+    if type_id == "map" and len(children) >= 2 and _has_unnamed_structs(column_type):
         return (
             f"MAP({_materializable_type_sql(children[0][1])}, "
             f"{_materializable_type_sql(children[1][1])})"
         )
-    if type_id == "union" and _has_unnamed_rows(column_type):
+    if type_id == "union" and _has_unnamed_structs(column_type):
         members = ", ".join(
             f"{_quote_identifier(name)} {_materializable_type_sql(child_type)}"
             for name, child_type in children
@@ -951,8 +973,8 @@ def _restore_unnamed_structs(value: object, column_type: object) -> object:
         return None
     type_id = getattr(column_type, "id", None)
     children = _type_children(column_type)
-    if type_id in ("struct", "tuple"):
-        if type_id == "tuple" or any(not name for name, _ in children):
+    if type_id == "struct":
+        if any(not name for name, _ in children):
             if not isinstance(value, dict):
                 return value
             prefix = _unnamed_field_prefix(children)
@@ -962,17 +984,17 @@ def _restore_unnamed_structs(value: object, column_type: object) -> object:
                 )
                 for index, (name, child_type) in enumerate(children)
             )
-        if _has_unnamed_rows(column_type) and isinstance(value, dict):
+        if _has_unnamed_structs(column_type) and isinstance(value, dict):
             return {
                 name: _restore_unnamed_structs(value.get(name), child_type)
                 for name, child_type in children
             }
         return value
-    if type_id in ("list", "array") and children and _has_unnamed_rows(column_type):
+    if type_id in ("list", "array") and children and _has_unnamed_structs(column_type):
         if not isinstance(value, (list, tuple)):
             return value
         return [_restore_unnamed_structs(item, children[0][1]) for item in value]
-    if type_id == "map" and len(children) >= 2 and _has_unnamed_rows(column_type):
+    if type_id == "map" and len(children) >= 2 and _has_unnamed_structs(column_type):
         if not isinstance(value, dict):
             return value
         key_type, value_type = children[0][1], children[1][1]
@@ -999,28 +1021,32 @@ def _restore_unnamed_structs(value: object, column_type: object) -> object:
             except TypeError:
                 return value
         return restored
-    if (
-        type_id == "union"
-        and _has_unnamed_rows(column_type)
-        and isinstance(value, dict)
-    ):
-        for name, child_type in children:
-            if not name or not _has_unnamed_rows(child_type):
-                continue
-            child_id = getattr(child_type, "id", None)
-            if child_id not in ("struct", "tuple"):
-                continue
-            child_children = _type_children(child_type)
-            if child_id == "tuple" or any(not field for field, _ in child_children):
-                prefix = _unnamed_field_prefix(child_children)
-                keys = {
-                    field or f"{prefix}{index}"
-                    for index, (field, _) in enumerate(child_children)
-                }
-            else:
-                keys = {field for field, _ in child_children}
-            if set(value) == keys:
-                return _restore_unnamed_structs(value, child_type)
+    if type_id == "union" and _has_unnamed_structs(column_type):
+        if isinstance(value, dict):
+            for name, child_type in children:
+                if not name or not _has_unnamed_structs(child_type):
+                    continue
+                if getattr(child_type, "id", None) != "struct":
+                    continue
+                child_children = _type_children(child_type)
+                if any(not field for field, _ in child_children):
+                    prefix = _unnamed_field_prefix(child_children)
+                    keys = {
+                        field or f"{prefix}{index}"
+                        for index, (field, _) in enumerate(child_children)
+                    }
+                else:
+                    keys = {field for field, _ in child_children}
+                if set(value) == keys:
+                    return _restore_unnamed_structs(value, child_type)
+        if isinstance(value, (list, tuple)):
+            for name, child_type in children:
+                if (
+                    name
+                    and _has_unnamed_structs(child_type)
+                    and getattr(child_type, "id", None) in ("list", "array")
+                ):
+                    return _restore_unnamed_structs(value, child_type)
         return value
     return value
 
@@ -1064,18 +1090,18 @@ def _fetch_rows_with_infinite_map_check(
         probe_predicates.append(f"coalesce({predicate}, false)")
 
     table = _quote_identifier(f"__map_key_check_{uuid.uuid4().hex}")
-    unnamed_row_positions = {
+    unnamed_positions = {
         position
         for position, column_type in enumerate(column_types, start=1)
-        if _has_unnamed_rows(column_type)
+        if _has_unnamed_structs(column_type)
     }
-    if unnamed_row_positions:
-        # Store unnamed ROW columns as named STRUCTs in the temp table (DuckDB
-        # 1.5 cannot materialize them) and convert the fetched cells back.
+    if unnamed_positions:
+        # DuckDB 1.x cannot materialize an unnamed STRUCT in a temp table. Store
+        # those unrelated columns as named STRUCTs and restore the fetched cells.
         projections = ", ".join(
             (
                 f"CAST(#{position} AS {_materializable_type_sql(column_type)})"
-                if position in unnamed_row_positions
+                if position in unnamed_positions
                 else f"#{position}"
             )
             + f" AS c{position}"
@@ -1107,11 +1133,11 @@ def _fetch_rows_with_infinite_map_check(
                     "or CAST the keys to VARCHAR."
                 )
         rows = con.execute(f"SELECT * FROM {table}").fetchall()
-        if unnamed_row_positions:
+        if unnamed_positions:
             rows = [
                 tuple(
                     _restore_unnamed_structs(value, column_types[index])
-                    if index + 1 in unnamed_row_positions
+                    if index + 1 in unnamed_positions
                     else value
                     for index, value in enumerate(row)
                 )

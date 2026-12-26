@@ -176,9 +176,11 @@ the export stops before opening the output file because DuckDB maps it to the
 same Python boundary value as a finite date or timestamp. Use
 `map_entries(<column>)` to export key-value pairs as a list, or CAST the keys to
 one plain type, such as `VARCHAR`, to keep both entries. Two keys that would be
-written as the same JSON text also stop the export. Multi-statement SQL is
-checked on its final SELECT, and unrelated ROW columns without a checked MAP
-keep exporting.
+written as the same JSON text also stop the export. Every result-producing
+statement is checked, including `INSERT`/`UPDATE`/`DELETE ... RETURNING` and the
+final statement of multi-statement SQL; unrelated ROW columns without a checked
+MAP keep exporting. On DuckDB 1.x, non-SELECT results with DATE/TIMESTAMP MAP
+columns are rejected before fetching.
 
 ### Parameters
 
