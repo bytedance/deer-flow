@@ -58,7 +58,8 @@ If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
 
 When stdout is not UTF-8, as on Windows when it is redirected or piped and uses
-the ANSI code page, `--json` records escape non-ASCII characters (`✅`), and
+the ANSI code page, both streaming `--json` and `deerflow threads list --json`
+escape non-ASCII characters so a JSON parser can recover the original text.
 `--print` replaces the characters the code page cannot encode with `?` instead
 of failing. Set `PYTHONUTF8=1` to write UTF-8 instead.
 

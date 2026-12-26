@@ -4,7 +4,7 @@ import errno
 import io
 import json
 import os
-from contextlib import suppress
+from contextlib import redirect_stdout, suppress
 from io import StringIO
 from types import SimpleNamespace
 
@@ -465,6 +465,22 @@ def test_main_threads_list_json_emits_one_thread_list_document(monkeypatch, caps
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == _THREADS
     assert session.calls == [(20, "updated_at")]
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "utf-8", "cp65001", "utf-8-sig", None])
+def test_main_threads_list_json_preserves_unicode_titles(monkeypatch, encoding):
+    title = "测试 📊"
+    document = {"thread_list": [{"thread_id": "work", "title": title}]}
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
+    buffer = io.BytesIO()
+    stdout = io.TextIOWrapper(buffer, encoding=encoding) if encoding else StringIO()
+    with stdout, redirect_stdout(stdout):
+        assert cli.main(["threads", "list", "--json"]) == 0
+        output = buffer.getvalue().decode(encoding) if encoding else stdout.getvalue()
+
+    assert json.loads(output) == document
+    if encoding != "gbk":
+        assert title in output
 
 
 def test_main_threads_list_passes_the_limit(monkeypatch, capsys):
