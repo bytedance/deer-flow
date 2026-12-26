@@ -21,6 +21,7 @@ from collections.abc import Iterable
 
 from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthorizationProvider, AuthzDecision, AuthzRequest
+from deerflow.authz.verdict import require_bool_allow
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailReason, GuardrailRequest
 
 
@@ -135,6 +136,12 @@ class GuardrailAuthorizationAdapter:
         if infrastructure_decision := self._infrastructure_decision(request):
             return infrastructure_decision
         decision = self._provider.authorize(self._to_authz(request))
+        # ``AuthzDecision`` is a plain dataclass, so a provider can return
+        # ``AuthzDecision(allow="false")``. The truthy string would be read as
+        # an allow downstream, so the verdict is checked here: one that carries
+        # no real bool carries no decision at all. The check is on the exact
+        # type, so "false" and 1 are both refused.
+        require_bool_allow(decision, provider="AuthorizationProvider", method_name="authorize")
         return self._to_guardrail(decision)
 
     async def aevaluate(self, request: GuardrailRequest) -> GuardrailDecision:
@@ -145,4 +152,7 @@ class GuardrailAuthorizationAdapter:
         if infrastructure_decision := self._infrastructure_decision(request):
             return infrastructure_decision
         decision = await self._provider.aauthorize(self._to_authz(request))
+        # Same rule as the sync path: a verdict without a real bool carries no
+        # decision.
+        require_bool_allow(decision, provider="AuthorizationProvider", method_name="aauthorize")
         return self._to_guardrail(decision)

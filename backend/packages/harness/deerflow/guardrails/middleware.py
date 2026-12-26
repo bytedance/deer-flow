@@ -15,6 +15,7 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.audit_context import GUARDRAIL_RECORDER_CONTEXT_KEY, resolve_audit_recorder
 from deerflow.authz.outcome import AuthorizationOutcome, put_authorization_outcome
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.authz.verdict import MalformedVerdictError, require_bool_allow
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason, GuardrailRequest
 from deerflow.runtime.events.catalog import MIDDLEWARE_GUARDRAIL_TAG
 from deerflow.runtime.user_context import resolve_runtime_owner
@@ -119,7 +120,14 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             status="error",
         )
 
-    def _build_authorization_outcome(self, decision: GuardrailDecision) -> AuthorizationOutcome:
+    def _build_authorization_outcome(self, decision: GuardrailDecision, *, degraded: bool = False) -> AuthorizationOutcome:
+        """Build the outcome an observer reads.
+
+        ``degraded`` marks an allow that the fail-open policy produced because
+        the evaluator produced no usable decision. Such a call is not a policy
+        allow, so an observer reading only ``decision`` would otherwise see a
+        clean allow that no policy ever granted.
+        """
         resolved_policy_id, policy_version = self._resolve_policy_identity()
         policy_id = decision.policy_id or resolved_policy_id
         reason_codes = tuple(reason.code for reason in decision.reasons if reason.code)
@@ -128,6 +136,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             policy_id=policy_id,
             policy_version=policy_version,
             reason_codes=reason_codes,
+            degraded=degraded,
         )
 
     def _record_guardrail_event(
@@ -190,9 +199,43 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         gr = self._build_request(request, context)
         try:
             decision = self.provider.evaluate(gr)
+            # A verdict whose allow is not a real bool carries no decision, so
+            # it is a provider failure rather than an allow. The check is on
+            # the exact type: "false" and 1 are both truthy, so only a native
+            # bool decides.
+            require_bool_allow(decision, provider="GuardrailProvider", method_name="evaluate")
         except GraphBubbleUp:
             # Preserve LangGraph control-flow signals (interrupt/pause/resume).
             raise
+        except MalformedVerdictError:
+            # A verdict whose allow is not a real bool carries no decision, so
+            # it is a provider failure rather than an allow. It follows the
+            # configured fail-closed / fail-open policy, and the audit records
+            # it under its own reason code so a malformed verdict is
+            # distinguishable from a provider that raised.
+            logger.exception("Guardrail provider returned a malformed verdict (sync)")
+            if self.fail_closed:
+                decision = GuardrailDecision(allow=False, reasons=[GuardrailReason(code="oap.malformed_verdict", message="guardrail provider returned a verdict without a bool allow (fail-closed)")])
+                self._record_guardrail_event(
+                    context,
+                    gr,
+                    decision,
+                    action="deny_tool_call",
+                    provider_error=True,
+                )
+                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision))
+                return self._build_denied_message(request, decision)
+            else:
+                decision = GuardrailDecision(allow=True, reasons=[GuardrailReason(code="oap.malformed_verdict", message="guardrail provider returned a verdict without a bool allow (fail-open)")])
+                self._record_guardrail_event(
+                    context,
+                    gr,
+                    decision,
+                    action="allow_tool_call_after_provider_error",
+                    provider_error=True,
+                )
+                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision, degraded=True))
+                return handler(request)
         except Exception:
             logger.exception("Guardrail provider error (sync)")
             if self.fail_closed:
@@ -215,7 +258,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
                     action="allow_tool_call_after_provider_error",
                     provider_error=True,
                 )
-                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision))
+                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision, degraded=True))
                 return handler(request)
         put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision))
         if not decision.allow:
@@ -240,9 +283,41 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         gr = self._build_request(request, context)
         try:
             decision = await self.provider.aevaluate(gr)
+            # A verdict whose allow is not a real bool carries no decision, so
+            # it is a provider failure rather than an allow.
+            require_bool_allow(decision, provider="GuardrailProvider", method_name="aevaluate")
         except GraphBubbleUp:
             # Preserve LangGraph control-flow signals (interrupt/pause/resume).
             raise
+        except MalformedVerdictError:
+            # A verdict whose allow is not a real bool carries no decision, so
+            # it is a provider failure rather than an allow. It follows the
+            # configured fail-closed / fail-open policy, and the audit records
+            # it under its own reason code so a malformed verdict is
+            # distinguishable from a provider that raised.
+            logger.exception("Guardrail provider returned a malformed verdict (async)")
+            if self.fail_closed:
+                decision = GuardrailDecision(allow=False, reasons=[GuardrailReason(code="oap.malformed_verdict", message="guardrail provider returned a verdict without a bool allow (fail-closed)")])
+                self._record_guardrail_event(
+                    context,
+                    gr,
+                    decision,
+                    action="deny_tool_call",
+                    provider_error=True,
+                )
+                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision))
+                return self._build_denied_message(request, decision)
+            else:
+                decision = GuardrailDecision(allow=True, reasons=[GuardrailReason(code="oap.malformed_verdict", message="guardrail provider returned a verdict without a bool allow (fail-open)")])
+                self._record_guardrail_event(
+                    context,
+                    gr,
+                    decision,
+                    action="allow_tool_call_after_provider_error",
+                    provider_error=True,
+                )
+                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision, degraded=True))
+                return await handler(request)
         except Exception:
             logger.exception("Guardrail provider error (async)")
             if self.fail_closed:
@@ -265,7 +340,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
                     action="allow_tool_call_after_provider_error",
                     provider_error=True,
                 )
-                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision))
+                put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision, degraded=True))
                 return await handler(request)
         put_authorization_outcome(context, request.tool_call.get("id"), self._build_authorization_outcome(decision))
         if not decision.allow:
