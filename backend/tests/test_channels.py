@@ -6851,6 +6851,72 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retired_status", [None, "success", "running"], ids=["end", "retired-finished", "retired-active"])
+    async def test_followup_watcher_waits_for_end_after_stream_gap(self, tmp_path, retired_status):
+        from langgraph_sdk.client import LangGraphClient
+
+        from app.channels.manager import ChannelManager
+        from deerflow.runtime import MemoryStreamBridge, StreamGap
+
+        observed = asyncio.Queue()
+
+        class ObservedBridge(MemoryStreamBridge):
+            async def subscribe(self, run_id, **kwargs):
+                observed.put_nowait((run_id, kwargs.get("last_event_id")))
+                async for entry in super().subscribe(run_id, **kwargs):
+                    if isinstance(entry, StreamGap):
+                        observed.put_nowait(entry)
+                    yield entry
+
+        def runs(request):
+            if request.method == "GET":
+                observed.put_nowait(request.url.path)
+                return httpx.Response(200, json={"run_id": "original", "status": retired_status})
+            observed.put_nowait(json.loads(request.content)["input"]["messages"][0]["content"])
+            return httpx.Response(200, json={"run_id": "followup", "status": "pending"})
+
+        bridge = ObservedBridge(queue_maxsize=1)
+        manager = ChannelManager(bus=MessageBus(), store=JsonChannelStore(path=tmp_path / "store.json"), get_stream_bridge=lambda: bridge)
+        msg = InboundMessage(channel_name="github", chat_id="org/repo", user_id="reviewer", owner_user_id="owner", text="check the tests")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(runs), base_url="http://test") as http:
+            manager._client = LangGraphClient(http)
+            try:
+                async with asyncio.timeout(5):
+                    manager._maybe_spawn_followup_watcher("thread", {"run_id": "original"}, msg)
+                    (watcher,) = manager._followup_watcher_tasks
+                    assert await observed.get() == ("original", None)
+                    manager._buffer_followup("thread", msg)
+
+                    # Overflow the unread history twice while the original run is still active.
+                    for _ in range(2):
+                        await bridge.publish("original", "values", {"step": 1})
+                        await bridge.publish("original", "values", {"step": 2})
+                        gap = await observed.get()
+                        assert isinstance(gap, StreamGap)
+                        assert gap.latest_available_event_id is not None
+                        assert await observed.get() == ("original", gap.latest_available_event_id)
+
+                    if retired_status is None:
+                        await bridge.publish_end("original")
+                    else:
+                        await bridge.cleanup("original")
+                        gap = await observed.get()
+                        assert isinstance(gap, StreamGap) and gap.latest_available_event_id is None
+                        assert await observed.get() == "/threads/thread/runs/original"
+
+                    await watcher
+                    if retired_status == "running":
+                        assert len(manager._followup_buffers["thread"]) == 1
+                        assert observed.empty()
+                        return
+                    assert msg.text in await observed.get()
+                    assert await observed.get() == ("followup", None)
+                    assert "thread" not in manager._followup_buffers
+            finally:
+                await manager.stop()
+                await bridge.close()
+
     def test_stop_cancels_inflight_followup_watcher_task(self):
         """A follow-up watcher spawned for a run that is still active must be
         tracked and actually cancelled+awaited by manager.stop() rather than

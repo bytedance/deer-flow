@@ -60,7 +60,8 @@ from deerflow.agents.human_input import read_human_input_response
 from deerflow.config.agents_config import list_custom_agents, load_agent_config
 from deerflow.config.paths import make_safe_user_id
 from deerflow.persistence.coordination.sql import TaskConflict
-from deerflow.runtime import END_SENTINEL, StreamBridge
+from deerflow.runtime import END_SENTINEL, StreamBridge, StreamGap
+from deerflow.runtime.events.terminal import TERMINAL_STATUSES
 from deerflow.runtime.goal import parse_goal_command
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
@@ -738,6 +739,24 @@ def _followup_dedupe_key(msg: InboundMessage) -> str:
     # No stable provider id available: fall back to a per-message key so the
     # entry is still buffered (just never deduped against a redelivery).
     return f"__no_id__:{id(msg)}:{msg.created_at}"
+
+
+async def _wait_for_followup_stream_end(bridge: StreamBridge, run_id: str) -> bool:
+    """Wait for END, returning False if the stream can no longer confirm completion."""
+    cursor = None
+    while True:
+        next_cursor = None
+        async for entry in bridge.subscribe(run_id, last_event_id=cursor):
+            if entry is END_SENTINEL:
+                return True
+            if isinstance(entry, StreamGap):
+                # A gap ends this subscription. The watcher only needs END, so
+                # it can skip the missed progress events and resume at the tail.
+                next_cursor = entry.latest_available_event_id
+
+        if not next_cursor or next_cursor == cursor:
+            return False
+        cursor = next_cursor
 
 
 def _format_followup_block(entries: list[_FollowupEntry]) -> str:
@@ -2034,9 +2053,8 @@ class ChannelManager:
     ) -> None:
         """Watch *run_id* until it ends, then attempt to drain thread_id's buffer.
 
-        Subscribes to the StreamBridge the same way existing consumers do
-        (``entry is END_SENTINEL``, see ``app/gateway/services.py``). Runs
-        for as long as the underlying run does — GitHub coding runs
+        Wait for END_SENTINEL across gaps in progress events. If the stream
+        is gone, check the original run's status before draining. GitHub coding runs
         routinely take several minutes, so this deliberately does not apply
         an artificial timeout, mirroring why the dispatch path itself uses
         ``runs.create`` instead of ``runs.wait`` in the first place. Draining
@@ -2053,9 +2071,22 @@ class ChannelManager:
             return
 
         try:
-            async for entry in stream_bridge.subscribe(run_id):
-                if entry is END_SENTINEL:
-                    break
+            saw_end = await _wait_for_followup_stream_end(stream_bridge, run_id)
+            if self._stopped or not self._followup_buffers.get(thread_id):
+                return
+
+            client = self._get_client()
+            if not saw_end:
+                # Cleanup can retire the stream before we read END. Check the
+                # original run once, without opening a new empty subscription.
+                run = await client.runs.get(thread_id, run_id, headers=_owner_headers(carrier_msg))
+                if run.get("status") not in TERMINAL_STATUSES:
+                    logger.warning(
+                        "[Manager] run_id=%s has no confirmed end, keeping follow-ups buffered for thread_id=%s",
+                        run_id,
+                        thread_id,
+                    )
+                    return
         except Exception:
             logger.exception(
                 "[Manager] error watching run_id=%s for thread_id=%s follow-up drain",
@@ -2064,7 +2095,6 @@ class ChannelManager:
             )
             return
 
-        client = self._get_client()
         await self._drain_followups_for_thread(client, thread_id, carrier_msg)
 
     async def _drain_followups_for_thread(
