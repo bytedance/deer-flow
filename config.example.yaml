@@ -1872,7 +1872,7 @@ sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
   # Startup-only namespace for new, external, or migrated sandbox providers
   # (default: {}). Built-in providers keep their existing top-level fields;
-  # provider-specific option key checks currently run via resolve_and_validate_sandbox_config().
+  # validated and bound once at startup (Gateway, DeerFlowClient, or unbound get_sandbox_provider()).
   # options: {}
   # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
   # sandbox work with the first model call. Disabled by default; ignored by

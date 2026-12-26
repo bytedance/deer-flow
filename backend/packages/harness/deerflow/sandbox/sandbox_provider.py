@@ -1,22 +1,38 @@
 import asyncio
+import logging
 import signal
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
-from deerflow.sandbox.catalog import resolve_sandbox_factory_path
+from deerflow.sandbox.catalog import SandboxProviderDescriptor, resolve_sandbox_factory_path
+from deerflow.sandbox.config_validation import (
+    EffectiveSandboxBindingSpec,
+    SandboxConfigValidationError,
+    _dump_basemodel_preserving_secrets,
+    _extract_object_attrs,
+    _is_mock_object,
+    resolve_and_validate_sandbox_config,
+)
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox import Sandbox
 
 if TYPE_CHECKING:
+    from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.skills.projection import SkillProjectionPaths
+
+logger = logging.getLogger(__name__)
+
+
+class SandboxConfigBindingError(SandboxConfigValidationError):
+    """Raised when a host or client attempts to bind an incompatible sandbox configuration."""
 
 
 class SandboxProvider(ABC):
@@ -286,23 +302,57 @@ class SandboxProvider(ABC):
         )
 
 
+class _BindingToken:
+    """Per-binding lifecycle token tracking rollback, adoption, and bound config snapshots."""
+
+    __slots__ = (
+        "rolled_back",
+        "pending_adopters",
+        "confirmed_adopters",
+        "creator_rolled_back",
+        "provider_borrowed",
+        "app_config_snapshot",
+        "sandbox_config_snapshot",
+    )
+
+    def __init__(
+        self,
+        *,
+        app_config_snapshot: Any | None = None,
+        sandbox_config_snapshot: Any | None = None,
+    ) -> None:
+        self.rolled_back = False
+        self.pending_adopters = 0
+        self.confirmed_adopters = 0
+        self.creator_rolled_back = False
+        self.provider_borrowed = False
+        self.app_config_snapshot = app_config_snapshot
+        self.sandbox_config_snapshot = sandbox_config_snapshot
+
+
 _default_sandbox_provider: SandboxProvider | None = None
 _default_sandbox_factory_path: str | None = None
-# Guards every read and write of `(_default_sandbox_provider, _default_sandbox_factory_path)`
-# as a single atomic pair. The singleton is
+_default_sandbox_provider_binding: EffectiveSandboxBindingSpec | None = None
+_active_sandbox_binding: EffectiveSandboxBindingSpec | None = None
+_active_binding_token: _BindingToken | None = None
+_lifecycle_generation: int = 0
+_state_generation: int = 0
+# Guards every read and write of
+# `(_default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation)`
+# as a single atomic tuple. The singleton is
 # reachable from more than one OS thread (e.g. the main event loop and the Feishu
 # channel thread, which runs its own loop), so a bare check-then-create can double
 # initialize the provider, and an unsynchronized reset/shutdown racing a get can
-# hand a caller `None` or a torn instance. Every access to the global below takes
+# hand a caller `None` or a torn instance. Every access to the globals above takes
 # this lock, including the read+return in `get_sandbox_provider()`.
 #
-# The lock guards only the reference swap. Provider callbacks (`__init__`,
-# `reset()`, `shutdown()`) and the dynamic import in `resolve_class()` run
-# *outside* the lock: they are plugin-supplied (`config.sandbox.use` resolves to
-# an arbitrary class) and may be slow or, worse, re-enter these lifecycle
+# The lock guards only the reference swap. Config validation hooks, provider
+# callbacks (`__init__`, `reset()`, `shutdown()`), and the dynamic import in
+# `resolve_class()` run *outside* the lock: they may invoke catalog helpers that
+# take `_provider_lock` or execute plugin-supplied code (`config.sandbox.use`
+# resolves to an arbitrary class) that may be slow or re-enter these lifecycle
 # functions. Holding a non-reentrant `threading.Lock` across them would
-# self-deadlock such a provider and would block every concurrent `get()` during a
-# slow teardown. Keeping callbacks off the lock avoids both.
+# self-deadlock and block every concurrent `get()` during slow teardown.
 _provider_lock = threading.Lock()
 
 # Number of hosts (the Gateway lifespan) currently owning provider shutdown.
@@ -349,49 +399,628 @@ def get_initialized_sandbox_provider_with_factory() -> tuple[SandboxProvider | N
         return _default_sandbox_provider, _default_sandbox_factory_path
 
 
-def get_sandbox_provider(**kwargs) -> SandboxProvider:
-    """Get the sandbox provider singleton.
+def _build_binding_conflict_error(
+    active: EffectiveSandboxBindingSpec,
+    candidate: EffectiveSandboxBindingSpec,
+) -> SandboxConfigBindingError:
+    active_provider = active.provider_id or "custom"
+    candidate_provider = candidate.provider_id or "custom"
+    if active.factory_path == candidate.factory_path and active_provider == candidate_provider:
+        detail = f"provider '{active_provider}' ({active.factory_path}) is already bound with a different effective configuration."
+    else:
+        detail = f"active binding is provider '{active_provider}' ({active.factory_path}), cannot bind incompatible provider '{candidate_provider}' ({candidate.factory_path})."
+    return SandboxConfigBindingError(f"Sandbox configuration conflict: {detail} Only one sandbox configuration may be bound per process; restart the process to switch sandbox providers (or call reset_sandbox_provider() in tests).")
 
-    Returns a cached singleton instance. Use `reset_sandbox_provider()` to clear
-    the cache, or `shutdown_sandbox_provider()` to properly shutdown and clear.
 
-    Returns:
-        A sandbox provider instance.
+def extract_bindable_sandbox_config(app_config: Any) -> Any | None:
+    """Extract a bindable sandbox config from *app_config*, or ``None`` for lightweight test stubs.
+
+    Real ``AppConfig`` instances always return ``app_config.sandbox`` (fail-closed
+    in production). Non-``AppConfig`` test doubles return ``sandbox`` only when it
+    is a real ``SandboxConfig``, a mapping with a string ``use``, or a non-mock
+    object with a string ``use`` attribute.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    if isinstance(app_config, AppConfig) and not _is_mock_object(app_config):
+        return app_config.sandbox
+    sandbox = getattr(app_config, "sandbox", None)
+    if isinstance(sandbox, SandboxConfig) and not _is_mock_object(sandbox):
+        return sandbox
+    if isinstance(sandbox, Mapping) and isinstance(sandbox.get("use"), str):
+        return sandbox
+    if sandbox is not None and not isinstance(sandbox, type) and not _is_mock_object(sandbox) and isinstance(getattr(sandbox, "use", None), str):
+        return sandbox
+    return None
+
+
+def get_active_sandbox_binding() -> EffectiveSandboxBindingSpec | None:
+    """Return the active process-wide sandbox binding spec, or ``None`` if unbound.
+
+    Pure locked in-memory read (zero I/O, safe on the asyncio event loop).
+    """
+    with _provider_lock:
+        return _active_sandbox_binding
+
+
+_AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
+_AIO_SHELL_SESSION_HEADROOM = 1
+
+
+def _extract_sandbox_environment_mapping(sandbox_config: Any) -> Mapping[str, Any]:
+    if isinstance(sandbox_config, Mapping):
+        env = sandbox_config.get("environment")
+    else:
+        env = getattr(sandbox_config, "environment", None)
+    return env if isinstance(env, Mapping) else {}
+
+
+def _extract_max_running_subagents(app_config: Any | None) -> int | None:
+    if app_config is None or _is_mock_object(app_config):
+        return None
+    subagent_runtime = getattr(app_config, "subagent_runtime", None)
+    if subagent_runtime is None or _is_mock_object(subagent_runtime):
+        return None
+    max_running = getattr(subagent_runtime, "max_running", None)
+    if isinstance(max_running, int) and not isinstance(max_running, bool):
+        return max_running
+    return None
+
+
+def _parse_aio_max_shell_sessions(raw: Any) -> int:
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise SandboxConfigValidationError("sandbox.environment.MAX_SHELL_SESSIONS must be a positive integer") from exc
+    if value <= 0:
+        raise SandboxConfigValidationError("sandbox.environment.MAX_SHELL_SESSIONS must be a positive integer")
+    return value
+
+
+def _validate_aio_shell_capacity(
+    candidate: EffectiveSandboxBindingSpec,
+    *,
+    incoming_max_running: int | None,
+    incoming_env: Mapping[str, Any],
+    pinned_token: _BindingToken | None = None,
+) -> None:
+    """Validate incoming ``subagent_runtime.max_running`` against AIO's shell session budget."""
+    if candidate.provider_id != "aio":
+        return
+
+    if pinned_token is None:
+        raw_limit = incoming_env.get("MAX_SHELL_SESSIONS")
+        if raw_limit is None:
+            return
+        max_shell_sessions = _parse_aio_max_shell_sessions(raw_limit)
+        if incoming_max_running is not None:
+            required = incoming_max_running + _AIO_SHELL_SESSION_HEADROOM
+            if max_shell_sessions < required:
+                raise SandboxConfigValidationError(f"sandbox.environment.MAX_SHELL_SESSIONS must be at least subagent_runtime.max_running + {_AIO_SHELL_SESSION_HEADROOM} ({required} for the current configuration)")
+        return
+
+    if incoming_max_running is None:
+        return
+    required = incoming_max_running + _AIO_SHELL_SESSION_HEADROOM
+    pinned_sandbox = pinned_token.sandbox_config_snapshot or getattr(pinned_token.app_config_snapshot, "sandbox", None)
+    pinned_env = _extract_sandbox_environment_mapping(pinned_sandbox) if pinned_sandbox is not None else incoming_env
+    raw_pinned_limit = pinned_env.get("MAX_SHELL_SESSIONS")
+    if raw_pinned_limit is not None:
+        pinned_budget = _parse_aio_max_shell_sessions(raw_pinned_limit)
+    else:
+        pinned_max_running = _extract_max_running_subagents(pinned_token.app_config_snapshot)
+        if pinned_max_running is None:
+            pinned_max_running = 3
+        pinned_budget = max(_AIO_DEFAULT_MAX_SHELL_SESSIONS, pinned_max_running + _AIO_SHELL_SESSION_HEADROOM)
+
+    if required > pinned_budget:
+        raise SandboxConfigBindingError(
+            f"Sandbox configuration conflict: subagent_runtime.max_running={incoming_max_running} requires "
+            f"{required} AIO shell sessions (max_running + {_AIO_SHELL_SESSION_HEADROOM}), which exceeds the "
+            f"pinned AIO provider shell budget ({pinned_budget}). Restart the process to change AIO shell capacity."
+        )
+
+
+def _snapshot_bound_configs(
+    sandbox_config: Any,
+    app_config: Any | None = None,
+) -> tuple[Any | None, Any | None]:
+    """Capture isolated startup snapshots for lazy provider construction.
+
+    Returns ``(app_config_snapshot, sandbox_config_snapshot)``. Handles
+    ``SandboxConfig`` instances, mappings, and accepted namespace objects using
+    the same field extraction as validation; rejects inputs that cannot be
+    normalized into a ``SandboxConfig`` snapshot before installing a binding.
+    When only *sandbox_config* is supplied (e.g., direct ``bind_sandbox_config()``),
+    captures non-sandbox fields (such as ``skills.container_path`` and
+    ``subagent_runtime``) from the loaded config or a non-committing read of
+    ``config.yaml`` (via ``defer_app_config_commit()``) without publishing
+    ``_app_config`` or applying singletons, then overlays *sandbox_config*.
+    Lightweight test stubs passed as *app_config* return ``(None, None)`` so
+    synthetic test fixtures keep their existing ``get_app_config()`` behavior.
+    """
+    from pydantic import BaseModel
+
+    from deerflow.config.app_config import (
+        AppConfig,
+        defer_app_config_commit,
+        peek_loaded_app_config,
+    )
+    from deerflow.config.app_config import get_app_config as load_app_config
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    if app_config is not None and not (isinstance(app_config, AppConfig) and not _is_mock_object(app_config)):
+        return None, None
+
+    sandbox_snapshot: SandboxConfig | None = None
+    if isinstance(sandbox_config, SandboxConfig) and not _is_mock_object(sandbox_config):
+        sandbox_snapshot = sandbox_config.model_copy(deep=True)
+    elif isinstance(sandbox_config, BaseModel) and not _is_mock_object(sandbox_config):
+        try:
+            dumped = _dump_basemodel_preserving_secrets(sandbox_config, field_path="sandbox")
+            sandbox_snapshot = SandboxConfig.model_validate(dumped)
+        except Exception as exc:
+            raise SandboxConfigValidationError("Sandbox configuration model could not be normalized into a construction snapshot.") from exc
+    elif isinstance(sandbox_config, Mapping):
+        try:
+            sandbox_snapshot = SandboxConfig.model_validate(dict(sandbox_config))
+        except Exception as exc:
+            raise SandboxConfigValidationError("Sandbox configuration mapping could not be normalized into a construction snapshot.") from exc
+    elif sandbox_config is not None and not isinstance(sandbox_config, type) and not _is_mock_object(sandbox_config):
+        extracted = _extract_object_attrs(sandbox_config, declared_fields=set(SandboxConfig.model_fields))
+        if isinstance(extracted.get("use"), str):
+            try:
+                sandbox_snapshot = SandboxConfig.model_validate(extracted)
+            except Exception as exc:
+                raise SandboxConfigValidationError("Sandbox configuration object could not be normalized into a construction snapshot.") from exc
+
+    app_snapshot: AppConfig | None = None
+    if app_config is not None:
+        try:
+            app_snapshot = app_config.model_copy(deep=True)
+        except Exception:
+            app_snapshot = app_config.model_copy()
+        if sandbox_snapshot is not None:
+            app_snapshot = app_snapshot.model_copy(update={"sandbox": sandbox_snapshot})
+    elif sandbox_snapshot is not None:
+        base = peek_loaded_app_config(use_runtime_override=False)
+        if base is None:
+            try:
+                with defer_app_config_commit():
+                    base = load_app_config(use_runtime_override=False)
+            except FileNotFoundError:
+                base = None
+        if isinstance(base, AppConfig) and not _is_mock_object(base):
+            try:
+                app_snapshot = base.model_copy(deep=True).model_copy(update={"sandbox": sandbox_snapshot})
+            except Exception:
+                app_snapshot = base.model_copy(update={"sandbox": sandbox_snapshot})
+        else:
+            app_snapshot = AppConfig(sandbox=sandbox_snapshot)
+
+    return app_snapshot, sandbox_snapshot
+
+
+def _build_bound_construction_app_config(bound_token: _BindingToken | None) -> Any | None:
+    """Return the bind-time ``AppConfig`` snapshot pinned to the bound startup settings."""
+    if bound_token is None:
+        return None
+    if bound_token.app_config_snapshot is not None:
+        return bound_token.app_config_snapshot
+    if bound_token.sandbox_config_snapshot is not None:
+        from deerflow.config.app_config import AppConfig
+
+        return AppConfig(sandbox=bound_token.sandbox_config_snapshot)
+    return None
+
+
+def _bind_sandbox_config_with_ownership(
+    sandbox_config: "SandboxConfig | Any",
+    *,
+    descriptor: SandboxProviderDescriptor | None = None,
+    app_config: Any | None = None,
+    provisional_reuse: bool = False,
+) -> tuple[EffectiveSandboxBindingSpec, bool]:
+    """Validate and bind *sandbox_config*, returning ``(spec, installed_here)``.
+
+    When *provisional_reuse* is True, reusing an existing active binding counts
+    as a pending adoption until the caller either confirms it via
+    ``_confirm_sandbox_binding_adoption()`` or releases it via
+    ``_release_sandbox_binding_adoption()``. Direct callers (such as
+    ``bind_sandbox_config()``) immediately count as confirmed adopters.
+    """
+    global _active_sandbox_binding, _active_binding_token, _state_generation
+    candidate = resolve_and_validate_sandbox_config(sandbox_config, descriptor=descriptor)
+    incoming_max_running = _extract_max_running_subagents(app_config) if candidate.provider_id == "aio" else None
+    incoming_env = dict(_extract_sandbox_environment_mapping(sandbox_config)) if candidate.provider_id == "aio" else {}
+    conflicting_active: EffectiveSandboxBindingSpec | None = None
+    with _provider_lock:
+        if _active_sandbox_binding is not None:
+            if _active_sandbox_binding == candidate:
+                _validate_aio_shell_capacity(
+                    candidate,
+                    incoming_max_running=incoming_max_running,
+                    incoming_env=incoming_env,
+                    pinned_token=_active_binding_token,
+                )
+                if _active_binding_token is not None:
+                    if provisional_reuse:
+                        _active_binding_token.pending_adopters += 1
+                    else:
+                        _active_binding_token.confirmed_adopters += 1
+                return _active_sandbox_binding, False
+            conflicting_active = _active_sandbox_binding
+    if conflicting_active is not None:
+        raise _build_binding_conflict_error(conflicting_active, candidate)
+
+    app_snapshot, sandbox_snapshot = _snapshot_bound_configs(sandbox_config, app_config)
+    initial_max_running = incoming_max_running
+    if initial_max_running is None and candidate.provider_id == "aio" and app_snapshot is not None:
+        initial_max_running = _extract_max_running_subagents(app_snapshot)
+    _validate_aio_shell_capacity(
+        candidate,
+        incoming_max_running=initial_max_running,
+        incoming_env=incoming_env,
+        pinned_token=None,
+    )
+    with _provider_lock:
+        if _active_sandbox_binding is None:
+            _active_sandbox_binding = candidate
+            _active_binding_token = _BindingToken(
+                app_config_snapshot=app_snapshot,
+                sandbox_config_snapshot=sandbox_snapshot,
+            )
+            _state_generation += 1
+            return candidate, True
+        if _active_sandbox_binding == candidate:
+            _validate_aio_shell_capacity(
+                candidate,
+                incoming_max_running=incoming_max_running,
+                incoming_env=incoming_env,
+                pinned_token=_active_binding_token,
+            )
+            if _active_binding_token is not None:
+                if provisional_reuse:
+                    _active_binding_token.pending_adopters += 1
+                else:
+                    _active_binding_token.confirmed_adopters += 1
+            return _active_sandbox_binding, False
+        conflicting_active = _active_sandbox_binding
+    raise _build_binding_conflict_error(conflicting_active, candidate)
+
+
+def _confirm_sandbox_binding_adoption(spec: EffectiveSandboxBindingSpec) -> None:
+    """Promote a provisional binding reuse to a confirmed adoption (pure locked in-memory)."""
+    with _provider_lock:
+        if _active_sandbox_binding is spec and _active_binding_token is not None and _active_binding_token.pending_adopters > 0:
+            _active_binding_token.pending_adopters -= 1
+            _active_binding_token.confirmed_adopters += 1
+
+
+def _release_sandbox_binding_adoption(spec: EffectiveSandboxBindingSpec) -> bool:
+    """Release a provisional binding reuse after the adopting caller fails.
+
+    If the original creator already attempted rollback while this adopter was
+    pending, and no other pending/confirmed adopters or externally borrowed
+    live provider remain, completes the deferred rollback (tearing down an
+    unborrowed host-warmed provider if present) and returns ``True``.
+    """
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding
+    global _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    detached_provider: SandboxProvider | None = None
+    with _provider_lock:
+        if _active_sandbox_binding is not spec or _active_binding_token is None:
+            return False
+        if _active_binding_token.pending_adopters > 0:
+            _active_binding_token.pending_adopters -= 1
+        provider_matches_spec = _default_sandbox_provider is not None and _default_sandbox_provider_binding is spec
+        blocked_by_borrowed_provider = provider_matches_spec and _active_binding_token.provider_borrowed
+        if _active_binding_token.creator_rolled_back and _active_binding_token.pending_adopters == 0 and _active_binding_token.confirmed_adopters == 0 and not blocked_by_borrowed_provider:
+            if provider_matches_spec:
+                detached_provider = _default_sandbox_provider
+                _default_sandbox_provider = None
+                _default_sandbox_factory_path = None
+                _default_sandbox_provider_binding = None
+            _active_binding_token.rolled_back = True
+            _active_sandbox_binding = None
+            _active_binding_token = None
+            _lifecycle_generation += 1
+            _state_generation += 1
+            released = True
+        else:
+            released = False
+    if detached_provider is not None:
+        _cleanup_detached_provider(detached_provider, reason="abandoned host-warmed sandbox provider")
+    return released
+
+
+def _cleanup_detached_provider(provider: SandboxProvider, *, reason: str) -> None:
+    """Tear down a detached provider candidate outside ``_provider_lock`` without masking primary errors."""
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    try:
+        if hasattr(provider, "shutdown"):
+            provider.shutdown()
+        elif hasattr(provider, "reset"):
+            provider.reset()
+    except (Exception, SystemExit):
+        logger.warning("Failed to shut down %s", reason, exc_info=True)
+    finally:
+        try:
+            discard_sandbox_lease_manager(provider)
+        except (Exception, SystemExit):
+            logger.warning("Failed to discard lease manager for %s", reason, exc_info=True)
+
+
+def _shutdown_unadopted_sandbox_binding(spec: EffectiveSandboxBindingSpec) -> bool:
+    """Shut down a provider and clear *spec* only when no other caller has adopted *spec*.
+
+    Checks ``_active_sandbox_binding is spec`` and pending/confirmed adopter
+    counts atomically under ``_provider_lock`` before detaching any provider or
+    binding, so a concurrent client that adopted *spec* (and may have already
+    constructed the provider) keeps both intact.
+    """
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding
+    global _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    provider: SandboxProvider | None = None
+    factory_path: str | None = None
+    provider_binding: EffectiveSandboxBindingSpec | None = None
+    binding_token: _BindingToken | None = None
+    state_gen_at_detach = 0
+    blocked_by_adopter = False
+
+    with _provider_lock:
+        if _active_sandbox_binding is not spec:
+            return False
+        provider_matches_spec = _default_sandbox_provider is not None and _default_sandbox_provider_binding is spec
+        if _active_binding_token is not None and (_active_binding_token.confirmed_adopters > 0 or _active_binding_token.pending_adopters > 0 or (provider_matches_spec and _active_binding_token.provider_borrowed)):
+            _active_binding_token.creator_rolled_back = True
+            blocked_by_adopter = True
+        else:
+            if provider_matches_spec:
+                provider = _default_sandbox_provider
+                factory_path = _default_sandbox_factory_path
+                provider_binding = _default_sandbox_provider_binding
+                _default_sandbox_provider = None
+                _default_sandbox_factory_path = None
+                _default_sandbox_provider_binding = None
+            binding_token = _active_binding_token
+            if binding_token is not None:
+                binding_token.rolled_back = True
+            _active_sandbox_binding = None
+            _active_binding_token = None
+            _lifecycle_generation += 1
+            _state_generation += 1
+            state_gen_at_detach = _state_generation
+
+    if blocked_by_adopter:
+        provider_label = spec.provider_id or "custom"
+        logger.warning(
+            "Skipping failed-startup teardown of sandbox binding for provider '%s' (%s) because another caller has already adopted the binding",
+            provider_label,
+            spec.factory_path,
+        )
+        return False
+
+    if provider is not None:
+        teardown = provider.shutdown if hasattr(provider, "shutdown") else (provider.reset if hasattr(provider, "reset") else None)
+        if teardown is not None:
+            try:
+                teardown()
+            except BaseException:
+                with _provider_lock:
+                    if _default_sandbox_provider is None and _active_sandbox_binding is None and _state_generation == state_gen_at_detach:
+                        _default_sandbox_provider = provider
+                        _default_sandbox_factory_path = factory_path
+                        _default_sandbox_provider_binding = provider_binding
+                        if binding_token is not None:
+                            binding_token.rolled_back = False
+                        _active_sandbox_binding = spec
+                        _active_binding_token = binding_token
+                raise
+        from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+        discard_sandbox_lease_manager(provider)
+    return True
+
+
+def _rollback_sandbox_binding(spec: EffectiveSandboxBindingSpec) -> bool:
+    """Roll back a newly-installed uncommitted binding when unshared and unbuilt.
+
+    Per the single-binding rollback contract, only clears ``_active_sandbox_binding``
+    when it is still *spec*, no provider has been constructed for it yet, and no
+    other caller has adopted the binding.
+    """
+    global _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    blocked_reason: str | None = None
+    with _provider_lock:
+        if _active_sandbox_binding is not spec:
+            return False
+        if _default_sandbox_provider is not None and _default_sandbox_provider_binding is spec:
+            if _active_binding_token is not None:
+                _active_binding_token.creator_rolled_back = True
+            blocked_reason = "a provider instance is already active"
+        elif _active_binding_token is not None and (_active_binding_token.confirmed_adopters > 0 or _active_binding_token.pending_adopters > 0):
+            _active_binding_token.creator_rolled_back = True
+            blocked_reason = "another caller has already adopted the binding"
+        else:
+            if _active_binding_token is not None:
+                _active_binding_token.rolled_back = True
+            _active_sandbox_binding = None
+            _active_binding_token = None
+            _lifecycle_generation += 1
+            _state_generation += 1
+            return True
+    if blocked_reason is not None:
+        provider_label = spec.provider_id or "custom"
+        logger.warning(
+            "Skipping rollback of sandbox binding for provider '%s' (%s) because %s",
+            provider_label,
+            spec.factory_path,
+            blocked_reason,
+        )
+    return False
+
+
+def bind_sandbox_config(
+    sandbox_config: "SandboxConfig | Any",
+    *,
+    descriptor: SandboxProviderDescriptor | None = None,
+) -> EffectiveSandboxBindingSpec:
+    """Validate and bind *sandbox_config* as the single active process-wide sandbox binding.
+
+    Idempotent when an equal ``EffectiveSandboxBindingSpec`` is already bound;
+    raises ``SandboxConfigBindingError`` without mutating process state if an
+    incompatible configuration is already active. Because validation may lazily
+    import and invoke provider hooks, async hosts must run this off the event loop.
+    """
+    binding, _installed = _bind_sandbox_config_with_ownership(sandbox_config, descriptor=descriptor)
+    return binding
+
+
+def check_sandbox_config_compatible(
+    sandbox_config: "SandboxConfig | Any",
+    *,
+    descriptor: SandboxProviderDescriptor | None = None,
+) -> EffectiveSandboxBindingSpec:
+    """Validate *sandbox_config* and verify compatibility with any active binding without mutating state."""
+    candidate = resolve_and_validate_sandbox_config(sandbox_config, descriptor=descriptor)
+    conflicting_active: EffectiveSandboxBindingSpec | None = None
+    with _provider_lock:
+        if _active_sandbox_binding is None or _active_sandbox_binding == candidate:
+            return candidate
+        conflicting_active = _active_sandbox_binding
+    raise _build_binding_conflict_error(conflicting_active, candidate)
+
+
+def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxProvider:
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
     # Fast path: a single locked read so a concurrent reset/shutdown can't null
     # the global between the check and the return.
     with _provider_lock:
         if _default_sandbox_provider is not None:
+            if mark_borrowed and _active_binding_token is not None and _default_sandbox_provider_binding is _active_sandbox_binding:
+                _active_binding_token.provider_borrowed = True
             return _default_sandbox_provider
+        bound = _active_sandbox_binding
+        bound_token = _active_binding_token
+        observed_generation = _lifecycle_generation
 
-    # Cold start. Resolve + construct outside the lock: the import and the
-    # provider constructor are plugin code and must not run under a non-reentrant
-    # lock. The construction may race another caller; we reconcile under the lock.
-    config = get_app_config()
-    factory_path = resolve_sandbox_factory_path(config.sandbox.use)
+    # Cold start. Resolve + construct outside the lock: validation, dynamic
+    # imports, and provider constructors are plugin code and must not run under
+    # a non-reentrant lock. Construction may race another caller; reconcile
+    # under the lock below.
+    unbound_app_snapshot: Any | None = None
+    unbound_sandbox_snapshot: Any | None = None
+    if bound is not None:
+        target_spec = bound
+        construction_app_config = _build_bound_construction_app_config(bound_token)
+    else:
+        config = get_app_config()
+        target_spec = resolve_and_validate_sandbox_config(config.sandbox)
+        unbound_app_snapshot, unbound_sandbox_snapshot = _snapshot_bound_configs(config.sandbox, config)
+        construction_app_config = unbound_app_snapshot
+    factory_path = target_spec.factory_path
     cls = resolve_class(factory_path, SandboxProvider)
-    provider = cls(**kwargs)
+    if construction_app_config is not None:
+        from deerflow.config.app_config import pop_current_app_config, push_current_app_config
 
+        push_current_app_config(construction_app_config)
+        try:
+            provider = cls(**kwargs)
+        finally:
+            pop_current_app_config()
+    else:
+        provider = cls(**kwargs)
+
+    orphan: SandboxProvider | None = None
+    conflicting_active: EffectiveSandboxBindingSpec | None = None
+    rolled_back_during_build = False
+    winner: SandboxProvider | None = None
     with _provider_lock:
-        if _default_sandbox_provider is None:
+        if _active_sandbox_binding is not None and _active_sandbox_binding != target_spec:
+            # Concurrent reset + rebind to incompatible config B happened while
+            # we built A. Never install provider A under binding B, and never
+            # silently hand back B.
+            orphan = provider
+            conflicting_active = _active_sandbox_binding
+        elif _default_sandbox_provider is not None:
+            # Another thread won the provider install race (compatible binding
+            # or explicit set_sandbox_provider).
+            winner = _default_sandbox_provider
+            if mark_borrowed and _active_binding_token is not None and _default_sandbox_provider_binding is _active_sandbox_binding:
+                _active_binding_token.provider_borrowed = True
+            orphan = provider
+        elif bound_token is not None and bound_token.rolled_back:
+            # The binding we read was reset, rolled back, or shut down while
+            # this thread was constructing its provider; never re-install it.
+            orphan = provider
+            rolled_back_during_build = True
+        elif _lifecycle_generation != observed_generation:
+            # A reset, rollback, or shutdown completed while this unbound cold
+            # start was in flight; discard the candidate instead of resurrecting state.
+            orphan = provider
+            rolled_back_during_build = True
+        else:
+            if _active_sandbox_binding is None:
+                _active_sandbox_binding = target_spec
+                _active_binding_token = _BindingToken(
+                    app_config_snapshot=unbound_app_snapshot,
+                    sandbox_config_snapshot=unbound_sandbox_snapshot,
+                )
             _default_sandbox_provider = provider
             _default_sandbox_factory_path = factory_path
+            _default_sandbox_provider_binding = _active_sandbox_binding
+            if mark_borrowed and _active_binding_token is not None:
+                _active_binding_token.provider_borrowed = True
+            _state_generation += 1
             return provider
-        # We lost the install race: another thread got there first. `winner` is
-        # read under the same lock, so it is always a live instance, never None.
-        winner = _default_sandbox_provider
 
-    # Discard the instance we just built (outside the lock). For providers with
+    # Discard the losing instance outside the lock. For providers with
     # side-effectful constructors (e.g. AioSandboxProvider starts an idle-checker
     # thread), this tears down the orphan so it does not leak — issue #3721.
-    if hasattr(provider, "shutdown"):
-        provider.shutdown()
+    if orphan is not None:
+        _cleanup_detached_provider(orphan, reason="losing sandbox provider candidate")
+    if rolled_back_during_build:
+        provider_label = target_spec.provider_id or "custom"
+        raise SandboxConfigBindingError(f"Sandbox binding for provider '{provider_label}' ({target_spec.factory_path}) was reset, rolled back, or shut down before provider initialization completed.")
+    if conflicting_active is not None:
+        raise _build_binding_conflict_error(conflicting_active, target_spec)
+    assert winner is not None
     return winner
 
 
+def _get_sandbox_provider_for_host_warmup(**kwargs) -> SandboxProvider:
+    """Warm up the bound provider for host startup without marking it externally borrowed."""
+    return _get_sandbox_provider_internal(mark_borrowed=False, **kwargs)
+
+
+def get_sandbox_provider(**kwargs) -> SandboxProvider:
+    """Get the sandbox provider singleton.
+
+    Returns a cached singleton instance. When a startup sandbox binding is
+    active (``get_active_sandbox_binding()``), cold start resolves the provider
+    class from that bound ``factory_path`` and temporarily pins
+    ``get_app_config()`` to the bound startup configuration snapshot during
+    construction so neither hot-reloaded ``config.yaml`` edits nor ambient
+    ``push_current_app_config()`` overrides can drift the lazily constructed
+    provider away from the binding. Direct unbound cold starts validate and
+    bind ``get_app_config().sandbox`` synchronously; async hosts (such as the
+    Gateway lifespan) pre-bind off the event loop at startup so serving
+    requests never trigger unbound validation on the event loop.
+
+    Use ``reset_sandbox_provider()`` to clear the cache and active binding, or
+    ``shutdown_sandbox_provider()`` to properly shut down and clear both.
+
+    Returns:
+        A sandbox provider instance.
+    """
+    return _get_sandbox_provider_internal(mark_borrowed=True, **kwargs)
+
+
 def reset_sandbox_provider() -> None:
-    """Reset the sandbox provider singleton.
+    """Reset the sandbox provider singleton and clear any active sandbox binding.
 
     This clears the cached instance without calling shutdown directly.
     The next call to `get_sandbox_provider()` will create a new instance.
@@ -407,13 +1036,20 @@ def reset_sandbox_provider() -> None:
     Do not reuse the detached provider after reset.
     Use `shutdown_sandbox_provider()` for proper cleanup.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path
-    # Detach the reference under the lock, then run the provider's `reset()`
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    # Detach references under the lock, then run the provider's `reset()`
     # callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
+        if _active_binding_token is not None:
+            _active_binding_token.rolled_back = True
         _default_sandbox_provider = None
         _default_sandbox_factory_path = None
+        _default_sandbox_provider_binding = None
+        _active_sandbox_binding = None
+        _active_binding_token = None
+        _lifecycle_generation += 1
+        _state_generation += 1
     if provider is not None:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -422,33 +1058,56 @@ def reset_sandbox_provider() -> None:
 
 
 def shutdown_sandbox_provider() -> None:
-    """Shutdown the provider, keeping failed cleanup reachable for retry.
+    """Shutdown the provider and clear the active binding, keeping failed cleanup retryable.
 
-    A provider installed concurrently takes precedence over a failed instance.
-    Provider callbacks run outside the registry lock; discard execution leases
-    only after successful shutdown.
+    Clears any active sandbox binding unconditionally even when no provider
+    instance was allocated yet (lazy binding-only shutdown). If provider
+    teardown fails, both the provider and its binding are restored only when no
+    concurrent replacement installed a new provider or binding. Provider
+    callbacks run outside the registry lock; discard execution leases only
+    after successful shutdown.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path
-    # Detach the reference under the lock, then run the (potentially slow)
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    # Detach references under the lock, then run the (potentially slow)
     # `shutdown()` callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
         factory_path = _default_sandbox_factory_path
+        provider_binding = _default_sandbox_provider_binding
+        binding = _active_sandbox_binding
+        binding_token = _active_binding_token
+        if binding_token is not None:
+            binding_token.rolled_back = True
         _default_sandbox_provider = None
         _default_sandbox_factory_path = None
-    if provider is not None and hasattr(provider, "shutdown"):
+        _default_sandbox_provider_binding = None
+        _active_sandbox_binding = None
+        _active_binding_token = None
+        _lifecycle_generation += 1
+        _state_generation += 1
+        expected_state_generation = _state_generation
+    if provider is not None:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
-        try:
-            provider.shutdown()
-        except BaseException:
-            # Keep a failed cleanup reachable for a later shutdown call, without
-            # replacing a new provider installed while this callback ran.
-            with _provider_lock:
-                if _default_sandbox_provider is None:
-                    _default_sandbox_provider = provider
-                    _default_sandbox_factory_path = factory_path
-            raise
+        if hasattr(provider, "shutdown"):
+            try:
+                provider.shutdown()
+            except BaseException:
+                # Keep a failed cleanup reachable for a later shutdown call, without
+                # replacing a concurrent reset, rebind, or newly installed provider.
+                with _provider_lock:
+                    if _default_sandbox_provider is None and _active_sandbox_binding is None and _state_generation == expected_state_generation:
+                        if binding_token is not None:
+                            binding_token.rolled_back = False
+                        _default_sandbox_provider = provider
+                        _default_sandbox_factory_path = factory_path
+                        _default_sandbox_provider_binding = provider_binding
+                        _active_sandbox_binding = binding
+                        _active_binding_token = binding_token
+                        _state_generation += 1
+                raise
+            else:
+                discard_sandbox_lease_manager(provider)
         else:
             discard_sandbox_lease_manager(provider)
 
@@ -458,6 +1117,12 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
 
     This allows injecting a custom or mock provider for testing purposes.
 
+    Installing an explicit test provider clears any prior process-wide
+    ``EffectiveSandboxBindingSpec``. While an injected provider is installed,
+    ``get_sandbox_provider()`` continues returning it on the fast path until
+    ``reset_sandbox_provider()`` or ``shutdown_sandbox_provider()`` is called
+    (even if a host subsequently binds a sandbox configuration).
+
     Note: any previously installed provider is replaced but not shut down; the
     caller owns the lifecycle of the instance it is overwriting.
 
@@ -465,7 +1130,7 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
         provider: The SandboxProvider instance to use.
         factory_path: Optional ``pkg.mod:Class`` path associated with ``provider``.
     """
-    global _default_sandbox_provider, _default_sandbox_factory_path
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _state_generation
     normalized_factory_path = factory_path
     if isinstance(factory_path, str) and factory_path.strip():
         try:
@@ -476,6 +1141,10 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
         previous = _default_sandbox_provider
         _default_sandbox_provider = provider
         _default_sandbox_factory_path = normalized_factory_path
+        _default_sandbox_provider_binding = None
+        _active_sandbox_binding = None
+        _active_binding_token = None
+        _state_generation += 1
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 

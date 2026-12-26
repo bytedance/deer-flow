@@ -42,7 +42,7 @@ from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, nar
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentDefinition, load_agent_definition
-from deerflow.config.app_config import get_app_config, reload_app_config
+from deerflow.config.app_config import get_app_config, reload_app_config, validate_app_config_before_commit
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
     atomic_write_extensions_config,
@@ -63,6 +63,7 @@ from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
 from deerflow.runtime import CheckpointStateAccessor
 from deerflow.runtime.checkpoint_mode import (
+    check_checkpoint_config_compatible,
     ensure_checkpoint_mode_compatible,
     freeze_checkpoint_channel_mode,
     freeze_checkpoint_snapshot_frequency,
@@ -70,6 +71,14 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
 from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
+from deerflow.sandbox.config_validation import EffectiveSandboxBindingSpec
+from deerflow.sandbox.sandbox_provider import (
+    _bind_sandbox_config_with_ownership,
+    _confirm_sandbox_binding_adoption,
+    _release_sandbox_binding_adoption,
+    _rollback_sandbox_binding,
+    extract_bindable_sandbox_config,
+)
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
@@ -285,36 +294,99 @@ class DeerFlowClient:
                 explicit value for programmatic callers that do not want
                 env-var coupling.
         """
-        if config_path is not None:
-            reload_app_config(config_path)
-        self._app_config = get_app_config()
-        runtime_config = getattr(self._app_config, "subagent_runtime", None)
-        if not isinstance(runtime_config, SubagentRuntimeConfig):
-            # Preserve compatibility with lightweight embedded/test configs
-            # created before the startup-only section existed.
-            runtime_config = SubagentRuntimeConfig()
-        configure_subagent_execution_capacity(runtime_config)
-        self._subagent_execution_capacity = runtime_config.max_running
-        self._checkpoint_channel_mode = freeze_checkpoint_channel_mode(self._app_config.database.checkpoint_channel_mode)
-        self._checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(self._app_config.database.checkpoint_delta.snapshot_frequency)
-
         if agent_name is not None and not AGENT_NAME_PATTERN.fullmatch(agent_name):
             raise ValueError(f"Invalid agent name '{agent_name}'. Must match pattern: {AGENT_NAME_PATTERN.pattern}")
+        normalized_available_skills = set(available_skills) if available_skills is not None else None
+        normalized_middlewares = list(middlewares) if middlewares else []
 
-        self._checkpointer = checkpointer
-        self._model_name = model_name
-        self._thinking_enabled = thinking_enabled
-        self._subagent_enabled = subagent_enabled
-        self._plan_mode = plan_mode
-        self._agent_name = agent_name
-        self._available_skills = set(available_skills) if available_skills is not None else None
-        self._middlewares = list(middlewares) if middlewares else []
-        self._environment = environment
-        self._thread_incarnations: dict[str, str] = {}
+        bound_in_commit = False
+        owned_binding: EffectiveSandboxBindingSpec | None = None
+        pending_adoption: EffectiveSandboxBindingSpec | None = None
 
-        # Lazy agent — created on first call, recreated when config changes.
-        self._agent_cache: _CachedAgent | None = None
-        self._loaded_agent: tuple[tuple[str, str], AgentDefinition | None] | None = None
+        def _bind_if_present(cfg: Any) -> None:
+            nonlocal bound_in_commit, owned_binding, pending_adoption
+            # Fail fast on restart-required checkpoint mode mismatches before installing
+            # a process-wide sandbox binding or committing AppConfig singletons.
+            check_checkpoint_config_compatible(cfg)
+            bindable = extract_bindable_sandbox_config(cfg)
+            if bindable is not None:
+                binding, installed_here = _bind_sandbox_config_with_ownership(
+                    bindable,
+                    app_config=cfg,
+                    provisional_reuse=True,
+                )
+                if installed_here:
+                    if owned_binding is None:
+                        owned_binding = binding
+                else:
+                    if pending_adoption is not None:
+                        _release_sandbox_binding_adoption(pending_adoption)
+                    pending_adoption = binding
+            bound_in_commit = True
+
+        def _rollback_uncommitted(_cfg: Any) -> None:
+            # Pure in-memory rollback invoked only if ``_apply_singleton_configs``
+            # fails before ``_app_config`` is published.
+            nonlocal owned_binding, pending_adoption
+            if owned_binding is not None:
+                _rollback_sandbox_binding(owned_binding)
+                owned_binding = None
+            if pending_adoption is not None:
+                _release_sandbox_binding_adoption(pending_adoption)
+                pending_adoption = None
+
+        fallback_binding: EffectiveSandboxBindingSpec | None = None
+        try:
+            with validate_app_config_before_commit(_bind_if_present, on_commit_error=_rollback_uncommitted):
+                if config_path is not None:
+                    self._app_config = reload_app_config(config_path)
+                else:
+                    self._app_config = get_app_config()
+
+            if not bound_in_commit:
+                _bind_if_present(self._app_config)
+                fallback_binding = owned_binding
+
+            runtime_config = getattr(self._app_config, "subagent_runtime", None)
+            if not isinstance(runtime_config, SubagentRuntimeConfig):
+                # Preserve compatibility with lightweight embedded/test configs
+                # created before the startup-only section existed.
+                runtime_config = SubagentRuntimeConfig()
+            configure_subagent_execution_capacity(runtime_config)
+            self._subagent_execution_capacity = runtime_config.max_running
+            self._checkpoint_channel_mode = freeze_checkpoint_channel_mode(self._app_config.database.checkpoint_channel_mode)
+            self._checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(self._app_config.database.checkpoint_delta.snapshot_frequency)
+
+            self._checkpointer = checkpointer
+            self._model_name = model_name
+            self._thinking_enabled = thinking_enabled
+            self._subagent_enabled = subagent_enabled
+            self._plan_mode = plan_mode
+            self._agent_name = agent_name
+            self._available_skills = normalized_available_skills
+            self._middlewares = normalized_middlewares
+            self._environment = environment
+            self._thread_incarnations: dict[str, str] = {}
+
+            # Lazy agent — created on first call, recreated when config changes.
+            self._agent_cache: _CachedAgent | None = None
+            self._loaded_agent: tuple[tuple[str, str], AgentDefinition | None] | None = None
+            if pending_adoption is not None:
+                _confirm_sandbox_binding_adoption(pending_adoption)
+                pending_adoption = None
+        except BaseException:
+            # Only roll back a cache-hit fallback binding; a binding installed during
+            # a committed ``_load_and_cache_app_config`` stays paired with the
+            # published ``_app_config`` (and any uncommitted failure was already
+            # rolled back by ``on_commit_error``). Always release any provisional
+            # reuse so failed adopters never pin an abandoned binding.
+            if fallback_binding is not None:
+                _rollback_sandbox_binding(fallback_binding)
+                fallback_binding = None
+            if pending_adoption is not None:
+                _release_sandbox_binding_adoption(pending_adoption)
+                pending_adoption = None
+            raise
 
     @property
     def _agent(self) -> CompiledStateGraph | None:
