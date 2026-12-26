@@ -119,7 +119,7 @@ when the task has closed to further work.
 The Gateway freezes each turn before admission. The SQL transaction that
 creates the native run locks the task tree, verifies the execution epoch,
 and records the run ID. A follow-up that arrives during a turn advances
-the input sequence. When that run stops, the worker continues on its own
+the input sequence. When that run completes, the worker continues on its own
 thread with the outstanding inputs. If admission failed before a Run was
 created, reopening the task sends the undelivered messages before the new
 follow-up. Each task has one assignee per epoch.
@@ -188,11 +188,16 @@ IM commands and delivery are covered by a later stage of
 
 On startup and periodically, the Gateway reconciles open tasks with grants.
 It observes live Runs, records results from committed terminal Run evidence,
-and retries frozen admissions with their original idempotency key. A Run
-interrupted by Gateway shutdown can continue from a pending checkpoint written
-by that Run. When the checkpoint is missing, the Gateway settles the execution
-from the Run's durable outcome. Pending approvals still require an
-explicit response. Recovery also continues work already fenced for cancellation.
+and retries frozen admissions with their original idempotency key.
+
+After shutdown or orphan recovery, the Gateway retries an ordinary worker
+message turn only when the database confirms its Run never started. The retry
+sends the frozen messages first, followed by queued inputs in sequence order.
+Starting the Run atomically clears eligibility for this retry. A started
+worker can continue from its own pending checkpoint. Without a safe
+continuation, the task fails and queued inputs remain unadmitted. Pending
+approvals still require an explicit response. Recovery finishes outstanding
+cancellations without replaying the cancelled work.
 
 A background worker's update is linked to its parent Run in the admission
 transaction. At startup the Gateway checks that the update still belongs to

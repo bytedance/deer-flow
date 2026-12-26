@@ -721,6 +721,35 @@ async def test_worker_admission_is_atomic_with_cancellation_and_replay(database)
 
 
 @pytest.mark.asyncio
+async def test_worker_restart_replays_frozen_inputs_once_before_new_inputs(repo):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WORKER_SHUTDOWN
+    from deerflow.persistence.run import RunRepository
+
+    workers, runs = CoordinationWorkerRepository(repo._sessions), RunRepository(repo._sessions)
+    dependency = await workers.create("alice", request_id="research", objective="Research")
+    _, research, _ = await workers.prepare("alice", dependency["id"], "lead_agent")
+    await workers.settle("alice", dependency["id"], research["id"], None, "success", [], result_text="Findings")
+    task = await workers.create("alice", request_id="report", objective="Report", depends_on=[dependency["id"]])
+    task_id = task["id"]
+    await workers.append_input("alice", task_id, request_id="earlier", content="Cover Q2")
+    worker, first, _ = await workers.prepare("alice", task_id, "lead_agent")
+    admission = dict(thread_id=worker["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None)
+    await runs.create_thread_operation_atomic("pending", **admission, idempotency_key=RUN_KEY_PREFIX + first["id"])
+    await workers.append_input("alice", task_id, request_id="later", content="Use Spanish")
+    assert await runs.update_status("pending", "interrupted", stop_reason=WORKER_SHUTDOWN)
+
+    recovered = await asyncio.gather(*(workers.recover_checkpoint("alice", task_id, first["id"], "pending", None) for _ in range(2)))
+    assert sorted(recovered) == [False, True]
+    _, retry, _ = await workers.prepare("alice", task_id)
+    assert retry["turn"] == 2 and retry["covered_seq"] == 2
+    assert [message["content"] for message in retry["frozen_input"]["messages"]] == ["Report", f"Result from prerequisite task {dependency['id']} (Research):\nFindings", "Cover Q2", "Use Spanish"]
+    await runs.create_thread_operation_atomic("started", **admission, idempotency_key=RUN_KEY_PREFIX + retry["id"])
+    assert await runs.start_run("started")
+    assert await runs.update_status("started", "interrupted", stop_reason=WORKER_SHUTDOWN)
+    assert not await workers.recover_checkpoint("alice", task_id, retry["id"], "started", None)
+
+
+@pytest.mark.asyncio
 async def test_worker_admission_rechecks_grant_generation_and_session_version(database):
     from time import time
 

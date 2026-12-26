@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import case, func, or_, select, text
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.orm import aliased, load_only
 
 from deerflow.persistence.clock import db_now
@@ -78,6 +78,14 @@ async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, gra
             raise ConflictError("Task run authorization is no longer current")
     execution.run_id = run_id
     execution.status = "running"
+    if not task.coordinator and execution.resume_key is None and "messages" in execution.frozen_input:
+        # Only a positive marker proves non-delivery. Older executions lack it.
+        execution.decision = {"pending_start": True}
+
+
+async def consume_worker_start(session, run_id):
+    """Consume the retry marker in the native pending-to-running transaction."""
+    await session.execute(update(Execution).where(Execution.run_id == run_id, Execution.decision["pending_start"].as_boolean().is_(True)).values(decision=None))
 
 
 def wakeup_run_key(task_id, event_key, attempt):
@@ -756,10 +764,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     result = results.get(dependency)
                     if result is not None and result.status == "success" and result.result_text:
                         messages.append({"role": "user", "content": f"Result from prerequisite task {dependency} ({objectives[dependency][:160]}):\n{result.result_text[:4000]}"})
-            inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > previous).order_by(CoordinationInputRow.sequence).limit(8))
-            for item in inputs:
-                messages.append({"role": "user", "content": item.content})
-                previous = item.sequence
+            previous = await self._append_queued_inputs(session, task_id, previous, messages)
             frozen_input = {"messages": messages}
             if task.coordinator:
                 frozen_input["expected_revision"] = task.revision
@@ -776,6 +781,14 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             )
             session.add(execution)
         return worker.to_dict(), execution.to_dict(), task.project_id
+
+    @staticmethod
+    async def _append_queued_inputs(session, task_id, covered_seq, messages):
+        inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > covered_seq).order_by(CoordinationInputRow.sequence).limit(8))
+        for item in inputs:
+            messages.append({"role": "user", "content": item.content})
+            covered_seq = item.sequence
+        return covered_seq
 
     async def _matching_clarification(self, session, task_id, request_id, content, execution_id, interrupt_id):
         receipt = await self._matching_input(session, task_id, request_id, content)
@@ -924,7 +937,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             return None, receipt["sequence"], False
 
     async def recover_checkpoint(self, owner, task_id, execution_id, run_id, checkpoint_id):
-        """Freeze a single successor for a known stopped run and pinned checkpoint."""
+        """Freeze one successor from a checkpoint, planner replay or unstarted worker."""
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             previous = await session.scalar(self._latest(task_id))
@@ -934,11 +947,21 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 return False
             if task.coordinator and task.revision != previous.frozen_input["expected_revision"]:
                 return False
+            covered_seq = previous.covered_seq
             if task.coordinator:
                 # Replays share the first admission's message IDs, including
                 # for executions that started before a replay key was stored.
                 planner_input_key = previous.frozen_input.get("planner_input_key", RUN_KEY_PREFIX + previous.id)
                 frozen_input = {**previous.frozen_input, "planner_input_key": planner_input_key}
+            elif checkpoint_id is None:
+                if previous.decision != {"pending_start": True}:
+                    return False
+                run = await session.get(RunRow, run_id)
+                if run is None or run.status not in ("interrupted", "error") or run.cancel_action is not None or run.cancel_requested_at is not None:
+                    return False
+                messages = list(previous.frozen_input["messages"])
+                covered_seq = await self._append_queued_inputs(session, task_id, covered_seq, messages)
+                frozen_input = {**previous.frozen_input, "messages": messages}
             else:
                 frozen_input = {"checkpoint_id": checkpoint_id, **({"collect_result": True} if previous.frozen_input.get("collect_result") else {})}
             previous.status = "interrupted"
@@ -948,14 +971,14 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     task_id=task_id,
                     turn=previous.turn + 1,
                     epoch=previous.epoch,
-                    covered_seq=previous.covered_seq,
+                    covered_seq=covered_seq,
                     frozen_input=frozen_input,
                     status="admitting",
                 )
             )
             return True
 
-    async def settle(self, owner, task_id, execution_id, run_id, status, artifacts, *, result_text=None, pause_kind=None):
+    async def settle(self, owner, task_id, execution_id, run_id, status, artifacts, *, result_text=None, pause_kind=None, orphaned=False):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             execution = await session.get(Execution, execution_id)
@@ -985,7 +1008,8 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     self._record_wakeup(task, execution, "waiting_for_input")
                 _touch(task)
                 return True
-            if execution.covered_seq < task.latest_input_seq:
+            # Queued text cannot replace a worker interrupted without a safe continuation.
+            if execution.covered_seq < task.latest_input_seq and (task.coordinator or (status != "interrupted" and not orphaned)):
                 execution.status = "superseded"
                 return True
             worker = await session.get(Assignment, (task_id, task.execution_epoch))
