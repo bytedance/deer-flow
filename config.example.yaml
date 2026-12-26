@@ -2645,7 +2645,7 @@ summarization:
 #   enabled             - Master switch for the memory mechanism (call-site gate)
 #   injection_enabled   - Whether to inject memory into the system prompt (call-site gate)
 #   shutdown_flush_timeout_seconds - Hard budget (s) to drain pending updates on Gateway graceful shutdown (default: 30)
-#   manager_class       - Backend selector: registered name (deermem/mem0/noop/openviking) or dotted path
+#   manager_class       - Backend selector: built-in name (deermem/honcho/mem0/noop/openviking), extension-registered name, or dotted path
 #   backend_config      - Backend-private config dict (passthrough; each backend self-interprets)
 #
 # DeerMem-private fields live under ``backend_config`` (NOT at the memory: top level):
@@ -2689,9 +2689,10 @@ memory:
   # stop + this drain + buffer) or K8s SIGKILLs the drain -- set that on the
   # gateway Helm deployment (see deploy/helm/deer-flow). Default 30s.
   shutdown_flush_timeout_seconds: 30.0
-  # Memory backend selector. Either a registered backend name (matching a
-  # backends/<name>/ folder that exposes MANAGER_CLASS, e.g. deermem / mem0 / noop)
-  # or a dotted import path to a MemoryManager subclass.
+  # Memory backend selector. Either a built-in backend name (matching a
+  # backends/<name>/ folder that exposes MANAGER_CLASS, e.g. deermem / mem0 / noop),
+  # a name registered by an enabled extension via MemoryBackendRegistry, or a
+  # dotted import path to a MemoryManager subclass.
   manager_class: deermem
   # Memory operation mode:
   #   middleware (default) - passive background extraction after each turn.

@@ -146,9 +146,10 @@ class MemoryConfig(BaseModel):
     manager_class: str = Field(
         default="deermem",
         description=(
-            "Memory backend selector. Either a registered backend name "
+            "Memory backend selector. Either a built-in backend name "
             "(matching a `backends/<name>/` folder that exposes `MANAGER_CLASS`, "
-            "e.g. `deermem` / `noop`) or a dotted import path to a "
+            "e.g. `deermem` / `noop`), a name registered by an enabled extension "
+            "via `MemoryBackendRegistry`, or a dotted import path to a "
             "`MemoryManager` subclass. The factory resolves this at "
             "`get_memory_manager()` time and raises `ValueError` on failure "
             "(fail-fast: memory is persistent state, so an unresolved "

@@ -771,21 +771,57 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # searches remain correct while this runs because DeerMem lazily rebuilds
     # the requested scope when the full warm-up has not completed yet.
     retrieval_warm_task: asyncio.Task[None] | None = None
-    try:
-        from deerflow.agents.memory import get_memory_manager
+    startup_memory_manager = None
+    memory_cfg = getattr(startup_config, "memory", None)
+    memory_enabled = getattr(memory_cfg, "enabled", False)
+    if memory_enabled is True:
+        from deerflow.agents.memory import (
+            MemoryBackendFactoryError,
+            MemoryBackendResolutionError,
+            get_memory_manager,
+        )
 
-        if startup_config.memory.enabled:
-            manager = await asyncio.to_thread(get_memory_manager)
-            warm_retrieval = getattr(manager, "warm_retrieval", None)
+        # An explicit, unresolvable memory backend (or a failing/misconfigured
+        # backend factory or from_config) stops startup: memory is persistent
+        # state, so booting with a broken backend selector would only fail
+        # mid-conversation. Operational warm-up errors below stay non-fatal warnings.
+        try:
+            startup_memory_manager = await asyncio.to_thread(get_memory_manager)
+        except (MemoryBackendResolutionError, MemoryBackendFactoryError, TypeError, ValueError) as exc:
+            failed = sorted({d.source for d in getattr(app.state, "extension_diagnostics", None) or () if d.level == "error"})
+            detail = f"; extensions that failed to load: {', '.join(failed)}" if failed and "extensions that failed to load:" not in str(exc) else ""
+            raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
+        except Exception:
+            startup_memory_manager = None
+            logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+
+        if startup_memory_manager is not None:
+            try:
+                warm_retrieval = getattr(startup_memory_manager, "warm_retrieval", None)
+                if callable(warm_retrieval):
+                    retrieval_warm_task = asyncio.create_task(
+                        _warm_memory_retrieval(startup_memory_manager),
+                        name="memory-retrieval-warm-up",
+                    )
+            except Exception:
+                logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+    elif memory_enabled:
+        # Preserve non-fatal behavior for minimal test stubs (e.g. MagicMock
+        # startup_config whose .memory.enabled is truthy rather than True).
+        try:
+            from deerflow.agents.memory import get_memory_manager
+
+            startup_memory_manager = await asyncio.to_thread(get_memory_manager)
+            warm_retrieval = getattr(startup_memory_manager, "warm_retrieval", None)
             if callable(warm_retrieval):
                 retrieval_warm_task = asyncio.create_task(
-                    _warm_memory_retrieval(manager),
+                    _warm_memory_retrieval(startup_memory_manager),
                     name="memory-retrieval-warm-up",
                 )
-        else:
-            logger.info("Memory is disabled; skipping retrieval index rebuild")
-    except Exception:
-        logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+        except Exception:
+            logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+    else:
+        logger.info("Memory is disabled; skipping retrieval index rebuild")
 
     # Pre-warm tiktoken encoding cache so the first memory-injection request
     # never blocks on the BPE data download (which hits an OpenAI/Azure URL
@@ -797,13 +833,18 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # the base default -- log "skipping" instead of the misleading "warmed
     # successfully" so the log reflects what actually happened.
     try:
-        from deerflow.agents.memory import get_memory_manager
+        manager = startup_memory_manager
+        if manager is None and memory_enabled is not True:
+            from deerflow.agents.memory import get_memory_manager
 
-        manager = await asyncio.to_thread(get_memory_manager)
-        warmed = await asyncio.wait_for(
-            asyncio.to_thread(manager.warm),
-            timeout=5,
-        )
+            manager = await asyncio.to_thread(get_memory_manager)
+        if manager is None:
+            warmed = None
+        else:
+            warmed = await asyncio.wait_for(
+                asyncio.to_thread(manager.warm),
+                timeout=5,
+            )
         if warmed is None:
             logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(manager).__name__)
         elif warmed:

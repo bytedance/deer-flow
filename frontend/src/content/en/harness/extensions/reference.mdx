@@ -393,6 +393,48 @@ The document comes from the user. Parse it defensively, and prefer a separate pr
 
 With `TestRegistry(document_converters=True)`, inspect `registry.document_converters[name]`, a `(suffixes, convert)` pair, after installation. The double rejects a repeated name and a repeated suffix, inside one registration or across two. It does not check suffix syntax or the suffixes a host converts itself, and it never calls the converter.
 
+## Memory backends
+
+### `MemoryBackendRegistry`
+
+An [optional capability](#optional-capabilities), since `deerflow-extension-api>=0.2.17,<0.3`. It registers a named memory backend selectable via `memory.manager_class: <name>` without modifying DeerFlow core or exposing raw class paths.
+
+```python
+from deerflow.agents.memory import MemoryManager
+from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+class ExampleMemoryManager(MemoryManager):
+    ...
+
+def install(registry, config):
+    backends = require_capability(registry, MemoryBackendRegistry)
+    # Class-only registration (host constructs via ExampleMemoryManager.from_config):
+    backends.memory_backend("example", ExampleMemoryManager)
+    # Or pass a factory to share plugin config or a co-registered ExtensionService:
+    # backends.memory_backend("example", ExampleMemoryManager, factory=build_manager)
+```
+
+`memory_backend(name, manager_class, *, factory=None)` returns `None`. It raises `ValueError`, so the extension fails to load with a diagnostic, for:
+
+- a name that fails `^[a-z][a-z0-9_-]{0,63}$` or collides with a built-in backend (`deermem`, `honcho`, `mem0`, `noop`, `openviking`).
+- a `manager_class` that is not a concrete `MemoryManager` subclass, or whose `supports_search` flag disagrees with whether `search()` is overridden.
+- a `factory` that is not a synchronous callable.
+- a name another extension already registered. The message names that earlier extension.
+
+The host reads class-level policy flags (`requires_passive_writes_in_tool_mode`, `read_failures_are_fatal_for_config`) directly from `manager_class` during agent assembly and event-loop timeout preparation without constructing an instance or performing disk/import I/O.
+
+### `MemoryBackendFactory`
+
+`Callable[..., Any]`: optional synchronous factory invoked as `factory(backend_config, mode=mode, **host_hooks)` when constructing the singleton `MemoryManager`.
+
+- **`backend_config` is a `ReadOnlyDict`.** It includes the host-injected `storage_path`; copy it if your backend needs a mutable dict.
+- **Forward `mode`.** The host verifies that the returned object (from `factory` or `manager_class.from_config`) is an instance of `manager_class` and that `instance.mode == mode`, so custom factories cannot bypass `mode: "tool"` invariants.
+- **Lifecycle order with `ExtensionService`.** During Gateway startup, the host calls `factory` / `from_config` and `warm()` before `ExtensionService.start()` completes, and calls `shutdown_flush()` / `close()` on shutdown before `ExtensionService.stop()`. Capture a handle to your co-registered service in `factory` and read started resources lazily on memory operations.
+- **Ownership and disposal.** The host owns the active process-wide singleton (flushed and closed by Gateway lifespan on shutdown; if superseded by a different active extension snapshot, the next `get_memory_manager()` call calls `close()` — not `shutdown_flush()` — on the old singleton once the replacement builds cleanly). Managers resolved with an explicit non-default snapshot (`get_memory_manager(extensions=snapshot)`) are scoped to that snapshot: call `close_memory_manager(extensions=snapshot)` (from `deerflow.agents.memory`) for deterministic disposal, and the host holds the snapshot reference inside injected `LangfuseMemoryCallbacks` weakly for isolated snapshots so garbage-collecting the snapshot evicts and best-effort calls `close()` on its cached manager. Judge hot-reload signatures are tracked per manager instance so refreshing one cached manager never skips another.
+- **Startup fail-fast.** When `memory.enabled: true` in the Gateway, an unresolvable `memory.manager_class` (for example because an optional plugin failed to load) stops Gateway startup and lists extension-provided backends and any extensions that failed to load; a failing or misconfigured extension `factory` / `from_config` also stops Gateway startup with the backend name and extension source. Memory is persistent state, so the host never silently falls back to `deermem`.
+
+With `TestRegistry(memory_backends=True)`, inspect `registry.memory_backends[name]`, a `(manager_class, factory)` pair, after installation. The double rejects a duplicate name, a non-class `manager_class`, and a non-synchronous `factory`; it does not check reserved built-in names or `MemoryManager` inheritance, and it never calls `factory`.
+
 ## Run evidence
 
 ### `RunEvidenceReader`
@@ -655,5 +697,6 @@ Do not remove or silently change the existing registry methods to adopt this pat
 | 0.2.14 | [#9178](https://github.com/bytedance/deer-flow/pull/9178) | `run_event_store` registration with `RunEventStoreFactory` |
 | 0.2.15 | [#9374](https://github.com/bytedance/deer-flow/pull/9374) | [Optional capabilities](#optional-capabilities) with `RunEventStoreRegistry` and `TestRegistry` |
 | 0.2.16 | [#9465](https://github.com/bytedance/deer-flow/pull/9465) | [`DocumentConverterRegistry`](#document-converters) with `DocumentConverter`, and `TestRegistry(document_converters=True)` |
+| 0.2.17 | [#9668](https://github.com/bytedance/deer-flow/pull/9668) | [`MemoryBackendRegistry`](#memory-backends) with `MemoryBackendFactory`, and `TestRegistry(memory_backends=True)` |
 
 No release has removed a public name.
