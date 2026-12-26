@@ -37,6 +37,7 @@ import {
   checkAgentName,
   getAgent,
 } from "@/core/agents/api";
+import { useAuth } from "@/core/auth/AuthProvider";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   buildHumanInputResponseText,
@@ -100,12 +101,16 @@ export default function NewAgentPage() {
   );
 
   const threadId = useMemo(() => uuid(), []);
+  const { refreshUser } = useAuth();
 
   const { thread, sendMessage } = useThreadStream({
     threadId: undefined,
     context: {
       mode: "flash",
       is_bootstrap: true,
+    },
+    onPermissionDenied: () => {
+      void refreshUser();
     },
     onFinish(state) {
       if (agent || setupAgentStatus !== "requested") {

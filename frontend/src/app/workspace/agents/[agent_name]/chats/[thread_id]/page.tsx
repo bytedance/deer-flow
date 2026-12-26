@@ -90,7 +90,7 @@ import { cn } from "@/lib/utils";
 
 export default function AgentChatPage() {
   const { t, locale } = useI18n();
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const canStopStreaming = hasPermission(user, PERMISSIONS.RUNS_CANCEL);
   const canCreateRuns = hasPermission(user, PERMISSIONS.RUNS_CREATE);
   const router = useRouter();
@@ -219,6 +219,9 @@ export default function AgentChatPage() {
     assistantId: agent_name,
     context: { ...settings.context, agent_name: agent_name },
     isMock,
+    onPermissionDenied: () => {
+      void refreshUser();
+    },
     onSend: () => {
       setIsWelcomeMode(false);
     },

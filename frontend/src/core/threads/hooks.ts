@@ -151,6 +151,12 @@ export type ThreadStreamOptions = {
   onSend?: (threadId: string) => void;
   onStart?: (threadId: string, runId: string) => void;
   onFinish?: (state: AgentThreadState) => void;
+  /**
+   * Invoked when the Gateway refuses a run with 403. `/me` permissions only
+   * gate the UI and a page can outlive a grant, so callers re-fetch the
+   * effective permissions to bring the composer back in step with the server.
+   */
+  onPermissionDenied?: () => void;
   /** REST detail fallback for reloads and other tabs; live uses thread.interrupt. */
   restInterrupts?: unknown;
   restInterruptsLoading?: boolean;
@@ -2350,6 +2356,7 @@ export function useThreadStream({
   onSend,
   onStart,
   onFinish,
+  onPermissionDenied,
   restInterrupts,
   restInterruptsLoading = false,
   restInterruptsError = false,
@@ -2387,7 +2394,14 @@ export function useThreadStream({
     onSend,
     onStart,
     onFinish,
+    onPermissionDenied,
   });
+  // `/me` permissions are a UI hint; the Gateway re-checks every request.
+  const reportPermissionDenied = useCallback((error: unknown) => {
+    if (getHttpStatus(error) === 403) {
+      listeners.current.onPermissionDenied?.();
+    }
+  }, []);
   const [answeredApprovalState, setAnsweredApprovalState] = useState<{
     threadId: string | null;
     requestIds: Set<string>;
@@ -2457,8 +2471,13 @@ export function useThreadStream({
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
-    listeners.current = { onSend, onStart, onFinish };
-  }, [onSend, onStart, onFinish]);
+    listeners.current = {
+      onSend,
+      onStart,
+      onFinish,
+      onPermissionDenied,
+    };
+  }, [onSend, onStart, onFinish, onPermissionDenied]);
 
   useEffect(() => {
     const normalizedThreadId = threadId ?? null;
@@ -2842,6 +2861,7 @@ export function useThreadStream({
       pendingPreparedReplayRef.current = null;
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
+      reportPermissionDenied(error);
       toast.error(getStreamErrorToastMessage(error, t, true));
       pendingUsageBaselineMessageIdsRef.current = new Set(
         messagesRef.current
@@ -3613,6 +3633,7 @@ export function useThreadStream({
         setLiveMessagesThreadId(null);
         setIsUploading(false);
         localTurnAnchorRef.current = null;
+        reportPermissionDenied(error);
         throw error;
       } finally {
         sendInFlightRef.current = false;
@@ -3628,6 +3649,7 @@ export function useThreadStream({
       humanMessageCount,
       persistedMessages,
       visibleHistory,
+      reportPermissionDenied,
     ],
   );
 
@@ -3657,6 +3679,7 @@ export function useThreadStream({
           await queryClient.invalidateQueries({
             queryKey: approvalsKey(threadId, runInputAccount),
           });
+          reportPermissionDenied(error);
           toast.error(getStreamErrorMessage(error));
           return false;
         }
@@ -3770,6 +3793,7 @@ export function useThreadStream({
         if (pendingApprovalSubmissionRef.current === submission) {
           settlePendingApproval(false);
         }
+        reportPermissionDenied(error);
         toast.error(getStreamErrorToastMessage(error, t, true));
         return false;
       } finally {
@@ -3779,6 +3803,7 @@ export function useThreadStream({
     [
       context,
       queryClient,
+      reportPermissionDenied,
       settlePendingApproval,
       stopThread,
       t,
@@ -3927,6 +3952,7 @@ export function useThreadStream({
             removeSetItems(current, preparedSupersededMessageIds),
           );
         }
+        reportPermissionDenied(error);
         toast.error(getStreamErrorToastMessage(error, t));
         return false;
       } finally {
@@ -3939,6 +3965,7 @@ export function useThreadStream({
       humanMessageCount,
       persistedMessages,
       queryClient,
+      reportPermissionDenied,
       t,
       thread,
       visibleHistory,

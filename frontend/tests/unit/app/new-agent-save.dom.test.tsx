@@ -24,6 +24,9 @@ const mocks = rs.hoisted(() => ({
 }));
 
 rs.mock("next/navigation", () => ({ useRouter: () => ({ push: rs.fn() }) }));
+rs.mock("@/core/auth/AuthProvider", () => ({
+  useAuth: () => ({ user: null, refreshUser: rs.fn() }),
+}));
 rs.mock("sonner", () => ({
   toast: { error: mocks.toastError, success: mocks.toastSuccess },
 }));
