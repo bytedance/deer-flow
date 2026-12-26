@@ -94,6 +94,29 @@ async def _assert_paused(tasks, task_id):
     assert task["last_error"] == UNSCHEDULABLE_ERROR
 
 
+@pytest.mark.parametrize(
+    ("cron", "expected"),
+    [
+        ("30 9 * * *", datetime(2027, 7, 16, 9, 30, tzinfo=UTC)),
+        ("30 9 15 * *", datetime(2027, 8, 15, 9, 30, tzinfo=UTC)),
+        ("30 * * * *", datetime(2027, 7, 15, 9, 30, tzinfo=UTC)),
+    ],
+)
+async def test_scheduled_launch_consumes_stored_occurrence_after_timezone_rule_change(repos, set_launch_db_time, cron, expected):
+    tasks, runs, run_store, _ = repos
+    # A 09:30 occurrence was persisted at UTC+1. On restart the zone observes UTC.
+    due = datetime(2027, 7, 15, 8, 30, tzinfo=UTC)
+    await _create_task(tasks, "report", next_run_at=due, schedule_type="cron", schedule_spec={"cron": cron})
+    launched = []
+    service = _service(tasks, runs, _gateway_launcher(run_store, launched))
+    set_launch_db_time(due)
+    await service.run_once(now=due)
+
+    assert launched == ["report"]
+    task = await tasks.get("report", user_id="user-1")
+    assert datetime.fromisoformat(task["next_run_at"]) == expected
+
+
 @pytest.mark.parametrize("context_mode", ["reuse_thread", "fresh_thread_per_run"])
 async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(repos, context_mode, set_launch_db_time):
     tasks, runs, run_store, factory = repos

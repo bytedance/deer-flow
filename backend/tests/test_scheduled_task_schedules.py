@@ -213,6 +213,50 @@ def test_parse_interval_seconds_rejects_invalid_spec(spec):
         parse_interval_seconds(spec)
 
 
+@pytest.mark.parametrize(
+    ("due", "expected"),
+    [
+        # Both instants fall on July 15 in Shanghai, on opposite sides of UTC midnight.
+        (datetime(2027, 7, 14, 23, 30), datetime(2027, 7, 16, 0, 30, tzinfo=UTC)),
+        # A late launch of yesterday's run still leaves today's occurrence due.
+        (datetime(2027, 7, 14, 0, 30, tzinfo=UTC), datetime(2027, 7, 15, 0, 30, tzinfo=UTC)),
+    ],
+)
+def test_stored_cron_uses_the_due_local_date_not_the_launch_date(due, expected):
+    now = datetime(2027, 7, 15, 0, 5, tzinfo=UTC)
+    assert stored_next_run_at("cron", {"cron": "30 8 * * *"}, "Asia/Shanghai", now=now, consumed_at=due) == (expected, None)
+
+
+@pytest.mark.parametrize(
+    ("hour", "due", "expected"),
+    [
+        # Losing an hour moves the July 15 00:30 slot into the previous evening.
+        (0, datetime(2027, 7, 14, 23, 30, tzinfo=UTC), datetime(2027, 7, 16, 0, 30, tzinfo=UTC)),
+        # Gaining an hour moves the July 14 23:30 slot into the next morning.
+        (23, datetime(2027, 7, 15, 0, 30, tzinfo=UTC), datetime(2027, 7, 15, 23, 30, tzinfo=UTC)),
+    ],
+)
+def test_stored_cron_offset_change_across_midnight(hour, due, expected):
+    assert stored_next_run_at("cron", {"cron": f"30 {hour} * * *"}, "UTC", now=due, consumed_at=due) == (expected, None)
+
+
+def test_stored_cron_keeps_close_occurrences_across_a_skipped_date():
+    # Apia skipped December 30. The shifted run and December 31's regular
+    # 00:30 run are both valid under the same timezone rules.
+    spec = {"cron": "30 0 * * *"}
+    zone = "Pacific/Apia"
+    due = next_run_at("cron", spec, zone, now=datetime(2011, 12, 30, 9, tzinfo=UTC))
+    assert due == datetime(2011, 12, 30, 10, tzinfo=UTC)
+    assert stored_next_run_at("cron", spec, zone, now=due, consumed_at=due) == (due + timedelta(minutes=30), None)
+
+
+def test_stored_cron_preserves_random_minutes(monkeypatch):
+    draws = iter([30, 45])
+    monkeypatch.setattr("random.randint", lambda *_: next(draws))
+    due = datetime(2027, 7, 15, 9, 15, tzinfo=UTC)
+    assert stored_next_run_at("cron", {"cron": "R 9 * * *"}, "UTC", now=due, consumed_at=due) == (due + timedelta(minutes=15), None)
+
+
 def test_stored_next_run_at_reports_instead_of_raising():
     now = datetime(2026, 11, 8, tzinfo=UTC)
 

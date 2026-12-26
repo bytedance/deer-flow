@@ -641,6 +641,7 @@ class ScheduledTaskService:
             task["schedule_spec"],
             task["timezone"],
             now=now,
+            consumed_at=_as_utc(task.get("next_run_at")),
         )
 
     @staticmethod

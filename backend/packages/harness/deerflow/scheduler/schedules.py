@@ -135,6 +135,7 @@ def stored_next_run_at(
     timezone_name: str,
     *,
     now: datetime,
+    consumed_at: datetime | None = None,
 ) -> tuple[datetime | None, str | None]:
     """``next_run_at`` for an admitted schedule, or why it no longer computes.
 
@@ -147,7 +148,28 @@ def stored_next_run_at(
     instead.
     """
     try:
-        return next_run_at(schedule_type, schedule_spec, timezone_name, now=now), None
+        candidate = next_run_at(schedule_type, schedule_spec, timezone_name, now=now)
+        if schedule_type != "cron" or candidate is None or consumed_at is None:
+            return candidate, None
+
+        # Only literal hours and minutes identify a fixed slot. Re-evaluating
+        # a random minute (R) would draw a different time.
+        minute, hour, *_ = str(schedule_spec["cron"]).split()
+        if not (minute.isdecimal() and hour.isdecimal()):
+            return candidate, None
+
+        # The cursor stores UTC only. Match the nearest nominal day across
+        # small timezone changes, even when the local date crosses midnight.
+        # A late poll can consume yesterday's run, so use the saved due time.
+        due = consumed_at if consumed_at.tzinfo is not None else consumed_at.replace(tzinfo=UTC)
+        launched = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+        if due <= launched and timedelta(0) < candidate - due < timedelta(hours=12):
+            # If the saved instant is still a valid occurrence, keep both.
+            # A skipped local date can put two valid runs minutes apart.
+            first = next_run_at(schedule_type, schedule_spec, timezone_name, now=due - timedelta(seconds=1))
+            if first == candidate:
+                candidate = next_run_at(schedule_type, schedule_spec, timezone_name, now=candidate)
+        return candidate, None
     except (ValueError, OverflowError, AttributeError) as exc:
         return None, f"{UNSCHEDULABLE_ERROR_PREFIX}{exc}"
 

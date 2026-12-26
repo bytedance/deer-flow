@@ -257,6 +257,7 @@ class ScheduledTaskRunRepository:
                 task.schedule_spec,
                 task.timezone,
                 now=launched_at,
+                consumed_at=task.next_run_at,
             )
         task.lease_owner = None
         task.lease_expires_at = None
@@ -797,6 +798,7 @@ class ScheduledTaskRunRepository:
                                     task.schedule_spec,
                                     task.timezone,
                                     now=now,
+                                    consumed_at=task.next_run_at,
                                 )
                                 task_status = "failed" if task.schedule_type == "once" else "enabled"
                             task.status = task_status
@@ -863,6 +865,7 @@ class ScheduledTaskRunRepository:
                         task.schedule_spec,
                         task.timezone,
                         now=now,
+                        consumed_at=task.next_run_at,
                     )
                 task.status = task_status
                 task.next_run_at = next_at
