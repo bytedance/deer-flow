@@ -1166,7 +1166,7 @@ class TestParserToSerializerChain:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("streaming_default", [False, True], ids=["default", "streaming-default"])
-@pytest.mark.parametrize("response_kind", ["prose", "xml-tool", "native-tool", "invalid-tool", "text-only"])
+@pytest.mark.parametrize("response_kind", ["prose", "xml-tool", "native-tool", "invalid-tool", "text-invalid-tool", "mixed-tools", "callback-invalid-tool", "text-only"])
 async def test_public_stream_compatibility_through_sdk(async_mode, streaming_default, response_kind):
     """Sync and async streams share the MindIE wire boundary and terminal usage."""
     requests = []
@@ -1176,10 +1176,16 @@ async def test_public_stream_compatibility_through_sdk(async_mode, streaming_def
     message = {"role": "assistant", "content": text}
     if response_kind == "xml-tool":
         message["content"] += "<tool_call><function=echo><parameter=text>hello</parameter></function></tool_call>"
-    elif response_kind in ("native-tool", "invalid-tool"):
-        message["content"] = ""
-        arguments = '{"text":"hello"}' if response_kind == "native-tool" else "not-json"
-        message["tool_calls"] = [{"id": "native-call", "type": "function", "function": {"name": "echo", "arguments": arguments}}]
+    elif response_kind in ("native-tool", "invalid-tool", "text-invalid-tool", "mixed-tools", "callback-invalid-tool"):
+        if response_kind in ("native-tool", "invalid-tool"):
+            message["content"] = ""
+        message["tool_calls"] = []
+        if response_kind in ("native-tool", "mixed-tools"):
+            message["tool_calls"].append({"id": "native-call", "type": "function", "function": {"name": "echo", "arguments": '{"text":"hello"}'}})
+        if response_kind != "native-tool":
+            # Truncated JSON is invalid in the completed response, even if a partial parser can repair it.
+            arguments = "not-json" if response_kind == "invalid-tool" else '{"text":"hel'
+            message["tool_calls"].append({"id": "bad-call", "type": "function", "function": {"name": "echo", "arguments": arguments}})
 
     def handle(request):
         payload = json.loads(request.content)
@@ -1203,7 +1209,13 @@ async def test_public_stream_compatibility_through_sdk(async_mode, streaming_def
     with httpx.Client(transport=httpx.MockTransport(handle)) as sync_client:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as async_client:
             model = MindIEChatModel(model="mindie-test", api_key="dummy", base_url="https://offline.invalid/v1", http_client=sync_client, http_async_client=async_client, max_retries=0, **model_kwargs)
-            if async_mode:
+            if response_kind == "callback-invalid-tool":
+                from langchain_core.tracers.log_stream import LogStreamCallbackHandler
+
+                config = {"callbacks": [LogStreamCallbackHandler()]}
+                result = await model.ainvoke(messages, config=config, **kwargs) if async_mode else model.invoke(messages, config=config, **kwargs)
+                chunks = [result]
+            elif async_mode:
                 chunks = [chunk async for chunk in model.astream(messages, **kwargs)]
             else:
                 chunks = list(model.stream(messages, **kwargs))
@@ -1220,10 +1232,53 @@ async def test_public_stream_compatibility_through_sdk(async_mode, streaming_def
     if response_kind in ("xml-tool", "native-tool"):
         assert [(call["name"], call["args"]) for call in merged.tool_calls] == [("echo", {"text": "hello"})]
         assert merged.content == (text if response_kind == "xml-tool" else "")
-    elif response_kind == "invalid-tool":
-        assert merged.invalid_tool_calls[0]["id"] == "native-call"
-        assert merged.invalid_tool_calls[0]["args"] == "not-json"
+    elif response_kind in ("invalid-tool", "text-invalid-tool", "mixed-tools", "callback-invalid-tool"):
+        assert merged.content == message["content"]
+        assert [(call["id"], call["args"]) for call in merged.tool_calls] == ([("native-call", {"text": "hello"})] if response_kind == "mixed-tools" else [])
+        assert [(call["id"], call["args"]) for call in merged.invalid_tool_calls] == [("bad-call", arguments)]
     else:
         assert merged.content == (_decode_escaped_newlines_outside_fences("".join(raw_chunks)) if response_kind == "prose" else text)
     if with_tools:
         assert any(chunk.response_metadata.get("finish_reason") == "stop" for chunk in chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("two_choices", [False, True], ids=["history", "choices"])
+async def test_mindie_invalid_call_stays_invalid_across_choices_and_turns(async_mode, two_choices):
+    from langchain_core.tracers.log_stream import LogStreamCallbackHandler
+
+    requests = []
+    arguments = '{"text":"hel'
+    call = {"id": "unfinished", "type": "function", "function": {"name": "echo", "arguments": arguments}}
+    tool = {"type": "function", "function": {"name": "echo", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}}
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        first = {"role": "assistant", "content": "one", "tool_calls": [call]}
+        choices = [{"index": 0, "message": first, "finish_reason": "stop"}]
+        if two_choices:
+            choices.append({"index": 1, "message": {"role": "assistant", "content": "two"}, "finish_reason": "stop"})
+        return httpx.Response(200, json={"id": "offline", "model": "mindie-test", "choices": choices})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as sync_client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as async_client:
+            model = MindIEChatModel(model="mindie-test", n=2 if two_choices else 1, api_key="dummy", base_url="https://offline.invalid/v1", http_client=sync_client, http_async_client=async_client, max_retries=0)
+
+            async def invoke(messages):
+                kwargs = {"tools": [tool], "config": {"callbacks": [LogStreamCallbackHandler()]}}
+                return await model.ainvoke(messages, **kwargs) if async_mode else model.invoke(messages, **kwargs)
+
+            messages = [HumanMessage(content="start")]
+            reply = await invoke(messages)
+            assert requests[0]["stream"] is False
+            assert not reply.tool_calls
+            assert [(c["id"], c["args"]) for c in reply.invalid_tool_calls] == [("unfinished", arguments)]
+            assert reply.content == "one"
+            if two_choices:
+                assert requests[0]["n"] == 2
+            else:
+                await invoke([*messages, reply, ToolMessage(content="bad arguments", tool_call_id="unfinished"), HumanMessage(content="next")])
+                assert requests[1]["messages"][1] == {"role": "assistant", "content": "one"}
+                assert requests[1]["messages"][2] == {"role": "user", "content": "<tool_response>\nbad arguments\n</tool_response>"}
+                assert reply.invalid_tool_calls[0]["args"] == arguments

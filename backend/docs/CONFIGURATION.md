@@ -684,7 +684,12 @@ The same behavior applies to synchronous generation, asynchronous generation,
 and both synchronous and asynchronous streaming. Tool-enabled streams use
 non-streaming generation followed by simulated chunks, even with a
 `streaming: true` model default; native no-tool streams carry the fence state
-across chunks. Native tool-call arguments remain unchanged.
+across chunks. Native tool-call arguments remain unchanged. When a native tool
+call has malformed arguments, the adapter sends the reply as one final chunk
+so the text and `invalid_tool_calls` stay together.
+A simulated stream uses only the first choice when the server returns several.
+On the next turn, the adapter renders valid calls as XML and keeps invalid
+calls in the local message without sending them back to MindIE.
 No additional configuration is required.
 
 #### Gemini via Google's OpenAI-compatible endpoint
