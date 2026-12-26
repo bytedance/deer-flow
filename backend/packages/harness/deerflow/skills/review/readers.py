@@ -285,7 +285,11 @@ class ArchivePackageReader:
         try:
             with zipfile.ZipFile(self.archive_path, "r") as zf:
                 total_bytes = 0
-                members = sorted((info for info in zf.infolist() if not info.is_dir()), key=lambda info: info.filename)
+                infos = zf.infolist()
+                root = _archive_skill_root(infos)
+                # Drop the wrapper's ignored siblings before the file budget, so
+                # .DS_Store or __MACOSX entries cannot take a package file's slot.
+                members = sorted((info for info in infos if not info.is_dir() and _inside_skill_root(info.filename, root)), key=lambda info: info.filename)
                 if len(members) > self.limits.max_files:
                     snapshot["truncated"] = True
                     snapshot["reader_errors"].append({"code": "too_many_files", "path": None, "message": "Archive member count exceeds the review limit"})
@@ -294,6 +298,8 @@ class ArchivePackageReader:
                     rel_path = self._normalize_archive_name(info.filename, snapshot)
                     if rel_path is None:
                         continue
+                    if root is not None:
+                        rel_path = rel_path[len(root) + 1 :]
 
                     declared_size = max(info.file_size, 0)
                     if declared_size > self.limits.max_file_bytes:
@@ -344,6 +350,45 @@ class ArchivePackageReader:
         except ValueError as exc:
             snapshot["reader_errors"].append({"code": "invalid_archive_path", "path": filename, "message": str(exc)})
             return None
+
+
+def _archive_member_parts(filename: str) -> tuple[str, ...] | None:
+    """Return a member's path parts, normalized as review reports them, or None if invalid."""
+    try:
+        return PurePosixPath(normalize_relative_path(filename)).parts
+    except ValueError:
+        return None
+
+
+def _archive_skill_root(infos: list[zipfile.ZipInfo]) -> str | None:
+    """Return the lone top-level folder that holds the skill, if there is one.
+
+    Exported ``.skill`` files and skill-creator's ``package_skill.py`` wrap the
+    package in a ``<skill-name>/`` folder, and the installer
+    (``resolve_skill_dir_from_archive``) unwraps it, ignoring top-level
+    dotfiles and ``__MACOSX``. Review reads the same layout the installer
+    installs, so ``<skill-name>/SKILL.md`` is the root ``SKILL.md``. The
+    folder name is normalized like every member path, so the prefix matches.
+    """
+    top_level: set[str] = set()
+    for info in infos:
+        parts = _archive_member_parts(info.filename)
+        if parts is None or parts[0].startswith(".") or parts[0] == "__MACOSX":
+            continue
+        if len(parts) == 1 and not info.is_dir():
+            return None
+        top_level.add(parts[0])
+    if len(top_level) == 1:
+        return top_level.pop()
+    return None
+
+
+def _inside_skill_root(filename: str, root: str | None) -> bool:
+    """Keep members the installer installs; an invalid path stays so review reports it."""
+    if root is None:
+        return True
+    parts = _archive_member_parts(filename)
+    return parts is None or (len(parts) > 1 and parts[0] == root)
 
 
 def _zip_member_is_symlink(info: zipfile.ZipInfo) -> bool:
