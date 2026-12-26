@@ -37,6 +37,7 @@ from .storage import (
     normalize_memory_data,
     utc_now_iso_z,
 )
+from .word_runs import iter_word_runs
 
 logger = logging.getLogger(__name__)
 
@@ -485,25 +486,25 @@ def _fact_content_key(content: Any) -> str | None:
     return stripped.casefold()
 
 
-_FACT_CJK_RANGE = "\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f"
-_FACT_TOKEN_RE = re.compile(rf"[a-zA-Z0-9_]+|[{_FACT_CJK_RANGE}]+(?:\s+[{_FACT_CJK_RANGE}]+)*")
 _FACT_SIMILARITY_TOKEN_BUDGET = 128
 
 
 def _fact_content_tokens(content: str) -> list[str]:
     """Deterministic, network-free tokenization for fact similarity.
 
-    Latin words and CJK bigrams coexist in mixed-script text. Whitespace
-    between CJK runs is ignored, retaining adjacent-character order even
-    for spaced Chinese text, without joining across Latin words/punctuation.
+    Words (Latin, Cyrillic, Hangul, Devanagari, Arabic, ...) stay whole, with
+    their combining marks, and CJK runs become bigrams; a change of script ends
+    a word, so mixed-script text such as ``Pythonを`` keeps ``Python`` as its own
+    token. Whitespace between CJK runs is ignored, retaining adjacent-character
+    order even for spaced Chinese text, without joining across Latin
+    words/punctuation.
     """
     lowered = content.strip().lower()
     if not lowered:
         return []
     tokens: list[str] = []
-    for match in _FACT_TOKEN_RE.finditer(lowered):
-        run = match.group()
-        if run[0].isascii():
+    for is_cjk, run in iter_word_runs(lowered, join_spaced_cjk=True):
+        if not is_cjk:
             tokens.append(run)
         else:
             run = "".join(run.split())
