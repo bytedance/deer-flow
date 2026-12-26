@@ -84,6 +84,20 @@ def without_imported_history(messages: list[Any]) -> list[Any]:
 #: restate that person's details, so extraction must not read them as the user's.
 FOLLOWS_IMPORTED_HISTORY_KEY = "deerflow_follows_imported_history"
 
+#: Provider wire-replay metadata key attached by ``PatchedChatOpenAI``; kept in
+#: checkpoints for model replay but stripped from copies handed to memory.
+OPENAI_TOOL_SIGNATURES_KEY = "__deerflow_openai_tool_signatures__"
+REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS = frozenset({OPENAI_TOOL_SIGNATURES_KEY})
+
+
+def strip_replay_only_metadata(message: Any) -> Any:
+    """Return a message copy with provider replay-only ``additional_kwargs`` keys removed."""
+    kwargs = getattr(message, "additional_kwargs", None)
+    if not isinstance(kwargs, Mapping) or not any(key in kwargs for key in REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS):
+        return message
+    cleaned = {key: value for key, value in kwargs.items() if key not in REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS}
+    return message.model_copy(update={"additional_kwargs": cleaned})
+
 
 def own_messages_for_memory(messages: list[Any], imported_history: object = None) -> list[Any]:
     """Drop imported history and mark the remaining copies when the thread is a copy.
@@ -95,7 +109,7 @@ def own_messages_for_memory(messages: list[Any], imported_history: object = None
     """
     if imported_history == IMPORTED_HISTORY_UNRESOLVED:
         return []
-    own = without_imported_history(messages)
+    own = [strip_replay_only_metadata(message) for message in without_imported_history(messages)]
     is_copy = len(own) != len(messages) or bool(imported_history)
     if not is_copy:
         return own

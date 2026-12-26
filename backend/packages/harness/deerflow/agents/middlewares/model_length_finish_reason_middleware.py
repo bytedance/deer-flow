@@ -190,7 +190,7 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
         if not contains_tool_call and contains_visible_content and (last.additional_kwargs or {}).get(MODEL_LENGTH_TERMINATION_MARKER):
             return None
 
-        additional_kwargs = dict(last.additional_kwargs or {})
+        additional_kwargs = dict(content_source.additional_kwargs or {})
         suppressed_count, suppressed_names = _tool_call_summary(last, content_source.content) if contains_tool_call else (0, [])
         if contains_tool_call:
             # Tool arguments may be incomplete at a max-token boundary.
