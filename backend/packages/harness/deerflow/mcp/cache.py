@@ -1127,6 +1127,7 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
             if selected is not None:
                 pending.intersection_update(selected)
             if not pending:
+                await asyncio.to_thread(refresh_mcp_cache_if_active)
                 return []
         missing_names = [name for name in enabled_names if name not in reusable_entries and (retry is None or name in pending)]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}

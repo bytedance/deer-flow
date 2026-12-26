@@ -673,6 +673,28 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
         assert len(calls["shared"]) == selected_failures + 2 + int(waiter is not None)
         assert len(calls["selected"]) == 1
         assert not calls["other"]
+
+        if scenario == "deployment":
+            from deerflow.mcp import user_tools
+
+            # On the next turn, invalidate the shared binding just as the only
+            # remaining retry target becomes ambiguous in the personal config.
+            load = user_tools.load_user_mcp_config
+            personal = user_mcp_config_path("alice")
+            personal.parent.mkdir(parents=True, exist_ok=True)
+            duplicate = _stdio("duplicate", enabled=False, capability={"id": installation_id("other", servers["other"])})
+
+            def edit_during_recheck(owner):
+                if cache_module._initializing_generation is not None:
+                    _write_config(personal, {"duplicate": duplicate})
+                    _write_config(discovery_cache, servers, tokens={"shared": "1" * 32})
+                return load(owner)
+
+            monkeypatch.setattr(user_tools, "load_user_mcp_config", edit_during_recheck)
+            tools, complete = await asyncio.shield(start_assembly("shared", "other"))
+            assert personal.exists()
+            assert discoveries == {"shared": 1, "selected": selected_failures + 1, "other": 1}
+            assert tools == [] and complete is False
     finally:
         # Cancelling a to_thread task cannot stop its thread. Unblock and drain it before closing sessions.
         waiter_done.set()
