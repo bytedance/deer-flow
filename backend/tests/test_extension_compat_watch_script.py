@@ -339,6 +339,26 @@ def test_summary_lists_regressions_and_warnings(tmp_path, monkeypatch):
     assert "51279016633" in written
 
 
+def test_empty_report_url_env_falls_back_to_default(monkeypatch):
+    seen_urls = []
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    def fake_fetch(url, timeout=30.0):
+        seen_urls.append(url)
+        return report([entry()])
+
+    monkeypatch.setenv("REPORT_URL", "")
+    monkeypatch.setattr(watcher.dt, "datetime", FrozenDateTime)
+    monkeypatch.setattr(watcher, "fetch_report", fake_fetch)
+    monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
+    assert watcher.main() == 0
+    assert seen_urls == [watcher.DEFAULT_REPORT_URL]
+
+
 def test_dry_run_performs_no_mutation():
     parsed, entries = validate(report([entry(status="failed")]))
     regressions, _ = watcher.classify(entries)
