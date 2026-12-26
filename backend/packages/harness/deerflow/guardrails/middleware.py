@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import override
 
@@ -76,6 +77,9 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         return context if isinstance(context, dict) else {}
 
     def _build_request(self, request: ToolCallRequest, context: dict) -> GuardrailRequest:
+        return self.build_request(request.tool_call, getattr(request, "tool", None), context, runtime=getattr(request, "runtime", None))
+
+    def build_request(self, tool_call: dict, tool: object | None, context: dict, *, runtime: object | None) -> GuardrailRequest:
         # The concrete bound tool object (or None for an unregistered/dynamic
         # name): provenance is forwarded as provider context, and the object
         # identity backs the authorization adapter's infrastructure exemption
@@ -86,20 +90,19 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         # being imported. At tool-call time the chain is fully initialized.
         from deerflow.tools.tool_provenance import tool_provenance_context
 
-        tool = getattr(request, "tool", None)
         return GuardrailRequest(
-            tool_name=str(request.tool_call.get("name", "")),
-            tool_input=request.tool_call.get("args", {}),
+            tool_name=str(tool_call.get("name", "")),
+            tool_input=tool_call.get("args", {}),
             agent_id=self.passport,
             thread_id=context.get("thread_id"),
             is_subagent=bool(context.get("is_subagent")),
             timestamp=datetime.now(UTC).isoformat(),
-            user_id=resolve_runtime_owner(getattr(request, "runtime", None)),
+            user_id=resolve_runtime_owner(runtime),
             user_role=context.get("user_role"),
             oauth_provider=context.get("oauth_provider"),
             oauth_id=context.get("oauth_id"),
             run_id=context.get("run_id"),
-            tool_call_id=request.tool_call.get("id"),
+            tool_call_id=tool_call.get("id"),
             channel_user_id=context.get("channel_user_id"),
             is_internal=context.get("is_internal") is True,
             authz_attributes=normalize_authz_attributes(context.get("authz_attributes")),
@@ -138,6 +141,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         *,
         action: str,
         provider_error: bool,
+        source: GuardrailRequest | None = None,
     ) -> None:
         """Persist a security-relevant guardrail decision to RunJournal.
 
@@ -168,6 +172,8 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             "fail_closed": self.fail_closed,
             "provider_error": provider_error,
         }
+        if source is not None:
+            changes.update(source_tool_name=source.tool_name, source_tool_call_id=source.tool_call_id)
 
         try:
             recorder.record_middleware(
@@ -179,6 +185,32 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             )
         except Exception:  # noqa: BLE001
             logger.warning("Failed to record middleware:guardrail event", exc_info=True)
+
+    async def recheck_source(self, source: GuardrailRequest, context: dict, *, tool_name: str, tool_call_id: str | None) -> bool:
+        """Evaluate the original source and log denials and provider errors against the dependent call."""
+        provider_error = False
+        try:
+            decision = await self.provider.aevaluate(source)
+            if not isinstance(decision, GuardrailDecision) or not isinstance(decision.allow, bool):
+                raise TypeError("Invalid guardrail decision")
+        except GraphBubbleUp:
+            raise
+        except Exception as error:
+            logger.warning("Could not recheck source authorization (%s)", type(error).__name__)
+            provider_error = True
+            failure_mode = "fail-closed" if self.fail_closed else "fail-open"
+            decision = GuardrailDecision(allow=not self.fail_closed, reasons=[GuardrailReason(code="oap.evaluator_error", message=f"guardrail source recheck error ({failure_mode})")])
+        if decision.allow and not provider_error:
+            return True
+        self._record_guardrail_event(
+            context,
+            replace(source, tool_name=tool_name, tool_call_id=tool_call_id),
+            decision,
+            action="allow_tool_call_after_provider_error" if decision.allow else "deny_tool_call",
+            provider_error=provider_error,
+            source=source,
+        )
+        return decision.allow
 
     @override
     def wrap_tool_call(

@@ -32,6 +32,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import ToolMessage
+from support.mcp_resource_server import resource_call, resource_handles
+from support.mcp_resource_server import resource_context as resource_context
+from support.mcp_resource_server import resource_servers as resource_servers
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.extensions import get_agent_build_extensions
@@ -50,6 +53,33 @@ batch_service_module = importlib.import_module("deerflow.subagents.batch_service
 gateway_services = importlib.import_module("app.gateway.services")
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.allow_blocking_io
+async def test_resource_read_verifies_mcp_config_offloop(resource_servers, resource_context, monkeypatch):
+    """Gate the read path after the stdio discovery fixture has initialized."""
+    from support.detectors.blocking_io_runtime import detect_blocking_io_strict
+
+    from deerflow.mcp import cache
+
+    tools, _, _ = resource_servers
+    link = await resource_call(tools, resource_context, "alpha_find", {"mode": "plain"})
+    (handle,) = resource_handles(link)
+    loop_thread = threading.get_ident()
+    config_threads = []
+    current_state = cache._current_config_state
+
+    def observe_config_read():
+        config_threads.append(threading.get_ident())
+        return current_state()
+
+    monkeypatch.setattr(cache, "_current_config_state", observe_config_read)
+    with detect_blocking_io_strict():
+        result = await resource_call(tools, resource_context, "read_mcp_resource", {"handle": handle})
+
+    assert result.content == "alpha body: plain"
+    assert len(config_threads) == 1
+    assert config_threads[0] != loop_thread
 
 
 class _FakeSubagentStatus(Enum):
