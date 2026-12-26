@@ -732,3 +732,32 @@ def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
     )
     assert f"<th>{heading}</th>" in html
     assert f">{delta}</td>" in html
+
+
+def test_bom_prefixed_metadata_grading_and_timing_are_read(
+    tmp_path, benchmark_script
+):
+    run_dir = tmp_path / "eval-1" / "with_skill" / "run-1"
+    run_dir.mkdir(parents=True)
+    values = {
+        "grading.json": {
+            "summary": {"pass_rate": 1.0, "passed": 1, "failed": 0, "total": 1},
+            "execution_metrics": {"output_chars": 12450},
+            "timing": {"total_duration_seconds": 23.3},
+        },
+        "timing.json": {"total_duration_seconds": 25.0, "total_tokens": 84852},
+    }
+    for name, data in values.items():
+        (run_dir / name).write_bytes(
+            b"\xef\xbb\xbf" + json.dumps(data).encode("utf-8")
+        )
+    (tmp_path / "eval-1" / "eval_metadata.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"eval_id": 7}).encode("utf-8")
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    run = benchmark["runs"][0]
+    assert run["eval_id"] == 7
+    assert run["result"]["tokens"] == 84852
+    assert run["result"]["time_seconds"] == 23.3
