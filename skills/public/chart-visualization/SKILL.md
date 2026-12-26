@@ -59,11 +59,14 @@ node ./scripts/generate.js '<payload_json>'
 ```
 
 ### 4. Result Return
-The script prints each generated chart's result on stdout (the image URL for chart types; text or JSON for map tools).
-A missing `tool`, an unknown tool, or a failed chart-service request is written to stderr. The process exits with status 1 if any item in the batch fails, after printing URLs for the items that succeeded. Present a URL only when the command exits 0.
-Return the following to the user:
-- The image URL.
-- The complete `args` (specification) used for generation.
+Return every result printed to stdout by the current invocation, with the
+complete `args` used for each result. Chart tools return image URLs. Map tools
+return text or JSON.
+
+A missing `tool` (including a `null` entry), an unknown tool, or a failed
+chart-service request is reported on stderr. The command exits with status 1
+if any item fails. On exit 1, summarize the failures from stderr and describe
+the batch as a partial success when it also produced results.
 
 ## Reference Material
 Detailed specifications for each chart type are located in the `references/` directory. Consult these files to ensure the `args` passed to the script match the expected schema.

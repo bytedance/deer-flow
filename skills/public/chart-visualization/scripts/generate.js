@@ -120,8 +120,7 @@ async function main() {
   let failed = false;
 
   for (const item of specs) {
-    const tool = item.tool;
-    const args = item.args || {};
+    const tool = item?.tool;
 
     if (!tool) {
       console.error(
@@ -139,6 +138,7 @@ async function main() {
     }
     const chartType = CHART_TYPE_MAP[tool];
 
+    const args = item.args || {};
     const isMapChartTool = [
       "generate_district_map",
       "generate_path_map",
