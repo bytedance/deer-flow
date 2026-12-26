@@ -18,6 +18,7 @@ import {
   workerDisplayTitle,
 } from "@/core/coordination/references";
 import { type TaskSummary } from "@/core/coordination/types";
+import { modelTaskInput } from "@/core/models/control";
 
 describe("worker references", () => {
   it("round trips Unicode and characters that delimit reference tokens", () => {
@@ -129,6 +130,71 @@ describe("worker references", () => {
         mention_spans?.map(({ start, end }) => readable.slice(start, end)),
       ).toEqual(mention_spans?.map(() => `@${title}`));
     }
+  });
+
+  it.each([
+    ["turn", "这次用 ds：", " "],
+    ["conversation", "以后用 ds：", "  🚀 "],
+    ["turn", "这次用 🚀ds：", "  🚀 "],
+    ["task", "让 ds 处理", " "],
+  ] as const)(
+    "keeps same-title workers in their own clauses for %s (%s)",
+    (scope, prefix, gap) => {
+      const a = referenceToken("worker", "a", "日报");
+      const b = referenceToken("worker", "b", "日报");
+      const draft = `${prefix}${gap}取消 ${a} 并保留 ${b}  `;
+      const original = readableReferences(draft);
+      const metadata = workerReferenceMetadata(draft);
+      const input = modelTaskInput(
+        original,
+        {
+          status: "resolved",
+          scope,
+          query: "ds",
+          model_name: "ds",
+          candidates: [],
+          task_offset: Array.from(prefix).length,
+        },
+        metadata,
+      );
+      const text =
+        scope === "task" ? original : `${gap}取消 @日报 并保留 @日报`.trim();
+      expect(input.text).toBe(text);
+      const kwargs = { ...metadata, ...input.additionalKwargs };
+      const workerAt = (task_id: string, start: number) => ({
+        task_id,
+        title: "日报",
+        mention_spans: [{ start, end: start + 3 }],
+      });
+      expect(kwargs.worker_references).toEqual([
+        workerAt("a", text.indexOf("@")),
+        workerAt("b", text.lastIndexOf("@")),
+      ]);
+      expect(
+        buildWorkerReferenceMetadata(readWorkerReferences(kwargs, original)),
+      ).toEqual(metadata.worker_references);
+    },
+  );
+
+  it("drops a mention inside a removed model prefix without moving it to a plain label", () => {
+    const prefix = `这次用 ${referenceToken("worker", "a", "日报")}：`;
+    const draft = `${prefix} 取消 @日报`;
+    const metadata = workerReferenceMetadata(draft);
+    const input = modelTaskInput(
+      readableReferences(draft),
+      {
+        status: "resolved",
+        scope: "turn",
+        query: "@日报",
+        model_name: "ds",
+        candidates: [],
+        task_offset: readableReferences(prefix).length,
+      },
+      metadata,
+    );
+    expect(
+      { ...metadata, ...input.additionalKwargs }.worker_references,
+    ).toEqual([{ task_id: "a", title: "日报" }]);
   });
 
   it("validates, bounds and sorts stored spans against the authored text", () => {

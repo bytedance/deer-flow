@@ -546,7 +546,11 @@ export default function ChatPage() {
       const choice = isManagedWorkerThread
         ? null
         : await prepareModelControl(message.text);
-      const modelInput = modelTaskInput(message.text, choice);
+      const modelInput = modelTaskInput(
+        message.text,
+        choice,
+        options?.additionalKwargs,
+      );
       if (submissionEpochRef.current !== submissionEpoch)
         throw new Error("thread-submission-stale");
       const runModelContext: Record<string, unknown> = {};

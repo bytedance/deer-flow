@@ -28,6 +28,7 @@ import { I18nProvider } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import type { HitlApprovalRequest } from "@/core/messages/human-input";
 import type { MessageGroup } from "@/core/messages/utils";
+import type { ModelControlDecision } from "@/core/models/control";
 import { stageProjectAttachment } from "@/core/projects/composer-attach";
 import {
   buildComposerDraftKey,
@@ -58,7 +59,9 @@ const mocks = rs.hoisted(() => ({
   metadata: undefined as null | undefined,
   messages: undefined as Message[] | undefined,
   approvalRequests: [] as HitlApprovalRequest[],
-  prepareModel: rs.fn(async () => undefined),
+  prepareModel: rs.fn<() => Promise<ModelControlDecision | null>>(
+    async () => null,
+  ),
   streaming: false,
   threadId: "",
   permissions: ["runs:read", "runs:create"],
@@ -495,6 +498,41 @@ it("hides replay actions while looking up a worker and after confirming a manage
   await screen.findByRole("link", { name: "Back to parent conversation" });
   expectReplayHidden();
   expect(send().disabled).toBe(false);
+});
+
+it("binds only the selected worker when a model prefix precedes two identical labels", async () => {
+  const threadId = "parent-with-model";
+  const prefix = "这次用 ds：";
+  const worker = referenceToken("worker", "a", "日报");
+  writeComposerDraft(
+    window.sessionStorage,
+    buildComposerDraftKey({ userId: "owner", threadId }),
+    {
+      text: `${prefix}  🚀 取消 ${worker} 并保留 @日报`,
+      skillName: null,
+    },
+  );
+  mocks.prepareModel.mockResolvedValueOnce({
+    status: "resolved",
+    scope: "turn",
+    model_name: "ds",
+    query: "ds",
+    candidates: [],
+    task_offset: prefix.length,
+  });
+  showChat(threadId);
+  await screen.findByTestId("worker-reference-chip");
+  fireEvent.click(send());
+  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledOnce());
+  expect(mocks.sendMessage.mock.lastCall?.[1]).toEqual({
+    text: "🚀 取消 @日报 并保留 @日报",
+    files: [],
+  });
+  expect(
+    mocks.sendMessage.mock.lastCall?.[3]?.additionalKwargs?.worker_references,
+  ).toEqual([
+    { task_id: "a", title: "日报", mention_spans: [{ start: 6, end: 9 }] },
+  ]);
 });
 
 it("sends literal text from the settled worker composer without attachments or references", async () => {

@@ -80,6 +80,22 @@ export function readWorkerReferences(
 ): WorkerReference[] {
   const raw = additionalKwargs?.[WORKER_REFERENCES_KWARG];
   if (!Array.isArray(raw)) return [];
+  // Older messages already store display offsets. Shift only when the editor
+  // restores the original control text and the stored body is its suffix.
+  const control = additionalKwargs?.model_control as
+    | Record<string, unknown>
+    | undefined;
+  const offset = control?.worker_span_offset;
+  const body = control?.execution_text;
+  const restore =
+    control?.version === 1 &&
+    typeof offset === "number" &&
+    Number.isSafeInteger(offset) &&
+    offset > 0 &&
+    text !== undefined &&
+    text === control.original_text &&
+    typeof body === "string" &&
+    text.trimEnd().slice(offset) === body;
   const seen = new Set<string>();
   const references: WorkerReference[] = [];
   for (const entry of raw) {
@@ -98,7 +114,7 @@ export function readWorkerReferences(
       continue;
     seen.add(task_id);
     const label = typeof title === "string" ? title : "";
-    const spans = readMentionSpans(mention_spans, text, label);
+    const spans = readMentionSpans(mention_spans, restore ? body : text, label);
     references.push({
       taskId: task_id,
       title: label,
@@ -109,7 +125,9 @@ export function readWorkerReferences(
     });
     if (references.length === MAX_WORKER_REFERENCES) break;
   }
-  return references;
+  return restore
+    ? shiftWorkerReferenceSpans(references, text, offset)
+    : references;
 }
 
 function readMentionSpans(
