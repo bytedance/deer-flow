@@ -309,6 +309,8 @@ class DeerMemConfig(BaseModel):
     # ── Extraction quality callback (post-invoke observability) ─────────
     project_memory: Any = Field(default=None, exclude=True, description="Optional host hook preparing a separate project fact pool for the same extraction call.")
     merge_queue_messages: Any = Field(default=None, exclude=True, description="Optional host hook carrying trusted per-message annotations into a coalesced conversation.")
+    export_queue_capture: Any = Field(default=None, exclude=True, description="Optional host hook extracting trusted, JSON-serializable queue metadata before a pending snapshot is persisted.")
+    restore_queue_capture: Any = Field(default=None, exclude=True, description="Optional host hook revalidating and restoring trusted queue metadata when a pending snapshot is replayed.")
 
     extraction_callback: Any = Field(
         default=None,
@@ -395,6 +397,15 @@ class DeerMemConfig(BaseModel):
             "trace correlation. None = no binding (DeerMem standalone; trace_id "
             "still reaches ``on_memory_llm_call`` and the log message text). Set "
             "programmatically."
+        ),
+    )
+    memory_enabled: bool = Field(
+        default=True,
+        description=(
+            "Host-injected mirror of the host ``memory.enabled`` gate. When false, "
+            "a fresh queue does not replay persisted pre-compaction snapshots and "
+            "leaves their sidecar untouched until memory is re-enabled. Standalone "
+            "DeerMem defaults to true."
         ),
     )
 

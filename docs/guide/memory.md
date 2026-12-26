@@ -33,10 +33,29 @@ and `max_wait_seconds` caps debounce deferral from the first pending update
 Extraction remains serial, so backlog and LLM latency can still delay completion.
 Emergency snapshots of messages removed by compaction remain separate in arrival
 order, so later compactions cannot replace earlier pending snapshots.
-A backlog warning identifies the conversation, user, and agent at 32 pending emergency
-snapshots and each doubling. These snapshots remain admitted beyond `queue_max_depth`
-and stay in memory until processing. Check extraction latency when warnings appear;
-process exit can still lose pending work.
+Each snapshot is written to a per-scope sidecar under the agent's `.metadata`
+directory before the compaction handoff returns, and a fresh process replays
+pending snapshots on startup without waiting for another turn. Delivery is
+at-least-once: a crash after the memory write but before its acknowledgement
+replays that snapshot, so duplicate extraction is possible in that window.
+Replay and new snapshot persistence are gated on host `memory.enabled` (a
+disabled host wins over a backend opt-in): a disabled start leaves pending
+snapshots untouched until memory is enabled again, while cancellation still
+discards the requested scope. Clearing or deleting a scope removes only that
+scope's pending snapshots so replay cannot restore cleared facts. Each handoff
+captures the scope cancellation epoch; a clear during handoff, in-memory
+fallback extraction, or commit advances it and blocks a late write, so a scope
+cleared mid-extraction cannot restore its facts. An emergency fallback that
+could not acquire a cancellation epoch fails closed instead of committing.
+Host-verified project queue captures are persisted separately and revalidated
+through a host hook on replay. Malformed sidecars are copied to a
+content-addressed `.corrupt` backup before a non-clear rewrite, and an
+unreadable sidecar is skipped without blocking healthy scopes. Re-enabling
+memory without a restart refreshes the cached gate and resumes pending replay.
+A backlog warning identifies the conversation,
+user, and agent at 32 pending emergency snapshots and each doubling. These
+snapshots remain admitted beyond `queue_max_depth` until processing. Check
+extraction latency when warnings appear.
 
 Optional memory pre-screening and signal classification support TypeSafe (Jev)
 and OpenAI Decisions. With `combine: auto`, their different endpoint paths keep

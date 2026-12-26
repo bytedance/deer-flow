@@ -88,6 +88,51 @@ def queued_scope(messages: list) -> dict | None:
     return capture if isinstance(capture, _QueueCapture) else None
 
 
+def export_queue_capture(messages: list) -> dict | None:
+    """Export host-owned queue captures separately from untrusted message dicts."""
+    captures = []
+    for index, message in enumerate(messages):
+        capture = getattr(message, "additional_kwargs", {}).get(_CAPTURE_KEY)
+        if isinstance(capture, _QueueCapture):
+            captures.append({"index": index, "capture": dict(capture), "source": bool(getattr(capture, "source", False))})
+    return {"version": 1, "captures": captures} if captures else None
+
+
+def restore_queue_capture(messages: list, payload: object, *, thread_id: str | None = None, user_id: str | None = None) -> list:
+    """Reattach only host-exported captures; strip inline captures from message dicts."""
+    del thread_id, user_id
+    stripped = []
+    for message in messages:
+        kwargs = getattr(message, "additional_kwargs", {})
+        if _CAPTURE_KEY in kwargs:
+            message = message.model_copy(update={"additional_kwargs": {key: value for key, value in kwargs.items() if key != _CAPTURE_KEY}})
+        stripped.append(message)
+    if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("captures"), list):
+        return stripped
+    restored = list(stripped)
+    for item in payload["captures"]:
+        if not isinstance(item, dict):
+            continue
+        index = item.get("index")
+        capture = item.get("capture")
+        if not isinstance(index, int) or index < 0 or index >= len(restored) or not isinstance(capture, dict):
+            continue
+        project_id = capture.get("project_id")
+        if not isinstance(project_id, str) or not project_id:
+            continue
+        safe = {"project_id": project_id, "revision": capture.get("revision", 0)}
+        matched = capture.get(MATCHED_RULE_IDS)
+        if isinstance(matched, list):
+            safe[MATCHED_RULE_IDS] = [value for value in matched if isinstance(value, str)]
+        source_version = capture.get("source_thread_version")
+        if isinstance(source_version, str):
+            safe["source_thread_version"] = source_version
+        kwargs = {key: value for key, value in getattr(restored[index], "additional_kwargs", {}).items() if key != _CAPTURE_KEY}
+        kwargs[_CAPTURE_KEY] = _QueueCapture(safe, source=bool(item.get("source")))
+        restored[index] = restored[index].model_copy(update={"additional_kwargs": kwargs})
+    return restored
+
+
 def queued_sources(messages: list, capture: dict, tracked: bool) -> tuple[set, dict, dict]:
     matched = set(capture.get(MATCHED_RULE_IDS) or ())
     sources = {}

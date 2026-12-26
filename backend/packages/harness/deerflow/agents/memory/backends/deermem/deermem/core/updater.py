@@ -13,6 +13,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -30,6 +31,7 @@ from .prompt import (
     load_prompt_messages,
 )
 from .storage import (
+    MemoryCommitAborted,
     MemoryFactRevisionConflict,
     MemoryManifestRevisionConflict,
     MemoryStorage,
@@ -1561,6 +1563,7 @@ class MemoryUpdater:
         *,
         metrics: dict[str, Any] | None = None,
         signals: frozenset[str] = frozenset(),
+        commit_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Parse the model response, apply updates, and persist memory."""
         update_data = _parse_memory_update_response(response_content)
@@ -1603,12 +1606,16 @@ class MemoryUpdater:
                         "user": copy.deepcopy(updated_memory.get("user", {})),
                         "history": copy.deepcopy(updated_memory.get("history", {})),
                     }
+                commit_kwargs: dict[str, Any] = {}
+                if commit_guard is not None:
+                    commit_kwargs["commit_guard"] = commit_guard
                 try:
                     self._storage.apply_changes(
                         change_set,
                         agent_name=agent_name,
                         user_id=user_id,
                         expected_manifest_revision=int(current_memory.get("revision") or 0),
+                        **commit_kwargs,
                     )
                     for decision, shadow_decision in capacity_decisions:
                         self._record_capacity_decision(
@@ -1618,6 +1625,12 @@ class MemoryUpdater:
                             user_id=user_id,
                         )
                     return True
+                except MemoryCommitAborted:
+                    logger.info(
+                        "Memory update commit skipped for thread %s: restored snapshot was cleared or acknowledged",
+                        thread_id,
+                    )
+                    return False
                 except MemoryManifestRevisionConflict:
                     if attempt == 2:
                         raise
@@ -1637,12 +1650,20 @@ class MemoryUpdater:
             user_id=user_id,
             capacity_decisions=capacity_decisions,
         )
-        saved = self._storage.save(
-            updated_memory,
-            agent_name,
-            user_id=user_id,
-            expected_revision=int(current_memory.get("revision") or 0),
-        )
+        save_kwargs: dict[str, Any] = {
+            "user_id": user_id,
+            "expected_revision": int(current_memory.get("revision") or 0),
+        }
+        if commit_guard is not None:
+            save_kwargs["commit_guard"] = commit_guard
+        try:
+            saved = self._storage.save(updated_memory, agent_name, **save_kwargs)
+        except MemoryCommitAborted:
+            logger.info(
+                "Memory update commit skipped for thread %s: restored snapshot was cleared or acknowledged",
+                thread_id,
+            )
+            return False
         if saved:
             for decision, shadow_decision in capacity_decisions:
                 self._record_capacity_decision(
@@ -1664,6 +1685,7 @@ class MemoryUpdater:
         *,
         bypass_watermark: bool = False,
         judge: bool = True,
+        commit_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Update memory asynchronously by delegating to the sync path.
 
@@ -1683,6 +1705,7 @@ class MemoryUpdater:
             trace_id=trace_id,
             bypass_watermark=bypass_watermark,
             judge=judge,
+            commit_guard=commit_guard,
         )
 
     def _do_update_memory_sync(
@@ -1696,6 +1719,7 @@ class MemoryUpdater:
         *,
         bypass_watermark: bool = False,
         judge: bool = True,
+        commit_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Pure-sync memory update; bind ``trace_id`` into the request-trace
         ContextVar for the worker thread, then delegate to the impl.
@@ -1720,6 +1744,7 @@ class MemoryUpdater:
                     trace_id=trace_id,
                     bypass_watermark=bypass_watermark,
                     judge=judge,
+                    commit_guard=commit_guard,
                 )
         return self._do_update_memory_sync_impl(
             messages=messages,
@@ -1730,6 +1755,7 @@ class MemoryUpdater:
             trace_id=trace_id,
             bypass_watermark=bypass_watermark,
             judge=judge,
+            commit_guard=commit_guard,
         )
 
     def _watermark_get(self, key: tuple[str | None, str | None, str | None]) -> tuple[str, ...] | None:
@@ -1854,6 +1880,7 @@ class MemoryUpdater:
         *,
         bypass_watermark: bool = False,
         judge: bool = True,
+        commit_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Pure-sync memory update using ``model.invoke()``.
 
@@ -2020,6 +2047,7 @@ class MemoryUpdater:
                 user_id=user_id,
                 metrics=metrics,
                 signals=frozenset(feed_signals),
+                commit_guard=commit_guard,
             )
             if success and project is not None:
                 try:
@@ -2111,6 +2139,7 @@ class MemoryUpdater:
         *,
         bypass_watermark: bool = False,
         judge: bool = True,
+        commit_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Synchronously update memory using the sync LLM path.
 
@@ -2121,7 +2150,10 @@ class MemoryUpdater:
 
         ``judge=False`` forbids this batch from being judged by the injected
         memory judge (the shutdown-drain path sets it: the drain budget belongs
-        to persistence, not to a cost optimization).
+        to persistence, not to a cost optimization). ``commit_guard`` is
+        re-checked under the scope lock immediately before a persisted commit,
+        so a restored snapshot cleared while extraction was in flight cannot
+        write its extracted facts back.
 
         When called from within a running event loop (e.g. from a LangGraph
         node), the blocking sync call is offloaded to a thread pool so the
@@ -2158,6 +2190,7 @@ class MemoryUpdater:
                     trace_id=trace_id,
                     bypass_watermark=bypass_watermark,
                     judge=judge,
+                    commit_guard=commit_guard,
                 )
                 return future.result()
             except Exception:
@@ -2173,6 +2206,7 @@ class MemoryUpdater:
             trace_id=trace_id,
             bypass_watermark=bypass_watermark,
             judge=judge,
+            commit_guard=commit_guard,
         )
 
     def _apply_updates(
