@@ -231,6 +231,18 @@ def test_json_export_writes_decimals_as_numbers(
         ("MAP {1: 'one'}", {"1": "one"}),
         ("MAP {DATE '2024-01-02': 1}", {"2024-01-02": 1}),
         ("MAP {TIMESTAMP '2024-01-02 03:04:05': 1}", {"2024-01-02T03:04:05": 1}),
+        (
+            "MAP([DATE '2024-01-02', DATE '2024-01-03'], [1, 2])",
+            {"2024-01-02": 1, "2024-01-03": 2},
+        ),
+        (
+            "MAP([TIMESTAMP '2024-01-02 03:04:05', TIMESTAMP '2024-01-03 04:05:06'], [1, 2])",
+            {"2024-01-02T03:04:05": 1, "2024-01-03T04:05:06": 2},
+        ),
+        (
+            "{'dates': MAP([DATE '2024-01-02'], [1]), 'labels': MAP {'infinity': 2}}",
+            {"dates": {"2024-01-02": 1}, "labels": {"infinity": 2}},
+        ),
         ("MAP {1.50::DECIMAL(3, 2): 'x'}", {"1.50": "x"}),
         ("MAP {'\\xDE\\xAD'::BLOB: 1}", {"dead": 1}),
         ("MAP {'k': 2.50::DECIMAL(10, 2)}", {"k": 2.5}),
@@ -321,6 +333,299 @@ def test_json_export_rejects_maps_whose_keys_python_can_merge(
     assert output.read_bytes() == original if existing else not output.exists()
 
 
+_INFINITE_DATE_MAPS = [
+    "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])",
+    "MAP([DATE '-infinity', DATE '0001-01-01'], [17, 23])",
+    "MAP([TIMESTAMP 'infinity', TIMESTAMP '9999-12-31 23:59:59.999999'], [17, 23])",
+    "MAP([TIMESTAMP '-infinity', TIMESTAMP '0001-01-01 00:00:00'], [17, 23])",
+    "MAP([TIMESTAMP_S '-infinity', TIMESTAMP_S '0001-01-01 00:00:00'], [17, 23])",
+    "MAP([TIMESTAMP_MS '-infinity', TIMESTAMP_MS '0001-01-01 00:00:00'], [17, 23])",
+    "MAP([TIMESTAMPTZ 'infinity', TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'], [17, 23])",
+    "[MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])]",
+    "{'nested': MAP([DATE 'infinity'], [17])}",
+]
+
+
+@pytest.mark.parametrize("expression", _INFINITE_DATE_MAPS)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_infinite_map_keys_before_writing(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="infinite MAP keys.*collide.*CAST"):
+            analysis["action_query"](
+                con, f"SELECT {expression} AS m", {}, str(output)
+            )
+
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
+@pytest.mark.parametrize("when, expected_error", [(1, True), (2, False)])
+def test_json_export_infinite_map_probe_materializes_volatile_query_once(
+    analysis, tmp_path, when, expected_error
+):
+    output = tmp_path / "result.json"
+    sql = f"""
+        WITH n AS MATERIALIZED (SELECT nextval('review_seq') AS run),
+        maps AS MATERIALIZED (
+            SELECT run, CASE WHEN run = {when}
+                THEN MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])
+                ELSE MAP([DATE '2026-01-01'], [42])
+            END AS m FROM n
+        )
+        SELECT run, cardinality(m) AS entries, m FROM maps
+    """
+    with duckdb.connect() as con:
+        con.execute("CREATE SEQUENCE review_seq START 1")
+        if expected_error:
+            with pytest.raises(ValueError, match="infinite MAP keys"):
+                analysis["action_query"](con, sql, {}, str(output))
+            assert not output.exists()
+        else:
+            analysis["action_query"](con, sql, {}, str(output))
+            assert json.loads(output.read_text(encoding="utf-8")) == [
+                {"run": 1, "entries": 1, "m": {"2026-01-01": 42}}
+            ]
+        assert con.execute("SELECT currval('review_seq')").fetchone()[0] == 1
+
+
+def test_json_export_finite_date_map_query_runs_once(analysis, tmp_path):
+    output = tmp_path / "result.json"
+    sql = (
+        "SELECT nextval('review_seq') AS run, "
+        "MAP([DATE '2024-01-01'], [42]) AS m"
+    )
+    with duckdb.connect() as con:
+        con.execute("CREATE SEQUENCE review_seq START 1")
+        analysis["action_query"](con, sql, {}, str(output))
+        assert json.loads(output.read_text(encoding="utf-8")) == [
+            {"run": 1, "m": {"2024-01-01": 42}}
+        ]
+        assert con.execute("SELECT currval('review_seq')").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1 AS first; "
+        "SELECT MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m",
+        "CREATE TEMP TABLE pre AS SELECT 1 AS id; "
+        "SELECT MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m",
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_infinite_map_keys_in_multi_statement_sql(
+    analysis, tmp_path, sql, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="infinite MAP keys"):
+            analysis["action_query"](con, sql, {}, str(output))
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
+def test_json_export_multi_statement_materializes_final_select_once(analysis, tmp_path):
+    output = tmp_path / "result.json"
+    sql = (
+        "SELECT nextval('prefix_seq') AS ignored; "
+        "SELECT nextval('review_seq') AS run, "
+        "MAP([DATE '2024-01-01'], [1]) AS m"
+    )
+    with duckdb.connect() as con:
+        con.execute("CREATE SEQUENCE prefix_seq START 1")
+        con.execute("CREATE SEQUENCE review_seq START 1")
+        analysis["action_query"](con, sql, {}, str(output))
+        assert json.loads(output.read_text(encoding="utf-8")) == [
+            {"run": 1, "m": {"2024-01-01": 1}}
+        ]
+        assert con.execute("SELECT currval('prefix_seq')").fetchone()[0] == 1
+        assert con.execute("SELECT currval('review_seq')").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO src VALUES (2) "
+        "RETURNING MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m",
+        "UPDATE src SET id = 2 "
+        "RETURNING MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m",
+        "DELETE FROM src "
+        "RETURNING MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m",
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_infinite_map_keys_in_returning_dml(
+    analysis, tmp_path, statement, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE src AS SELECT 1 AS id")
+        with pytest.raises(ValueError, match="infinite MAP keys"):
+            analysis["action_query"](con, statement, {}, str(output))
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
+def test_json_export_keeps_finite_map_in_returning_dml(analysis, tmp_path):
+    if int(duckdb.__version__.split(".", 1)[0]) < 2:
+        pytest.skip("DuckDB 1.x cannot probe non-SELECT result columns")
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE src (id INTEGER)")
+        analysis["action_query"](
+            con,
+            "INSERT INTO src VALUES (1) RETURNING MAP([DATE '2024-01-01'], [1]) AS m",
+            {},
+            str(output),
+        )
+        assert json.loads(output.read_text(encoding="utf-8")) == [
+            {"m": {"2024-01-01": 1}}
+        ]
+        assert con.execute("SELECT count(*) FROM src").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        (
+            "SELECT ROW(1, 2) AS r, MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"r": [1, 2], "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT [ROW(1, 2)] AS rows, {'a': ROW(3, 4)} AS s, "
+            "MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"rows": [[1, 2]], "s": {"a": [3, 4]}, "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT MAP(['k'], [ROW(1, 2)]) AS m, MAP([DATE '2024-01-01'], [1]) AS d",
+            [{"m": {"k": [1, 2]}, "d": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT union_value(x := [ROW(1, 2)]) AS u, "
+            "MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"u": [[1, 2]], "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT union_value(x := ROW(1, 2)) AS u, "
+            "MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"u": [1, 2], "m": {"2024-01-01": 1}}],
+        ),
+    ],
+)
+def test_json_export_keeps_unrelated_unnamed_row_columns(
+    analysis, tmp_path, sql, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](con, sql, {}, str(output))
+    assert json.loads(output.read_text(encoding="utf-8")) == expected
+
+
+def test_json_export_rejects_infinite_map_with_unrelated_unnamed_row(
+    analysis, tmp_path
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    output.write_bytes(original)
+    sql = (
+        "SELECT ROW(1, 2) AS r, "
+        "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m"
+    )
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="infinite MAP keys"):
+            analysis["action_query"](con, sql, {}, str(output))
+    assert output.read_bytes() == original
+
+
+def test_query_commands_use_execute_path_on_readonly_cache(analysis, tmp_path):
+    database = tmp_path / "cache.duckdb"
+    with duckdb.connect(str(database)) as writer:
+        writer.execute("CREATE TABLE input AS SELECT 1 AS id")
+
+    csv_target = tmp_path / "copied.csv"
+    copy_result = tmp_path / "copy.json"
+    create_result = tmp_path / "create.json"
+    quoted_csv = str(csv_target).replace("'", "''")
+    with duckdb.connect(str(database), read_only=True) as con:
+        analysis["action_query"](
+            con,
+            f"COPY (SELECT * FROM input) TO '{quoted_csv}' (FORMAT CSV, HEADER)",
+            {},
+            str(copy_result),
+        )
+        assert csv_target.read_text(encoding="utf-8") == "id\n1\n"
+        assert json.loads(copy_result.read_text(encoding="utf-8")) == [{"Count": 1}]
+
+        analysis["action_query"](
+            con,
+            "CREATE TEMP TABLE created_by_query AS SELECT * FROM input",
+            {},
+            str(create_result),
+        )
+        assert con.execute("SELECT id FROM created_by_query").fetchone() == (1,)
+        assert json.loads(create_result.read_text(encoding="utf-8")) == [{"Count": 1}]
+
+
+def test_json_export_infinite_map_probe_uses_column_position(analysis, tmp_path):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    output.write_bytes(original)
+    sql = (
+        "SELECT 1 AS M, "
+        "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m"
+    )
+    with duckdb.connect() as con:
+        with pytest.raises(
+            ValueError, match=r"infinite MAP keys.*column 'm'.*map_entries\(\"m\"\)"
+        ):
+            analysis["action_query"](con, sql, {}, str(output))
+    assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "sql, error",
+    [
+        (
+            "SELECT ROW(m, 1) AS r FROM (SELECT "
+            "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m)",
+            "cannot verify MAP keys losslessly",
+        ),
+        (
+            "SELECT UNION_VALUE(d := m) AS u FROM (SELECT "
+            "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m)",
+            "infinite MAP keys",
+        ),
+        (
+            "SELECT MAP([m], [1]) AS outer_map FROM (SELECT "
+            "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m)",
+            "infinite MAP keys",
+        ),
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_infinite_map_keys_in_nested_shapes(
+    analysis, tmp_path, sql, error, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match=error):
+            analysis["action_query"](con, sql, {}, str(output))
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
 @pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
 def test_json_export_rejects_distinct_keys_with_the_same_json_text(
     analysis, tmp_path, pair
@@ -343,6 +648,10 @@ def test_json_export_rejects_distinct_keys_with_the_same_json_text(
             f"map_entries({_LOSSY_MAPS[0]})",
             [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
         ),
+        (
+            "CAST(MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS MAP(VARCHAR, INTEGER))",
+            {"infinity": 17, "9999-12-31": 23},
+        ),
     ],
 )
 def test_json_export_keeps_maps_whose_entries_stay_distinct(
@@ -362,6 +671,10 @@ def test_json_export_keeps_maps_whose_entries_stay_distinct(
         (
             "SELECT id * 1.00000000000000000001 AS ratio FROM input",
             "DECIMAL value 1.00000000000000000001 cannot be exported",
+        ),
+        (
+            "SELECT MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m FROM input",
+            "JSON export cannot preserve infinite MAP keys",
         ),
     ],
 )
