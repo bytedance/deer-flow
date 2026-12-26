@@ -487,7 +487,8 @@ async def test_failed_discovery_publishes_siblings_without_caching_failure(disco
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selected_failures", [1, 2], ids=["one-failure", "two-failures"])
-async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures):
+@pytest.mark.parametrize("scenario", ["user", "deployment", "ambiguous", "personal-ambiguous", "unrelated", "rebound", "queued-rebound"])
+async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures, scenario):
     """The shared session stays usable across failed discoveries and eventual recovery."""
     from collections import Counter, defaultdict
     from contextlib import asynccontextmanager
@@ -500,11 +501,28 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
 
     from deerflow.capabilities.runtime import installation_id
     from deerflow.config.paths import Paths
+    from deerflow.mcp.tasks.runtime import McpTaskConfigurationError
+    from deerflow.mcp.user_config import user_mcp_config_path
     from deerflow.tools.mcp_metadata import is_mcp_tool
     from deerflow.tools.tools import get_available_tools
 
-    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}
-    servers = {"shared": _stdio("shared"), "selected": _stdio("selected", user_auth=auth), "other": _stdio("other", user_auth=auth)}
+    auth = {"user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}} if scenario == "user" else {}
+    servers = {"shared": _stdio("shared"), "selected": _stdio("selected", **auth), "other": _stdio("other", **auth)}
+    waiter_done = threading.Event()
+    wrapping_errors = []
+    if scenario == "queued-rebound":
+        servers["selected"]["task_toolsets"] = [{"name": "jobs", "submit_tool": "submit", "status_tool": "status", "cancel_tool": "cancel"}]
+        initialize = cache_module._initialize_mcp_tools
+
+        async def delay_error(*args):
+            try:
+                return await initialize(*args)
+            except McpTaskConfigurationError:
+                # Let the waiter finish before the sync caller handles the wrapping error.
+                wrapping_errors.append(await asyncio.to_thread(waiter_done.wait, 5))
+                raise
+
+        monkeypatch.setattr(cache_module, "_initialize_mcp_tools", delay_error)
     _write_config(discovery_cache, servers)
     discoveries = Counter()
     injected_errors = Counter()
@@ -561,7 +579,7 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
 
     monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio_client)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(discovery_cache.parent))
-    monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", lambda owner: ExtensionsConfig())
+    monkeypatch.setattr("deerflow.mcp.user_config.get_paths", lambda: Paths(discovery_cache.parent))
 
     def assemble(*names):
         selected = [installation_id(name, servers[name]) for name in names]
@@ -600,11 +618,49 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
             assert _names(peer) == ["shared_read"] and complete is True
             await call_shared(peer[0])
         assert not retry.done()
+        waiter = None
+        ambiguous = scenario in {"ambiguous", "personal-ambiguous"}
+        if scenario in {"deployment", "queued-rebound"} or ambiguous:
+            queued = threading.Event()
+            wait = cache_module._wait_for_initialization
+
+            def observe_wait(*args):
+                queued.set()
+                return wait(*args)
+
+            monkeypatch.setattr(cache_module, "_wait_for_initialization", observe_wait)
+            waiter = start_assembly("shared", "other" if ambiguous else "selected")
+            waiter.add_done_callback(lambda _: waiter_done.set())
+            assert await asyncio.to_thread(queued.wait, 5)
+        if ambiguous:
+            duplicate = _stdio("duplicate", enabled=False, capability={"id": installation_id("other", servers["other"])})
+            target = user_mcp_config_path("alice") if scenario == "personal-ambiguous" else discovery_cache
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write_config(target, {**servers, "duplicate": duplicate} if target == discovery_cache else {"duplicate": duplicate})
+        elif scenario == "unrelated":
+            _write_config(discovery_cache, {**servers, "other": _stdio("other", description="edited")})
+        elif scenario in {"rebound", "queued-rebound"}:
+            _write_config(discovery_cache, servers, tokens={"shared": "1" * 32})
         release.set()
 
         tools, complete = await asyncio.shield(retry)
+        if waiter is not None:
+            waiting_tools, waiting_complete = await asyncio.shield(waiter)
+            if ambiguous:
+                assert _names(waiting_tools) == ["shared_read"] and waiting_complete is True
+            else:
+                assert (waiting_tools, waiting_complete) == (tools, complete)
+            if waiting_tools:
+                await call_shared(waiting_tools[0])
         assert discoveries == {"shared": 1, "selected": 2, "other": 1}
         assert injected_errors == {"selected": selected_failures, "other": 1}
+        assert wrapping_errors == ([True] if scenario == "queued-rebound" and selected_failures == 1 else [])
+        if scenario in {"unrelated", "rebound", "queued-rebound"}:
+            expected = ["shared_read"] if scenario == "unrelated" else []
+            assert _names(tools) == expected and complete is False
+            if tools:
+                await call_shared(tools[0])
+            return
         if selected_failures == 2:
             assert _names(tools) == ["shared_read"] and complete is False
             await call_shared(tools[0])
@@ -614,15 +670,38 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
         assert _names(tools) == ["shared_read", "selected_read"] and complete is True
         await call_shared(tools[0])
         await tools[1].coroutine(deerflow_runtime=runtime)
-        assert len(calls["shared"]) == selected_failures + 2
+        assert len(calls["shared"]) == selected_failures + 2 + int(waiter is not None)
         assert len(calls["selected"]) == 1
         assert not calls["other"]
+
+        if scenario == "deployment":
+            from deerflow.mcp import user_tools
+
+            # On the next turn, invalidate the shared binding just as the only
+            # remaining retry target becomes ambiguous in the personal config.
+            load = user_tools.load_user_mcp_config
+            personal = user_mcp_config_path("alice")
+            personal.parent.mkdir(parents=True, exist_ok=True)
+            duplicate = _stdio("duplicate", enabled=False, capability={"id": installation_id("other", servers["other"])})
+
+            def edit_during_recheck(owner):
+                if cache_module._initializing_generation is not None:
+                    _write_config(personal, {"duplicate": duplicate})
+                    _write_config(discovery_cache, servers, tokens={"shared": "1" * 32})
+                return load(owner)
+
+            monkeypatch.setattr(user_tools, "load_user_mcp_config", edit_during_recheck)
+            tools, complete = await asyncio.shield(start_assembly("shared", "other"))
+            assert personal.exists()
+            assert discoveries == {"shared": 1, "selected": selected_failures + 1, "other": 1}
+            assert tools == [] and complete is False
     finally:
         # Cancelling a to_thread task cannot stop its thread. Unblock and drain it before closing sessions.
+        waiter_done.set()
         release.set()
         await asyncio.gather(*workers, return_exceptions=True)
         await pool.close_all()
-    assert not server_errors
+        assert not server_errors
 
 
 @pytest.mark.asyncio
