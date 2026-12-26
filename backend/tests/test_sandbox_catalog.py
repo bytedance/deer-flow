@@ -58,6 +58,10 @@ _EXPECTED_BUILTINS = {
         "deerflow.community.tenki:TenkiSandboxProvider",
         ("deerflow.community.tenki.provider:TenkiSandboxProvider",),
     ),
+    "bwrap": (
+        "deerflow.sandbox.bwrap:BwrapSandboxProvider",
+        ("deerflow.sandbox.bwrap.bwrap_sandbox_provider:BwrapSandboxProvider",),
+    ),
 }
 
 
@@ -163,10 +167,10 @@ assert not imported, f"Unexpected provider/SDK imports: {imported}"
     assert result.returncode == 0, f"SDK-free check failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
 
 
-def test_builtin_descriptors_match_all_eight_providers():
+def test_builtin_descriptors_match_all_nine_providers():
     assert SandboxProvider.supports_isolated_bash is None
     descriptors = get_builtin_sandbox_descriptors()
-    assert len(descriptors) == 8
+    assert len(descriptors) == 9
     assert all(isinstance(desc, SandboxProviderDescriptor) for desc in descriptors)
     assert {desc.id for desc in descriptors} == set(_EXPECTED_BUILTINS)
 
@@ -176,10 +180,15 @@ def test_builtin_descriptors_match_all_eight_providers():
         assert desc.class_path_aliases == expected_aliases
         if desc.id == "aio":
             assert desc.validate_config == "deerflow.community.aio_sandbox.remote_backend:validate_aio_sandbox_config"
+        elif desc.id == "bwrap":
+            assert desc.validate_config == "deerflow.sandbox.bwrap.bwrap_sandbox_provider:validate_bwrap_sandbox_config"
         else:
             assert desc.validate_config is None
         assert desc.probe_readiness is None
-        assert desc.accepted_option_keys == frozenset()
+        if desc.id == "bwrap":
+            assert desc.accepted_option_keys == frozenset({"share_network", "cgroup"})
+        else:
+            assert desc.accepted_option_keys == frozenset()
         assert desc.legacy_option_mappings == {}
         assert hash(desc) == hash(resolve_sandbox_descriptor(desc.factory))
         assert {desc: desc.id}[desc] == desc.id
@@ -188,7 +197,7 @@ def test_builtin_descriptors_match_all_eight_providers():
         assert resolve_sandbox_descriptor(desc.factory) is desc
         for alias in desc.class_path_aliases:
             assert resolve_sandbox_descriptor(alias) is desc
-    assert len(set(descriptors)) == 8
+    assert len(set(descriptors)) == 9
 
 
 def test_build_descriptor_lookup_rejects_duplicate_keys():

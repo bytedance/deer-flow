@@ -414,7 +414,7 @@ def test_provider_propagates_bwrap_config_read_error(monkeypatch) -> None:
     monkeypatch.setattr(BwrapSandboxProvider, "_setup_path_mappings", lambda self: [])
     monkeypatch.setattr(BwrapSandboxProvider, "_load_sandbox_environment", lambda self: {})
 
-    with pytest.raises(SandboxRuntimeError, match="Failed to load sandbox.bwrap configuration"):
+    with pytest.raises(SandboxRuntimeError, match="Failed to load sandbox.options configuration"):
         BwrapSandboxProvider()
 
 
