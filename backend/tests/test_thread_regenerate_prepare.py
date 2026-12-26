@@ -914,6 +914,59 @@ async def test_resolve_target_run_pages_prompt_ownership_beyond_recent_window(ca
         assert prepared.input["messages"][0]["id"] == "human-1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["regenerate", "edit-regenerate"])
+@pytest.mark.parametrize("seeded", [False, True], ids=["normal-turn", "branch-seed-turn"])
+async def test_replay_ignores_rolled_back_regenerate_prompt_after_target_answer(edit: bool, seeded: bool):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events
+
+    if seeded:
+        human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run-1"})
+        inherited_wakeup = HumanMessage(id="wakeup-1", content="worker update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "parent-run-2"})
+        target_ai = AIMessage(id="ai-2", content="report")
+        messages = [human, AIMessage(id="ai-1", content="first answer"), inherited_wakeup, target_ai]
+        events = build_branch_history_seed_events(messages, thread_id="branch-1", run_id_prefix="branch-seed-branch-1", parent_thread_id="parent-1")
+        expected_run_id = "branch-seed-branch-1-1"
+        thread_id = "branch-1"
+    else:
+        human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "run-old"})
+        target_ai = AIMessage(id="ai-1", content="answer v1")
+        messages = [human, target_ai]
+        events = [
+            {"run_id": "run-old", "event_type": "llm.human.input", "category": "message", "content": human.model_dump(), "metadata": {"caller": "lead_agent"}},
+            {"run_id": "run-old", "event_type": "llm.ai.response", "category": "message", "content": target_ai.model_dump(), "metadata": {"caller": "lead_agent"}},
+        ]
+        expected_run_id = "run-old"
+        thread_id = "thread-1"
+
+    # A non-edit regenerate attempt cancelled with action=rollback restores the
+    # checkpoint while leaving its journaled prompt visible after target_ai.
+    events.append(
+        {
+            "run_id": "run-rolled-back",
+            "event_type": "llm.human.input",
+            "category": "message",
+            "content": HumanMessage(id="human-1", content="question").model_dump(),
+            "metadata": {"caller": "lead_agent"},
+        }
+    )
+    run_manager = FakeRunManager(
+        [
+            SimpleNamespace(run_id="run-rolled-back", thread_id=thread_id, status=RunStatus.interrupted, metadata={"regenerate_from_run_id": expected_run_id}),
+            SimpleNamespace(run_id=expected_run_id, thread_id=thread_id, status=RunStatus.success, metadata={}, last_ai_message=target_ai.content),
+        ]
+    )
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(events), run_manager=run_manager)
+
+    if edit:
+        prepared = await thread_runs._prepare_edit_regenerate_payload(thread_id, "human-1", "edited question", request)
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload(thread_id, target_ai.id, request)
+    assert prepared.target_run_id == expected_run_id
+    assert prepared.checkpoint["checkpoint_id"] == "base"
+
+
 def test_prepare_regenerate_payload_preserves_latest_thread_title():
     from app.gateway.routers import thread_runs
 

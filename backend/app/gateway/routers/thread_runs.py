@@ -953,15 +953,17 @@ async def _resolve_target_run(
         include_extra=False,
         batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
     )
-    for row in reversed(rows):
+    for index in range(len(rows) - 1, -1, -1):
+        row = rows[index]
         if row.get("event_type") not in {"ai_message", "llm.ai.response"}:
             continue
         if _event_message_id(row) == message_id:
             run_id = row.get("run_id")
             if isinstance(run_id, str) and run_id and run_id not in hidden_run_ids:
                 # A control input can be absent from the checkpoint. Check the
-                # latest journaled prompt, including confirmed card replies.
-                prompt = next((item for item in reversed(rows) if _is_regenerate_human_message(item.get("content"))), None)
+                # latest journaled prompt before this answer, including
+                # confirmed card replies, ignoring later rolled-back retries.
+                prompt = next((item for item in reversed(rows[:index]) if _is_regenerate_human_message(item.get("content"))), None)
                 human_id = strip_injected_user_message_id_suffix(_message_id(source_human))
                 if prompt is None and human_id and len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
                     older_prompts, _ = await _scan_visible_thread_messages(
