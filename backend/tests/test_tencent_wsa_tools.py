@@ -1,11 +1,16 @@
 """Unit tests for the Tencent Cloud Web Search API community provider."""
 
+import copy
 import json
 import logging
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
 
 
 @pytest.fixture(autouse=True)
@@ -390,3 +395,163 @@ class TestTencentWsaConfiguration:
             from deerflow.community.tencent_wsa.tools import _get_mode
 
             assert _get_mode() is None
+
+
+def _patch_wsa_httpx(monkeypatch, tools_module, respond):
+    real_client = httpx.Client
+    transport = httpx.MockTransport(respond)
+    provider_httpx = SimpleNamespace(
+        Client=partial(real_client, transport=transport),
+        HTTPStatusError=httpx.HTTPStatusError,
+        HTTPError=httpx.HTTPError,
+    )
+    monkeypatch.setattr(tools_module, "httpx", provider_httpx)
+
+
+class TestStructuredHTTPStatusArtifacts:
+    def test_tencent_wsa_http_failure_requires_status_and_survives_deepcopy(self):
+        from deerflow.community.tencent_wsa.tools import TencentWsaHTTPFailure
+
+        with pytest.raises(TypeError):
+            TencentWsaHTTPFailure("Tencent Cloud WSA API error: missing status")  # type: ignore[call-arg]
+
+        failure = TencentWsaHTTPFailure("Tencent Cloud WSA API error: HTTP 429", 429)
+        copied = copy.deepcopy(failure)
+        assert isinstance(failure, str)
+        assert failure.status_code == 429
+        assert str(copied) == str(failure)
+        assert copied.status_code == 429
+
+    def test_web_search_tool_uses_content_and_artifact_response_format(self):
+        from deerflow.community.tencent_wsa.tools import web_search_tool
+
+        assert web_search_tool.response_format == "content_and_artifact"
+
+    @pytest.mark.parametrize(
+        ("status", "category"),
+        [
+            (401, "auth"),
+            (403, "auth"),
+            (404, "not_found"),
+            (408, "transient"),
+            (429, "rate_limited"),
+            (500, "internal"),
+            (502, "transient"),
+            (503, "transient"),
+            (504, "transient"),
+        ],
+    )
+    def test_provider_http_failure_preserves_status_and_classification(self, monkeypatch, status, category):
+        from deerflow.community.tencent_wsa import tools
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(status, text="sensitive upstream diagnostic", request=request)
+
+        monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: _tool_config({"api_key": "test-key"})))
+        _patch_wsa_httpx(monkeypatch, tools, respond)
+
+        msg = tools.web_search_tool.invoke({"name": "web_search", "args": {"query": "腾讯云"}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == 1
+        assert json.loads(msg.content) == {"error": f"Tencent Cloud WSA API error: HTTP {status}", "query": "腾讯云"}
+        assert "sensitive" not in msg.content
+        assert msg.artifact == {"deerflow_http_response": {"status_code": status}}
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+
+    def test_provider_redirect_carries_no_http_artifact(self, monkeypatch):
+        from deerflow.community.tencent_wsa import tools
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(302, headers={"Location": "https://example.invalid/login"}, request=request)
+
+        monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: _tool_config({"api_key": "test-key"})))
+        _patch_wsa_httpx(monkeypatch, tools, respond)
+        with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as unrelated:
+            assert unrelated.get("https://unrelated.invalid").status_code == 200
+
+        msg = tools.web_search_tool.invoke({"name": "web_search", "args": {"query": "腾讯云"}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == 1
+        assert json.loads(msg.content) == {"error": "Tencent Cloud WSA API error: HTTP 302", "query": "腾讯云"}
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+    @pytest.mark.parametrize(
+        ("scenario", "query", "expected_requests", "expected_error"),
+        [
+            ("connect-error", "腾讯云", 1, "Tencent Cloud WSA request failed"),
+            ("invalid-json", "腾讯云", 1, "Tencent Cloud WSA returned an invalid JSON response"),
+            ("malformed-payload", "腾讯云", 1, "Tencent Cloud WSA returned an unexpected response format"),
+            ("response-api-error", "腾讯云", 1, "Tencent Cloud WSA API error: RequestLimitExceeded"),
+            ("no-results", "腾讯云", 1, "No results found"),
+            ("missing-key", "腾讯云", 0, "TENCENTCLOUD_WSA_APIKEY is not configured"),
+            ("empty-query", "   ", 0, "Search query must not be empty"),
+        ],
+    )
+    def test_non_http_errors_carry_no_http_artifact(self, monkeypatch, scenario, query, expected_requests, expected_error):
+        from deerflow.community.tencent_wsa import tools
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if scenario == "connect-error":
+                raise httpx.ConnectError("HTTP 503 upstream", request=request)
+            if scenario == "invalid-json":
+                return httpx.Response(200, text="not json HTTP 503", request=request)
+            if scenario == "malformed-payload":
+                return httpx.Response(200, json=["HTTP 429"], request=request)
+            if scenario == "response-api-error":
+                return httpx.Response(200, json=_response(Error={"Code": "RequestLimitExceeded", "Message": "HTTP 429"}), request=request)
+            if scenario == "no-results":
+                return httpx.Response(200, json=_response([]), request=request)
+            raise AssertionError(f"Unexpected scenario: {scenario}")
+
+        if scenario == "missing-key":
+            monkeypatch.delenv("TENCENTCLOUD_WSA_APIKEY", raising=False)
+            extras = {}
+        else:
+            extras = {"api_key": "test-key"}
+        monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: _tool_config(extras)))
+        _patch_wsa_httpx(monkeypatch, tools, respond)
+
+        msg = tools.web_search_tool.invoke({"name": "web_search", "args": {"query": query}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == expected_requests
+        assert json.loads(msg.content)["error"] == expected_error
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+    def test_successful_search_carries_no_http_artifact(self, monkeypatch):
+        from deerflow.community.tencent_wsa import tools
+
+        requests = []
+        page = json.dumps({"title": "有效结果", "url": "https://example.com", "content": "摘要"}, ensure_ascii=False)
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json=_response([page]), request=request)
+
+        monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: _tool_config({"api_key": "test-key"})))
+        _patch_wsa_httpx(monkeypatch, tools, respond)
+
+        msg = tools.web_search_tool.invoke({"name": "web_search", "args": {"query": "腾讯云"}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == 1
+        assert json.loads(msg.content)["total_results"] == 1
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("success", None)
