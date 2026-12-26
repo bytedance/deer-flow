@@ -203,6 +203,8 @@ When Sofya returns a non-2xx response, `web_search` and `web_fetch` record only 
 
 DeepSeek `web_search` records only the HTTP status code in the tool artifact when the API returns a non-2xx response. A generation error in an HTTP 200 response carries no status artifact, even if the error message mentions HTTP 429.
 
+For a 4xx or 5xx response from BytePlus InfoQuest, `web_search`, `web_fetch`, and `image_search` record only the HTTP status code in the tool artifact. Empty search results, malformed 2xx payloads, and non-HTTP errors carry no HTTP status artifact.
+
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 
