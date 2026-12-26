@@ -35,14 +35,6 @@ def cached_source(analysis, tmp_path):
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(temp_root / ".data-analysis-cache")
 
-    def load_csv(con, files):
-        table_map = {}
-        for path in files:
-            analysis["_load_csv"](con, path, table_map)
-        return table_map
-
-    # Seed through real generation publication, bypassing only spatial setup.
-    scope["load_files"] = load_csv
     with analysis["open_analysis_cache"]([str(source)]):
         pass
     return source, temp_root
@@ -539,7 +531,7 @@ def test_empty_cache_is_closed_before_removal(
 ):
     namespace = analysis["main"].__globals__
     monkeypatch.setitem(namespace, "CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setitem(namespace, "load_files", lambda con, files: {})
+    monkeypatch.setitem(namespace, "load_files", lambda con, files: ({}, False))
     removed = []
 
     rmtree = shutil.rmtree

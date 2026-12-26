@@ -24,15 +24,6 @@ def configure(cache, source):
     scope = module["main"].__globals__
     scope["CACHE_DIR"] = str(cache)
 
-    def load_csv(con, files):
-        # Replace load_files dispatch with production CSV loading, avoiding the
-        # optional INSTALL spatial setup. Cache, SQL and filesystem stay real.
-        tables = {}
-        for path in files:
-            scope["_load_csv"](con, path, tables)
-        return tables
-
-    scope["load_files"] = load_csv
     sys.argv = [str(SCRIPT), "--files", str(source), "--action", "inspect"]
     return scope
 

@@ -82,6 +82,11 @@ convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+If the reader skips an unreadable workbook or a failed sheet, `query` and
+`summary` can still use the readable tables. The next run retries the import.
+Because a recovered sheet can change which table a SQL name refers to,
+`inspect` stops before listing tables. Run it again after fixing the input
+or with only the readable files.
 
 The data-analysis console displays carriage returns and line feeds as `\r`
 and `\n` in table and column names, sample rows (`inspect`), query results

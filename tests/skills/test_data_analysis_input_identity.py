@@ -64,14 +64,7 @@ def test_cache_reopen_keeps_all_duplicate_inputs(analysis, tmp_path):
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(tmp_path / "cache")
 
-    def load_csv(con, paths):
-        table_map = {}
-        for file in paths:
-            analysis["_load_csv"](con, file, table_map)
-        return table_map
-
     # Exercise the production generation manifest and read-only reopening.
-    scope["load_files"] = load_csv
     for _ in range(2):
         with analysis["open_analysis_cache"](files) as (con, restored):
             assert restored == {"report": "report", "report_1": "report_1"}
@@ -302,7 +295,8 @@ def test_csv_import_reads_only_the_named_file(analysis, tmp_path, requested, nei
     csv_file(selected.parent, selected.name, 20)
     csv_file(other.parent, other.name, 900)
     with duckdb.connect() as con:
-        tables = analysis["load_files"](con, [str(selected)])
+        tables, complete = analysis["load_files"](con, [str(selected)])
+        assert complete
         table = tables[selected.stem]
         assert con.execute(f'SELECT value FROM "{table}"').fetchall() == [(20,)]
 
