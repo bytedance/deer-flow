@@ -62,6 +62,16 @@ def _thinking_enabled(*sources: Any) -> bool:
     return False
 
 
+_REQUIRED_STRUCTURED_TOOL_CALL_KEYS = ("id", "name", "args")
+
+
+def _is_serializable_structured_tool_calls(tool_calls: Any) -> bool:
+    """Return whether structured tool_calls / invalid_tool_calls entries can be serialized."""
+    if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
+        return False
+    return bool(tool_calls) and all(isinstance(tool_call, Mapping) and all(key in tool_call for key in _REQUIRED_STRUCTURED_TOOL_CALL_KEYS) for tool_call in tool_calls)
+
+
 def _has_valid_raw_tool_calls(raw_tool_calls: Any) -> bool:
     """Return whether raw additional_kwargs tool_calls can be safely serialized."""
     if not isinstance(raw_tool_calls, Sequence) or isinstance(raw_tool_calls, (str, bytes)):
@@ -70,9 +80,11 @@ def _has_valid_raw_tool_calls(raw_tool_calls: Any) -> bool:
 
 
 def _has_assistant_tool_calls(message: AIMessage) -> bool:
-    """Return whether an AIMessage carries tool calls that pair with ToolMessages."""
+    """Return whether an AIMessage carries serializable tool calls that pair with ToolMessages."""
     if message.tool_calls or message.invalid_tool_calls:
-        return True
+        valid_structured = not message.tool_calls or _is_serializable_structured_tool_calls(message.tool_calls)
+        valid_invalid = not message.invalid_tool_calls or _is_serializable_structured_tool_calls(message.invalid_tool_calls)
+        return valid_structured and valid_invalid
     raw_tool_calls = (message.additional_kwargs or {}).get("tool_calls")
     return _has_valid_raw_tool_calls(raw_tool_calls)
 

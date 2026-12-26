@@ -309,3 +309,41 @@ def test_restore_assistant_payloads_prefers_invalid_tool_calls_over_raw_addition
 
     assert payload_messages[1]["reasoning_content"] == "authoritative-invalid-thought"
     assert payload_messages[2]["reasoning_content"] == "plain-thought"
+
+
+def test_restore_assistant_payloads_matches_empty_block_list_content_with_tool_calls():
+    first_ai = AIMessage(
+        content=[],
+        invalid_tool_calls=[
+            {
+                "type": "invalid_tool_call",
+                "id": "call_list_first",
+                "name": "write_file",
+                "args": "{}",
+                "error": "malformed json",
+            }
+        ],
+        additional_kwargs={"reasoning_content": "first-list-thought"},
+    )
+    second_ai = AIMessage(
+        content=[],
+        invalid_tool_calls=[
+            {
+                "type": "invalid_tool_call",
+                "id": "call_list_second",
+                "name": "write_file",
+                "args": "{}",
+                "error": "malformed json",
+            }
+        ],
+        additional_kwargs={"reasoning_content": "second-list-thought"},
+    )
+    payload_messages = [
+        {"role": "system", "content": "Extra injected system prompt."},
+        _convert_message_to_dict(second_ai),
+    ]
+
+    restore_assistant_payloads(payload_messages, [first_ai, second_ai], _restore_reasoning)
+
+    assert payload_messages[1]["content"] is None
+    assert payload_messages[1]["reasoning_content"] == "second-list-thought"

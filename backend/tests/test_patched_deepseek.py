@@ -835,3 +835,34 @@ async def test_corrupted_raw_tool_calls_fallback_filtered_without_serialization_
     wire_messages = deepseek_loopback_server.payloads[0]["messages"]
     assert [msg["role"] for msg in wire_messages] == ["user", "user"]
     assert all(msg.get("content") != "Corrupted persisted fallback." for msg in wire_messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "corrupted_invalid_tool_calls",
+    [
+        [{"id": "missing_name_and_args"}],
+        [{"id": "missing_args", "name": "write_file"}],
+        [{"name": "write_file", "args": "{}"}],
+        ["not-a-dict"],
+    ],
+)
+async def test_corrupted_invalid_tool_calls_fallback_filtered_without_serialization_error(
+    deepseek_loopback_server,
+    corrupted_invalid_tool_calls,
+):
+    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
+    corrupted_fallback = AIMessage.model_construct(
+        content="Corrupted invalid_tool_calls fallback.",
+        tool_calls=[],
+        invalid_tool_calls=corrupted_invalid_tool_calls,
+        additional_kwargs={"deerflow_error_fallback": True},
+    )
+
+    result = await model.ainvoke([HumanMessage(content="Retry"), corrupted_fallback, HumanMessage(content="Continue")])
+
+    assert result.content == "recovered"
+    assert len(deepseek_loopback_server.payloads) == 1
+    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    assert [msg["role"] for msg in wire_messages] == ["user", "user"]
+    assert all(msg.get("content") != "Corrupted invalid_tool_calls fallback." for msg in wire_messages)

@@ -110,8 +110,8 @@ def _ai_signature(message: AIMessage) -> tuple[str, str] | None:
 def _signature(content: Any, tool_call_ids: tuple[str, ...]) -> tuple[str, str] | None:
     if content in (None, "") and not tool_call_ids:
         return None
-    # OpenAI serialization converts empty string content to None when tool_calls are present.
-    normalized_content = "" if content is None else content
+    # OpenAI serialization converts any falsy content (e.g. "", []) to None when tool_calls are present.
+    normalized_content = "" if (tool_call_ids and not content) else content
     return (_stable_repr(normalized_content), "|".join(tool_call_ids))
 
 
