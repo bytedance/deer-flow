@@ -67,6 +67,8 @@ class BatchContinuations:
                 return {"status": "suppressed"}
             if source["status"] in ("pending", "running"):
                 return None
+            if source["status"] == "waiting_for_input":
+                return {"status": "waiting"}
             if source["status"] != "success" or source.get("stop_reason") in GOAL_RUN_HARD_STOP_REASONS:
                 return {"status": "suppressed"}
             thread = await self.app.state.thread_store.get(batch["thread_id"], user_id=batch["user_id"])
@@ -86,6 +88,8 @@ class BatchContinuations:
                 latest = await self.app.state.subagent_batch_repo.latest_run_state(batch["thread_id"], user_id=batch["user_id"])
                 if latest and latest["status"] in ("pending", "running"):
                     return None
+                if latest and latest["status"] == "waiting_for_input":
+                    return {"status": "waiting"}
                 if latest and (latest["status"] != "success" or latest.get("stop_reason") in GOAL_RUN_HARD_STOP_REASONS):
                     return {"status": "suppressed"}
                 if not goal_waits_for_external_result(goal, expected_goal):

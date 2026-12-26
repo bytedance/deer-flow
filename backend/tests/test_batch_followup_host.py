@@ -3,13 +3,14 @@
 import asyncio
 import logging
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import MessagesState, StateGraph
+from langgraph.types import interrupt
 from test_batch_dependencies import create, finish
 from test_batch_dependencies import repo as _repo_fixture
 from test_extension_agent_runs import host as _host_fixture
@@ -43,7 +44,8 @@ async def batch_host(runtime, repo, monkeypatch, request):
     from deerflow.subagents.batch_runtime import BatchSubmitRequest
     from deerflow.subagents.batch_service import SubagentBatchService
 
-    settings = getattr(request, "param", {})
+    settings = dict(getattr(request, "param", {}))
+    pause_source = settings.pop("pause_source", False)
     runs, state, request, _, _ = runtime
     sf = get_session_factory()
     state.run_store = RunRepository(sf)
@@ -57,6 +59,8 @@ async def batch_host(runtime, repo, monkeypatch, request):
         if text == "source":
             entered.set()
             await release.wait()
+            if pause_source:
+                interrupt("Approve write?")
         return {"messages": [AIMessage(content="finished:" + text)]}
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer))
@@ -93,7 +97,8 @@ async def batch_host(runtime, repo, monkeypatch, request):
     state.subagent_batch_service = service
     await service.submit(submission)
     release.set()
-    assert (await runs.wait(thread_id=thread, run_id=source.run_id, timeout=5)).status == "success"
+    expected = "waiting_for_input" if pause_source else "success"
+    assert (await runs.wait(thread_id=thread, run_id=source.run_id, timeout=5)).status == expected
     now = datetime.now(UTC)
     item = (await repo.claim_items(now=now, lease_owner="item-worker", lease_seconds=120, limit=1))[0]
     await repo.finalize_item(
@@ -105,6 +110,54 @@ async def batch_host(runtime, repo, monkeypatch, request):
     finally:
         release.set()
         await state.run_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_host", [{"pause_source": True}], indirect=True)
+async def test_followup_survives_native_pause_until_source_resumes(batch_host):
+    controller, batch, repo, runs, state, _ = batch_host
+    thread, owner = batch["thread_id"], batch["user_id"]
+    service = state.subagent_batch_service
+
+    await service._continue_batch(batch, "continuation-worker")
+    assert (await repo.get_batch(batch["id"], user_id=owner))["continuation_status"] == "dispatching"
+    assert await repo.continuation_run_id(batch["id"], user_id=owner) is None
+
+    resumed = await runs.resume(thread_id=thread, resume="yes")
+    assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
+    # Advance the claim clock beyond the original lease without sleeping.
+    (retry,) = await repo.claim_continuations(now=datetime.now(UTC) + timedelta(seconds=121), lease_owner="retry", lease_seconds=120)
+    await service._continue_batch(retry, "retry")
+    current = await repo.get_batch(batch["id"], user_id=owner)
+    assert current["continuation_status"] == "dispatched"
+    run_id = current["continuation_run_id"]
+    assert (await runs.wait(thread_id=thread, run_id=run_id, timeout=5)).status == "success"
+    assert await controller.dispatch(retry) == {"status": "dispatched", "run_id": run_id}
+
+
+@pytest.mark.asyncio
+async def test_followup_waits_for_native_pause_in_later_goal_run(batch_host, monkeypatch):
+    from app.gateway import services
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.runtime.goal import build_goal_state, write_thread_goal
+
+    controller, batch, repo, runs, state, _ = batch_host
+    thread = batch["thread_id"]
+    goal = build_goal_state("Finish the requested work", max_continuations=2)
+    goal["last_evaluation"] = {"blocker": "external_wait", "stand_down_reason": "blocked:external_wait"}
+    await write_thread_goal(state.checkpointer, thread, goal)
+    batch["continuation"]["goal"] = {key: goal[key] for key in ("created_at", "status", "objective")}
+
+    async def answer(values):
+        interrupt("Approve write?")
+        return {"messages": [AIMessage(content="Saved")]}
+
+    factory = services.resolve_agent_factory("lead_agent")
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer, ThreadState))
+    paused = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Save progress"}]})
+    assert (await runs.wait(thread_id=thread, run_id=paused.run_id, timeout=5)).status == "waiting_for_input"
+    assert await controller.dispatch(batch) == {"status": "waiting"}
+    assert await repo.continuation_run_id(batch["id"], user_id=batch["user_id"]) is None
 
 
 @pytest.mark.asyncio
@@ -298,7 +351,6 @@ async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_h
     from types import SimpleNamespace
 
     from langgraph.runtime import Runtime
-    from langgraph.types import interrupt
     from test_batch_task_tool import tool_module
 
     from app.gateway import services
