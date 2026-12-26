@@ -16,7 +16,7 @@ from sqlalchemy.schema import DropSchema
 
 from deerflow.persistence.run import RunRepository
 from deerflow.runtime import CancelOutcome, RunManager, RunStatus, ThreadOperationKind
-from deerflow.runtime.runs.manager import ConflictError
+from deerflow.runtime.runs.manager import ConflictError, RunIdempotencyKeyMismatch
 from deerflow.runtime.runs.store.base import RunStore
 
 
@@ -1088,9 +1088,21 @@ class TestRunRepository:
         assert len(await repo.list_by_thread("thread-T", user_id="user-1")) == 1
         await _cleanup()
 
+    @pytest.fixture(params=["sqlite", "memory"])
+    async def replay_store(self, request, tmp_path):
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        if request.param == "memory":
+            yield MemoryRunStore()
+            return
+        try:
+            yield await _make_repo(tmp_path)
+        finally:
+            await _cleanup()
+
     @pytest.mark.anyio
-    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, tmp_path):
-        repo = await _make_repo(tmp_path)
+    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, replay_store):
+        repo = replay_store
         owner = RunManager(store=repo, worker_id="worker-a")
         peer = RunManager(store=repo, worker_id="worker-b")
         first = await owner.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
@@ -1099,20 +1111,60 @@ class TestRunRepository:
         await owner.set_status(first.run_id, RunStatus.success)
         await owner.cleanup(first.run_id, delay=0)
 
-        # Keyed retries resolve through the terminal row's idempotency conflict,
-        # on the peer and on the owner after its local record is cleaned up.
-        # They run before the follow-up: a key retry does not win over a
-        # different run already active on the same worker.
-        for manager in (peer, owner):
-            retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
+        async def check_replay(manager, strategy="reject"):
+            retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key=first.idempotency_key, multitask_strategy=strategy)
             assert retried.run_id == first.run_id
             assert retried.store_only is True
             assert retried.idempotency_reused is True
             assert retried.status == RunStatus.success
-        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
 
+        await check_replay(peer)
+        await check_replay(owner)
+        async with peer.reserve_thread_operation("thread-T", kind=ThreadOperationKind.artifact_archive, user_id="user-1"):
+            for strategy in ("interrupt", "rollback"):
+                await check_replay(peer, strategy)
+                with pytest.raises(ConflictError):
+                    await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key", multitask_strategy=strategy)
+        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
         assert follow_up.run_id != first.run_id
-        await _cleanup()
+        # The peer sees the follow-up locally, the owner only in the store.
+        for strategy in ("reject", "interrupt", "rollback"):
+            await check_replay(peer, strategy)
+        await check_replay(owner)
+        with pytest.raises(ConflictError, match="already has an active run"):
+            await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key")
+        assert [row["run_id"] for row in await repo.list_inflight()] == [follow_up.run_id]
+        if isinstance(repo, RunRepository):
+            from deerflow_extension_api import ExecutionFence
+
+            # A fenced request cannot take the read-only replay path.
+            with pytest.raises(ConflictError, match="already has an active run"):
+                await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key=first.idempotency_key, execution_fence=ExecutionFence("test", "workflow", "owner", 1))
+
+    @pytest.mark.anyio
+    async def test_redelivery_after_thread_change_is_key_mismatch_even_when_busy(self, replay_store):
+        """An IM redelivery after /new still belongs to the original thread."""
+        old = RunManager(store=replay_store)
+        key = "internal-run:message"
+        first = await old.create_or_reject("old", user_id="owner", idempotency_key=key)
+        await old.set_status(first.run_id, RunStatus.success)
+        restarted = RunManager(store=replay_store)
+        active = await restarted.create_or_reject("new", user_id="owner")
+        with pytest.raises(RunIdempotencyKeyMismatch):
+            await restarted.create_or_reject("new", user_id="owner", idempotency_key=key)
+        assert [row["run_id"] for row in await replay_store.list_inflight()] == [active.run_id]
+
+    @pytest.mark.anyio
+    @pytest.mark.no_auto_user
+    async def test_idempotent_lookup_requires_exact_owner_including_none(self, replay_store):
+        manager = RunManager(store=replay_store)
+        for owner, other in (("owner", None), (None, "owner")):
+            key = f"lookup-{owner}"
+            first = await manager.create_or_reject(key, user_id=owner, idempotency_key=key)
+            row = await replay_store.find_idempotent_run(key, user_id=owner)
+            assert row["run_id"] == first.run_id
+            assert await replay_store.find_idempotent_run(key, user_id=other) is None
+            assert await replay_store.find_idempotent_run(key, user_id="another-owner") is None
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("admit", ["create", "create_or_reject"])

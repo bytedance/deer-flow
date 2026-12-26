@@ -107,6 +107,57 @@ def test_same_idempotency_key_reuses_wait_run(monkeypatch):
     assert retry.json()["error"] == first.json()["error"]
 
 
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_live_completed_key_replays_while_another_gateway_runs_the_next_turn():
+    """Target two distinct Gateway workers sharing a test database and session."""
+    import os
+
+    import httpx
+
+    url = os.getenv("DEER_FLOW_LIVE_GATEWAY_URL")
+    peer = os.getenv("DEER_FLOW_LIVE_PEER_URL")
+    if os.getenv("CI") or os.getenv("DEER_FLOW_RUN_LIVE_TESTS") != "1" or not url or not peer:
+        pytest.skip("Requires two opt-in live Gateway workers")
+    csrf = os.getenv("DEER_FLOW_LIVE_CSRF_TOKEN")
+    session = os.getenv("DEER_FLOW_LIVE_SESSION_COOKIE")
+    if not csrf:
+        pytest.skip("Set DEER_FLOW_LIVE_CSRF_TOKEN to run this live test")
+    if not session:
+        pytest.skip("Set DEER_FLOW_LIVE_SESSION_COOKIE to run this live test")
+    assert url.rstrip("/") != peer.rstrip("/")
+    cookies = {"access_token": session, "csrf_token": csrf}
+    async with httpx.AsyncClient(cookies=cookies, headers={"X-CSRF-Token": csrf}, timeout=90) as client:
+        tid = (await client.post(f"{url}/api/threads", json={})).raise_for_status().json()["thread_id"]
+        path = f"/api/threads/{tid}/runs"
+        first = {"input": {"messages": [{"role": "user", "content": "Reply only FIRST. No tools."}]}}
+        key = {"Idempotency-Key": "first"}
+        (await client.post(f"{url}{path}/wait", json=first, headers=key)).raise_for_status()
+        (original,) = (await client.get(f"{url}{path}")).raise_for_status().json()
+        assert original["status"] == "success"
+
+        # Only the first worker has the completed key in its local registry.
+        runs = f"{peer}{path}"
+        second = {"input": {"messages": [{"role": "user", "content": "Write 20 short numbered sentences about spring. No tools."}]}}
+        second_key = {"Idempotency-Key": "second"}
+        active = (await client.post(runs, json=second, headers=second_key)).raise_for_status().json()
+        current = f"{runs}/{active['run_id']}"
+        async with asyncio.timeout(90):
+            while (status := (await client.get(current)).raise_for_status().json()["status"]) == "pending":
+                await asyncio.sleep(0.05)
+        assert status == "running"
+        for strategy in ("reject", "interrupt", "rollback"):
+            replay = (await client.post(runs, json={**first, "multitask_strategy": strategy}, headers=key)).raise_for_status().json()
+            assert replay["run_id"] == original["run_id"]
+        assert (await client.post(f"{runs}/wait", json=first, headers=key)).raise_for_status().json() == {"status": "success", "error": None}
+        mismatch = await client.post(runs, json=second, headers=key)
+        assert mismatch.status_code == 409 and "different request" in mismatch.json()["detail"]
+        assert (await client.post(runs, json=first, headers={"Idempotency-Key": "new"})).status_code == 409
+        assert (await client.get(current)).raise_for_status().json()["status"] == "running"
+        assert (await client.post(f"{runs}/wait", json=second, headers=second_key)).raise_for_status().json()["status"] == "success"
+        assert len((await client.get(runs)).raise_for_status().json()) == 2
+
+
 def test_idempotency_key_is_scoped_to_thread(monkeypatch):
     admissions: dict[str, RunRecord] = {}
     client = _make_client(monkeypatch, _user("alice@example.com"), admissions)

@@ -246,6 +246,14 @@ class RunStore(abc.ABC):
     ) -> dict[str, Any] | None:
         pass
 
+    async def find_idempotent_run(self, idempotency_key: str, *, user_id: str | None) -> dict[str, Any] | None:
+        """Look up a retry by key and exact resolved owner, including a NULL owner.
+
+        RunManager checks the thread so a redelivery after /new still reports
+        a key mismatch. Stores without this lookup keep their local conflict handling.
+        """
+        return None
+
     @abc.abstractmethod
     async def list_by_thread(
         self,
