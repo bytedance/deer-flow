@@ -274,6 +274,44 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Return only the extracted context
 - Preserve current user requirements, literal approval phrases, conditions for acting, and later revisions
 
+### Custom agent context window
+
+Set these optional fields in the custom agent's own `config.yaml`. Enable
+deployment-level summarization to apply them.
+
+```yaml
+context_window_tokens: 32768
+summarization:
+  keep:
+    type: turns
+    value: 3
+```
+
+The window applies to the selected model at run time and cannot exceed its
+known capacity. The prompt budget reserves the live model's effective
+completion limit, or up to 1,024 tokens when it is unspecified. Manual
+compaction uses the configured limit when it has no live model. Other agents
+using the same model keep their own settings. Optional `summarization.trigger`
+and `keep` override the deployment values individually. Fractional policies
+use the effective input budget and automatic compaction also triggers when
+that budget is reached.
+
+`turns: 3` means up to three completed user turns plus the latest user
+request, regardless of the number of tool calls. System reminders do not
+start turns. To fit the budget, compaction drops older whole turns first and
+can summarize earlier tool exchanges from the current turn while preserving
+the request itself. Both automatic compaction and `/compact` use this
+retention policy. An explicit manual retention argument takes precedence.
+
+Automatic compaction reserves space for the request's project instructions,
+document shelf, client context and language preference. Prompt and tool schema
+token counts are estimates. Before a live model call,
+the final request is checked again with its actual instructions and tool
+schemas. If the request still exceeds the budget after compaction, DeerFlow
+reports the limit so you can adjust the agent, tools or context window.
+Separately retained task history and the provider's native capacity keep
+their existing policies.
+
 ## How It Works
 
 ### Summarization Flow
