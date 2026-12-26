@@ -18,6 +18,10 @@ excluded. Tool result text is included, so review the conversation before
 sharing it. A source conversation must have finished its current turn. Deleting
 the source conversation also makes its links unavailable.
 
+When you branch from an older reply, the conversation history carries over
+but earlier files stay in the original conversation. A snapshot of the new
+branch includes only files presented in that branch.
+
 The shared page has no composer or source workspace controls. It previews
 Markdown, text, CSV/TSV, images, PDF and static HTML; other files are available
 for download. Text previews show at most 512 KiB. HTML scripts, forms and network
