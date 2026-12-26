@@ -297,6 +297,8 @@ For standalone skill creation, `scripts/init_skill.py <skill-name> --path <direc
 
 For standalone skill exports, the bundled skill creator's `scripts/package_skill.py` can be run by file path from any directory, or as `python -m scripts.package_skill` from the skill-creator directory. Both entry points validate the skill before writing a `.skill` archive. The packager requires a regular `SKILL.md` file and skips symbolic links to files and directories in the skill. Copy any linked resources the skill needs into its directory before packaging.
 
+When a pipe cannot encode a progress symbol or filename, the packager escapes that character in its output. The archive retains the original filenames and file contents.
+
 Custom-skill writes and security-scan staging preserve submitted line endings
 on every platform, so the scanner checks the bytes that will be stored.
 
