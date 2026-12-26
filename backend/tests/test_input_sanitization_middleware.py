@@ -188,6 +188,7 @@ _FRAMEWORK_STRUCTURED_TAGS = [
     "clarification_system",
     "critical_reminders",
     "response_style",
+    "source_fidelity",
     "citations",
     "skill_index",
     "available_skills",
