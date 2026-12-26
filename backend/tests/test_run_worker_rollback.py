@@ -1866,6 +1866,80 @@ async def test_run_agent_threads_pre_existing_message_ids_into_runtime_context()
 
 
 @pytest.mark.anyio
+async def test_run_agent_full_replay_uses_selected_checkpoint_message_boundary():
+    """A full-mode replay starts from the selected checkpoint, not the head.
+
+    Regenerate replays the human message with its original client ID. The
+    head snapshot already contains that ID, so pinning the boundary from the
+    head would make the replayed current-run input look pre-existing and skip
+    injection/context consumers keyed on the boundary.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    captured: dict[str, object] = {}
+    base_messages = [
+        HumanMessage(id="u0", content="earlier question"),
+        AIMessage(id="a0", content="earlier answer"),
+    ]
+    head_messages = [
+        *base_messages,
+        HumanMessage(id="human-1", content="question"),
+        HumanMessage(id="human-1__user", content="question"),
+        AIMessage(id="ai-1", content="answer"),
+    ]
+
+    class DummyCheckpointer:
+        async def aget_tuple(self, _config):
+            return SimpleNamespace(
+                config={"configurable": {"checkpoint_id": "ckpt-head"}},
+                checkpoint={"channel_values": {}},
+                metadata={},
+                pending_writes=[],
+            )
+
+    class DummyAgent:
+        async def aget_state(self, config):
+            checkpoint_id = config["configurable"].get("checkpoint_id")
+            selected = checkpoint_id == "ckpt-base"
+            return SimpleNamespace(
+                values={"messages": base_messages if selected else head_messages},
+                config={
+                    "configurable": {
+                        "thread_id": "thread-1",
+                        "checkpoint_ns": "",
+                        "checkpoint_id": "ckpt-base" if selected else "ckpt-head",
+                    }
+                },
+                parent_config=None,
+                metadata={},
+                next=(),
+                tasks=(),
+                created_at=None,
+            )
+
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            captured["pre_existing_message_ids"] = config["context"][CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY]
+            yield {"messages": []}
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=DummyCheckpointer(), checkpoint_channel_mode="full"),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={"messages": [HumanMessage(id="human-1", content="question")]},
+        config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-base"}},
+    )
+
+    assert captured["pre_existing_message_ids"] == frozenset({"u0", "a0"})
+
+
+@pytest.mark.anyio
 async def test_run_agent_marks_rollback_unusable_when_capture_fails():
     """A failed pre-run capture must disable rollback entirely.
 

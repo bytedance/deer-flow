@@ -887,6 +887,222 @@ def test_legacy_summary_message_is_not_injection_target():
     assert _is_user_injection_target(summary_msg) is False
 
 
+def test_hidden_reference_message_is_not_injection_target():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="What did we decide about the Q4 budget?", id="u1"),
+            HumanMessage(
+                content='Read-only conversation references for this run: ["thread-source"]',
+                id="ref-1",
+                additional_kwargs={"hide_from_ui": True},
+            ),
+        ]
+    }
+    seen = {}
+
+    def fake_memory(agent_name=None, **kwargs):
+        seen["query"] = kwargs.get("query")
+        return "<memory>User's budget note</memory>"
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", side_effect=fake_memory),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, _fake_runtime())
+
+    assert result is not None
+    merged = add_messages(state["messages"], result["messages"])
+    assert seen.get("query") == "What did we decide about the Q4 budget?"
+    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
+    user_owned = [m for m in result["messages"] if isinstance(m, HumanMessage) and m.id == "u1__user"]
+    assert user_owned and user_owned[0].content == "What did we decide about the Q4 budget?"
+    assert all(m.id != "ref-1__user" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "ref-1" for m in merged)
+
+
+@pytest.mark.parametrize(
+    ("name", "message_id"),
+    [
+        ("subagent-result", "run-input-result-run-1-call-1"),
+        ("extension-input", "extension-input-1"),
+    ],
+)
+def test_hidden_framework_messages_are_not_injection_targets(name, message_id):
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Summarize the repo", id="u1"),
+            HumanMessage(
+                content='{"source": "framework", "result": "hidden receipt"}',
+                id=message_id,
+                name=name,
+                additional_kwargs={"hide_from_ui": True, "untrusted_input": True},
+            ),
+        ]
+    }
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, _fake_runtime())
+
+    assert result is not None
+    assert not any(isinstance(m, SystemMessage) and m.id == message_id for m in result["messages"])
+    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "u1__user" for m in result["messages"])
+
+
+def test_hidden_human_input_response_remains_injection_target():
+    from deerflow.agents.middlewares.dynamic_context_middleware import _is_user_injection_target
+
+    response = HumanMessage(
+        content="my answer",
+        id="answer-1",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "ask_clarification",
+                "request_id": "clarification:call-abc",
+                "response_kind": "text",
+                "value": "my answer",
+            },
+        },
+    )
+    assert _is_user_injection_target(response) is True
+
+
+def test_hidden_only_turn_skips_first_turn_injection_when_boundary_pinned():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Start the worker", id="u2"),
+            AIMessage(content="Started", id="a2"),
+            HumanMessage(
+                content='{"source": "worker", "status": "done"}',
+                id="wake-1",
+                name="worker-wake",
+                additional_kwargs={"hide_from_ui": True, "untrusted_input": True},
+            ),
+        ]
+    }
+    runtime = _fake_runtime(pre_existing_message_ids={"u2", "a2"})
+
+    with (
+        mock.patch(
+            "deerflow.agents.lead_agent.prompt._get_memory_context",
+            side_effect=AssertionError("hidden-only turn must not query memory"),
+        ),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is None
+    merged = add_messages(state["messages"], result["messages"] if result else [])
+    assert [message.id for message in merged] == ["u2", "a2", "wake-1"]
+
+
+def test_hidden_only_turn_skips_midnight_update_when_boundary_pinned():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            _date_reminder_msg("2026-05-08, Friday", "rem-1"),
+            HumanMessage(content="Start the worker", id="u2"),
+            AIMessage(content="Started", id="a2"),
+            HumanMessage(
+                content='{"source": "worker", "status": "done"}',
+                id="wake-1",
+                name="worker-wake",
+                additional_kwargs={"hide_from_ui": True, "untrusted_input": True},
+            ),
+        ]
+    }
+    runtime = _fake_runtime(pre_existing_message_ids={"rem-1", "u2", "a2"})
+
+    with mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
+        mock_dt.now.return_value.strftime.return_value = "2026-05-09, Saturday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is None
+
+
+def test_pre_existing_boundary_targets_current_run_user_message():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Old question", id="u1"),
+            AIMessage(content="Old answer", id="a1"),
+            HumanMessage(content="New question", id="u2"),
+        ]
+    }
+    runtime = _fake_runtime(pre_existing_message_ids={"u1", "a1"})
+    seen = {}
+
+    def fake_memory(agent_name=None, **kwargs):
+        seen["query"] = kwargs.get("query")
+        return ""
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", side_effect=fake_memory),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is not None
+    assert seen.get("query") == "New question"
+    assert any(isinstance(m, SystemMessage) and m.id == "u2" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "u2__user" for m in result["messages"])
+    assert all(m.id != "u1__user" for m in result["messages"])
+
+
+def test_empty_pre_existing_boundary_allows_first_run_user_message():
+    mw = _make_middleware()
+    state = {"messages": [HumanMessage(content="First question", id="u1")]}
+    runtime = _fake_runtime()
+    runtime.context[CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY] = frozenset()
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is not None
+    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "u1__user" for m in result["messages"])
+
+
+def test_checkpoint_replay_reused_id_with_selected_boundary_injects():
+    """Regenerate replays the user message with its original ID from the selected base."""
+    mw = _make_middleware()
+    state = {"messages": [HumanMessage(content="Regenerate me", id="human-1")]}
+    runtime = _fake_runtime(pre_existing_message_ids={"u0", "a0"})
+    seen = {}
+
+    def fake_memory(agent_name=None, **kwargs):
+        seen["query"] = kwargs.get("query")
+        return "<memory>remembered</memory>"
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", side_effect=fake_memory),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is not None
+    assert seen.get("query") == "Regenerate me"
+    assert any(isinstance(m, SystemMessage) and m.id == "human-1" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "human-1__user" for m in result["messages"])
+
+
 def test_endswith_not_substring_prevents_false_positive():
     """``endswith("__user")`` must NOT reject messages whose ID merely contains
     ``__user`` somewhere in the middle (e.g. ``user__question-123``).
