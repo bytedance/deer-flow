@@ -1,17 +1,23 @@
 """Offline request pacing, queue lifecycle, and model-factory integration."""
 
 import asyncio
+import gc
 import json
 import logging
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from itertools import count
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytest_asyncio
 import yaml
-from pydantic import ValidationError
+from langchain_core.messages import AIMessage, FunctionMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import tool
+from pydantic import BaseModel, ValidationError
 
 from deerflow.config.model_config import RequestAdmissionConfig
 from deerflow.models import request_admission as admission
@@ -22,6 +28,21 @@ def clock(monkeypatch):
     now = [0.0]
     monkeypatch.setattr(admission, "monotonic", lambda: now[0])
     return now
+
+
+@pytest.fixture
+def advancing_clock(clock, monkeypatch):
+    def sleep(delay):
+        assert 0 < delay <= 0.05
+        clock[0] = round(clock[0] + delay, 9)
+
+    async def asleep(delay):
+        sleep(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(admission, "asyncio", SimpleNamespace(sleep=asleep))
+    monkeypatch.setattr(admission, "time", SimpleNamespace(sleep=sleep))
+    return clock
 
 
 def test_pacing_has_no_catch_up_burst(clock):
@@ -85,16 +106,75 @@ async def test_wait_deadline_does_not_spend_a_permit(clock):
     assert limiter.acquire(blocking=False)
 
 
-def test_sync_and_foreign_loops_share_one_budget(clock):
-    limiter = admission.RequestAdmission(RequestAdmissionConfig(requests_per_minute=1))
+@pytest.mark.parametrize("rpm,tpm", [(1, None), (6000, 10)])
+def test_sync_and_foreign_loops_share_one_budget(monkeypatch, rpm, tpm):
+    # Each contender sees a fresh second. At 6000 RPM only TPM can block it.
+    monkeypatch.setattr(admission, "monotonic", count().__next__)
+    limiter = admission.RequestAdmission(RequestAdmissionConfig(requests_per_minute=rpm, tokens_per_minute=tpm))
     barrier = threading.Barrier(8)
 
     def attempt(index):
         barrier.wait(timeout=5)
-        return limiter.acquire(blocking=False) if index % 2 else asyncio.run(limiter.aacquire(blocking=False))
+        return limiter.acquire(blocking=False, tokens=6) if index % 2 else asyncio.run(limiter.aacquire(blocking=False, tokens=6))
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         assert sum(executor.map(attempt, range(8))) == 1
+    if tpm:
+        assert not limiter.acquire(tokens=5, blocking=False)
+        assert limiter.acquire(tokens=4, blocking=False)
+
+
+def test_rolling_tokens_expire_individually_and_share_rpm_and_cooldown(clock):
+    limiter = admission.RequestAdmission(RequestAdmissionConfig(requests_per_minute=60, tokens_per_minute=10))
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        limiter.acquire(tokens=11, blocking=False)
+    with pytest.raises(admission.AdmissionError):
+        limiter.acquire()  # A hook missing the request weight must fail closed.
+    assert not limiter._waiters
+    assert limiter.acquire(tokens=6)
+    assert not limiter.acquire(tokens=4, blocking=False)
+    clock[0] = 10
+    assert limiter.acquire(tokens=4)
+    clock[0] = 59.999
+    assert not limiter.acquire(tokens=1, blocking=False)
+    clock[0] = 60
+    assert not limiter.acquire(tokens=7, blocking=False)
+    assert limiter.acquire(tokens=6, blocking=False)
+    limiter.defer_for(15)
+    limiter.defer_for(1)
+    clock[0] = 70
+    assert not limiter.acquire(tokens=4, blocking=False)
+    clock[0] = 75
+    assert limiter.acquire(tokens=4, blocking=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_token_waiter_blocks_smaller_requests_until_removed(clock, cancel):
+    limiter = admission.RequestAdmission(RequestAdmissionConfig(requests_per_minute=60, tokens_per_minute=10, max_wait_seconds=2, max_queue_size=1))
+    limiter.acquire(tokens=6)
+    clock[0] = 1
+    head = asyncio.create_task(limiter.aacquire(tokens=5))
+    await asyncio.sleep(0)
+    try:
+        assert not limiter.acquire(tokens=4, blocking=False)
+        with pytest.raises(admission.AdmissionError, match="queue is full"):
+            await limiter.aacquire(tokens=4)
+        with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+            await limiter.aacquire(tokens=11)
+        if cancel:
+            head.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await head
+        else:
+            clock[0] = 3
+            with pytest.raises(admission.AdmissionError, match="timed out"):
+                await asyncio.wait_for(head, 1)
+        assert not limiter._waiters
+        assert limiter.acquire(tokens=4, blocking=False)
+    finally:
+        head.cancel()
+        await asyncio.gather(head, return_exceptions=True)
 
 
 @pytest.mark.parametrize("values", [{"requests_per_minute": 0}, {"requests_per_minute": True}, {"requests_per_minute": 1, "max_wait_seconds": float("inf")}, {"requests_per_minute": 1, "max_queue_size": 0}])
@@ -131,6 +211,15 @@ def test_integer_literal_strings_are_accepted(values):
         {"requests_per_minute": 1, "max_queue_size": True},
         {"requests_per_minute": 1, "max_queue_size": 256.0},
         {"requests_per_minute": 1, "max_queue_size": "-1"},
+        {"requests_per_minute": 1, "tokens_per_minute": 0},
+        {"requests_per_minute": 1, "tokens_per_minute": -1},
+        {"requests_per_minute": 1, "tokens_per_minute": True},
+        {"requests_per_minute": 1, "tokens_per_minute": 1.0},
+        {"requests_per_minute": 1, "tokens_per_minute": "1.0"},
+        {"requests_per_minute": 1, "output_reserve_tokens": -1},
+        {"requests_per_minute": 1, "output_reserve_tokens": False},
+        {"requests_per_minute": 1, "output_reserve_tokens": 1.0},
+        {"requests_per_minute": 1, "output_reserve_tokens": "1.0"},
     ],
 )
 def test_non_integer_inputs_remain_rejected(values):
@@ -140,11 +229,13 @@ def test_non_integer_inputs_remain_rejected(values):
 
 
 def test_env_substitution_reaches_request_admission_from_config_file(monkeypatch, tmp_path):
-    """``config.example.yaml`` promises ``$VAR`` for every field; the two strict integers must honor it end to end."""
+    """``config.example.yaml`` promises ``$VAR`` for every field, including strict integers."""
     from deerflow.config.app_config import AppConfig
 
     monkeypatch.setenv("DEER_FLOW_TEST_RPM", "60")
     monkeypatch.setenv("DEER_FLOW_TEST_QUEUE", "512")
+    monkeypatch.setenv("DEER_FLOW_TEST_TPM", "1000")
+    monkeypatch.setenv("DEER_FLOW_TEST_RESERVE", "20")
     path = tmp_path / "config.yaml"
     path.write_text(
         yaml.safe_dump(
@@ -155,7 +246,12 @@ def test_env_substitution_reaches_request_admission_from_config_file(monkeypatch
                         "name": "paced",
                         "use": "langchain_openai:ChatOpenAI",
                         "model": "gpt-test",
-                        "request_admission": {"requests_per_minute": "$DEER_FLOW_TEST_RPM", "max_queue_size": "$DEER_FLOW_TEST_QUEUE"},
+                        "request_admission": {
+                            "requests_per_minute": "$DEER_FLOW_TEST_RPM",
+                            "max_queue_size": "$DEER_FLOW_TEST_QUEUE",
+                            "tokens_per_minute": "$DEER_FLOW_TEST_TPM",
+                            "output_reserve_tokens": "$DEER_FLOW_TEST_RESERVE",
+                        },
                     }
                 ],
             }
@@ -165,7 +261,7 @@ def test_env_substitution_reaches_request_admission_from_config_file(monkeypatch
 
     policy = AppConfig.from_file(str(path)).get_model_config("paced").request_admission
 
-    assert policy == RequestAdmissionConfig(requests_per_minute=60, max_queue_size=512)
+    assert policy == RequestAdmissionConfig(requests_per_minute=60, max_queue_size=512, tokens_per_minute=1000, output_reserve_tokens=20)
 
 
 def test_sync_timeout_removes_waiter(clock, monkeypatch):
@@ -220,29 +316,29 @@ def test_group_sharing_isolation_and_conflict(registry, clock):
     assert b.acquire(blocking=False)
     with pytest.raises(ValueError, match="restart"):
         admission.get_request_admission("a", config.model_copy(update={"requests_per_minute": 30}))
+    with pytest.raises(ValueError, match="restart"):
+        admission.get_request_admission("b", config.model_copy(update={"tokens_per_minute": 1000}))
 
 
 @pytest_asyncio.fixture
-async def admission_graphs(monkeypatch, registry, clock):
-    """Keep the graph, factory and OpenAI SDK real; replace only HTTP transport."""
-    from langchain.agents import create_agent
-
-    from deerflow.agents.middlewares import llm_error_handling_middleware as errors
+async def admission_models(registry, clock):
+    """Keep the factory and OpenAI SDK real; replace only HTTP transport."""
     from deerflow.config.app_config import AppConfig
     from deerflow.models.factory import create_chat_model
 
-    monkeypatch.setattr(errors, "_PROCESS_LIMITER", None)
-    monkeypatch.setattr(errors, "_CAP_RESOLVED", False)
     clients = []
     async_clients = []
 
-    def build(name, *, group="shared", status=200, headers=None, max_wait_seconds=300):
+    def build(name, *, group="shared", status=200, headers=None, model_kwargs=None, use="langchain_openai:ChatOpenAI", **policy):
         requests = []
 
         def respond(request):
             requests.append((clock[0], json.loads(request.content)))
             if status != 200:
                 return httpx.Response(status, headers=headers or {}, json={"error": {"message": "offline provider failure", "type": "rate_limit_error"}})
+            if requests[-1][1].get("stream"):
+                chunk = {"id": "offline", "model": name, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
             return httpx.Response(200, json={"id": "offline", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]})
 
         client = httpx.Client(transport=httpx.MockTransport(respond))
@@ -253,12 +349,11 @@ async def admission_graphs(monkeypatch, registry, clock):
             {
                 "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
                 "llm_call": {"retry_max_attempts": 1},
-                "models": [{"name": name, "use": "langchain_openai:ChatOpenAI", "model": name, "api_key": "offline-test-key", "request_admission": {"requests_per_minute": 6000, "group": group, "max_wait_seconds": max_wait_seconds}}],
+                "models": [{"name": name, "use": use, "model": name, "api_key": "offline-test-key", "request_admission": {"requests_per_minute": 6000, "group": group, **policy}}],
             }
         )
-        model = create_chat_model(name, app_config=config, attach_tracing=False, http_client=client, http_async_client=async_client, use_responses_api=False, disable_streaming=True)
-        graph = create_agent(model=model, middleware=[errors.LLMErrorHandlingMiddleware(app_config=config)])
-        return graph, model.rate_limiter, requests
+        model = create_chat_model(name, app_config=config, attach_tracing=False, http_client=client, http_async_client=async_client, use_responses_api=False, disable_streaming=True, model_kwargs=model_kwargs)
+        return model, config, requests
 
     try:
         yield build
@@ -267,6 +362,85 @@ async def admission_graphs(monkeypatch, registry, clock):
             client.close()
         for client in async_clients:
             await client.aclose()
+
+
+@pytest_asyncio.fixture
+async def gemini_models(registry, advancing_clock):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.models.factory import create_chat_model
+
+    clients = []
+
+    def build(name, tpm=1000, *, fail_first=False, **kwargs):
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            if fail_first and len(requests) == 1:
+                return httpx.Response(400, json={"error": {"code": 400, "message": "offline failure", "status": "INVALID_ARGUMENT"}})
+            body = {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}
+            if request.url.path.endswith(":streamGenerateContent"):
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(body)}\n\n")
+            return httpx.Response(200, json=body)
+
+        policy = {"requests_per_minute": 60, "tokens_per_minute": tpm}
+        profile = {"name": name, "use": "langchain_google_genai:ChatGoogleGenerativeAI", "model": "gemini-3.8-flash", "api_key": "offline-test-key", "request_admission": policy}
+        config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "models": [profile]})
+        model = create_chat_model(name, app_config=config, attach_tracing=False, client_args={"transport": httpx.MockTransport(respond)}, **kwargs)
+        clients.append(model.client)
+        return model, requests
+
+    try:
+        yield build
+    finally:
+        for client in clients:
+            client.close()
+            await client.aio.aclose()
+
+
+@pytest.fixture
+def admission_graphs(monkeypatch, admission_models):
+    from langchain.agents import create_agent
+
+    from deerflow.agents.middlewares import llm_error_handling_middleware as errors
+
+    monkeypatch.setattr(errors, "_PROCESS_LIMITER", None)
+    monkeypatch.setattr(errors, "_CAP_RESOLVED", False)
+
+    def build(name, *, system_prompt=None, tools=None, **options):
+        model, config, requests = admission_models(name, **options)
+        graph = create_agent(model=model, system_prompt=system_prompt, tools=tools, middleware=[errors.LLMErrorHandlingMiddleware(app_config=config)])
+        return graph, model.rate_limiter, requests
+
+    return build
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [(200, 60), (429, 75)])
+async def test_agent_token_budget_counts_system_tools_and_reserve_before_http(admission_graphs, advancing_clock, status, expected):
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    def search(query: str) -> str:
+        """Find a record by name."""
+        return query
+
+    system = "Search the records."
+    prompt = "x" * 2400
+    payload = {"messages": [("user", prompt)]}
+    schemas = [convert_to_openai_tool(search)]
+    cost = count_tokens_approximately([SystemMessage(system), HumanMessage(prompt)], tools=schemas) + 32
+    options = dict(system_prompt=system, tools=[search], output_reserve_tokens=32, tokens_per_minute=2 * cost - 1)
+    first, limiter, requests = admission_graphs("research", status=status, headers={"retry-after": "75"}, **options)
+    peer, shared, peer_requests = admission_graphs("writer", **options)
+    other, _, other_requests = admission_graphs("other", group="other", **options)
+    assert limiter is shared
+    first.invoke(payload)
+    assert requests[0][1]["tools"] == schemas
+    assert not {"request_admission", "tokens_per_minute", "output_reserve_tokens"}.intersection(requests[0][1])
+    advancing_clock[0] = 1
+    assert (await other.ainvoke(payload))["messages"][-1].content == "done"
+    assert (await peer.ainvoke(payload))["messages"][-1].content == "done"
+    assert [at for at, _ in requests + other_requests + peer_requests] == [0, 1, expected]
 
 
 @pytest.mark.asyncio
@@ -301,8 +475,8 @@ async def test_agent_graphs_resume_after_shared_cooldown(admission_graphs, monke
     parked = asyncio.Event()
     original_enqueue = limiter._try_or_enqueue
 
-    def observe_enqueue(*, blocking):
-        result = original_enqueue(blocking=blocking)
+    def observe_enqueue(**kwargs):
+        result = original_enqueue(**kwargs)
         if result[1] is not None:
             parked.set()
         return result
@@ -430,9 +604,455 @@ def test_disabled_factory_preserves_default(monkeypatch, registry):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_prompts_on_one_model_keep_separate_weights(monkeypatch, registry, advancing_clock):
+    prompts = [[HumanMessage("x" * size)] for size in (20, 2400)]
+    budget = sum(count_tokens_approximately(prompt) for prompt in prompts)
+    model = make_model(monkeypatch, policy=RequestAdmissionConfig(requests_per_minute=60, tokens_per_minute=budget))
+
+    result = await model.agenerate(prompts)
+    assert [group[0].text for group in result.generations] == ["ok", "ok"]
+    assert advancing_clock[0] == 1
+    advancing_clock[0] = 2
+    assert not model.rate_limiter.acquire(tokens=1, blocking=False)
+    assert (await model.ainvoke(prompts[0])).content == "ok"
+    assert advancing_clock[0] == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["stream", "fallback", "v3"])
+async def test_tpm_cache_hits_are_free_and_streams_charge_once(monkeypatch, registry, advancing_clock, path):
+    from langchain_core.caches import InMemoryCache
+
+    prompt = "hello"
+    cost = count_tokens_approximately([HumanMessage(prompt)])
+    policy = RequestAdmissionConfig(requests_per_minute=6000, tokens_per_minute=2 * cost, group="shared")
+    cached = make_model(monkeypatch, policy=policy)
+    cached.cache = InMemoryCache()
+    peer = make_model(monkeypatch, name="peer", policy=policy)
+    peer.disable_streaming = path == "fallback"
+    assert cached.invoke(prompt).content == "ok"
+    assert (await cached.ainvoke(prompt)).content == "ok"
+    assert advancing_clock[0] == 0
+    advancing_clock[0] = 1
+    if path == "v3":
+        assert peer.stream_events(prompt, version="v3").output.text == "ok"
+    else:
+        assert "".join(chunk.content for chunk in peer.stream(prompt)) == "ok"
+    assert advancing_clock[0] == 1
+    advancing_clock[0] = 2
+    if path == "v3":
+        stream = await peer.astream_events(prompt, version="v3")
+        assert (await stream).text == "ok"
+    else:
+        assert "".join([chunk.content async for chunk in peer.astream(prompt)]) == "ok"
+    assert advancing_clock[0] == 60
+    assert peer.rate_limiter is cached.rate_limiter
+    advancing_clock[0] = 60.5
+    assert not peer.rate_limiter.acquire(tokens=1, blocking=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["generate", "agenerate", "batch", "bind", "defaults"])
+async def test_tpm_tool_iterator_reaches_every_request(admission_models, advancing_clock, source):
+    tools = [{"type": "function", "function": {"name": "search", "description": "Find records"}}]
+    options = {"tools": iter(tools)}
+    prompts = [[HumanMessage("first")], [HumanMessage("second")]]
+    cost = sum(count_tokens_approximately(prompt, tools=tools) for prompt in prompts)
+    model, _, requests = admission_models("search", tokens_per_minute=cost, model_kwargs=options if source == "defaults" else None)
+    if source == "generate":
+        model.generate(prompts, **options)
+    elif source == "agenerate":
+        await model.agenerate(prompts, **options)
+    elif source == "batch":
+        model.batch(prompts, config={"max_concurrency": 1}, **options)
+    else:
+        bound = model.bind(**options) if source == "bind" else model
+        bound.invoke(prompts[0])
+        await bound.ainvoke(prompts[1])
+    assert [body["tools"] for _, body in requests] == [tools, tools]
+    assert model.rate_limiter._reserved == cost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use", ["langchain_openai:ChatOpenAI", "deerflow.models.mindie_provider:MindIEChatModel"])
+async def test_tpm_openai_defaults_preserve_stream_and_overrides(admission_models, advancing_clock, use):
+    tools = [{"type": "function", "function": {"name": "search"}}]
+    override = [{"type": "function", "function": {"name": "explicit"}}]
+    cost = sum(count_tokens_approximately([HumanMessage("hi")], tools=schemas) for schemas in [tools, override])
+    bodies = []
+    for group, tpm in (("rpm", None), ("tpm", cost)):
+        model, _, requests = admission_models("test", use=use, group=group, tokens_per_minute=tpm, model_kwargs={"tools": tools})
+        model.disable_streaming = "tool_calling"
+        stream = model.stream("hi")
+        if tpm:
+            model.model_kwargs["tools"][0]["function"]["name"] = "x" * 2400
+        assert "".join(chunk.text for chunk in stream) == "done"
+        await model.ainvoke("hi", tools=override)
+        bodies.append([body for _, body in requests])
+        if tpm:
+            assert model.rate_limiter._reserved == cost
+    assert bodies[0] == bodies[1]
+    assert bodies[0][0]["stream"] and bodies[0][0]["tools"][0]["function"]["name"] == "search"
+    assert bodies[0][1]["tools"] == override
+
+
+@pytest.mark.asyncio
+async def test_tpm_openai_cache_includes_tool_defaults(admission_models, advancing_clock):
+    from langchain_core.caches import InMemoryCache
+
+    model, _, requests = admission_models("defaults", tokens_per_minute=500, model_kwargs={"tools": [{"type": "function", "function": {"name": "search"}}]})
+    model.cache = InMemoryCache()
+    model.invoke("hi")
+    model.model_kwargs["tools"][0]["function"]["name"] = "changed"
+    await model.ainvoke("hi")
+    model.invoke("hi")
+    assert [body["tools"][0]["function"]["name"] for _, body in requests] == ["search", "changed"]
+
+
+@pytest.mark.asyncio
+async def test_tpm_legacy_functions_are_counted_and_preserved(admission_models, clock):
+    functions = [{"name": "search", "description": "Find records"}]
+    cost = count_tokens_approximately([HumanMessage("hello")], tools=functions)
+    model, _, requests = admission_models("search", tokens_per_minute=cost)
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        model.bind(functions=iter([{"name": "search", "description": "x" * 400}])).invoke("hello")
+    assert not requests
+    await model.ainvoke("hello", functions=iter(functions))
+    assert requests[0][1]["functions"] == functions
+    assert model.rate_limiter._reserved == cost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["valid", "invalid", "legacy"])
+async def test_tpm_assistant_arguments_before_http(admission_models, advancing_clock, kind):
+    args = {"payload": "x" * 4000}
+    arguments = json.dumps(args)
+    call = {"name": "echo", "id": "tc1", "args": args}
+    if kind == "valid":
+        prompt = [HumanMessage("hello"), AIMessage("", tool_calls=[call]), ToolMessage("ok", tool_call_id="tc1"), HumanMessage("continue!")]
+    elif kind == "invalid":
+        arguments = arguments[:-1]
+        prompt = [HumanMessage("hi"), AIMessage("", invalid_tool_calls=[{**call, "args": arguments, "error": "bad JSON" * 500}]), ToolMessage("ok", tool_call_id="tc1")]
+    else:
+        prompt = [HumanMessage("hello"), AIMessage("", additional_kwargs={"function_call": {"name": "echo", "arguments": arguments}}), FunctionMessage("", name="echo")]
+
+    rpm, _, baseline = admission_models("test", group="rpm")
+    rpm.invoke(prompt)
+    body = baseline[0][1]
+    assistant = body["messages"][1]
+    function = assistant["function_call"] if kind == "legacy" else assistant["tool_calls"][0]["function"]
+    assert function == {"name": "echo", "arguments": arguments}
+    assert rpm.rate_limiter._reserved == 0
+
+    blocks = prompt.copy()
+    blocks[1] = prompt[1].model_copy(update={"content": []})
+    high, _, sent = admission_models("test", group="high", tokens_per_minute=10000)
+    high.invoke(prompt)
+    cost = high.rate_limiter._reserved
+    await high.ainvoke(blocks)
+    assert [payload for _, payload in sent] == [body, body]
+    assert 1000 <= cost <= 1100
+    if kind == "valid":
+        assert cost == count_tokens_approximately(prompt)
+    assert high.rate_limiter._reserved == 2 * cost
+
+    low, _, blocked = admission_models("test", group="low", tokens_per_minute=100)
+    for history in (prompt, blocks):
+        with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+            low.invoke(history)
+    assert not blocked and low.rate_limiter._reserved == 0
+    assert prompt[1].content == "" and blocks[1].content == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "represented, requested, missing",
+    [
+        ("x", ["x"], 0),  # already covered
+        ("x", ["y", "x"], 1),  # only the second call is present
+        ("x", ["x", "x"], 1),  # one block covers one occurrence
+        ("y", ["x"], 1),  # same ID and name, different arguments
+        (None, ["x"], 1),  # empty input
+    ],
+)
+async def test_tpm_assistant_blocks_cover_one_matching_call(admission_models, represented, requested, missing):
+    calls = [{"name": "echo", "id": arg, "args": {"payload": arg * 4000}} for arg in requested]
+    block = {"type": "tool_use", "id": "x", "name": "echo", "input": {"payload": represented * 4000} if represented else {}}
+    message = AIMessage([{"type": "text", "text": "run"}, block], tool_calls=calls)
+    original = message.model_copy(deep=True)
+    base = count_tokens_approximately([message])
+    model, _, sent = admission_models("test", tokens_per_minute=base + 1100 * missing)
+    await model.ainvoke([message])
+    assistant = sent[0][1]["messages"][0]
+    assert [json.loads(tc["function"]["arguments"]) for tc in assistant["tool_calls"]] == [tc["args"] for tc in calls]
+    assert message == original
+    assert 1000 * missing <= model.rate_limiter._reserved - base <= 1100 * missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["queue", "stream", "astream"])
+async def test_tpm_dispatch_uses_estimated_snapshot(admission_models, clock, monkeypatch, path):
+    class RuntimeState(BaseModel):
+        lock: object
+
+    message = HumanMessage(content=[{"type": "text", "text": "a"}], additional_kwargs={"state": RuntimeState(lock=threading.Lock())})
+    tools = [{"type": "function", "function": {"name": "search"}}]
+    cost = count_tokens_approximately([message], tools=tools)
+    model, _, requests = admission_models("search", tokens_per_minute=cost)
+    parked, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(delay):
+        parked.set()
+        await resume.wait()
+
+    monkeypatch.setattr(admission, "asyncio", SimpleNamespace(sleep=pause))
+    task = None
+    try:
+        if path == "queue":
+            model.rate_limiter.defer_for(1)
+            task = asyncio.create_task(model.ainvoke([message], tools=tools))
+            await asyncio.wait_for(parked.wait(), 2)
+        else:
+            stream = getattr(model, path)([message], tools=tools)
+        assert not requests
+        message.content[0]["text"] = "x" * 2400
+        tools[0]["function"]["name"] = "changed"
+        clock[0] = 1
+        resume.set()
+        if task is not None:
+            assert (await asyncio.wait_for(task, 2)).content == "done"
+        elif path == "stream":
+            assert "".join(chunk.content for chunk in stream) == "done"
+        else:
+            assert "".join([chunk.content async for chunk in stream]) == "done"
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert len(requests) == 1
+    body = requests[0][1]
+    assert body["messages"][0]["content"] == [{"type": "text", "text": "a"}]
+    assert body["tools"][0]["function"]["name"] == "search"
+    assert model.rate_limiter._reserved == cost
+
+
+@pytest.mark.asyncio
+async def test_tpm_preserves_provider_instance_state(monkeypatch, registry, advancing_clock):
+    model = make_model(monkeypatch, policy=RequestAdmissionConfig(requests_per_minute=60, tokens_per_minute=1000))
+    model.responses = ["first", "second", "third", "fourth"]
+    assert model.invoke("a").content == "first"
+    assert (await model.ainvoke("b")).content == "second"
+    assert "".join(chunk.content for chunk in model.stream("c")) == "third"
+    assert "".join([chunk.content async for chunk in model.astream("d")]) == "fourth"
+
+
+@pytest.mark.asyncio
+async def test_tpm_gemini_only_owner_closes_clients(gemini_models):
+    from langchain_core.caches import InMemoryCache
+
+    model, requests = gemini_models("owner", cache=InMemoryCache())
+    # The fixture holds the SDK client so its own destructor cannot mask a missing model cleanup.
+    api = model.client._api_client
+    assert model.invoke("one").text == "ok"
+    reserved = model.rate_limiter._reserved
+    assert (await model.ainvoke("one")).text == "ok"
+    assert len(requests) == 1 and model.rate_limiter._reserved == reserved
+    assert (await model.ainvoke("two")).text == "ok"
+    assert "".join(chunk.text for chunk in model.stream("three")) == "ok"
+    assert "".join([chunk.text async for chunk in model.astream("four")]) == "ok"
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        model.invoke("x" * 8000)
+    assert [m.text for m in model.bind_tools([{"name": "search", "description": "Search."}]).batch(["five", "six"], config={"max_concurrency": 1})] == ["ok", "ok"]
+    assert len(requests) == 6 and all(body["tools"] for body in requests[-2:])
+    assert not api._httpx_client.is_closed and not api._async_httpx_client.is_closed
+    del model
+    gc.collect()
+    await asyncio.sleep(0)  # Gemini schedules the async close on the running loop.
+    assert api._httpx_client.is_closed and api._async_httpx_client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_tpm_gemini_cache_distinguishes_late_declarations(gemini_models):
+    from langchain_core.caches import InMemoryCache
+
+    model, requests = gemini_models("cache", cache=InMemoryCache())
+    tools = [{"name": f"tool{i}", "description": "Search."} for i in range(6)]
+    model.invoke("hi", tools=tools)
+    tools[-1]["name"] = "changed"
+    await model.ainvoke("hi", tools=tools)
+    model.invoke("hi", tools=tools)
+    assert [body["tools"][0]["functionDeclarations"][-1]["name"] for body in requests] == ["tool5", "changed"]
+
+
+@pytest.fixture
+def gemini_search():
+    @tool
+    def search(query: str) -> str:
+        """Search offline."""
+        return query
+
+    return search
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True])
+async def test_tpm_gemini_queued_call_after_provider_error(gemini_models, gemini_search, clock, monkeypatch, empty):
+    from collections import UserList
+
+    from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
+
+    model, requests = gemini_models("queue", tpm=150, fail_first=True)
+    with pytest.raises(ChatGoogleGenerativeAIError):
+        model.invoke("first")
+    first = model.rate_limiter._reserved
+    assert first == count_tokens_approximately([HumanMessage("first")])
+    declarations = UserList() if empty else [gemini_search]
+
+    async def advance(delay):
+        assert len(model.rate_limiter._waiters) == 1 and len(requests) == 1
+        gemini_search.description = "x" * 2400
+        declarations.append(gemini_search)
+        clock[0] = 1
+
+    monkeypatch.setattr(admission, "asyncio", SimpleNamespace(sleep=advance))
+    tools = [{"function_declarations": declarations}]
+    assert (await model.ainvoke("hi", tools=tools, functions=[gemini_search])).text == "ok"
+    assert len(gemini_search.description) == 2400
+    if empty:
+        assert "tools" not in requests[1]
+        assert model.rate_limiter._reserved == first + count_tokens_approximately([HumanMessage("hi")])
+    else:
+        assert [f["description"] for f in requests[1]["tools"][0]["functionDeclarations"]] == ["Search offline."]
+        assert first < model.rate_limiter._reserved <= 150
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_tpm_gemini_snapshots_nested_declarations(gemini_models, gemini_search, native):
+    from google.genai.types import FunctionDeclaration, Tool
+
+    gemini_search.metadata = {"lock": threading.Lock()}
+    declaration = FunctionDeclaration(name=gemini_search.name, description=gemini_search.description) if native else gemini_search
+    tools = [Tool(function_declarations=[declaration]) if native else {"function_declarations": [declaration]}]
+    model, requests = gemini_models("snapshot", tpm=150)
+    stream = model.astream("hi", tools=tools)
+    declaration.description = "x" * 2400
+    assert "".join([chunk.text async for chunk in stream]) == "ok"
+    assert requests[0]["tools"][0]["functionDeclarations"][0]["description"] == "Search offline."
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        model.invoke("hi", tools=tools)
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_tpm_gemini_nested_native_tool_uses_full_schema(gemini_models):
+    from google.genai.types import ComputerUse
+
+    computer = ComputerUse(excluded_predefined_functions=["click"])
+    tools = [{"computer_use": computer}]
+    model, requests = gemini_models("native", tpm=150)
+    stream = model.stream("hi", tools=tools)
+    computer.excluded_predefined_functions.append("x" * 2400)
+    assert "".join(chunk.text for chunk in stream) == "ok"
+    assert requests[0]["tools"][0]["computerUse"]["excluded_predefined_functions"] == ["click"]
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        await model.ainvoke("hi", tools=tools)
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_tpm_gemini_preserves_tool_precedence(gemini_models, gemini_search):
+    explicit = {"name": "explicit", "description": "Explicit tool."}
+    bodies = []
+    for name, tpm in (("rpm", None), ("tpm", 1000)):
+        model, requests = gemini_models(name, tpm, model_kwargs={"tools": [gemini_search]})
+        model.invoke("default")
+        if tpm:
+            assert model.rate_limiter._reserved == count_tokens_approximately([HumanMessage("default")])
+        await model.ainvoke("override", functions=[explicit.copy()])
+        model.invoke("both", tools=[gemini_search], functions=[{"name": "ignored", "description": "x" * 4800}])
+        empty = []
+        stream = model.stream("empty", tools=empty, functions=[explicit.copy()])
+        if tpm:
+            empty.append(gemini_search)
+        assert "".join(chunk.text for chunk in stream) == "ok"
+        bodies.append(requests)
+    assert bodies[0] == bodies[1]
+    assert "tools" not in bodies[0][0]
+    assert [[fd["name"] for fd in body["tools"][0]["functionDeclarations"]] for body in bodies[0][1:]] == [["explicit"], ["search"], ["explicit"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tpm", [None, 150])
+async def test_gemini_empty_declarations_exclude_fallback_functions(gemini_models, tpm):
+    model, requests = gemini_models("empty", tpm)
+    options = {"tools": [{"function_declarations": []}], "functions": [{"name": "explicit", "description": "x" * 2400}]}
+    model.bind(**options).invoke("hi")
+    await model.ainvoke("hi", **options)
+    assert "".join(chunk.text for chunk in model.stream("hi", **options)) == "ok"
+    assert "".join([chunk.text async for chunk in model.astream("hi", **options)]) == "ok"
+    model.batch(["hi", "hi"], config={"max_concurrency": 1}, **options)
+    await model.agenerate([[HumanMessage("hi")], [HumanMessage("hi")]], **options)
+    assert len(requests) == 8 and all("tools" not in body for body in requests)
+    assert model.rate_limiter._reserved == (8 * count_tokens_approximately([HumanMessage("hi")]) if tpm else 0)
+    assert options["tools"] == [{"function_declarations": []}]
+
+
+@pytest.mark.asyncio
+async def test_tpm_gemini_empty_tools_and_empty_declarations_have_distinct_cache_entries(gemini_models):
+    from langchain_core.caches import InMemoryCache
+
+    model, requests = gemini_models("cache", cache=InMemoryCache(), disable_streaming="tool_calling")
+    explicit = {"name": "explicit", "description": "x" * 2400}
+    consumed = []
+
+    def fallback():
+        consumed.append(True)
+        yield explicit
+
+    tools = [{"function_declarations": []}]
+    bound = model.bind(tools=tools, functions=fallback())
+    # Nonempty tools disable streaming even if Gemini formats them to no declarations.
+    assert "".join(chunk.text for chunk in bound.stream("hi")) == "ok"
+    await model.ainvoke("hi", tools=tools, functions=[explicit])
+    assert len(requests) == 1 and "tools" not in requests[0]
+    assert not consumed
+    cost = count_tokens_approximately([HumanMessage("hi")])
+    assert model.rate_limiter._reserved == cost
+
+    bound.invoke("hi", tools=[])
+    await bound.ainvoke("hi", tools=[])
+    assert consumed == [True] and len(requests) == 2
+    assert requests[1]["tools"][0]["functionDeclarations"] == [explicit]
+    assert model.rate_limiter._reserved == cost + count_tokens_approximately([HumanMessage("hi")], tools=[{"function_declarations": [explicit]}])
+    limited, blocked = gemini_models("limited", tpm=150)
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        limited.invoke("hi", tools=[], functions=[explicit])
+    assert not blocked and limited.rate_limiter._reserved == 0
+
+
+@pytest.mark.asyncio
+async def test_tpm_native_tool_schema_is_counted_without_mutation(monkeypatch, registry, clock):
+    from google.genai.types import FunctionDeclaration, Tool
+
+    tool = Tool(function_declarations=[FunctionDeclaration(name="search", description="Search by name")])
+    schema = tool.model_dump(mode="json", exclude_none=True)
+    cost = count_tokens_approximately([HumanMessage("hello")], tools=[schema])
+    model = make_model(monkeypatch, policy=RequestAdmissionConfig(requests_per_minute=60, tokens_per_minute=cost))
+    bound = model.bind(tools=[tool])
+    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+        await bound.ainvoke("hello" * 100)
+    assert bound.invoke("hello").content == "ok"
+    assert tool.model_dump(mode="json", exclude_none=True) == schema
+    clock[0] = 1
+    assert not model.rate_limiter.acquire(tokens=1, blocking=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("status", [429, 500])
-async def test_claude_admission_does_not_retry_inside_provider(registry, mode, status):
+@pytest.mark.parametrize("tpm", [None, 1000])
+async def test_claude_admission_does_not_retry_inside_provider(registry, mode, status, tpm):
     import anthropic
     import httpx
 
@@ -448,7 +1068,7 @@ async def test_claude_admission_does_not_retry_inside_provider(registry, mode, s
                     "use": "deerflow.models.claude_provider:ClaudeChatModel",
                     "model": "claude-sonnet-4-6",
                     "api_key": "offline-test-key",
-                    "request_admission": {"requests_per_minute": 1, "max_wait_seconds": 0.01},
+                    "request_admission": {"requests_per_minute": 1, "max_wait_seconds": 0.01, "tokens_per_minute": tpm},
                     "retry_max_attempts": 7,
                     "max_retries": 7,
                 }
@@ -594,7 +1214,8 @@ def test_codex_without_admission_preserves_default_retries(codex_credentials):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("reason_phrase", [b"", b"Upstream error"])
-async def test_codex_529_middleware_retry_reenters_admission(monkeypatch, registry, clock, codex_credentials, mode, reason_phrase):
+@pytest.mark.parametrize("tpm,dispatch", [(None, 1), (count_tokens_approximately([HumanMessage("hello")]), 60)])
+async def test_codex_529_middleware_retry_reenters_admission(monkeypatch, registry, clock, codex_credentials, mode, reason_phrase, tpm, dispatch):
     import httpx
     from langchain.agents import create_agent
 
@@ -614,7 +1235,7 @@ async def test_codex_529_middleware_retry_reenters_admission(monkeypatch, regist
                     "name": "codex-paced",
                     "use": "deerflow.models.openai_codex_provider:CodexChatModel",
                     "model": "gpt-5.4",
-                    "request_admission": {"requests_per_minute": 60, "max_wait_seconds": 2},
+                    "request_admission": {"requests_per_minute": 60, "max_wait_seconds": 61, "tokens_per_minute": tpm},
                 }
             ],
         }
@@ -653,9 +1274,9 @@ async def test_codex_529_middleware_retry_reenters_admission(monkeypatch, regist
 
     assert result["messages"][-1].content == "recovered"
     assert model.retry_max_attempts == 1
-    # Middleware's 25ms backoff alone cannot satisfy the one-second pacing
-    # interval: the second HTTP attempt must also wait for admission.
-    assert calls == pytest.approx([0, 1])
+    # The failed attempt retains its reservation. The retry must wait for RPM
+    # and, with a one-prompt token budget, for the whole rolling window.
+    assert calls == pytest.approx([0, dispatch])
     assert sleeps[0] == pytest.approx(0.025)
     assert len(sleeps) > 1
     assert all(0 <= delay <= 0.05 for delay in sleeps)

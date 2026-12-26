@@ -328,6 +328,35 @@ def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):
         assert "    Alice: 2 (66.7%)" in summary
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_inspect_keeps_multiline_names_on_one_line(analysis, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.delattr(duckdb.DuckDBPyConnection, "fetchdf")
+
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE sales AS SELECT 'a\r\nb' AS "order\nnote" """)
+        lines = analysis["action_inspect"](con, {"Q1\rsales": "sales"}).splitlines()
+
+    assert r'Table: Q1\rsales (SQL name: "sales")' in lines
+    assert r"  order\nnote: 1 / 1" in lines
+    assert any(line.startswith(r"order\nnote") and "VARCHAR" in line for line in lines)
+    sample = lines.index("Sample data (first 5 rows):")
+    assert lines[sample + 1].strip() == r"order\nnote"
+    assert lines[sample + 2].strip() == r"a\r\nb"
+
+
+def test_summary_keeps_multiline_names_and_values_on_one_line(analysis):
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE sales AS SELECT 'a\r\nb' AS "order\nnote" """)
+        summary = analysis["action_summary"](con, "Q1\rsales", {"Q1\rsales": "sales"})
+
+    lines = summary.splitlines()
+    assert r"Statistical Summary: Q1\rsales" in lines
+    assert r"--- order\nnote (VARCHAR) ---" in lines
+    assert r"  top     : a\r\nb" in lines
+    assert r"    a\r\nb: 1 (100.0%)" in lines
+
+
 def test_excel_paths_and_sheet_names_are_bound_as_values(analysis, tmp_path):
     extension_dir = os.environ.get("DEERFLOW_TEST_SPATIAL_DIRECTORY")
     if not extension_dir:

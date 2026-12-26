@@ -65,7 +65,7 @@ class FakeChannel:
     async def send_group_notification_for_owner(self, *, owner_user_id, target, text_markdown):
         self.group_sent.append((owner_user_id, target, text_markdown))
 
-    async def send_notification_for_owner(self, *, owner_user_id, target, text_markdown):
+    async def send_notification_for_owner(self, *, owner_user_id, target, text_markdown, binding=None):
         self.owners.append(owner_user_id)
         await self.send_notification(target=target, text_markdown=text_markdown)
 
@@ -124,6 +124,71 @@ def _connection(*, provider="wecom", external_account_id="GaoZhiChao", status="c
 
 def _group_connection(**updates):
     return {**_connection(provider="feishu", external_account_id="ou_owner"), "id": "group-binding", "workspace_id": "oc_group", "metadata": {"chat_id": "oc_group", "chat_type": "group"}, **updates}
+
+
+def _dingtalk_connection(**updates):
+    return {**_connection(provider="dingtalk"), "metadata": {"conversation_type": "1", "robot_code": "robot"}, **updates}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"status": "revoked"},
+        {"owner_user_id": None},
+        {"metadata": {"conversation_type": "1"}},
+        {"workspace_id": "group", "metadata": {"conversation_type": "2", "robot_code": "robot"}},
+    ],
+    ids=["revoked", "missing-owner", "legacy", "group"],
+)
+async def test_dingtalk_rechecks_private_binding_before_resolving_channel(updates):
+    repo = FakeDeliveryRepo([_delivery_row(provider="dingtalk")])
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda _: pytest.fail("invalid binding reached channel"),
+        resolve_connections=lambda _: [_dingtalk_connection(**updates)],
+        resolve_notification_preferences=lambda _: {"dingtalk": True},
+    )
+    await worker.run_once(now=datetime.now(UTC))
+    assert repo.terminal_failures == [("delivery-1", "target is no longer a connected dingtalk identity of its owner")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["connections", "preferences"])
+async def test_dingtalk_parks_without_required_resolvers(missing):
+    repo = FakeDeliveryRepo([_delivery_row(provider="dingtalk")])
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda _: pytest.fail("unverified notice reached channel"),
+        resolve_connections=None if missing == "connections" else lambda _: [_dingtalk_connection()],
+        resolve_notification_preferences=None if missing == "preferences" else lambda _: {"dingtalk": True},
+    )
+    await worker.run_once(now=datetime.now(UTC))
+    assert not repo.terminal_failures
+    [(delivery_id, _, counted)] = repo.failed
+    assert (delivery_id, counted) == ("delivery-1", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [({}, "disabled"), ({"run_completed": False}, "disabled"), ({"run_completed": True}, "sent"), ({"run_completed": 1}, "parked")],
+    ids=["missing", "off", "on", "malformed"],
+)
+async def test_dingtalk_combined_preferences_require_explicit_event_opt_in(events, expected):
+    repo = FakeDeliveryRepo([{**_delivery_row(provider="dingtalk"), "source_kind": "run"}])
+    channel = FakeChannel()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda _: channel,
+        resolve_connections=lambda _: [_dingtalk_connection()],
+        resolve_notification_preferences=lambda _: {"dingtalk": True, **events},
+    )
+    await worker.run_once(now=datetime.now(UTC))
+    assert bool(channel.sent) is (expected == "sent")
+    assert bool(repo.terminal_failures) is (expected == "disabled")
+    assert bool(repo.failed) is (expected != "sent")
+    assert all(not counted for _, _, counted in repo.failed)
 
 
 @pytest.mark.asyncio

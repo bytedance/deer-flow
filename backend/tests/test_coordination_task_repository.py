@@ -31,7 +31,9 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0068_coordination_parent_thread"
+HEAD = "0070_group_shared_agents"
+BATCH_RECOVERY_REVISION = "0069_batch_recovery"
+COORDINATION_REVISION = "0068_coordination_parent_thread"
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -395,10 +397,12 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == provider_backoff_revision
+    assert script.get_revision(HEAD).down_revision == BATCH_RECOVERY_REVISION
+    assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_REVISION
+    assert script.get_revision(COORDINATION_REVISION).down_revision == provider_backoff_revision
     assert script.get_revision(provider_backoff_revision).down_revision == task_list_index_revision
     assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision
-    revision = HEAD
+    revision = COORDINATION_REVISION
     await asyncio.to_thread(command.upgrade, config, "0055_thread_shares")
     await asyncio.to_thread(command.upgrade, config, previous)
     async with engine.begin() as conn:
@@ -457,7 +461,7 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         tables_after = await conn.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         columns_after = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
         indexes_after = await conn.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("coord_tasks")})
-        assert tables_after == tables_before
+        assert tables_after == tables_before - {"user_groups", "agent_shares"}
         assert columns_after == columns_at_0066
         assert indexes_after == indexes_at_0066 - {task_list_index.name}
         assert "channel_origin" in columns_after
@@ -1098,6 +1102,48 @@ async def test_task_list_is_project_scoped_and_hydrates_without_artifact_bytes(d
     ordinary = await threads.search(project_id=project_id, exclude_managed_workers=True, user_id="alice", limit=1)
     assert [thread["thread_id"] for thread in ordinary] == ["coord-worker-user-chosen"]
     assert await threads.get(assignment["thread_id"], user_id="alice") is not None
+
+
+@pytest.mark.asyncio
+async def test_parent_delete_fences_new_worker_turns_but_allows_replay(repo):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+    from deerflow.runtime import RunManager, ThreadOperationKind
+    from deerflow.runtime.runs.manager import ConflictError
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    runs = RunRepository(repo._sessions)
+    manager = RunManager(store=runs)
+    fields = dict(request_id="worker", objective="Review", parent_thread_id="parent")
+    task = await workers.create("alice", **fields)
+    queued = await workers.create("alice", **{**fields, "request_id": "queued"})
+    waiting = await workers.create("alice", **{**fields, "request_id": "waiting"})
+    task_id = task["id"]
+    assignment, first, _ = await workers.prepare("alice", task_id, "lead_agent")
+    await runs.create_thread_operation_atomic("first", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + first["id"])
+    await runs.update_status("first", "success")
+    assert await workers.settle("alice", task_id, first["id"], "first", "waiting_for_input", [], pause_kind="clarification")
+    reply = dict(request_id="resume:reply", content="Use the draft", execution_id=first["id"], interrupt_id="question")
+    worker, turn, _ = await workers.prepare("alice", waiting["id"], "lead_agent")
+    admission = dict(thread_id=worker["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + turn["id"])
+    try:
+        async with manager.reserve_thread_operation("parent", kind=ThreadOperationKind.delete, user_id="alice"):
+            assert await workers.create("alice", **fields) == await workers.get("alice", task_id)
+            with pytest.raises(TaskConflict, match="being deleted"):
+                await workers.append_clarification("alice", task_id, **reply)
+            with pytest.raises(TaskConflict, match="being deleted"):
+                await workers.prepare("alice", queued["id"], "lead_agent")
+            with pytest.raises(ConflictError, match="being deleted"):
+                await runs.create_thread_operation_atomic("late", **admission)
+        assert await workers.list_inputs("alice", task_id) == []
+        assert await runs.get("late", user_id="alice") is None
+        await workers.prepare("alice", queued["id"], "lead_agent")
+        await runs.create_thread_operation_atomic("later", **admission)
+        receipt = await workers.append_clarification("alice", task_id, **reply)
+        async with manager.reserve_thread_operation("parent", kind=ThreadOperationKind.delete, user_id="alice"):
+            assert await workers.append_clarification("alice", task_id, **reply) == receipt
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio

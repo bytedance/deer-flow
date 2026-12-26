@@ -17,6 +17,8 @@ from typing import Any
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.tools import BaseTool
 
+from deerflow.agents.middlewares.model_response import is_empty_stop_response
+
 
 class SubagentTokenCollector(BaseCallbackHandler):
     """Lightweight callback handler that collects LLM token usage within a subagent."""
@@ -85,7 +87,23 @@ class SubagentTokenCollector(BaseCallbackHandler):
                 # Prefer reported zero over missing metadata, and positive usage over both.
                 if not usage_dict:
                     record["usage_missing"] = 1
-                    self._records.setdefault(rid, record)
+                    # Preserve the parent's first record. Batch pricing also needs to
+                    # distinguish a completed answer from a retry or synthetic error.
+                    pending = self._records.get(rid)
+                    if pending is not None and not pending.get("usage_missing"):
+                        continue
+                    extra = getattr(message, "additional_kwargs", None)
+                    retry = is_empty_stop_response(message) or (isinstance(extra, Mapping) and extra.get("deerflow_error_fallback"))
+                    if pending is None:
+                        if retry:
+                            record["batch_retry"] = 1
+                    else:
+                        record = pending.copy()
+                        if not retry:
+                            record.pop("batch_retry", None)
+                        if model_name and not pending["model_name"]:
+                            record.setdefault("batch_model", model_name)
+                    self._records[rid] = record
                     continue
                 self._records[rid] = record
                 if total_tk > 0:

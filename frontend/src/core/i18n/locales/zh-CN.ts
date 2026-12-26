@@ -136,7 +136,7 @@ export const zhCN: Translations = {
     noResults: "没有匹配的扩展。",
     catalogEntry: "可选扩展",
     catalogHint:
-      "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。",
+      "目录收录不代表已安装。请联系部署管理员确认此扩展是否已安装并启用。",
     installationGuide: "查看安装说明",
     detail: {
       guide: "阅读使用说明",
@@ -153,6 +153,8 @@ export const zhCN: Translations = {
       noPageHint:
         "此扩展没有独立工作页面。请查看使用说明，了解它在对话或任务中的使用方式。",
       guideHint: "通过使用说明，了解此扩展提供的功能和使用方式。",
+      registryMatch: "同一命名空间的 Registry 条目",
+      registryMatchHint: "此条目可能与当前安装的扩展包不同。",
       technicalDetails: "技术信息",
       category: "所属分类",
       package: "安装包",
@@ -170,7 +172,8 @@ export const zhCN: Translations = {
         "当前部署暂未安装任何扩展插件。可浏览下方目录了解可用扩展，或联系管理员按需配置。",
       installedFilteredEmpty: "当前筛选条件下没有已安装的扩展。",
       catalogTitle: "可选扩展目录",
-      catalogHint: "按使用场景整理的仓库扩展，可联系部署管理员按需安装启用。",
+      catalogHint:
+        "按使用场景浏览本地示例和 Registry 收录的扩展，可联系部署管理员按需安装启用。",
       examplesTitle: "开发与演示示例",
       examplesHint: "面向开发者的接口参考与虚构数据演示，不连接真实业务数据。",
       openAction: "打开",
@@ -190,43 +193,10 @@ export const zhCN: Translations = {
         other: "未声明分类的扩展",
       },
     },
+    registryUnavailable:
+      "暂时无法连接社区目录，仍可查看本地示例和已发现的扩展。",
     catalog: {
-      officePreview: bundledCopy("deerflow-extension-office-preview", "zh-CN"),
-      workspaceSearch: bundledCopy(
-        "deerflow-extension-workspace-search",
-        "zh-CN",
-      ),
-      agentTeams: bundledCopy("deerflow-extension-agent-teams", "zh-CN"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "zh-CN"),
-      context: bundledCopy("deerflow-extension-jev-context", "zh-CN"),
-      classify: bundledCopy("deerflow-extension-jev-classify", "zh-CN"),
-      screening: bundledCopy("deerflow-extension-jev-screening", "zh-CN"),
-      workflows: bundledCopy("deerflow-extension-workflows", "zh-CN"),
-      reportSections: bundledCopy(
-        "deerflow-extension-report-sections",
-        "zh-CN",
-      ),
-      retrieval: bundledCopy("deerflow-extension-retrieval", "zh-CN"),
-      knowledge: bundledCopy("deerflow-extension-knowledge", "zh-CN"),
-      knowledgeManagement: bundledCopy(
-        "deerflow-extension-knowledge-management",
-        "zh-CN",
-      ),
-      knowledgePlatform: bundledCopy(
-        "deerflow-extension-knowledge-platform",
-        "zh-CN",
-      ),
-      knowledgeCenter: bundledCopy(
-        "deerflow-extension-knowledge-center",
-        "zh-CN",
-      ),
-      skillEvolution: bundledCopy(
-        "deerflow-extension-skill-evolution",
-        "zh-CN",
-      ),
-      lightrag: bundledCopy("deerflow-extension-lightrag", "zh-CN"),
-      runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "zh-CN"),
-      weknora: bundledCopy("deerflow-extension-weknora", "zh-CN"),
       example: bundledCopy("deerflow-extension-example", "zh-CN"),
     },
     pageUnavailable: "扩展页面不可用",
@@ -760,11 +730,7 @@ export const zhCN: Translations = {
     reasoningEffortMaxDescription: "使用提供商允许的最大推理预算",
     surpriseMe: "小惊喜",
     surpriseMePrompt: "给我一个小惊喜吧",
-    followupLoading: "正在生成可能的后续问题...",
-    followupConfirmTitle: "发送建议问题？",
-    followupConfirmDescription: "当前输入框已有内容，选择发送方式。",
-    followupConfirmAppend: "追加并发送",
-    followupConfirmReplace: "替换并发送",
+    acceptSuggestion: "采纳",
     suggestionPlaceholderRequired: "发送前请先填写建议模板中的占位内容。",
     goalCommandDescription: "设置、查看或清除当前目标",
     compactCommandDescription: "压缩早期上下文，保留完整聊天记录",
@@ -1205,6 +1171,13 @@ export const zhCN: Translations = {
     title: "子智能体批处理",
     description: "在后台执行并保留进度的批量任务。",
     followUpPending: "这批任务结束后，会继续完成你要求的后续工作。",
+    followUpUnknown: "存在结果未知的条目，后续工作将继续等待。",
+    outcomeUnknown: "结果未知",
+    outcomeUnknownCount: (count) => `${count} 项结果未知`,
+    outcomeUnknownHint:
+      "操作可能已生效，但结果尚未保存。系统不会自动重试，依赖该条目的任务将继续等待。",
+    errorDetails: "错误详情",
+    attemptId: "执行尝试 ID",
     followUpStopped: "已停止自动接续。",
     workerUnavailable:
       "批处理 worker 未运行。历史批次仍可查看和导出，当前为只读模式。",
@@ -1949,6 +1922,7 @@ export const zhCN: Translations = {
     reconnect: "重新连接",
     addConnection: "添加连接",
     reconnectForNotifications: "重新绑定以接收通知",
+    linkPrivateChat: "绑定私聊",
     unlinkMyAccount: "解绑我的账号",
     accountUnlinked: "账号已解绑",
     channelAdministration: "渠道管理",
@@ -2071,6 +2045,10 @@ export const zhCN: Translations = {
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "在「设置 → 渠道」获取 /connect 命令，私聊发给钉钉机器人后即可开启通知。",
+      dingtalkRestricted:
+        "管理员限制了这个钉钉机器人能给谁发消息，你绑定的账号不在名单里。请联系管理员添加，或绑定其他私聊账号。",
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",
       unsupported: "定时任务通知：此应用暂不支持",
@@ -2217,6 +2195,7 @@ export const zhCN: Translations = {
 
   subtasks: {
     subtask: "子任务",
+    stepsUnavailable: "步骤记录暂不可用",
     executing: (count: number) =>
       `${count > 1 ? "并行" : ""}执行 ${count} 个子任务`,
     in_progress: "子任务运行中",
@@ -2915,6 +2894,7 @@ export const zhCN: Translations = {
           wecom: "企业微信",
           wechat: "微信",
           qq: "QQ",
+          dingtalk: "钉钉（仅私聊）",
         },
         toggleLabel: (provider: string) => `${provider}定时任务通知`,
         eventsTitle: "普通任务与目标提醒",
