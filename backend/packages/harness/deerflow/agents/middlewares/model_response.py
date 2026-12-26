@@ -7,6 +7,9 @@ from typing import Any
 from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.messages import AIMessage
 
+# Gemini can report a malformed call without returning any call or text.
+EMPTY_RESPONSE_RETRY_FINISH_REASONS = (None, "", "stop", "end_turn", "malformed_function_call")
+
 
 def last_ai_message(response: Any) -> AIMessage | None:
     """Return the last assistant message from a middleware model result."""
@@ -72,7 +75,7 @@ def is_empty_stop_response(response: Any) -> bool:
         return True
     if has_visible_content(message) or has_tool_call_intent(message):
         return False
-    return finish_reason(message) in (None, "", "stop", "end_turn")
+    return finish_reason(message) in EMPTY_RESPONSE_RETRY_FINISH_REASONS
 
 
 def finish_reason(message: AIMessage) -> str | None:

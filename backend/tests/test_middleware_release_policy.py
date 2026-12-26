@@ -365,6 +365,16 @@ def test_context_usage_policy_covers_the_persisted_snapshot_identity():
     assert str(params["token_counter"]).endswith("count_tokens_approximately")
 
 
+def test_empty_response_retry_finish_reasons_change_assembly_identity(monkeypatch):
+    current = _make_llm_error_handling_middleware()
+    previous = _make_llm_error_handling_middleware()
+    previous_params = previous.release_policy_parameters()
+    # Before retrying empty Gemini malformed calls, no finish reasons were declared.
+    previous_params.pop("empty_response_retry_finish_reasons", None)
+    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
+    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
+
+
 def test_overflow_retry_budget_changes_assembly_identity(monkeypatch):
     current = _make_llm_error_handling_middleware()
     previous = _make_llm_error_handling_middleware()
