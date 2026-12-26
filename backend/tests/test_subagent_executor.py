@@ -594,6 +594,7 @@ class TestAgentConstruction:
             "agent_name": "test-agent",
             "available_skills": set(),
             "user_id": "default",
+            "max_turns": base_config.max_turns,
             "authorization_provider": provider,
         }
         assert captured["agent"]["model"] is model

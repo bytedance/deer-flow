@@ -640,7 +640,7 @@ async def test_partial_host_startup_closes_peer_before_parent(native_executor, t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("schema", ["0069", "current", "guarded"])
+@pytest.mark.parametrize("schema", ["0069_batch_recovery", "0070_group_shared_agents", "current", "guarded"])
 async def test_embedded_history_does_not_require_or_install_closure_guards(native_executor, tmp_path, schema):
     from alembic import command
     from sqlalchemy.ext.asyncio import create_async_engine
@@ -652,10 +652,10 @@ async def test_embedded_history_does_not_require_or_install_closure_guards(nativ
     async with make_checkpointer(config) as parent:
         engine = create_async_engine(config.database.app_sqlalchemy_url)
         try:
-            if schema == "0069":
-                await asyncio.to_thread(command.upgrade, _get_alembic_config(engine), "0069_batch_recovery")
-            else:
+            if schema in {"current", "guarded"}:
                 await bootstrap_schema(engine, backend="sqlite")
+            else:
+                await asyncio.to_thread(command.upgrade, _get_alembic_config(engine), schema)
         finally:
             await engine.dispose()
         if schema == "guarded":

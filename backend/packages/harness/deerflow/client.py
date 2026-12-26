@@ -41,7 +41,7 @@ from deerflow.agents.lead_agent.prompt import apply_prompt_template, get_enabled
 from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
-from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_agent_config
+from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentDefinition, load_agent_definition
 from deerflow.config.app_config import get_app_config, reload_app_config
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
@@ -314,7 +314,7 @@ class DeerFlowClient:
 
         # Lazy agent — created on first call, recreated when config changes.
         self._agent_cache: _CachedAgent | None = None
-        self._loaded_agent_config: tuple[tuple[str, str], AgentConfig | None] | None = None
+        self._loaded_agent: tuple[tuple[str, str], AgentDefinition | None] | None = None
 
     @property
     def _agent(self) -> CompiledStateGraph | None:
@@ -330,7 +330,7 @@ class DeerFlowClient:
         or tool set.
         """
         self._agent_cache = None
-        self._loaded_agent_config = None
+        self._loaded_agent = None
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -379,22 +379,23 @@ class DeerFlowClient:
         # Anonymous and named "default" share storage, but must never share a tool catalog.
         owner = resolve_context_owner(context)
         effective_user_id = owner or DEFAULT_USER_ID
-        agent_config = None
+        agent_definition = None
         if self._agent_name is not None:
-            loaded_config_key = (self._agent_name, effective_user_id)
-            loaded_config = getattr(self, "_loaded_agent_config", None)
-            if loaded_config is not None and loaded_config[0] == loaded_config_key:
-                agent_config = loaded_config[1]
+            loaded_key = (self._agent_name, effective_user_id)
+            loaded = getattr(self, "_loaded_agent", None)
+            if loaded is not None and loaded[0] == loaded_key:
+                agent_definition = loaded[1]
             else:
                 try:
-                    agent_config = load_agent_config(self._agent_name, user_id=effective_user_id)
+                    agent_definition = load_agent_definition(self._agent_name, user_id=effective_user_id)
                 except (FileNotFoundError, ValueError):
                     logger.warning(
                         "Unable to load config for named agent %s; using the memory-enabled compatibility default",
                         self._agent_name,
                         exc_info=True,
                     )
-                self._loaded_agent_config = (loaded_config_key, agent_config)
+                self._loaded_agent = (loaded_key, agent_definition)
+        agent_config = agent_definition.config if agent_definition is not None else None
         memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
         tool_groups = getattr(agent_config, "tool_groups", None)
@@ -622,6 +623,7 @@ class DeerFlowClient:
                 max_concurrent_subagents=max_concurrent_subagents,
                 max_total_subagents=max_total_subagents,
                 agent_name=self._agent_name,
+                agent_soul=(agent_definition.soul or "") if agent_definition is not None else None,
                 available_skills=available_skills,
                 app_config=self._app_config,
                 deferred_names=deferred_setup.deferred_names,

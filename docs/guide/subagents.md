@@ -133,7 +133,7 @@ leave the writer unverified indefinitely. A handled provider error can still
 end a stream cleanly and produce a closure record. Old histories, direct
 executor calls, unversioned threads and separate legacy checkpoint files
 remain unverified. There is no backfill. Disabling history stops new tracking
-after restart and preserves existing guards. Migration `0070` refuses a
+after restart and preserves existing guards. Migration `0071` refuses a
 downgrade while registrations exist, to avoid removing their protection.
 Deleting a whole thread removes its checkpoint history but leaves these
 registrations, including the thread and execution identifiers. They keep

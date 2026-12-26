@@ -832,18 +832,18 @@ async def test_configuration_revision_is_private_scoped_and_detects_changes(host
     control, request, load_user = host
     app_config = {"models": [{"api_key": "secret", "name": "a"}]}
     agent_config = {"name": "reviewer", "model": "a"}
-    soul = Mock(return_value="review carefully")
+    agent = Mock(side_effect=lambda *a, **kw: SimpleNamespace(config=SimpleNamespace(model_dump=lambda **kw: agent_config), soul=soul))
+    soul = "review carefully"
     monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: SimpleNamespace(model_dump=lambda **kw: app_config))
     monkeypatch.setattr("deerflow.config.extensions_config.get_extensions_config", lambda: SimpleNamespace(model_dump=lambda **kw: {}))
-    monkeypatch.setattr("deerflow.config.agents_config.load_agent_config", lambda *a, **kw: SimpleNamespace(model_dump=lambda **kw: agent_config))
-    monkeypatch.setattr("deerflow.config.agents_config.load_agent_soul", soul)
+    monkeypatch.setattr("deerflow.config.agents_config.load_agent_definition", agent)
     runs = control.bind(request)
     before = await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
     assert len(before) == 64 and "secret" not in before
     assert before == await runs.configuration_revision(assistant_ids=["lead_agent", "reviewer"])
-    soul.return_value = "changed instructions"
+    soul = "changed instructions"
     assert before != await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
-    soul.return_value = "review carefully"
+    soul = "review carefully"
     agent_config["model"] = "b"
     assert before != await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
     load_user.return_value = None
@@ -1146,6 +1146,7 @@ async def worker_gateway(runtime, tmp_path):
 
     from app.gateway.coordination_workers import CoordinationWorkers
     from app.gateway.routers import coordination, thread_runs, threads
+    from app.gateway.routers import runs as stateless_runs
     from deerflow.persistence.bootstrap import bootstrap_schema
     from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
     from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
@@ -1172,6 +1173,7 @@ async def worker_gateway(runtime, tmp_path):
     request.app.include_router(coordination.router)
     request.app.include_router(thread_runs.router)
     request.app.include_router(threads.router)
+    request.app.include_router(stateless_runs.router)
     request.state.auth.permissions.append("threads:delete")
 
     async def authenticated(scope, receive, send):
@@ -2389,6 +2391,55 @@ async def test_managed_worker_replays_accepted_inputs_after_grant_expires(worker
     assert (await client.post(run_path, json={**run_payload, "request_id": "new"})).status_code == 403
     wake.assert_not_called()
     assert (await client.get(f"{tasks}/{task_id}")).raise_for_status().json() == finished
+
+
+@pytest.mark.asyncio
+async def test_managed_stateless_wait_replays_input_with_consistent_status_before_and_after_eviction(worker_gateway, monkeypatch):
+    from app.gateway import coordination_workers
+
+    client, _, state, _, _ = worker_gateway
+    tasks = "/api/coordination/tasks"
+    created = (await client.post(tasks, json={"request_id": "stateless-replay", "objective": "Initial turn"})).raise_for_status().json()
+    task_id, thread_id = created["task"]["id"], created["assignment"]["thread_id"]
+    initial_execution_id = created["execution"]["id"]
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+
+    resolved_run_ids = []
+    real_direct_worker_run = coordination_workers.direct_worker_run
+
+    async def tracking_direct_worker_run(*args, **kwargs):
+        record = await real_direct_worker_run(*args, **kwargs)
+        run_id = record.record.run_id if hasattr(record, "record") else record.run_id
+        resolved_run_ids.append(run_id)
+        return record
+
+    monkeypatch.setattr(coordination_workers, "direct_worker_run", tracking_direct_worker_run)
+    body = {
+        "assistant_id": "lead_agent",
+        "input": {"messages": [{"role": "user", "id": "stable-input-id", "content": "Replayed follow-up"}]},
+        "config": {"configurable": {"thread_id": thread_id}},
+    }
+
+    first_response = await client.post("/api/runs/wait", json=body)
+    first_response.raise_for_status()
+    first = first_response.json()
+    assert "messages" in first
+    follow_up = await _wait_for_worker(client, task_id, "task", "status", "succeeded", after_execution_id=initial_execution_id)
+    run_id = follow_up["execution"]["run_id"]
+
+    second_response = await client.post("/api/runs/wait", json=body)
+    second_response.raise_for_status()
+    second = second_response.json()
+    assert second == {"status": "success", "error": None}
+    assert resolved_run_ids == [run_id, run_id]
+
+    await state.run_manager.cleanup(run_id, delay=0)
+    assert run_id not in state.run_manager._runs
+
+    third_response = await client.post("/api/runs/wait", json=body)
+    third_response.raise_for_status()
+    assert third_response.json() == second
+    assert resolved_run_ids == [run_id, run_id, run_id]
 
 
 @pytest.mark.asyncio
