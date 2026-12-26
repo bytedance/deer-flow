@@ -71,7 +71,8 @@ omitted; an explicitly supplied scope or `null` still takes precedence.
 Unrelated updates, unchanged groups, and inheriting all tool groups preserve
 the default. When enabling knowledge access for an agent that
 previously lacked it, save the tool access first, then reopen settings to
-choose its default knowledge bases.
+choose its default knowledge bases. Set `agents_api.self_update_enabled: false`
+to remove the in-chat `update_agent` tool and its prompt guidance.
 
 The `knowledge_base` block is provider-neutral and only controls whether the
 knowledge capability and selector are enabled. RAGFlow connection, dataset
