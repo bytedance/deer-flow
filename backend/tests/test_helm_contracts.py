@@ -1,4 +1,4 @@
-"""Helm chart rendering and secret/mount/prereq contract tests (`deploy/helm/deer-flow`)."""
+"""Helm chart rendering and secret/mount/prereq contract tests (`deploy/helm/deer-flow`), and the published images the chart pulls."""
 
 from __future__ import annotations
 
@@ -8,9 +8,12 @@ import os
 import re
 import shutil
 import subprocess
+import time
+import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import call, patch
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -309,6 +312,68 @@ def test_external_postgres_url_ignores_bundled_password() -> None:
     assert secret["stringData"] == {"database-url": dsn}
 
 
+def test_gateway_rolls_when_chart_managed_external_postgres_url_changes(helm_claim_api) -> None:
+    objects, connection = helm_claim_api
+    key = "deerflow.tech/postgres-revision"
+    dsn = "postgresql://user:example@db-a:5432/app"
+
+    def render(url: str, *settings: str) -> tuple[dict, dict, str]:
+        docs = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl={url}", *settings, helm_args=(*connection, "--is-upgrade"))
+        secret = _by_kind(docs, "Secret", "-postgres")
+        template = _gateway_deployment(docs)["spec"]["template"]
+        ref = _secret_ref(_gateway(docs), "DATABASE_URL")
+        assert ref["name"] == secret["metadata"]["name"]
+        assert not ref.get("optional", False)
+        assert secret["stringData"]["database-url"] == url
+        assert secret["metadata"]["annotations"][key] == template["metadata"]["annotations"][key]
+        # The API stores stringData as base64-encoded entries in data.
+        data = secret.setdefault("data", {})
+        for name, value in secret.pop("stringData").items():
+            data[name] = base64.b64encode(value.encode()).decode()
+        assert base64.b64decode(data[ref["key"]]).decode() == url
+        return secret, template, ref["key"]
+
+    # helm template simulates release revision 1. Seed a distinct installed revision.
+    old_secret, old_template, _ = render(dsn, "postgresql.external.rolloutRevision=previous")
+    meta = old_secret["metadata"]
+    path = f"/api/v1/namespaces/{meta['namespace']}/secrets/{meta['name']}"
+    objects[path] = old_secret
+    _, unchanged, _ = render(dsn)
+    assert unchanged == old_template
+
+    replacements = []
+    for url in (dsn.replace("db-a", "db-b"), dsn.replace("example", "rotated")):
+        objects[path] = old_secret
+        secret, template, required_key = render(url)
+        assert required_key not in old_secret["data"], "a stale cached Secret must not satisfy a replacement Pod"
+        assert template["metadata"]["annotations"][key] == "helm-1"
+        assert "checksum/postgres-url" not in template["metadata"]["annotations"]
+        replacements.append(template)
+
+        objects[path] = secret
+        _, unchanged, _ = render(url)
+        assert unchanged == template
+
+    # Neither the host nor the password influences the public Pod template.
+    assert replacements[0] == replacements[1]
+
+
+def test_offline_external_postgres_rollout_revision() -> None:
+    def template(host: str, revision: str) -> dict:
+        docs = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl=postgresql://{host}/app", f"postgresql.external.rolloutRevision={revision}")
+        return _gateway_deployment(docs)["spec"]["template"]
+
+    assert template("db-a", "first") == template("db-b", "first")
+    assert template("db-b", "first") != template("db-b", "second")
+
+
+@pytest.mark.parametrize("setting", ["postgresql.external.existingSecret", "postgresql.existingSecret"])
+def test_gateway_ignores_external_postgres_url_with_user_secret(setting: str) -> None:
+    documents = _render_chart("postgresql.enabled=false", "postgresql.external.databaseUrl=postgresql://unused/app", f"{setting}=custom-pg")
+    annotations = _gateway_deployment(documents)["spec"]["template"]["metadata"]["annotations"]
+    assert "deerflow.tech/postgres-revision" not in annotations
+
+
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [
@@ -391,6 +456,88 @@ def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return result
 
 
+_TRANSIENT_PULL_ERROR = re.compile(
+    r"(?:^|:\s+|\b(?:http|status(?: code)?)\s+)(?:500|502|503|504)\b"
+    r"|\b(?:connection reset|connection timed out|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout exceeded)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _ensure_docker_image(image: str) -> None:
+    cached = _docker("image", "inspect", image, check=False)
+    if cached.returncode == 0:
+        return
+    assert "No such image" in cached.stdout or "No such object" in cached.stdout, cached.stdout
+
+    # Retry only the download, before creating a volume or starting PostgreSQL.
+    for delay in (5, 10, None):
+        try:
+            pull = _docker("pull", image, check=False)
+        except subprocess.TimeoutExpired:
+            if delay is None:
+                raise
+        else:
+            if pull.returncode == 0:
+                return
+            if delay is None or not _TRANSIENT_PULL_ERROR.search(pull.stdout):
+                raise AssertionError(pull.stdout)
+        time.sleep(delay)
+
+
+def test_cached_postgres_image_needs_no_pull() -> None:
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+        _ensure_docker_image("postgres:16")
+    assert [c.args[0] for c in run.call_args_list] == [["docker", "image", "inspect", "postgres:16"]]
+
+
+@pytest.mark.parametrize(
+    ("errors", "delays", "failure"),
+    [
+        pytest.param([], [], None, id="first-pull-succeeds"),
+        pytest.param(["failed to fetch oauth token: 502 Bad Gateway"], [5], None, id="token-endpoint"),
+        pytest.param(["unexpected status from HEAD request: 503 Service Unavailable", "connection reset by peer"], [5, 10], None, id="manifest-and-reset"),
+        pytest.param(["net/http: TLS handshake timeout"], [5], None, id="network-timeout"),
+        pytest.param(["500 Internal Server Error", "504 Gateway Timeout", "blob download: 502 Bad Gateway"], [5, 10], "blob download", id="retries-exhausted"),
+        pytest.param(["manifest for postgres:502 not found: manifest unknown"], [], "manifest unknown", id="invalid-tag"),
+        pytest.param(["unauthorized: authentication required"], [], "unauthorized", id="unauthorized"),
+        pytest.param(["pull access denied"], [], "access denied", id="permission-denied"),
+    ],
+)
+def test_postgres_image_pull_retries(errors: list[str], delays: list[int], failure: str | None) -> None:
+    image = "mirror.example.com/library/postgres:16"
+    results = [subprocess.CompletedProcess([], 1, f"No such image: {image}")]
+    results.extend(subprocess.CompletedProcess([], 1, error) for error in errors)
+    if not failure:
+        results.append(subprocess.CompletedProcess([], 0, ""))
+    with patch.object(subprocess, "run", side_effect=results) as run, patch("time.sleep") as sleep:
+        if failure:
+            with pytest.raises(AssertionError, match=failure):
+                _ensure_docker_image(image)
+        else:
+            _ensure_docker_image(image)
+    assert [c.args[0] for c in run.call_args_list] == [["docker", "image", "inspect", image]] + [["docker", "pull", image]] * (1 + len(delays))
+    assert sleep.call_args_list == [call(delay) for delay in delays]
+
+
+def test_postgres_image_pull_timeout_is_bounded() -> None:
+    missing = subprocess.CompletedProcess([], 1, "No such image: postgres:16")
+    timeout = subprocess.TimeoutExpired(["docker", "pull", "postgres:16"], 120)
+    with patch.object(subprocess, "run", side_effect=[missing, timeout, timeout, timeout]) as run, patch("time.sleep") as sleep:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _ensure_docker_image("postgres:16")
+    assert run.call_count == 4
+    assert sleep.call_args_list == [call(5), call(10)]
+
+
+def test_postgres_start_failure_is_not_retried() -> None:
+    postgres = {"image": "postgres:16", "volumeMounts": [{"name": "data", "mountPath": PG_VOLUME_ROOT}], "env": []}
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 125, "connection reset by peer")) as run:
+        with pytest.raises(AssertionError, match="connection reset"):
+            _query_postgres_volume(postgres, "volume", "SELECT 1")
+    run.assert_called_once()
+    assert "--pull=never" in run.call_args.args[0]
+
+
 def _query_postgres_volume(postgres: dict, data: str, sql: str, *, legacy_entrypoint: bool = False) -> list[str]:
     mount = _named(postgres["volumeMounts"], "data")["mountPath"]
     options = ["--network=none", "--user", "999:999", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", f"type=volume,src={data},dst={mount},volume-nocopy"]
@@ -400,7 +547,7 @@ def _query_postgres_volume(postgres: dict, data: str, sql: str, *, legacy_entryp
     command = [] if legacy_entrypoint else postgres.get("command", [])
     if command:
         options.extend(["--entrypoint", command[0]])
-    server = _docker("run", "-d", *options, "--env", "POSTGRES_PASSWORD=volume-test", postgres["image"], *command[1:]).stdout.strip()
+    server = _docker("run", "--pull=never", "-d", *options, "--env", "POSTGRES_PASSWORD=volume-test", postgres["image"], *command[1:]).stdout.strip()
     try:
         # TCP becomes available only after the temporary bootstrap server has stopped.
         query = """
@@ -423,11 +570,12 @@ def test_postgres_reopens_the_same_database_on_its_volume(legacy_root: bool) -> 
     security = pod["securityContext"]
     assert (security["runAsUser"], security["runAsGroup"], security["fsGroup"]) == (999, 999, 999)
     postgres = _named(pod["containers"], "postgres")
+    _ensure_docker_image(postgres["image"])
     owner, mode = ("999:999", "0700") if legacy_root else ("0:0", "0777")
     directory = PG_VOLUME_ROOT if legacy_root else f"{PG_VOLUME_ROOT}/pgdata"
     data = _docker("volume", "create").stdout.strip()
     try:
-        _docker("run", "--rm", "--network=none", "-v", f"{data}:/volume", "--entrypoint", "sh", postgres["image"], "-ec", 'chown "$1" /volume && chmod "$2" /volume', "sh", owner, mode)
+        _docker("run", "--pull=never", "--rm", "--network=none", "-v", f"{data}:/volume", "--entrypoint", "sh", postgres["image"], "-ec", 'chown "$1" /volume && chmod "$2" /volume', "sh", owner, mode)
         create = "CREATE TABLE helm_marker (v text); INSERT INTO helm_marker VALUES ('preserved'); SELECT system_identifier FROM pg_control_system()"
         path, system_id = _query_postgres_volume(postgres, data, create, legacy_entrypoint=legacy_root)
         assert path == directory
@@ -1077,3 +1225,179 @@ def test_rendered_notes_use_the_configured_nginx_port(tmp_path: Path, port: int)
     assert "DeerFlow has been deployed.\n\n  namespace: deer-flow\n" in notes, "the deployment banner and namespace must stay on separate lines"
     if port != 2026:
         assert "2026:2026" not in notes
+
+
+# --- test_helm_computer_desktop ---
+# The rendered objects are compared with docker/provisioner/desktop.py in
+# test_provisioner_desktop.py; these cases cover the chart's own gates.
+
+DESKTOP_ON = ("computerUse.desktop.enabled=true", "computerUse.desktop.image=registry.example.com/desktop:1.0")
+
+
+def _helm_failure(*settings: str) -> str:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("helm is unavailable")
+    command = [helm, "template", RELEASE, str(CHART)]
+    for setting in settings:
+        command.extend(["--set", setting])
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode != 0, f"render unexpectedly succeeded for {settings}"
+    return result.stderr
+
+
+def _desktop_objects(documents: list[dict]) -> list[dict]:
+    return [document for document in documents if document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "computer-desktop"]
+
+
+def test_computer_desktop_renders_nothing_by_default() -> None:
+    assert _desktop_objects(_render_chart()) == []
+    assert _values()["computerUse"]["desktop"]["image"] == "", "the chart must not default to any desktop image"
+
+
+@pytest.mark.parametrize(
+    ("settings", "fragment"),
+    [
+        (("computerUse.desktop.enabled=true",), "computerUse.desktop.image is required"),
+        (DESKTOP_ON, "computerUse.desktop needs a bearer token"),
+        ((*DESKTOP_ON, "secrets.OTHER=x"), "secrets.CUA_ENV_TOKEN"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.runAsUser=0"), "runAsUser"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.writablePaths={/tmp,/tmp}"), "twice"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.writablePaths={/dev/shm}"), "/dev/shm"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.writablePaths={/var/../etc}"), "normalized"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.extraBlockedCIDRs={0.0.0.0/0}"), "extraBlockedCIDRs"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.dns.podSelector=null"), "podSelector"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.enabled=false"), "enabled"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.extraBlockedCIDRs={::ffff:10.0.0.0/104}"), "IPv4-mapped"),
+        ((*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.resources=null"), "requests and limits"),
+    ],
+)
+def test_computer_desktop_render_gates(settings: tuple[str, ...], fragment: str) -> None:
+    assert fragment in _helm_failure(*settings)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_secret"),
+    [
+        (("secrets.CUA_ENV_TOKEN=x",), "deer-flow-deer-flow-provider"),
+        (("existingSecret=operator-secrets",), "operator-secrets"),
+        (("computerUse.desktop.token.secretName=desktop-token",), "desktop-token"),
+    ],
+)
+def test_computer_desktop_token_follows_the_gateway_secret(settings: tuple[str, ...], expected_secret: str) -> None:
+    documents = _render_chart(*DESKTOP_ON, *settings, release=RELEASE)
+    desktop = _container(documents, "desktop")
+    assert _secret_ref(desktop, "CUA_ENV_TOKEN") == {"name": expected_secret, "key": "CUA_ENV_TOKEN"}
+    if not settings[0].startswith("computerUse."):
+        gateway = _container(documents, "gateway")
+        assert {"secretRef": {"name": expected_secret}} in gateway["envFrom"], "the Gateway must read the same token as computer_use.remote.token"
+
+
+def test_computer_desktop_ingress_admits_only_this_releases_gateway() -> None:
+    documents = _render_chart(*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", "computerUse.desktop.networkPolicy.ingressCIDRs={192.168.65.0/24}", "computerUse.desktop.service.type=NodePort", release=RELEASE)
+    gateway = _by_kind(documents, "Deployment", "-gateway")
+    policy = _by_kind(documents, "NetworkPolicy", "-desktop-ingress")
+    (rule,) = policy["spec"]["ingress"]
+    assert rule["from"] == [
+        {"podSelector": {"matchLabels": gateway["spec"]["selector"]["matchLabels"]}},
+        {"ipBlock": {"cidr": "192.168.65.0/24"}},
+    ]
+    assert rule["ports"] == [{"protocol": "TCP", "port": 3211}]
+    assert _by_kind(documents, "Service", "-desktop")["spec"]["type"] == "NodePort"
+    # Every desktop object is labelled for the release; no sandbox label leaks
+    # in, or the provisioner's orphan sweep would delete the desktop Pod.
+    desktop_pod = _by_kind(documents, "Deployment", "-desktop")["spec"]["template"]["metadata"]["labels"]
+    assert desktop_pod.get("app") != "deer-flow-sandbox"
+    assert {document["kind"] for document in _desktop_objects(documents)} == {"NetworkPolicy", "Service", "Deployment"}
+
+
+def test_computer_desktop_root_stays_read_only_unless_explicitly_relaxed() -> None:
+    # Nulling the value drops the default; it must not fall back to a writable root.
+    for setting, expected in (("computerUse.desktop.readOnlyRootFilesystem=null", True), ("computerUse.desktop.readOnlyRootFilesystem=false", False)):
+        documents = _render_chart(*DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x", setting, release=RELEASE)
+        assert _container(documents, "desktop")["securityContext"]["readOnlyRootFilesystem"] is expected, setting
+
+
+def test_rendered_notes_print_the_desktop_base_url(tmp_path: Path) -> None:
+    notes = _render_notes(tmp_path, *DESKTOP_ON, "secrets.CUA_ENV_TOKEN=x")
+    assert "base_url: http://deer-flow-deer-flow-desktop.deer-flow.svc.cluster.local:3211" in notes
+    assert "does not load" not in notes
+    assert "base_url: http://" not in _render_notes(tmp_path / "off")
+    # A separate token Secret is not in the Gateway's envFrom; the notes say so.
+    separate = _render_notes(tmp_path / "separate", *DESKTOP_ON, "computerUse.desktop.token.secretName=desktop-token")
+    assert "desktop-token" in separate and "does not load" in separate
+
+
+# --- Published backend images (container.yaml / nightly.yaml) ---
+
+# The published backend images and the extras baked into them (#8311).
+# container.yaml builds the release image and nightly.yaml the nightly image
+# the nightly chart selects by default; both pass ``UV_EXTRAS`` to
+# backend/Dockerfile, whose locked ``uv sync --extra`` fails at image build
+# time on an extra backend/pyproject.toml does not define. No PR workflow
+# builds that image, so these checks are the PR-time guard.
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+BACKEND_PYPROJECT = REPO_ROOT / "backend" / "pyproject.toml"
+BACKEND_DOCKERFILE = "backend/Dockerfile"
+# Shared Postgres persistence for multi-replica deployments, and the
+# OpenSandbox provider SDK so the chart can select OpenSandboxProvider.
+PUBLISHED_BACKEND_EXTRAS = {"postgres", "opensandbox"}
+
+
+def _split_uv_extras(value: str) -> set[str]:
+    # backend/Dockerfile accepts commas or whitespace between extras.
+    return {extra for extra in re.split(r"[,\s]+", value) if extra}
+
+
+def _uv_extras(build_args: str | None, where: str) -> set[str]:
+    matches = re.findall(r"^\s*UV_EXTRAS=(.*?)\s*$", build_args or "", re.MULTILINE)
+    assert len(matches) == 1, f"{where}: expected one UV_EXTRAS build arg, found {matches!r}"
+    return _split_uv_extras(matches[0])
+
+
+def _workflow_jobs(name: str) -> dict:
+    jobs = (yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8")) or {}).get("jobs")
+    assert isinstance(jobs, dict), f"{name} defines no jobs"
+    return jobs
+
+
+def _release_backend_extras() -> set[str]:
+    steps = _workflow_jobs("container.yaml")["backend-container"]["steps"]
+    builds = [step for step in steps if (step.get("with") or {}).get("file") == BACKEND_DOCKERFILE]
+    assert len(builds) == 1, f"container.yaml: expected one {BACKEND_DOCKERFILE} build step, found {len(builds)}"
+    return _uv_extras(builds[0]["with"].get("build-args", ""), "container.yaml backend-container")
+
+
+def _nightly_backend_extras() -> set[str]:
+    job = _workflow_jobs("nightly.yaml")["build-images"]
+    builds = [entry for entry in job["strategy"]["matrix"]["include"] if entry.get("file") == BACKEND_DOCKERFILE]
+    assert len(builds) == 1, f"nightly.yaml: expected one {BACKEND_DOCKERFILE} matrix entry, found {len(builds)}"
+    # The matrix value counts only if the build step still passes it on.
+    pushes = [step for step in job["steps"] if (step.get("with") or {}).get("file") == "${{ matrix.file }}"]
+    assert len(pushes) == 1, f"nightly.yaml: expected one build step for the matrix file, found {len(pushes)}"
+    assert "${{ matrix.build-args }}" in pushes[0]["with"].get("build-args", ""), "nightly.yaml's build step no longer passes the matrix build-args"
+    return _uv_extras(builds[0].get("build-args", ""), "nightly.yaml build-images")
+
+
+def test_release_backend_image_bakes_the_required_extras() -> None:
+    assert PUBLISHED_BACKEND_EXTRAS <= _release_backend_extras(), f"container.yaml's backend UV_EXTRAS must include {sorted(PUBLISHED_BACKEND_EXTRAS)}"
+
+
+def test_nightly_backend_image_bakes_the_release_extras() -> None:
+    assert _nightly_backend_extras() == _release_backend_extras(), "nightly.yaml's backend UV_EXTRAS differs from container.yaml's: the nightly chart would miss (or add) optional SDKs the release image has"
+
+
+def test_published_backend_extras_are_defined_by_the_backend_project() -> None:
+    # The #8311 failure: an extra the image build asks for, which the backend project does not re-export.
+    defined = set(tomllib.loads(BACKEND_PYPROJECT.read_text(encoding="utf-8"))["project"]["optional-dependencies"])
+    missing = (_release_backend_extras() | _nightly_backend_extras()) - defined
+    assert not missing, f"backend/pyproject.toml does not define {sorted(missing)}: the image build's uv sync --extra would fail at release time"
+
+
+def test_readme_build_example_matches_the_published_backend_extras() -> None:
+    builds = [line for line in README.read_text(encoding="utf-8").splitlines() if "docker build" in line and f"-f {BACKEND_DOCKERFILE}" in line]
+    assert len(builds) == 1, f"{README}: expected one backend docker build example, found {builds!r}"
+    # The README uses the comma form, optionally quoted.
+    extras = re.search(r"UV_EXTRAS=[\"']?([^\s\"']+)", builds[0])
+    assert extras is not None, f"{README}: the backend build example sets no UV_EXTRAS"
+    assert _split_uv_extras(extras.group(1)) == _release_backend_extras(), "deploy/helm/deer-flow/README.md's backend build example must use the published image's UV_EXTRAS"

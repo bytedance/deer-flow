@@ -12,6 +12,18 @@ import { useInstallCapability } from "@/core/capabilities/hooks";
 import type { PluginManifest } from "@/core/capabilities/types";
 import { useI18n } from "@/core/i18n/hooks";
 
+/**
+ * Returns null for input the URL parser rejects. Its TypeError message is the
+ * browser's own wording, in English, so callers show their localized copy.
+ */
+function parseUrl(value: string): URL | null {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
 export type PluginSettingsProps = {
   plugin: PluginManifest;
   onSaved: () => void;
@@ -38,8 +50,9 @@ function ConfiguredPluginSettings({
           Object.entries(fields).filter(([key]) => key !== "name"),
         );
       } else {
-        const url = new URL(fields.url ?? "");
+        const url = parseUrl(fields.url ?? "");
         if (
+          !url ||
           !["https:", "http:"].includes(url.protocol) ||
           url.username ||
           url.password
@@ -115,6 +128,11 @@ function ConfiguredPluginSettings({
 const LarkSettings = dynamic(() =>
   import("./lark-plugin-settings").then((module) => module.LarkPluginSettings),
 );
+const ComputerUseSettings = dynamic(() =>
+  import("./computer-use-plugin-settings").then(
+    (module) => module.ComputerUsePluginSettings,
+  ),
+);
 /** One registration per integration flow, never one conditional per catalog item. */
 export const pluginSettingsAdapters: Record<
   string,
@@ -123,4 +141,5 @@ export const pluginSettingsAdapters: Record<
   mcp: ConfiguredPluginSettings,
   business: ConfiguredPluginSettings,
   lark: () => <LarkSettings />,
+  computer_use: ComputerUseSettings,
 };

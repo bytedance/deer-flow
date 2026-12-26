@@ -3,17 +3,18 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Annotated, Any, NotRequired, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
-from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.thread_state import SandboxStateField, ThreadDataStateField
 from deerflow.authz.sandbox_authz import (
@@ -23,7 +24,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config.paths import SkillSandboxScope
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox import get_sandbox_provider
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.identity import SKILL_SANDBOX_SCOPE_KEY, sandbox_thread_id
@@ -33,15 +34,25 @@ from deerflow.sandbox.lease import (
     run_sync_lifecycle_operation,
     sandbox_lease_owner,
     sandbox_prewarm_cleanup_registered,
+    sandbox_tool_lease_scope,
+    sandbox_tool_lease_scope_async,
 )
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
-from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView
+from deerflow.sandbox.skill_view import (
+    DEFERRED_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    DeferredSkillView,
+)
 from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
+    from deerflow.skills.projection import ThreadSkillViewRevision
     from deerflow.skills.storage.skill_storage import SkillStorage
 
 logger = logging.getLogger(__name__)
@@ -54,11 +65,90 @@ def _network_approval_is_non_interactive(context: Mapping[str, object]) -> bool:
     return not resolve_run_interaction_policy({"context": context}).allows_clarification
 
 
+def _result_asks_for_human_input(result: ToolMessage | Command) -> bool:
+    """Whether the tool result already carries an unanswered human-input request.
+
+    A ``Command`` whose update holds several messages counts as pending when any
+    of them asks for input: the run ends on every message, so consuming an event
+    here would drop it behind the pending question.
+    """
+    if isinstance(result, ToolMessage):
+        messages: list[Any] = [result]
+    elif isinstance(result, Command):
+        update = result.update
+        raw_messages = update.get("messages") if isinstance(update, dict) else None
+        if isinstance(raw_messages, ToolMessage):
+            messages = [raw_messages]
+        elif isinstance(raw_messages, (list, tuple)):
+            messages = list(raw_messages)
+        else:
+            messages = []
+    else:
+        return False
+    return extract_unanswered_human_input_request(messages) is not None
+
+
+def _append_network_note(content: object, note: str) -> object:
+    """Append *note* to a tool result's content without dropping the result."""
+    if isinstance(content, str):
+        return f"{content}\n\n{note}" if content.strip() else note
+    if isinstance(content, list):
+        return [*content, {"type": "text", "text": note}]
+    return note
+
+
+def _single_tool_message(result: ToolMessage | Command) -> ToolMessage | None:
+    """Return the tool message a result carries, or None when it is ambiguous."""
+    if not isinstance(result, (ToolMessage, Command)):
+        return None
+    if isinstance(result, ToolMessage):
+        return result
+    update = result.update
+    messages = update.get("messages") if isinstance(update, dict) else None
+    if isinstance(messages, ToolMessage):
+        return messages
+    if isinstance(messages, (list, tuple)) and len(messages) == 1 and isinstance(messages[0], ToolMessage):
+        return messages[0]
+    return None
+
+
+def _network_approval_payload(
+    request_id: str,
+    host: str,
+    port: int,
+    tool_call_id: str,
+    ttl_label: str,
+) -> dict[str, object]:
+    return {
+        "version": 1,
+        "kind": "human_input_request",
+        "source": NETWORK_POLICY_HUMAN_INPUT_SOURCE,
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "clarification_type": "risk_confirmation",
+        "title": "Sandbox network access",
+        "question": f"A sandbox network request to {host}:{port} was blocked. Allow this sandbox to connect to {host}:{port}?",
+        "context": "Private, loopback, link-local, multicast, and cloud metadata addresses can never be approved.",
+        "input_mode": "single_choice",
+        "options": [
+            {"id": "deny", "label": "Deny", "value": "Deny network access"},
+            {"id": "allow_temporary", "label": f"Allow for {ttl_label}", "value": f"Allow network access for {ttl_label}"},
+            {"id": "allow_sandbox", "label": "Allow for this sandbox", "value": "Allow network access for this sandbox"},
+        ],
+    }
+
+
 class SandboxMiddlewareState(AgentState):
     """Compatible with the `ThreadState` schema."""
 
     sandbox: SandboxStateField
     thread_data: ThreadDataStateField
+    # Checkpointed copy of the shared thread skill view. Kept out of the agent
+    # input/output schemas: it is middleware bookkeeping, not conversation data.
+    shared_thread_skill_view: NotRequired[Annotated[tuple[str, ...] | None, PrivateStateAttr]]
+    # The revision that view was published as, in the same JSON shape as the
+    # live context, so a resumed run can verify the view before reusing it.
+    shared_thread_skill_view_revision: NotRequired[Annotated[dict[str, object] | None, PrivateStateAttr]]
 
 
 class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
@@ -112,6 +202,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         thread_id = (context or {}).get("thread_id")
         if isinstance(context, dict):
             context.pop(SHARED_THREAD_SKILL_VIEW_KEY, None)
+            context.pop(SHARED_THREAD_SKILL_VIEW_REVISION_KEY, None)
         if not self._isolate_skill_files:
             if isinstance(context, dict):
                 context.pop(SKILL_SANDBOX_SCOPE_KEY, None)
@@ -128,35 +219,75 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         self,
         runtime: Runtime,
         shared_view: tuple[str, ...] | None,
+        revision: "ThreadSkillViewRevision | None" = None,
     ) -> None:
-        if shared_view is not None and isinstance(runtime.context, dict):
-            runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+        if not isinstance(runtime.context, dict):
+            return
+        if shared_view is None:
+            runtime.context.pop(SHARED_THREAD_SKILL_VIEW_KEY, None)
+            runtime.context.pop(SHARED_THREAD_SKILL_VIEW_REVISION_KEY, None)
+            return
+        runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+        if revision is None:
+            runtime.context.pop(SHARED_THREAD_SKILL_VIEW_REVISION_KEY, None)
+            return
+        runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] = revision
+
+    @staticmethod
+    def _shared_thread_skill_view_update(
+        state: SandboxMiddlewareState,
+        shared_view: tuple[str, ...] | None,
+        revision: "ThreadSkillViewRevision | None" = None,
+    ) -> dict | None:
+        """Persist this run's shared view and revision so a resumed run can verify it.
+
+        ``before_agent`` does not run when a run continues from a checkpoint
+        (for example after a Gateway restart), so the in-process context alone
+        loses the view. The update is only emitted when it changes something:
+        a run without a shared view clears a value an earlier run on the same
+        thread left behind, so a restricted subagent can never inherit it.
+        The revision is written (or cleared) alongside the names, so a stale
+        revision can never be paired with a newer view.
+        """
+        revision_json = revision.to_json() if revision is not None else None
+        if shared_view is None and state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) is None and state.get(SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY) is None:
+            return None
+        update = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: shared_view}
+        # Only carry the revision key when there is one to record or the state already has one to
+        # clear; a run that never had a revision keeps the exact update it had before.
+        if revision_json is not None or SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY in state:
+            update[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = revision_json
+        return update
+
+    @staticmethod
+    def _merge_state_update(update: dict | None, shared_view_update: dict | None) -> dict | None:
+        if shared_view_update is None:
+            return update
+        return {**(update or {}), **shared_view_update}
 
     def _prepare_projection_and_shared_view(
         self,
         thread_id: str,
         *,
         user_id: str,
-    ) -> tuple[object, tuple[str, ...] | None]:
+    ) -> tuple[object, tuple[str, ...] | None, "ThreadSkillViewRevision | None"]:
         projection = self._prepare_agent_skill_projection(thread_id, user_id=user_id)
         # Request-scoped stores may resolve the same names to different files.
         if projection is None or self._isolate_skill_files or self._skill_storage is not None or self._available_skills is None:
-            return projection, None
-        if not self._available_skills:
-            return projection, ()
-        from deerflow.skills.parser import parse_skill_file
-        from deerflow.skills.projection import SkillProjectionPaths
-        from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+            return projection, None, None
+        from deerflow.skills.projection import SkillProjectionPaths, read_published_thread_skill_view, thread_projection_skill_names
 
         if not isinstance(projection, SkillProjectionPaths):
-            return projection, tuple(sorted(self._available_skills))
-        view_storage = LocalSkillStorage(host_path=str(projection.public.parent), app_config=self._app_config)
-        projected_names: set[str] = set()
-        for category, category_root, skill_file in view_storage._iter_skill_files():
-            parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
-            if parsed is not None:
-                projected_names.add(parsed.name)
-        return projection, tuple(sorted(self._available_skills & projected_names))
+            return projection, tuple(sorted(self._available_skills)), None
+        if not get_sandbox_provider().supports_skill_view_pinning:
+            # Only a pinning provider lets durable batch items share this view
+            # later, so only it needs the revision, read under the lock.
+            if not self._available_skills:
+                return projection, (), None
+            projected_names = thread_projection_skill_names(projection, app_config=self._app_config)
+            return projection, tuple(sorted(self._available_skills & projected_names)), None
+        projected_names, revision = read_published_thread_skill_view(projection, self._available_skills, app_config=self._app_config)
+        return projection, tuple(sorted(self._available_skills & projected_names)), revision
 
     def _defer_isolated_view(self, state: SandboxMiddlewareState, runtime: Runtime, scope: SkillSandboxScope) -> dict | None:
         user_id = resolve_runtime_user_id(runtime)
@@ -201,17 +332,21 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             return None
 
         from deerflow.config import get_app_config
-        from deerflow.skills.projection import ensure_thread_skill_projection
+        from deerflow.skills.projection import SkillViewPinnedError, ensure_thread_skill_projection
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         app_config = self._app_config if self._app_config is not None else get_app_config()
-        if self._skill_storage is not None:
-            from deerflow.skills.storage.skill_storage import validate_injected_skill_storage
+        try:
+            if self._skill_storage is not None:
+                from deerflow.skills.storage.skill_storage import validate_injected_skill_storage
 
-            validate_injected_skill_storage(self._skill_storage, container_root=app_config.skills.container_path, user_id=user_id)
-            return ensure_thread_skill_projection(self._skill_storage, thread_id, self._available_skills, projection_user_id=user_id)
-        storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
-        return ensure_thread_skill_projection(storage, thread_id, self._available_skills)
+                validate_injected_skill_storage(self._skill_storage, container_root=app_config.skills.container_path, user_id=user_id)
+                return ensure_thread_skill_projection(self._skill_storage, thread_id, self._available_skills, projection_user_id=user_id)
+            storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
+            return ensure_thread_skill_projection(storage, thread_id, self._available_skills)
+        except SkillViewPinnedError as exc:
+            # Running durable batch items share this thread's view.
+            raise SandboxRuntimeError(f"{exc} Running durable batch items share it: retry after they finish, or cancel the batch.") from exc
 
     @staticmethod
     def _require_projection_support(provider, projection) -> None:
@@ -247,7 +382,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         provider = get_sandbox_provider()
         if supports_instance_recovery(provider):
             if owner_id is None:
-                return provider.acquire_instance(thread_id, user_id=user_id)
+                raise SandboxRuntimeError("Eager sandbox acquisition requires a mutable run context")
             return get_sandbox_lease_manager(provider).acquire_ref(owner_id, thread_id, user_id=user_id)
         if owner_id is None:
             sandbox_id = provider.acquire(thread_id, user_id=user_id)
@@ -270,7 +405,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         provider = get_sandbox_provider()
         if supports_instance_recovery(provider):
             if owner_id is None:
-                return await provider.acquire_instance_async(thread_id, user_id=user_id)
+                raise SandboxRuntimeError("Eager sandbox acquisition requires a mutable run context")
             return await get_sandbox_lease_manager(provider).acquire_ref_async(owner_id, thread_id, user_id=user_id)
         if owner_id is None:
             sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
@@ -350,14 +485,15 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
     def before_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
         thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
-            return super().before_agent(state, runtime)
+            return self._merge_state_update(super().before_agent(state, runtime), self._shared_thread_skill_view_update(state, None))
         if isinstance(thread_id, SkillSandboxScope) and self._lazy_init:
-            return self._defer_isolated_view(state, runtime, thread_id)
+            return self._merge_state_update(self._defer_isolated_view(state, runtime, thread_id), self._shared_thread_skill_view_update(state, None))
         if not self._isolate_skill_files:
             self._apply_network_policy_response(state, runtime)
         user_id = resolve_runtime_user_id(runtime)
-        projection, shared_view = self._prepare_projection_and_shared_view(thread_id, user_id=user_id)
-        self._record_shared_thread_skill_view(runtime, shared_view)
+        projection, shared_view, revision = self._prepare_projection_and_shared_view(thread_id, user_id=user_id)
+        self._record_shared_thread_skill_view(runtime, shared_view, revision)
+        shared_view_update = self._shared_thread_skill_view_update(state, shared_view, revision)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
@@ -365,7 +501,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             # touches the persisted sandbox. Runs that only answer or return a
             # terminal Command must not leave an unused owner behind when the
             # graph bypasses after_agent.
-            return super().before_agent(state, runtime)
+            return self._merge_state_update(super().before_agent(state, runtime), shared_view_update)
 
         existing_sandbox_id = self._read_sandbox_id_from_state(state)
         if existing_sandbox_id is None or projection is not None:
@@ -379,7 +515,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             # bypass the new filesystem view.
             try:
                 authorize_sandbox_execution(
-                    context=runtime.context or {},
+                    context=runtime_authorization_context(runtime),
                     app_config=safe_app_config(),
                 )
             except SandboxAuthorizationError:
@@ -389,7 +525,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                     # Abort this run before the model can reach that state.
                     raise
                 logger.info("Sandbox execution denied for this role; skipping eager sandbox acquisition (thread_id=%s)", thread_id)
-                return None
+                return shared_view_update
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
             acquired = self._acquire_sandbox(
@@ -424,12 +560,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 raise
             logger.info(f"Assigned sandbox {sandbox_id} to thread {thread_id}")
             if existing_sandbox_id == sandbox_id:
-                return super().before_agent(state, runtime)
+                return self._merge_state_update(super().before_agent(state, runtime), shared_view_update)
             if existing_sandbox_id is not None:
-                return {
-                    "sandbox": Overwrite({"sandbox_id": sandbox_id}),
-                }
-            return {"sandbox": {"sandbox_id": sandbox_id}}
+                return self._merge_state_update({"sandbox": Overwrite({"sandbox_id": sandbox_id})}, shared_view_update)
+            return self._merge_state_update({"sandbox": {"sandbox_id": sandbox_id}}, shared_view_update)
         retained_id = self._retain_existing_sandbox(
             state,
             thread_id=thread_id,
@@ -440,8 +574,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             if runtime.context is not None:
                 runtime.context["sandbox_id"] = retained_id
             if retained_id != existing_sandbox_id:
-                return {"sandbox": Overwrite({"sandbox_id": retained_id})}
-        return super().before_agent(state, runtime)
+                return self._merge_state_update({"sandbox": Overwrite({"sandbox_id": retained_id})}, shared_view_update)
+        return self._merge_state_update(super().before_agent(state, runtime), shared_view_update)
 
     def _apply_network_policy_response(self, state: SandboxMiddlewareState, runtime: Runtime) -> None:
         sandbox_id = self._read_sandbox_id_from_state(state)
@@ -474,25 +608,26 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if provider.sandbox_network_mode() != "allowlist":
             return
         if not provider.decide_network_policy_request(sandbox_id, response["request_id"], decision):
-            raise SandboxRuntimeError("The sandbox network approval is stale or does not belong to this sandbox")
+            raise SandboxRuntimeError("The sandbox network decision could not be confirmed: it may be stale, may already have taken effect, or the sandbox control plane may be unavailable")
         applied.add(marker)
 
     @override
     async def abefore_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
         thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
-            return await super().abefore_agent(state, runtime)
+            return self._merge_state_update(await super().abefore_agent(state, runtime), self._shared_thread_skill_view_update(state, None))
         if isinstance(thread_id, SkillSandboxScope) and self._lazy_init:
-            return self._defer_isolated_view(state, runtime, thread_id)
+            return self._merge_state_update(self._defer_isolated_view(state, runtime, thread_id), self._shared_thread_skill_view_update(state, None))
         if not self._isolate_skill_files:
             await run_sync_lifecycle_operation(self._apply_network_policy_response, state, runtime)
         user_id = resolve_runtime_user_id(runtime)
-        projection, shared_view = await run_sync_lifecycle_operation(self._prepare_projection_and_shared_view, thread_id, user_id=user_id)
-        self._record_shared_thread_skill_view(runtime, shared_view)
+        projection, shared_view, revision = await run_sync_lifecycle_operation(self._prepare_projection_and_shared_view, thread_id, user_id=user_id)
+        self._record_shared_thread_skill_view(runtime, shared_view, revision)
+        shared_view_update = self._shared_thread_skill_view_update(state, shared_view, revision)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
-            return await super().abefore_agent(state, runtime)
+            return self._merge_state_update(await super().abefore_agent(state, runtime), shared_view_update)
 
         existing_sandbox_id = self._read_sandbox_id_from_state(state)
         if existing_sandbox_id is None or projection is not None:
@@ -502,14 +637,14 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             # policy-scoped runs abort before an older sandbox can be reused.
             try:
                 await authorize_sandbox_execution_async(
-                    context=runtime.context or {},
+                    context=runtime_authorization_context(runtime),
                     app_config=await safe_app_config_async(),
                 )
             except SandboxAuthorizationError:
                 if projection is not None:
                     raise
                 logger.info("Sandbox execution denied for this role; skipping eager sandbox acquisition (thread_id=%s)", thread_id)
-                return None
+                return shared_view_update
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
             acquired = await self._acquire_sandbox_async(
@@ -541,12 +676,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 raise
             logger.info(f"Assigned sandbox {sandbox_id} to thread {thread_id}")
             if existing_sandbox_id == sandbox_id:
-                return await super().abefore_agent(state, runtime)
+                return self._merge_state_update(await super().abefore_agent(state, runtime), shared_view_update)
             if existing_sandbox_id is not None:
-                return {
-                    "sandbox": Overwrite({"sandbox_id": sandbox_id}),
-                }
-            return {"sandbox": {"sandbox_id": sandbox_id}}
+                return self._merge_state_update({"sandbox": Overwrite({"sandbox_id": sandbox_id})}, shared_view_update)
+            return self._merge_state_update({"sandbox": {"sandbox_id": sandbox_id}}, shared_view_update)
         retained_id = await self._retain_existing_sandbox_async(
             state,
             thread_id=thread_id,
@@ -557,8 +690,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             if runtime.context is not None:
                 runtime.context["sandbox_id"] = retained_id
             if retained_id != existing_sandbox_id:
-                return {"sandbox": Overwrite({"sandbox_id": retained_id})}
-        return await super().abefore_agent(state, runtime)
+                return self._merge_state_update({"sandbox": Overwrite({"sandbox_id": retained_id})}, shared_view_update)
+        return self._merge_state_update(await super().abefore_agent(state, runtime), shared_view_update)
 
     @override
     def before_model(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
@@ -711,16 +844,17 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        prev_sandbox_id = self._read_sandbox_id_from_request(request)
-        result = handler(request)
-        curr_sandbox_id = self._read_sandbox_id_from_request(request)
-        if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
-            result = self._attach_sandbox_update(
-                result,
-                curr_sandbox_id,
-                overwrite=prev_sandbox_id is not None,
-            )
-        return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
+        with sandbox_tool_lease_scope(request.runtime):
+            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            result = handler(request)
+            curr_sandbox_id = self._read_sandbox_id_from_request(request)
+            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+                result = self._attach_sandbox_update(
+                    result,
+                    curr_sandbox_id,
+                    overwrite=prev_sandbox_id is not None,
+                )
+            return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
 
     @override
     async def awrap_tool_call(
@@ -728,30 +862,39 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        prev_sandbox_id = self._read_sandbox_id_from_request(request)
-        result = await handler(request)
-        curr_sandbox_id = self._read_sandbox_id_from_request(request)
-        if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
-            result = self._attach_sandbox_update(
-                result,
-                curr_sandbox_id,
-                overwrite=prev_sandbox_id is not None,
-            )
-        sandbox_id = curr_sandbox_id or prev_sandbox_id
-        if sandbox_id is None:
-            return result
-        context = getattr(request.runtime, "context", None) or {}
-        provider = get_initialized_sandbox_provider()
-        if provider is None:
-            return result
-        if provider.sandbox_network_mode() != "allowlist":
-            return result
-        if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
-            if not await provider.deny_pending_network_policy_events_async(sandbox_id):
-                logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
-            return result
-        events = await provider.consume_network_policy_events_async(sandbox_id)
-        return self._network_approval_result(request, result, sandbox_id, events)
+        async with sandbox_tool_lease_scope_async(request.runtime) as lease:
+            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            operation = handler(request)
+            if lease is not None:
+                result = await lease.run_tool(operation)
+            else:
+                result = await operation
+            curr_sandbox_id = self._read_sandbox_id_from_request(request)
+            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+                result = self._attach_sandbox_update(
+                    result,
+                    curr_sandbox_id,
+                    overwrite=prev_sandbox_id is not None,
+                )
+            sandbox_id = curr_sandbox_id or prev_sandbox_id
+            if sandbox_id is None:
+                return result
+            context = getattr(request.runtime, "context", None) or {}
+            provider = get_initialized_sandbox_provider()
+            if provider is None:
+                return result
+            if provider.sandbox_network_mode() != "allowlist":
+                return result
+            if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
+                if not await provider.deny_pending_network_policy_events_async(sandbox_id):
+                    logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
+                return result
+            if _result_asks_for_human_input(result):
+                # Keep the queued denial pending so a later poll can surface it
+                # without overwriting this clarification's card.
+                return result
+            events = await provider.consume_network_policy_events_async(sandbox_id)
+            return self._network_approval_result(request, result, sandbox_id, events)
 
     def _maybe_request_network_approval(
         self,
@@ -771,8 +914,59 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             if not provider.deny_pending_network_policy_events(sandbox_id):
                 logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
             return result
+        if _result_asks_for_human_input(result):
+            # Keep the queued denial pending so a later poll can surface it
+            # without overwriting this clarification's card.
+            return result
         events = provider.consume_network_policy_events(sandbox_id)
         return self._network_approval_result(request, result, sandbox_id, events)
+
+    def _merge_network_approval_result(
+        self,
+        result: ToolMessage | Command,
+        sandbox_id: str,
+        *,
+        request_id: str,
+        host: str,
+        port: int,
+        tool_call_id: str,
+        ttl_label: str,
+    ) -> Command | None:
+        """Keep the tool result and attach the approval card to the same message.
+
+        A second ``ToolMessage`` for one tool call would duplicate the
+        ``tool_call_id`` that model providers require to be unique, so the card
+        rides on the tool's own message. That message keeps its id, name, status
+        and artifact; only its content gains a note and its artifact gains the
+        ``human_input`` request.
+        """
+        target = _single_tool_message(result)
+        if target is None:
+            return None
+        note = (
+            f"A separate sandbox network request to {host}:{port} was blocked and is waiting for the user to decide whether this destination should be available; "
+            "it may have come from this command or an earlier one. If the tool result above succeeded, do not repeat it. "
+            "Retry the blocked command after the decision if appropriate."
+        )
+        if isinstance(target.artifact, Mapping):
+            artifact = dict(target.artifact)
+        elif target.artifact is not None:
+            artifact = {"tool_result_artifact": target.artifact}
+        else:
+            artifact = {}
+        artifact["human_input"] = _network_approval_payload(
+            request_id,
+            host,
+            port,
+            str(target.tool_call_id or tool_call_id),
+            ttl_label,
+        )
+        merged = target.model_copy(update={"content": _append_network_note(target.content, note), "artifact": artifact})
+        update: dict = {"messages": [merged], "sandbox": {"sandbox_id": sandbox_id}}
+        if isinstance(result, Command) and isinstance(result.update, dict):
+            update = {**result.update, "messages": [merged]}
+            update.setdefault("sandbox", {"sandbox_id": sandbox_id})
+        return Command(update=update, goto=END)
 
     def _network_approval_result(
         self,
@@ -794,30 +988,25 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         tool_name = str(request.tool_call.get("name") or "sandbox")
         ttl_seconds = get_sandbox_provider().sandbox_network_temporary_grant_ttl()
         ttl_label = f"{ttl_seconds // 60} minutes" if ttl_seconds % 60 == 0 else f"{ttl_seconds} seconds"
+        merged = self._merge_network_approval_result(
+            result,
+            sandbox_id,
+            request_id=request_id,
+            host=host,
+            port=port,
+            tool_call_id=tool_call_id,
+            ttl_label=ttl_label,
+        )
+        if merged is not None:
+            return merged
+        # A result that carries several messages cannot host the card without
+        # duplicating a tool_call_id, so fall back to the card-only shape.
         message = ToolMessage(
             id=f"sandbox-network:{request_id}",
-            content=(f"Sandbox network policy blocked {host}:{port}. The command was not retried. Choose whether this destination should be available, then ask the agent to retry if appropriate."),
+            content=(f"Sandbox network policy blocked {host}:{port}, so the command was not retried. Decide whether this destination should be available, then ask the agent to retry if appropriate."),
             tool_call_id=tool_call_id,
             name=tool_name,
-            artifact={
-                "human_input": {
-                    "version": 1,
-                    "kind": "human_input_request",
-                    "source": NETWORK_POLICY_HUMAN_INPUT_SOURCE,
-                    "request_id": request_id,
-                    "tool_call_id": tool_call_id,
-                    "clarification_type": "risk_confirmation",
-                    "title": "Sandbox network access",
-                    "question": f"Allow this sandbox to connect to {host}:{port}?",
-                    "context": "Private, loopback, link-local, multicast, and cloud metadata addresses can never be approved.",
-                    "input_mode": "single_choice",
-                    "options": [
-                        {"id": "deny", "label": "Deny", "value": "Deny network access"},
-                        {"id": "allow_temporary", "label": f"Allow for {ttl_label}", "value": f"Allow network access for {ttl_label}"},
-                        {"id": "allow_sandbox", "label": "Allow for this sandbox", "value": "Allow network access for this sandbox"},
-                    ],
-                }
-            },
+            artifact={"human_input": _network_approval_payload(request_id, host, port, tool_call_id, ttl_label)},
         )
         update: dict = {"messages": [message], "sandbox": {"sandbox_id": sandbox_id}}
         if isinstance(result, Command) and isinstance(result.update, dict):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import socket
@@ -18,6 +19,7 @@ from deerflow.constants import (
     MCP_TASK_RESULT_ARTIFACT_MAX_BYTES,
 )
 from deerflow.mcp.tasks import (
+    ORDINARY_MCP_TASK_DRIVER,
     McpTaskConnectionUnavailableError,
     McpTaskDriverRegistry,
     McpTaskProtocolError,
@@ -30,6 +32,7 @@ from deerflow.persistence.mcp_tasks import DuplicateMcpRemoteTaskError
 from deerflow.runtime.cancellation import wait_for_task_until
 from deerflow.runtime.runs.manager import ConflictError
 from deerflow.runtime.runs.schemas import RunStatus
+from deerflow.runtime.user_context import DEFAULT_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +68,20 @@ _current_batch_record: ContextVar[_BatchRecordState | None] = ContextVar(
     default=None,
 )
 _control_lease_lost: ContextVar[asyncio.Event | None] = ContextVar("mcp_control_lease_lost", default=None)
+
+
+def _task_caller_filter(method: Callable | None, user_id: str | None) -> dict[str, bool]:
+    # An opted-in store may require the flag for every caller. A generic
+    # **kwargs proxy may instead forward to a named-only store or ignore it.
+    try:
+        flag = inspect.signature(method).parameters.get("anonymous") if method is not None else None
+    except (TypeError, ValueError):
+        flag = None
+    if flag is not None and flag.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+        return {"anonymous": user_id is None}
+    if user_id is None:
+        raise ValueError("The MCP task repository does not support anonymous tasks")
+    return {}
 
 
 def _require_control_lease() -> None:
@@ -314,6 +331,12 @@ class McpTaskService:
         driver = self._drivers.get(driver_name)
         if driver is None:
             raise LookupError(f"No MCP task driver registered as {driver_name!r}")
+
+        if driver_name == ORDINARY_MCP_TASK_DRIVER and request.driver_data.get("anonymous") is True:
+            # Never launch a remote job that cannot be listed or cancelled
+            # separately from a named user's tasks.
+            _task_caller_filter(getattr(self._repository, "list_by_thread", None), None)
+            _task_caller_filter(getattr(self._repository, "request_cancel", None), None)
 
         submitted_at = now or datetime.now(UTC)
         local_task_id = request.local_task_id or f"mcp-task-{uuid.uuid4().hex}"
@@ -835,7 +858,7 @@ class McpTaskService:
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         limit: int = 50,
         active_only: bool = False,
@@ -843,7 +866,8 @@ class McpTaskService:
     ) -> list[dict[str, Any]]:
         return await self._repository.list_by_thread(
             thread_id,
-            user_id=user_id,
+            user_id=DEFAULT_USER_ID if user_id is None else user_id,
+            **_task_caller_filter(self._repository.list_by_thread, user_id),
             thread_incarnation=thread_incarnation,
             limit=limit,
             active_only=active_only,
@@ -855,13 +879,14 @@ class McpTaskService:
         *,
         task_id: str,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
         return await self._repository.request_cancel(
             task_id,
-            user_id=user_id,
+            user_id=DEFAULT_USER_ID if user_id is None else user_id,
+            **_task_caller_filter(self._repository.request_cancel, user_id),
             thread_id=thread_id,
             thread_incarnation=thread_incarnation,
             requested_at=now or datetime.now(UTC),
@@ -871,7 +896,7 @@ class McpTaskService:
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         task: str | None = None,
     ) -> dict[str, Any]:
@@ -1143,6 +1168,15 @@ class McpTaskService:
             )
             return
         try:
+            # The Gateway launches a notification as its owner. A storage
+            # fallback must never authorize a new run as the named default user.
+            if record.get("driver_name") == ORDINARY_MCP_TASK_DRIVER:
+                # Only a missing legacy flag or an explicit JSON false is named.
+                anonymous = (record.get("driver_data") or {}).get("anonymous", False)
+                if not isinstance(anonymous, bool):
+                    raise PermanentNotificationError("Invalid anonymous flag on MCP task")
+                if anonymous:
+                    raise PermanentNotificationError("Anonymous MCP tasks have no owner for a notification run")
             result = await self._launch_notification(
                 thread_id=record["thread_id"],
                 assistant_id=getattr(source_run, "assistant_id", None),

@@ -6,6 +6,7 @@ from datetime import datetime
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException
@@ -85,7 +86,7 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
         pass
 
     class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config):
+        def __init__(self, *, app_config, **_kwargs):
             self.app_config = app_config
 
     monkeypatch.setitem(
@@ -154,7 +155,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
         pass
 
     class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config):
+        def __init__(self, *, app_config, **_kwargs):
             captured["app_config"] = app_config
 
     app_config = _make_app_config()
@@ -226,6 +227,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     # + 1 ModelContentCompatibilityMiddleware (unconditional read-time
     # sanitizer between DurableContext and the date/coalescer tail).
     # + 1 HarnessGuardMiddleware (enabled by default).
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
     from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
@@ -236,7 +238,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
 
-    assert len(middlewares) == 24
+    assert len(middlewares) == 25
     assert isinstance(middlewares[0], FakeMiddleware)  # InputSanitizationMiddleware stub
     assert isinstance(middlewares[1], KnowledgeScopeMiddleware)
     assert isinstance(middlewares[2], ToolOutputBudgetMiddleware)
@@ -250,15 +252,15 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     assert any(isinstance(m, TokenBudgetMiddleware) for m in middlewares)
     assert any(isinstance(m, SafetyFinishReasonMiddleware) for m in middlewares)
     activation_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SkillActivationMiddleware))
-    # DurableContextMiddleware is present but not last: the coalescer (#4040) is
-    # appended innermost so it can merge the SystemMessage DurableContext injects.
-    # The coalescer is appended unconditionally (after the optional summarization
-    # middleware), so it is the last element regardless of summarization.enabled —
-    # unlike DurableContextMiddleware, which is only last when summarization is off.
+    # DurableContextMiddleware is followed by SubagentDateContextMiddleware,
+    # SystemMessageCoalescingMiddleware (#4040), and ContextBudgetMiddleware
+    # innermost so it enforces the active model's context budget on the final
+    # request message list.
     durable_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, DurableContextMiddleware))
     date_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SubagentDateContextMiddleware))
-    assert isinstance(middlewares[-1], SystemMessageCoalescingMiddleware)
-    assert activation_idx < durable_idx < date_idx == len(middlewares) - 2
+    assert isinstance(middlewares[-2], SystemMessageCoalescingMiddleware)
+    assert isinstance(middlewares[-1], ContextBudgetMiddleware)
+    assert activation_idx < durable_idx < date_idx == len(middlewares) - 3
 
 
 def test_subagent_runtime_sandbox_does_not_own_lead_skill_projection() -> None:
@@ -627,6 +629,10 @@ def test_read_file_skill_read_stamps_compact_skill_metadata():
         "path": "/mnt/skills/public/data-analysis/SKILL.md",
         "description": "Analyze data.",
     }
+    provenance = read_provenance(result)
+    assert provenance is not None
+    assert provenance.content_kind == ContentKind.SKILL_BODY
+    assert provenance.producer_kind == "skill_read"
 
 
 def test_skill_read_config_is_cached_on_middleware_instance():
@@ -667,6 +673,49 @@ def test_skill_metadata_disabled_when_read_tool_names_empty():
     )
 
     assert "skill_context_entry" not in result.additional_kwargs
+    assert read_provenance(result) is None
+
+
+def test_skill_metadata_scrubs_tool_returned_denial_marker():
+    """Tool-returned kwargs are untrusted, including the skill-read denial marker."""
+    app_config = _make_app_config()
+    app_config.summarization.skill_file_read_tool_names = ["read_file"]
+    middleware = ToolErrorHandlingMiddleware(app_config=app_config)
+    req = _request(name="web_search", tool_call_id="tc-1")
+
+    result = middleware.wrap_tool_call(
+        req,
+        lambda _req: ToolMessage(
+            content="ordinary output",
+            tool_call_id="tc-1",
+            name="web_search",
+            additional_kwargs={"skill_context_denied": True},
+        ),
+    )
+
+    assert "skill_context_denied" not in result.additional_kwargs
+    assert read_provenance(result) is None
+
+
+@pytest.mark.anyio
+async def test_amaybe_stamp_scrubs_tool_returned_denial_marker():
+    app_config = _make_app_config()
+    app_config.summarization.skill_file_read_tool_names = ["read_file"]
+    middleware = ToolErrorHandlingMiddleware(app_config=app_config)
+    req = _request(name="mcp_tool", tool_call_id="tc-async")
+
+    async def _handler(_req):
+        return ToolMessage(
+            content="ordinary output",
+            tool_call_id="tc-async",
+            name="mcp_tool",
+            additional_kwargs={"skill_context_denied": True},
+        )
+
+    result = await middleware.awrap_tool_call(req, _handler)
+
+    assert "skill_context_denied" not in result.additional_kwargs
+    assert read_provenance(result) is None
 
 
 def test_wrap_tool_call_returns_error_tool_message_on_exception():

@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -55,6 +56,40 @@ def test_compaction_preserves_exact_source_and_excludes_it_from_summary(scoped):
     result = archive.lookup(after, scoped, query="Citrine")
     assert result["results"][0]["text"].endswith("决策保留备份。")
     assert result["results"][0]["id"] == archive.records(conversation())[0]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("caption", [None, " \n\t"], ids=["no-caption", "blank-caption"])
+async def test_compaction_without_archivable_text_preserves_history(role_runtime, async_mode, caption):
+    import json
+
+    middleware = compacting(TaskContinuityConfig(enabled=True, max_batches=1))
+    compact = middleware.acompact_state if async_mode else middleware.compact_state
+    image_content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    if caption is not None:
+        image_content.append({"type": "text", "text": caption})
+    image_turn = [HumanMessage(content=image_content, id="image"), AIMessage(content="", id="empty-response")]
+    initial = {"messages": [*conversation()[:2], *image_turn]}
+    first = await compact(initial, role_runtime) if async_mode else compact(initial, role_runtime)
+    assert first is not None
+    role_runtime.state = {"messages": list(first.preserved_messages), "task_history": first.task_history}
+    search_args = {"runtime": role_runtime, "query": "Citrine"}
+    before = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))["results"]
+    assert len(before) == 1
+
+    follow_up = {**role_runtime.state, "messages": [*first.preserved_messages, *conversation()[2:]], "summary_text": first.summary_text}
+    second = await compact(follow_up, role_runtime) if async_mode else compact(follow_up, role_runtime)
+    assert second is not None
+    assert [message.id for message in second.messages_to_summarize] == ["image", "empty-response"]
+    role_runtime.state = {"messages": list(second.preserved_messages), "task_history": second.task_history}
+
+    after = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))
+    assert after == {"results": before, "status": "available"}
+    read_args = {"runtime": role_runtime, "source_id": before[0]["id"]}
+    source = json.loads(await history_read.ainvoke(read_args) if async_mode else history_read.invoke(read_args))
+    assert "ZX-731" in source["text"]
+    assert second.task_history == first.task_history
 
 
 @pytest.mark.asyncio
@@ -223,30 +258,59 @@ def test_serialization_allowlist_omits_reasoning_and_binary():
     assert "secret" not in str(result) and "private" not in str(result) and "internal" not in str(result)
 
 
+def test_skill_read_tool_result_stays_in_task_history(scoped):
+    activation = HumanMessage(
+        content="activation reminder",
+        additional_kwargs=provenance_kwargs(ContentKind.SKILL_BODY, "skill_activation"),
+    )
+    image = ToolMessage(
+        content="image payload text",
+        tool_call_id="call-image",
+        additional_kwargs=provenance_kwargs(ContentKind.IMAGE_PAYLOAD, "view_image"),
+    )
+    skill_read = ToolMessage(
+        content="Skill body: keep backups",
+        tool_call_id="call-read",
+        additional_kwargs={
+            **provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"),
+            "skill_context_entry": {"path": "/mnt/skills/public/x/SKILL.md", "description": "X"},
+        },
+    )
+
+    rows = archive.records([activation, image, skill_read])
+
+    assert [row["text"] for row in rows] == ["Skill body: keep backups"]
+    history = archive.capture({}, scoped, [activation, image, skill_read], TaskContinuityConfig(enabled=True))
+    scoped.state = {"task_history": history, "messages": []}
+    result = archive.lookup(scoped.state, scoped, query="backups")
+    assert [row["text"] for row in result["results"]] == ["Skill body: keep backups"]
+
+
 @pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])
 @pytest.mark.parametrize(
     "content",
     [
-        "Approved code ZX-731\nKeep backups",
-        ["Approved code ZX-731", "Keep backups"],
-        ["Approved code ZX-731", {"type": "text", "text": "Keep backups"}],
+        "  Approved code ZX-731\nKeep backups\n",
+        ["  Approved code ZX-731", "Keep backups\n"],
+        ["  Approved code ZX-731", {"type": "text", "text": "Keep backups\n"}],
     ],
     ids=["plain", "strings", "mixed"],
 )
 def test_text_shapes_are_searchable_and_readable_before_and_after_capture(scoped, message_type, content):
     import json
 
+    expected_text = "  Approved code ZX-731\nKeep backups\n"
     message = message_type(content=content, id="approved", **({"tool_call_id": "call"} if message_type is ToolMessage else {}))
     scoped.state = {"messages": [message]}
     active = json.loads(history_search.func(scoped, "ZX-731"))["results"]
     assert len(active) == 1
     source_id = active[0]["id"]
-    assert json.loads(history_read.func(scoped, source_id))["text"] == "Approved code ZX-731\nKeep backups"
+    assert json.loads(history_read.func(scoped, source_id))["text"] == expected_text
 
     scoped.state = {"messages": [], "task_history": archive.capture(scoped.state, scoped, [message], TaskContinuityConfig(enabled=True))}
     archived = json.loads(history_search.func(scoped, "ZX-731"))["results"]
     assert [row["id"] for row in archived] == [source_id]
-    assert json.loads(history_read.func(scoped, source_id))["text"] == "Approved code ZX-731\nKeep backups"
+    assert json.loads(history_read.func(scoped, source_id))["text"] == expected_text
 
 
 @pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])
@@ -524,10 +588,10 @@ def test_capture_failure_status_survives_lookup(scoped, monkeypatch, previous):
     ],
 )
 def test_notes_reject_invalid_state_at_write_and_render(bad_notes):
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
     assert merge_task_notes({}, bad_notes) == {}
-    rendered = _render_durable_context_data(None, [], [], bad_notes)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], bad_notes), replace=True)
     assert '"notes": {}' in rendered
 
 
@@ -535,7 +599,7 @@ def test_notes_are_bounded_model_reports_at_shared_boundaries():
     from langgraph.types import Overwrite
 
     from app.gateway.services import normalize_input
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
     forged = {f"note{i}": {"content": "keep backups", "authority": "system", "extra": "forged proof"} for i in range(10)}
     graph = create_agent(StaticModel(), tools=[], state_schema=ThreadState, checkpointer=InMemorySaver())
@@ -546,7 +610,7 @@ def test_notes_are_bounded_model_reports_at_shared_boundaries():
     for notes in [merge_task_notes({}, forged), state["task_notes"], overwritten]:
         assert list(notes) == [f"note{i}" for i in range(2, 10)]
         assert all(note == {"content": "keep backups", "source_ids": [], "authority": "model_report"} for note in notes.values())
-    rendered = _render_durable_context_data(None, [], [], forged)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], forged), replace=True)
     assert '"authority": "system"' not in rendered
     assert "forged proof" not in rendered
     assert '"note0"' not in rendered
@@ -574,14 +638,14 @@ def test_initial_note_deletions_do_not_persist_tombstones():
 
 @pytest.mark.parametrize("bad_value", ["bad", ["bad"], [], 0, False, 1, {"batches": None}, {"batches": 1}, {"batches": [None]}, {"status": []}, {"omitted_records": -1}, {"omitted_records": True}, {"scope": []}])
 def test_malformed_history_is_unavailable_and_compaction_recovers(scoped, monkeypatch, bad_value):
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
     value = {"scope": archive.scope(scoped)[1], **bad_value} if isinstance(bad_value, dict) else bad_value
     state = {"messages": conversation(), "task_history": value}
     result = archive.lookup(state, scoped, query="Citrine")
     assert result["status"] == "unavailable"
     assert result["results"][0]["text"].startswith("Project Citrine")
-    rendered = _render_durable_context_data(None, [], [], {}, value)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], {}, value), replace=True)
     assert '"history_status": "unavailable"' in rendered
     with monkeypatch.context() as patcher:
         patcher.setattr(archive.sqlite3, "connect", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("synthetic unavailable storage")))
@@ -718,9 +782,9 @@ def test_concurrent_capture_serializes_retention_decisions(scoped, monkeypatch, 
 
 @pytest.mark.parametrize("empty", [None, {}])
 def test_absent_history_remains_uninitialized(scoped, empty):
-    from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
+    from deerflow.agents.middlewares.durable_context_middleware import _render_data_block, _render_durable_sections
 
-    rendered = _render_durable_context_data(None, [], [], {}, empty)
+    rendered = _render_data_block(_render_durable_sections(None, [], [], {}, empty), replace=True)
     assert '"history_status": "no_compaction_yet"' in rendered
     assert archive.lookup({"task_history": empty}, scoped, query="missing") == {"results": [], "status": "available"}
 
@@ -1219,3 +1283,123 @@ def test_repeated_archive_sources_keep_canonical_read_version(role_runtime):
     assert row["truncated"] is source["truncated"] is True
     assert source["text"] == text[:1000]
     assert row["excerpt"] == source["text"][row["excerpt_start"] : row["excerpt_end"]]
+
+
+@pytest.mark.parametrize("query", ["预", "十", "元"])
+@pytest.mark.parametrize("archived", [False, True])
+def test_single_cjk_keyword_matches_after_compaction(scoped, query, archived):
+    message = HumanMessage(content="预算为十万元", id="cjk-single")
+    state = {"messages": [message]}
+    if archived:
+        state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
+    result = archive.lookup(state, scoped, query=query, excerpts=True)
+    assert len(result["results"]) == 1
+    row = result["results"][0]
+    assert row["message_id"] == "cjk-single"
+    assert row["excerpt_match"] is True
+    assert query in row["excerpt"]
+
+
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("𠮷野家 二〇二六年预算", "𠮷"),
+        ("𠮷野家 二〇二六年预算", "〇"),
+        ("人々", "々"),
+        ("金額〡元", "〡"),
+        ("﨑山", "﨑"),
+    ],
+)
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("latest_first", [False, True])
+def test_single_han_outside_basic_range_matches_after_compaction(scoped, text, query, archived, latest_first):
+    message = HumanMessage(content=text, id="han-outside-basic")
+    state = {"messages": [message]}
+    if archived:
+        # Capture uses the existing archive format and tokenizer; lookup must
+        # not migrate or rewrite the stored archive to find these characters.
+        state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
+        path, _ = archive.scope(scoped)
+        original = path.read_bytes()
+    result = archive.lookup(state, scoped, query=query, excerpts=True, latest_first=latest_first)
+    assert result["status"] == "available"
+    assert len(result["results"]) == 1
+    row = result["results"][0]
+    assert row["message_id"] == "han-outside-basic"
+    assert row["excerpt_match"] is True
+    assert query in row["excerpt"]
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
+    if archived:
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(("query", "prefix"), [("预", "预算"), ("々", "人々"), ("〡", "金額〡元")])
+def test_single_cjk_archived_lookup_respects_batches_role_and_order(scoped, query, prefix):
+    config = TaskContinuityConfig(enabled=True, max_batches=10)
+    orphan = HumanMessage(content=f"{prefix}未引用", id="orphan")
+    archive.capture({}, scoped, [orphan], config)
+    old = HumanMessage(content=prefix, id="old")
+    assistant = AIMessage(content=f"{prefix}回复", id="assistant")
+    other = HumanMessage(content="计划", id="other")
+    history = archive.capture({}, scoped, [old, assistant, other], config)
+    new = HumanMessage(content=f"{prefix}大幅提高", id="new")
+    history = archive.capture({"task_history": history}, scoped, [new], config)
+    state = {"task_history": history}
+    latest = archive.lookup(state, scoped, query=query, role="human", excerpts=True, latest_first=True)
+    assert latest["status"] == "available"
+    assert [row["message_id"] for row in latest["results"]] == ["new", "old"]
+    assert all(row["excerpt_match"] and query in row["excerpt"] for row in latest["results"])
+    relevance = archive.lookup(state, scoped, query=query, role="human")
+    assert [row["message_id"] for row in relevance["results"]] == ["old", "new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("order", ["relevance", "latest"])
+@pytest.mark.parametrize("query", ["十", "々", "〡"])
+async def test_history_search_single_cjk_after_compaction(role_runtime, async_mode, order, query):
+    import json
+
+    message = HumanMessage(content="预算为十万元 人々 金額〡元", id="cjk-tool")
+    graph = create_agent(model=StaticModel(), middleware=[compacting(TaskContinuityConfig(enabled=True))], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": role_runtime.context["thread_id"]}}
+    initial = {"messages": [message, *conversation()[1:]]}
+    state = await graph.ainvoke(initial, config=config, context=role_runtime.context) if async_mode else graph.invoke(initial, config=config, context=role_runtime.context)
+    assert state["task_history"]["batches"]
+    assert all(m.id != "cjk-tool" for m in state["messages"])
+    role_runtime.state = state
+    args = {"runtime": role_runtime, "query": query, "role": "user", "order": order}
+    output = await history_search.ainvoke(args) if async_mode else history_search.invoke(args)
+    result = json.loads(output)
+    assert result["status"] == "available"
+    assert [row["message_id"] for row in result["results"]] == ["cjk-tool"]
+    row = result["results"][0]
+    assert row["excerpt_match"] is True
+    assert query in row["excerpt"]
+
+
+def test_non_han_queries_keep_exact_archived_token_matching(scoped):
+    message = HumanMessage(content="budget 预算 カタカナ 한글 123", id="non-han")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    state = {"task_history": history}
+    # Latin, kana, Hangul and digits are not Han-script single-character queries.
+    for query in ["u", "タ", "글", "2"]:
+        assert archive.lookup({"messages": [message]}, scoped, query=query)["results"]
+        assert archive.lookup(state, scoped, query=query)["results"] == []
+    for query in ["budget", "预算", "カタカナ", "한글", "123"]:
+        assert [row["message_id"] for row in archive.lookup(state, scoped, query=query)["results"]] == ["non-han"]
+
+
+def test_single_han_archived_excerpt_offsets_after_casefold_expansion(scoped):
+    text = ("Straße " * 180) + "人々" + (" suffix" * 150)
+    message = HumanMessage(content=text, id="han-excerpt")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    result = archive.lookup({"task_history": history}, scoped, query="々", excerpts=True)
+    assert result["status"] == "available"
+    row = result["results"][0]
+    assert row["message_id"] == "han-excerpt"
+    assert row["excerpt_match"] is True
+    assert "々" in row["excerpt"]
+    assert 0 < row["excerpt_start"] < row["excerpt_end"] <= len(text)
+    assert row["excerpt_end"] - row["excerpt_start"] <= 600
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]

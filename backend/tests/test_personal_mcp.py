@@ -259,10 +259,7 @@ def test_deployment_name_collision_does_not_publish_a_personal_tool(personal_cli
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [platform])
 
     async def discover(config, **kwargs):
-        async def personal():
-            return "personal"
-
-        return [tag_mcp_tool(StructuredTool.from_function(coroutine=personal, name=name + "_test", description="Personal tool"), server_name=name)]
+        pytest.fail("A shadowed personal server must not be contacted")
 
     monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools", discover)
     config = SimpleNamespace(tools=[], models=[], get_model_config=lambda _: None)
@@ -862,3 +859,81 @@ def test_personal_mutation_storage_errors_have_fixed_details_and_server_logs(per
     assert len(records) == 1
     assert records[0].exc_info[1] is error
     assert host_path in caplog.text
+
+
+def test_personal_mcp_warns_raw_cua_driver_only_after_save_and_when_enabled(personal_client, monkeypatch, caplog):
+    monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    headers = {"test-user": "alice", "test-role": "admin"}
+
+    # Validation failure (disallowed direct binary) must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        bad = personal_client.post(
+            "/api/mcp/personal/config/servers",
+            headers=headers,
+            json={"mcp_servers": {"bad-raw": {"enabled": True, "type": "stdio", "command": "cua-driver", "args": ["mcp"]}}},
+        )
+    assert bad.status_code == 400
+    assert "runs raw cua-driver" not in caplog.text
+
+    # Creating disabled raw cua-driver server must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        created_off = personal_client.post(
+            "/api/mcp/personal/config/servers",
+            headers=headers,
+            json={"mcp_servers": {"my-raw": {"enabled": False, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]}}},
+        )
+    assert created_off.status_code == 200
+    assert "runs raw cua-driver" not in caplog.text
+
+    # PATCH enabling the disabled server MUST warn with the real server name.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        patched_on = personal_client.patch(
+            "/api/mcp/personal/config",
+            headers=headers,
+            json={"server_name": "my-raw", "enabled": True},
+        )
+    assert patched_on.status_code == 200
+    assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+    assert "my-raw" in caplog.text
+
+    # PATCH disabling must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        patched_off = personal_client.patch(
+            "/api/mcp/personal/config",
+            headers=headers,
+            json={"server_name": "my-raw", "enabled": False},
+        )
+    assert patched_off.status_code == 200
+    assert "runs raw cua-driver" not in caplog.text
+
+    # PUT updating to enabled MUST warn; invalid PUT (agent_auth=True -> 422) must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        bad_put = personal_client.put(
+            "/api/mcp/personal/config/server",
+            headers=headers,
+            json={
+                "server_name": "my-raw",
+                "server": {"enabled": True, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"], "agent_auth": True},
+            },
+        )
+    assert bad_put.status_code == 422
+    assert "runs raw cua-driver" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        good_put = personal_client.put(
+            "/api/mcp/personal/config/server",
+            headers=headers,
+            json={
+                "server_name": "my-raw",
+                "server": {"enabled": True, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]},
+            },
+        )
+    assert good_put.status_code == 200
+    assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+    assert "my-raw" in caplog.text

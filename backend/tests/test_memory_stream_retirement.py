@@ -350,6 +350,31 @@ async def test_gateway_reports_recovery_gap_without_cancelling_a_running_run(mon
 
 
 @pytest.mark.asyncio
+async def test_wait_retry_does_not_recreate_stream_retired_before_consumer_starts():
+    from app.gateway.services import wait_for_run_completion
+
+    manager = RunManager()
+    bridge = MemoryStreamBridge()
+    record = await manager.create_or_reject("retirement", idempotency_key="retry")
+    await manager.set_status(record.run_id, RunStatus.success)
+    await bridge.publish_end(record.run_id)
+    retry = await manager.create_or_reject("retirement", idempotency_key="retry")
+    request = SimpleNamespace(receive=asyncio.Event().wait)
+
+    # Queue cleanup ahead of the consumer, but enter the wait in this task.
+    cleanup = asyncio.create_task(bridge.cleanup(record.run_id))
+    try:
+        async with asyncio.timeout(2):
+            assert await wait_for_run_completion(bridge, retry, request, manager, apply_on_disconnect=False)
+        await cleanup
+        assert retry.run_id == record.run_id
+        assert not await bridge.stream_exists(record.run_id)
+    finally:
+        await _finish(bridge, [], [cleanup])
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("store_only", [False, True])
 async def test_gateway_wait_finishes_from_terminal_state_after_retirement(store_only):
     from app.gateway.services import wait_for_run_completion

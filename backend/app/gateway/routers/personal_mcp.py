@@ -114,7 +114,21 @@ def _mutate(user_id: str, operation: Literal["create", "update", "delete", "stat
         # A removed or edited connection's runtime name never comes back
         # (toggles do; see personal_server_name_variants), nor does its token row.
         forget_unconfigured_mcp_oauth_tokens(user_id, {runtime_name for name, definition in servers.items() for runtime_name in personal_server_name_variants(user_id, name, definition)})
-        return candidate
+        if operation == "create":
+            affected_names = [name for name in body.mcp_servers if name in servers]
+        elif operation == "update":
+            affected_names = [body.server_name]
+        elif operation == "state" and body.enabled:
+            affected_names = [body.server_name]
+        else:
+            affected_names = []
+        affected = {name: mcp._mcp_server_response_from_raw(name, servers[name]) for name in affected_names if name in servers}
+
+    if affected:
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp(affected, source="personal_api")
+    return candidate
 
 
 @router.get("", response_model=mcp.McpConfigResponse)

@@ -20,6 +20,8 @@ make test-blocking-io
 - A replay gap is not run completion: report the gap and reload state.
 - Treat reconnect cursors as untrusted input; reject malformed values.
 - Redis END is one Lua transaction: validate producer token, detect END, append.
+  Seal retained streams before deleting expired tracking so every reader can
+  finish. An untracked producer may still be writing.
   Restart all Gateways together when stream mode changes.
 - Subscribers and caches own copies; one consumer must not mutate another's data.
 - Keep registry locks short; heartbeats share them.
@@ -33,20 +35,28 @@ make test-blocking-io
 
 ## Checkpoints
 
-- Channel mode is fixed for process lifetime; full readers reject delta state.
-- Use `CheckpointStateAccessor` with the effective thread schema; preserve mode,
-  parentage and pending writes.
-- If pre-run snapshot capture fails, the first values frame sets replay baseline;
-  only later message IDs determine LLM-error fallback.
-- Delta resume/rollback rewrites the current head, not a fork. Reject missing
-  tuples or pending sends before writing.
-- Redis history purge includes the previous default namespace during v1→v2
-  upgrade for the same DB identity; custom namespaces need operator migration.
+- The channel mode stays fixed for the life of the process. A `full` reader rejects a `delta` checkpoint.
+- Use `CheckpointStateAccessor` with the thread's effective schema. Preserve mode, parentage and pending writes.
+- If snapshot capture fails, use the first values frame as the replay baseline.
+  Use later message IDs to decide the LLM error fallback.
+- Delta resume and rollback rewrite the current head. Reject missing tuples and pending sends before writing.
+- Redis history purge includes the previous default namespace during a v1 to v2 upgrade.
+  Custom namespaces require operator migration.
+- **Graph writes follow the active run lease.** `RunOwnedSaver` checks each write.
+  PostgreSQL writes lock the run row in the same transaction as the checkpoint.
+  Keep the source saver lock while this transaction uses a single connection.
+  Check lease expiry with `clock_timestamp()` after the run row lock.
+  The run row and checkpoint tables must use the same PostgreSQL URL and schema.
+- **Finish run writes before terminal commit.** Keep the run row active through
+  duration writes. Rollback may write after `interrupted` only for the matching
+  rollback request and live lease. Goal cleanup and interrupted titles use a new
+  `checkpoint_write` reservation after terminal commit. Fence those writes with
+  the reservation's run identity.
 
 ## Admission and terminal commit
 
-- Only the run-owning worker commits terminal state. Lost/expired leases fence
-  later writes so recovery cannot be overwritten.
+- Fence terminal writes by owner and lease. Commit approval metadata with
+  the pause so immediate resumes can match the request ID.
 - Register completion before cleanup awaits; cancellation then remains safe and
   idempotent requests replay the stored result.
 - Always finish terminal cleanup of streams, journals and graph references.
@@ -57,6 +67,10 @@ make test-blocking-io
 
 - **`RunJournal` is changed on its owning event loop only.** A recorder failure
   fails open, and a slow recorder must not delay tool state.
+- **`run.end` is published by the owning worker, not by a graph callback.** The Journal
+  keeps only the latest root output; the worker writes the single `run.end` after the
+  terminal commit and Journal drain, mirroring the acknowledged status. A paused run
+  publishes nothing until it resumes and settles.
 - **Retry a sub-agent event batch only on `RunEventStoreNotCommittedError`.**
   Drain writes before propagating caller cancellation. Signal retry only for
   transient failures that committed no events. An uncertain outcome stops

@@ -15,7 +15,7 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
-from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
+from deerflow.mcp.session_pool import MCPSessionPool, StaleMCPBindingError, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     mcp_scope_belongs_to_thread,
@@ -3048,6 +3048,53 @@ class _CloseTrackingCm:
         return False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True], ids=["close", "cache-reset"])
+async def test_same_loop_close_before_owner_starts_wakes_both_callers(reset):
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    pool = get_session_pool()
+    conn = {"transport": "stdio", "command": "unused", "args": []}
+    with patch("langchain_mcp_adapters.sessions.create_session") as create:
+        # FIFO puts the close after both callers but before the owner the first
+        # caller schedules. No session coroutine gets a turn to signal readiness.
+        callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
+        asyncio.get_running_loop().call_soon(reset_mcp_tools_cache if reset else pool.close_all_sync)
+        outcomes = await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=5)
+
+    create.assert_not_called()
+    expected = StaleMCPBindingError if reset else asyncio.CancelledError
+    assert all(isinstance(outcome, expected) for outcome in outcomes)
+
+
+@pytest.mark.asyncio
+async def test_reset_before_owner_starts_with_all_callers_cancelled():
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    pool = get_session_pool()
+    conn = {"transport": "stdio", "command": "unused", "args": []}
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    errors = []
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session") as create:
+            callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
+            loop.call_soon(reset_mcp_tools_cache)
+            # Detach both shields before the cancelled owner's done callback runs.
+            for caller in callers:
+                loop.call_soon(caller.cancel)
+            outcomes = await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=5)
+        create.assert_not_called()
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+        await asyncio.sleep(0)  # Let the loop release the completed gather handle.
+        del callers, caller, outcomes
+        gc.collect()
+        assert not errors
+    finally:
+        loop.set_exception_handler(previous)
+
+
 def test_reset_mcp_tools_cache_from_running_loop_is_bounded():
     """reset_mcp_tools_cache() must not deadlock when called from inside a
     running loop that owns sessions (#3392 CR blocker).
@@ -3255,5 +3302,321 @@ async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
                 await asyncio.gather(cm.owner, return_exceptions=True)
             while pool._teardown_tasks:
                 await asyncio.gather(*list(pool._teardown_tasks), return_exceptions=True)
+                # Completed gathers may not yield; let reaper discard callbacks run.
+                await asyncio.sleep(0)
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_owners_tracks_remaining_detached_teardowns():
+    """Cancelling a multi-session close retains reapers for every detached owner."""
+    pool = MCPSessionPool()
+    exiting = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    owners: list[asyncio.Task] = []
+
+    def make_cm(_connection):
+        idx = len(owners)
+
+        class _CM:
+            async def __aenter__(self):
+                owners.append(asyncio.current_task())
+                session = MagicMock()
+                session.initialize = AsyncMock()
+                return session
+
+            async def __aexit__(self, *args):
+                exiting[idx].set()
+                await release[idx].wait()
+
+        return _CM()
+
+    close_task: asyncio.Task | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        try:
+            await pool.get_session("srv-a", "scope-1", {"url": "http://a"})
+            await pool.get_session("srv-b", "scope-1", {"url": "http://b"})
+            assert len(owners) == 2
+
+            close_task = asyncio.create_task(pool.close_scope("scope-1"))
+            await asyncio.wait_for(asyncio.gather(exiting[0].wait(), exiting[1].wait()), timeout=2.0)
+
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+
+            assert not owners[0].done()
+            assert not owners[1].done()
+            reaper_names = {task.get_name() for task in pool._teardown_tasks}
+            assert f"mcp-session-owner-reap:{owners[0].get_name()}" in reaper_names
+            assert f"mcp-session-owner-reap:{owners[1].get_name()}" in reaper_names
+        finally:
+            for event in release:
+                event.set()
+            if close_task is not None and not close_task.done():
+                close_task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *([close_task] if close_task is not None else []),
+                    *owners,
+                    *list(pool._teardown_tasks),
+                    return_exceptions=True,
+                ),
+                timeout=2.0,
+            )
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancelled_get_session_unwind_tracks_detached_owner_teardown():
+    """A second cancel during get_session ready-unwind still retains the owner reaper."""
+    pool = MCPSessionPool()
+    init_started = asyncio.Event()
+    init_gate = asyncio.Event()
+    exiting = asyncio.Event()
+    release_exit = asyncio.Event()
+    owner_ref: list[asyncio.Task] = []
+
+    class _CM:
+        async def __aenter__(self):
+            owner_ref.append(asyncio.current_task())
+            session = MagicMock()
+
+            async def _init():
+                init_started.set()
+                await init_gate.wait()
+
+            session.initialize = _init
+            return session
+
+        async def __aexit__(self, *args):
+            exiting.set()
+            await release_exit.wait()
+
+    get_task: asyncio.Task | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_CM()):
+        try:
+            get_task = asyncio.create_task(pool.get_session("srv", "scope-1", {"url": "http://a"}))
+            await asyncio.wait_for(init_started.wait(), timeout=2.0)
+
+            # First cancel triggers ready-unwind, which cancels the owner and awaits its exit.
+            get_task.cancel()
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+
+            # Second cancel interrupts get_session while it awaits owner teardown.
+            get_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await get_task
+
+            assert len(owner_ref) == 1
+            owner = owner_ref[0]
+            assert not owner.done()
+            assert not pool._inflight
+            owner_reaper = f"mcp-session-owner-reap:{owner.get_name()}"
+            assert any(task.get_name() == owner_reaper for task in pool._teardown_tasks)
+        finally:
+            init_gate.set()
+            release_exit.set()
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *([get_task] if get_task is not None else []),
+                    *owner_ref,
+                    *list(pool._teardown_tasks),
+                    return_exceptions=True,
+                ),
+                timeout=2.0,
+            )
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_eviction_tracks_detached_owner_teardown():
+    """Evicting an idle session owned by another loop retains a reaper on its loop."""
+    pool = MCPSessionPool()
+    pool.MAX_SESSIONS = 1
+
+    foreign_loop = asyncio.new_event_loop()
+    foreign_thread = threading.Thread(target=foreign_loop.run_forever, daemon=True)
+    foreign_thread.start()
+
+    main_loop = asyncio.get_running_loop()
+    victim_exiting = asyncio.Event()
+    victim_release_box: list[asyncio.Event] = []
+    foreign_owner_box: list[asyncio.Task] = []
+
+    def make_cm(_connection):
+        running = asyncio.get_running_loop()
+        if running is foreign_loop:
+            release = asyncio.Event()
+            victim_release_box.append(release)
+
+            class _ForeignCM:
+                async def __aenter__(self):
+                    foreign_owner_box.append(asyncio.current_task())
+                    session = MagicMock()
+                    session.initialize = AsyncMock()
+                    return session
+
+                async def __aexit__(self, *args):
+                    main_loop.call_soon_threadsafe(victim_exiting.set)
+                    await release.wait()
+
+            return _ForeignCM()
+
+        class _LocalCM:
+            async def __aenter__(self):
+                session = MagicMock()
+                session.initialize = AsyncMock()
+                return session
+
+            async def __aexit__(self, *args):
+                return None
+
+        return _LocalCM()
+
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        try:
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(pool.get_session("srv", "foreign-scope", {"url": "http://a"}), foreign_loop))
+            assert len(foreign_owner_box) == 1
+            foreign_owner = foreign_owner_box[0]
+
+            # Evict the idle foreign-loop session from the main loop.
+            await pool.get_session("srv", "local-scope", {"url": "http://a"})
+            await asyncio.wait_for(victim_exiting.wait(), timeout=2.0)
+
+            # Synchronize with foreign_loop so any call_soon_threadsafe callback has run.
+            async def _check_reaper() -> bool:
+                expected = f"mcp-session-owner-reap:{foreign_owner.get_name()}"
+                return any(task.get_name() == expected for task in pool._teardown_tasks)
+
+            reaper_tracked = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_check_reaper(), foreign_loop))
+            assert not foreign_owner.done()
+            assert reaper_tracked is True
+        finally:
+            try:
+                if victim_release_box:
+                    foreign_loop.call_soon_threadsafe(victim_release_box[0].set)
+                await pool.close_all()
+
+                async def _drain_foreign() -> None:
+                    if foreign_owner_box:
+                        await asyncio.gather(*foreign_owner_box, return_exceptions=True)
+                    while True:
+                        same_loop = [t for t in list(pool._teardown_tasks) if t.get_loop() is foreign_loop]
+                        if not same_loop:
+                            break
+                        await asyncio.gather(*same_loop, return_exceptions=True)
+                        # A done gather must yield before the next registry read.
+                        await asyncio.sleep(0)
+
+                await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain_foreign(), foreign_loop)), timeout=2.0)
+            finally:
+                foreign_loop.call_soon_threadsafe(foreign_loop.stop)
+                foreign_thread.join(timeout=5.0)
+                assert not foreign_thread.is_alive()
+                foreign_loop.close()
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancelled_multi_victim_eviction_tracks_remaining_detached_teardowns():
+    """Cancelling get_session during multi-victim eviction retains reapers for all remaining victims."""
+    pool = MCPSessionPool()
+    pool.MAX_SESSIONS = 2
+
+    exiting = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    victims: list[asyncio.Task] = []
+    new_init_started = asyncio.Event()
+    new_init_gate = asyncio.Event()
+    new_owners: list[asyncio.Task] = []
+    created = 0
+
+    def make_cm(_connection):
+        nonlocal created
+        idx = created
+        created += 1
+
+        if idx < 2:
+
+            class _VictimCM:
+                async def __aenter__(self):
+                    victims.append(asyncio.current_task())
+                    session = MagicMock()
+                    session.initialize = AsyncMock()
+                    return session
+
+                async def __aexit__(self, *args):
+                    exiting[idx].set()
+                    await release[idx].wait()
+
+            return _VictimCM()
+
+        class _NewCM:
+            async def __aenter__(self):
+                new_owners.append(asyncio.current_task())
+                session = MagicMock()
+
+                async def _init():
+                    new_init_started.set()
+                    await new_init_gate.wait()
+
+                session.initialize = _init
+                return session
+
+            async def __aexit__(self, *args):
+                return None
+
+        return _NewCM()
+
+    get_task: asyncio.Task | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        try:
+            await pool.get_session("srv-a", "scope-1", {"url": "http://a"})
+            await pool.get_session("srv-b", "scope-1", {"url": "http://b"})
+            assert len(victims) == 2
+
+            # Lower capacity so the next get_session evicts both idle victims at once.
+            pool.MAX_SESSIONS = 1
+            get_task = asyncio.create_task(pool.get_session("srv-c", "scope-1", {"url": "http://c"}))
+            await asyncio.wait_for(
+                asyncio.gather(exiting[0].wait(), exiting[1].wait(), new_init_started.wait()),
+                timeout=2.0,
+            )
+
+            # Cancel while get_session awaits the first victim's teardown.
+            get_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await get_task
+
+            assert not victims[0].done()
+            assert not victims[1].done()
+            assert not pool._entries
+            assert not pool._inflight
+            reaper_names = {task.get_name() for task in pool._teardown_tasks}
+            assert f"mcp-session-owner-reap:{victims[0].get_name()}" in reaper_names
+            assert f"mcp-session-owner-reap:{victims[1].get_name()}" in reaper_names
+        finally:
+            new_init_gate.set()
+            for event in release:
+                event.set()
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *([get_task] if get_task is not None else []),
+                    *victims,
+                    *new_owners,
+                    *list(pool._teardown_tasks),
+                    return_exceptions=True,
+                ),
+                timeout=2.0,
+            )
 
     assert not pool._teardown_tasks

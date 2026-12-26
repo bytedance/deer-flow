@@ -394,9 +394,10 @@ class SkillActivationMiddleware(AgentMiddleware):
         escaped_path = html.escape(activation.container_file_path, quote=True)
         escaped_content_hash = html.escape(activation.content_hash, quote=True)
         editable_str = "true" if activation.editable else "false"
+        # Put the reusable skill body before turn-specific text for prefix caching.
         return f"""<slash_skill_activation>
 The user explicitly activated the `{escaped_skill_name}` skill for this turn.
-{request_block}
+
 Follow this skill before choosing a general workflow. Load supporting resources from the same skill directory only when needed.
 
 <skill name="{escaped_skill_name}" category="{escaped_category}" path="{escaped_path}" sha256="{escaped_content_hash}" editable="{editable_str}">
@@ -404,7 +405,7 @@ Follow this skill before choosing a general workflow. Load supporting resources 
 {escaped_skill_content}
 </skill_content>
 </skill>
-</slash_skill_activation>"""
+{request_block}</slash_skill_activation>"""
 
     @staticmethod
     def _has_existing_activation_for_target(messages: list, target_index: int, target: HumanMessage) -> bool:
@@ -945,17 +946,13 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse | AIMessage:
-        # Sync-chain twin of the async publication: when authorization is
-        # enabled and persisted entries exist, resolve one registry snapshot
-        # plus the synchronous authorize() decisions and publish the path-keyed
-        # map for the durable renderer. Passive steps (no entries) publish
-        # nothing and pay no I/O, mirroring the async empty-paths guard.
+        # Publish even when no entries remain so the durable renderer hides
+        # skills restored from older checkpoints. Empty paths skip registry I/O.
         if self._skill_authorization is not None:
             _, entry_paths = self._candidate_activation_targets(request)
-            if entry_paths:
-                names, registry = self._canonical_names_for_paths(entry_paths)
-                decisions = self._collect_sync_activation_decisions(names)
-                self._publish_entry_decisions(request, entry_paths, registry, decisions)
+            names, registry = self._canonical_names_for_paths(entry_paths)
+            decisions = self._collect_sync_activation_decisions(names)
+            self._publish_entry_decisions(request, entry_paths, registry, decisions)
         prepared, activation = self._handle_model_request(request, hook="wrap_model_call")
         if isinstance(prepared, AIMessage):
             return prepared

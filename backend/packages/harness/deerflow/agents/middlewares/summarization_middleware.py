@@ -27,11 +27,12 @@ from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.durable_context_middleware import durable_context_history_to_keep, durable_context_messages_to_rescue, is_durable_context_data
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware, is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
-from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
+from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -1010,11 +1011,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return None
 
         # Todo reminders are snapshots of state["todos"], not conversation history.
-        # Exclude them before partitioning so neither the summary nor the retained
-        # tail contains stale task statuses. TodoMiddleware restores current context
-        # when needed before the next model call. Keep state untouched if compaction
-        # is skipped or summary generation fails.
-        messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
+        # Exclude only framework-rendered reminders before partitioning so neither
+        # the summary nor the retained tail contains stale task statuses while a
+        # caller-supplied message named todo_reminder stays conversation history.
+        # TodoMiddleware restores current context when needed before the next
+        # model call. Keep state untouched if compaction is skipped or fails.
+        messages = [message for message in messages if not is_todo_reminder_message(message)]
 
         # The latest real user message (the current request) must survive: peer
         # rescue no longer covers it (see _preserve_required_context), so
@@ -1292,17 +1294,28 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         first-turn long analysis keeps its ``__user`` request while its early
         AI/Tool turns still compress.
 
+        Durable-context data messages ride along the same way. They are the
+        persisted summary/ledger/registry view, and compressing them would make
+        the next request silently lose it — the block is append-only history, so
+        there is no later re-render to fall back on. Only the reconstructable
+        tail is rescued (the last full refresh plus the updates after it);
+        blocks a later refresh supersedes compress with the history.
+
         Rescuing the whole partition is legitimate: ``_prepare_compaction``
         skips compaction when there is no history left to summarize.
         """
+        rescued_durable = set(map(id, durable_context_messages_to_rescue(messages_to_summarize, later=preserved_messages)))
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
-            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id):
+            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id) or id(msg) in rescued_durable:
                 rescued.append(msg)
-            else:
+            elif not is_durable_context_data(msg):
                 remaining.append(msg)
-        return remaining, rescued + preserved_messages
+            # Superseded durable projections are framework-owned renderings, not
+            # conversation sources. Drop them instead of letting the summary model
+            # preserve information that the latest refresh retired.
+        return remaining, durable_context_history_to_keep(rescued + preserved_messages)
 
     def _fire_hooks(
         self,

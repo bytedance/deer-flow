@@ -8,7 +8,7 @@ data. What a single test file covers is stated in that file, not here.
 
 ```bash
 cd backend
-make test                 # six offline shards (matches CI); TEST_JOBS=1 runs serially
+make test                 # eight offline shards (matches CI); TEST_JOBS=1 runs serially
 make test-blocking-io     # strict gate over tests/blocking_io/
 python -m pytest tests/test_<feature>.py::test_<name> -q
 ```
@@ -65,6 +65,15 @@ with a reason when the binary is missing.
   `support/` or `conftest.py`.
 - **Circular imports are solved in `conftest.py`** with a `sys.modules` stub; see
   the existing entry for `deerflow.subagents.executor`.
+- **A shared fixture directory under `tests/` carries `__init__.py`.** Without
+  it the directory is a namespace package, and Python resolves the name to the
+  first regular package on `sys.path`. The backend's own
+  `extension_test_fixtures` therefore shadows a same-named bare directory
+  copied into an extension repository's `tests/` whenever the backend is
+  importable (Registry compatibility `PYTHONPATH`, `pythonpath` ini), and
+  collection fails with `ModuleNotFoundError` although the file is present.
+  Extension copies must stay regular packages
+  (deer-flow/deerflow-extension-agent-teams#6).
 
 ## Bundled extension behavior
 

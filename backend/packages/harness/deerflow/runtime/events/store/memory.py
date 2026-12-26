@@ -1,4 +1,4 @@
-"""In-memory RunEventStore. Used when run_events.backend=memory (default) and in tests.
+"""In-memory RunEventStore for explicit memory storage or a memory-only database.
 
 Thread-safe for single-process async usage (no threading locks needed
 since all mutations happen within the same event loop).
@@ -169,6 +169,7 @@ class MemoryRunEventStore(RunEventStore):
         *,
         event_types=None,
         task_id=None,
+        dispatch_message_id=None,
         limit=500,
         after_seq=None,
         user_id: str | None | _AutoSentinel = AUTO,
@@ -180,6 +181,8 @@ class MemoryRunEventStore(RunEventStore):
             run_events = [e for e in run_events if e["event_type"] in event_types]
         if task_id is not None:
             run_events = [e for e in run_events if (e.get("metadata") or {}).get("task_id") == task_id]
+        if dispatch_message_id is not None:
+            run_events = [e for e in run_events if (e.get("metadata") or {}).get("dispatch_message_id") == dispatch_message_id]
         if after_seq is not None:
             run_events = [e for e in run_events if e.get("seq", 0) > after_seq]
         return deepcopy(run_events[:limit])
@@ -251,15 +254,20 @@ class MemoryRunEventStore(RunEventStore):
     async def delete_by_run(self, thread_id, run_id, *, user_id: str | None | _AutoSentinel = AUTO):
         """Delete one run's events; ``user_id`` is accepted for parity only."""
         async with self._get_mutation_lock(thread_id):
-            all_events = self._events.get(thread_id, [])
-            if not all_events:
+            events_by_run = self._events_by_run.get(thread_id)
+            if not events_by_run or run_id not in events_by_run:
                 return 0
-            remaining = [e for e in all_events if e["run_id"] != run_id]
-            removed = len(all_events) - len(remaining)
-            self._events[thread_id] = remaining
-            # Keep the message projection in lockstep (same surviving dict objects).
-            self._messages[thread_id] = [e for e in remaining if e["category"] == "message"]
-            # Drop the deleted run from the run-keyed projections.
-            self._events_by_run.get(thread_id, {}).pop(run_id, None)
-            self._messages_by_run.get(thread_id, {}).pop(run_id, None)
+            removed = len(events_by_run.pop(run_id))
+            if not events_by_run:
+                # Drop the projections but retain the thread's seq watermark.
+                self._events.pop(thread_id, None)
+                self._events_by_run.pop(thread_id, None)
+                self._messages.pop(thread_id, None)
+                self._messages_by_run.pop(thread_id, None)
+                return removed
+
+            self._events[thread_id] = [e for e in self._events[thread_id] if e["run_id"] != run_id]
+            messages_by_run = self._messages_by_run.get(thread_id, {})
+            if messages_by_run.pop(run_id, None):
+                self._messages[thread_id] = [e for e in self._messages[thread_id] if e["run_id"] != run_id]
             return removed

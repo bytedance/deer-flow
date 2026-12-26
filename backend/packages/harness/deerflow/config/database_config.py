@@ -58,6 +58,7 @@ def resolve_checkpoint_graph_cache_max(database_config: Any, field_name: str, de
 
 
 CheckpointChannelMode = Literal["full", "delta"]
+SqliteSynchronous = Literal["normal", "full"]
 
 DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY = 10
 
@@ -169,6 +170,16 @@ class DatabaseConfig(BaseModel):
     sqlite_dir: str = Field(
         default=".deer-flow/data",
         description=("Directory for the SQLite database file. Both checkpointer and application data share {sqlite_dir}/deerflow.db."),
+    )
+    sqlite_synchronous: SqliteSynchronous | None = Field(
+        default=None,
+        description=(
+            "Commit durability of every connection that writes the SQLite database: application tables, migrations, checkpointer and Store (sqlite only). "
+            "'full' syncs the WAL at every commit, so a power loss or OS crash keeps committed data if the disk honors sync requests. "
+            "'normal' syncs at WAL checkpoints, so such a crash can lose the latest commits. "
+            "When unset, application tables use NORMAL, and the checkpointer, Store and migrations keep the default of the SQLite build. "
+            "When set, startup fails if a connection does not report WAL and this level. Restart is required."
+        ),
     )
     postgres_url: str = Field(
         default="",

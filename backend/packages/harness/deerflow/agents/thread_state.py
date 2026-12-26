@@ -94,6 +94,8 @@ class ViewedImageData(TypedDict):
     size: int
     actual_path: str
     sha256: str
+    # Last successful read, scoped to the genuine user message; older checkpoints omit it.
+    viewed_turn_id: NotRequired[str]
     source_sandbox_id: NotRequired[str]
     blob_ref: NotRequired[BlobRefData]
 
@@ -502,6 +504,10 @@ class ThreadState(AgentState):
     task_notes: Annotated[dict | None, TaskNotesChannel(dict | None, merge_task_notes)]
     task_history: NotRequired[dict | None]
     summary_text: NotRequired[str | None]
+    # Frozen durable-context view; replay applies the current PII policy.
+    # A stable policy preserves the prompt prefix (#7320). Later changes ride
+    # as appended hidden messages; see durable_context_middleware.
+    durable_context_snapshot: NotRequired[dict | None]
     background_tasks: NotRequired[list[BackgroundTaskState]]
     # Server-owned: see ``deerflow.utils.messages.IMPORTED_HISTORY_CHANNEL``.
     imported_history: NotRequired[str | None]

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 
@@ -153,6 +155,220 @@ def test_list_sandboxes_keeps_terminating_entries_visible(monkeypatch, provision
     assert payload["count"] == 2
     statuses = {entry.sandbox_id: entry.status for entry in payload["sandboxes"]}
     assert statuses == {"sandbox-terminating": "Terminating", "sandbox-running": "Running"}
+
+
+def _service_item(sandbox_id: str, node_port: int):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(labels={"sandbox-id": sandbox_id}),
+        spec=SimpleNamespace(ports=[SimpleNamespace(name="http", node_port=node_port)]),
+    )
+
+
+def test_list_sandboxes_skips_confirmed_absent_pods(monkeypatch, provisioner_module):
+    """A 404 for the Pod is a confirmed absence, not a listing failure."""
+    core = MagicMock()
+    core.read_namespaced_pod.side_effect = provisioner_module.ApiException(status=404, reason="Not Found")
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[_service_item("gone1", 31001)])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    payload = provisioner_module.list_sandboxes()
+
+    assert payload == {"sandboxes": [], "count": 0}
+
+
+def test_list_sandboxes_raises_when_a_pod_cannot_be_read(monkeypatch, provisioner_module):
+    """An unreadable Pod must not become a successful empty or partial listing.
+
+    The Gateway reads an empty list as "no sandboxes exist" and drains its
+    reconciliation grace timers, so a transient API failure here would be
+    worse than an explicit 500. The readable sibling comes first: appending it
+    and then skipping the failure would still look like a complete listing.
+    """
+    core = MagicMock()
+
+    def read_pod(name, namespace):
+        assert namespace == provisioner_module.K8S_NAMESPACE
+        if name == provisioner_module._pod_name("sandbox-2"):
+            raise provisioner_module.ApiException(status=503, reason="Service Unavailable")
+        return _pod(phase="Running")
+
+    core.read_namespaced_pod.side_effect = read_pod
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[_service_item("sandbox-1", 31001), _service_item("sandbox-2", 31002)])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert "sandbox-2" in exc_info.value.detail
+    assert "Service Unavailable" in exc_info.value.detail
+    assert exc_info.value.error_code == "pod_inspect_failed"
+    assert exc_info.value.sandbox_id == "sandbox-2"
+
+
+def test_list_sandboxes_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module, caplog):
+    """``ApiException(status=503)`` has ``reason=None``; the detail must stay useful."""
+    core = MagicMock()
+
+    def read_pod(name, namespace):
+        if name == provisioner_module._pod_name("sandbox-2"):
+            raise provisioner_module.ApiException(status=503)
+        return _pod(phase="Running")
+
+    core.read_namespaced_pod.side_effect = read_pod
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[_service_item("sandbox-1", 31001), _service_item("sandbox-2", 31002)])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(provisioner_module.HTTPException) as exc_info:
+            provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to inspect sandbox sandbox-2: HTTP 503"
+    assert exc_info.value.error_code == "pod_inspect_failed"
+    assert exc_info.value.sandbox_id == "sandbox-2"
+    assert "Failed to inspect sandbox sandbox-2: HTTP 503" in caplog.text
+
+
+def test_list_sandboxes_listing_failure_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module, caplog):
+    core = MagicMock()
+    core.list_namespaced_service.side_effect = provisioner_module.ApiException(status=403)
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(provisioner_module.HTTPException) as exc_info:
+            provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to list services: HTTP 403"
+    assert exc_info.value.error_code == "service_list_failed"
+    assert exc_info.value.sandbox_id is None
+    assert "Failed to list services: HTTP 403" in caplog.text
+    assert "Reason: None" not in caplog.text
+
+
+def test_provisioner_background_api_logs_avoid_none_reason(monkeypatch, provisioner_module, caplog):
+    """Best-effort K8s helpers log the status fallback, not ``ApiException``'s None reason."""
+    core = MagicMock()
+    core.read_namespaced_pod.side_effect = provisioner_module.ApiException(status=503)
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+    with caplog.at_level(logging.INFO):
+        provisioner_module._pre_adopt_racing_pod("sandbox-1")
+    assert "Could not pre-adopt Pod sandbox-sandbox-1: HTTP 503" in caplog.text
+    assert "Reason: None" not in caplog.text
+
+    caplog.clear()
+    pod = SimpleNamespace(
+        metadata=SimpleNamespace(uid="pod-uid", resource_version="7", annotations={}),
+    )
+    core.read_namespaced_pod.side_effect = None
+    core.read_namespaced_pod.return_value = pod
+    core.delete_namespaced_pod.side_effect = provisioner_module.ApiException(status=503)
+    with caplog.at_level(logging.INFO):
+        assert provisioner_module._delete_pod_unless_adopted("sandbox-1") is False
+    assert "conditional delete did not run (HTTP 503)" in caplog.text
+    assert "Reason: None" not in caplog.text
+
+    caplog.clear()
+    core.list_namespaced_service.side_effect = provisioner_module.ApiException(status=503)
+    with caplog.at_level(logging.WARNING):
+        provisioner_module._sweep_orphaned_pods(exclude_sandbox_id="")
+    assert "Could not list sandbox objects for orphan sweep: HTTP 503" in caplog.text
+    assert "Reason: None" not in caplog.text
+
+
+def test_sandbox_presence_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module):
+    """Every ``ApiException`` formatter uses the fallback, not just list_sandboxes."""
+    core = MagicMock()
+    core.read_namespaced_pod.side_effect = provisioner_module.ApiException(status=503)
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.sandbox_presence("sandbox-1")
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to check Pod presence: HTTP 503"
+
+
+def test_existing_capacity_check_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module):
+    """The capacity check shares the fallback: a missing reason must not render None."""
+    monkeypatch.setattr(provisioner_module, "core_v1", MagicMock())
+    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: "http://sandbox")
+    monkeypatch.setattr(provisioner_module, "_sandbox_response", MagicMock(side_effect=provisioner_module.ApiException(status=503)))
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(sandbox_id="sandbox-existing"))
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Could not verify existing sandbox shell capacity: HTTP 503"
+
+
+def test_api_error_reason_passes_through_other_errors(provisioner_module):
+    assert provisioner_module._api_error_reason(provisioner_module.ApiException(status=503)) == "HTTP 503"
+    assert provisioner_module._api_error_reason(RuntimeError("bad metadata")) == "bad metadata"
+
+
+def test_list_sandboxes_raises_for_a_service_without_sandbox_id(monkeypatch, provisioner_module):
+    core = MagicMock()
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[SimpleNamespace(metadata=SimpleNamespace(name="bad-svc", labels={"app": "deer-flow-sandbox"}), spec=SimpleNamespace(ports=[]))])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert "bad-svc" in exc_info.value.detail
+    assert exc_info.value.error_code == "service_missing_sandbox_id"
+    assert exc_info.value.sandbox_id is None
+
+
+def test_list_sandboxes_raises_for_a_service_without_an_endpoint(monkeypatch, provisioner_module):
+    core = MagicMock()
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[SimpleNamespace(metadata=SimpleNamespace(labels={"sandbox-id": "sandbox-1"}), spec=SimpleNamespace(ports=[]))])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert "sandbox-1" in exc_info.value.detail
+    assert "no usable endpoint" in exc_info.value.detail
+    assert exc_info.value.error_code == "service_without_endpoint"
+    assert exc_info.value.sandbox_id == "sandbox-1"
+
+
+@pytest.mark.asyncio
+async def test_list_sandboxes_error_fields_reach_the_http_body(monkeypatch, provisioner_module):
+    """The Gateway reads only `error_code` and `sandbox_id`; both must be in the JSON body."""
+    monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "test-secret")
+    core = MagicMock()
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[_service_item("sandbox-1", 31001), _service_item("sandbox-2", 31002)])
+
+    def read_pod(name, namespace):
+        if name == provisioner_module._pod_name("sandbox-2"):
+            raise provisioner_module.ApiException(status=503, reason="Service Unavailable")
+        return _pod(phase="Running")
+
+    core.read_namespaced_pod.side_effect = read_pod
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    transport = httpx.ASGITransport(app=provisioner_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/api/sandboxes", headers={"X-API-Key": "test-secret"})
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "Failed to inspect sandbox sandbox-2: Service Unavailable",
+        "error_code": "pod_inspect_failed",
+        "sandbox_id": "sandbox-2",
+    }
+
+
+def test_listing_error_codes_are_known_to_the_gateway(provisioner_module):
+    """The provisioner image cannot import the harness, so the known-code sets are duplicated."""
+    from deerflow.community.aio_sandbox.remote_backend import _PROVISIONER_LISTING_ERROR_CODES
+
+    assert provisioner_module.LISTING_ERROR_CODES == _PROVISIONER_LISTING_ERROR_CODES
 
 
 def test_sandbox_response_running_pod_without_broker_requirement_still_succeeds(monkeypatch, provisioner_module):

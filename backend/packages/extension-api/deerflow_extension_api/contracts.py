@@ -267,6 +267,11 @@ class ExtensionService(Protocol):
         return None
 
 
+#: Builds a run-event store from a read-only snapshot of the ``run_events`` config.
+#: Both sides stay ``Any`` so this package depends on neither the harness nor Pydantic.
+RunEventStoreFactory = Callable[[Any], Any]
+
+
 # --- Registration surface ---------------------------------------------------
 
 
@@ -274,8 +279,11 @@ class ExtensionService(Protocol):
 class ExtensionRegistry(Protocol):
     """The write-only registration surface handed to ``install()``.
 
-    Structural and minimal on purpose. Every method has a default so additive
-    contract releases remain compatible with older registry implementations.
+    Structural and minimal on purpose. Defaults on existing methods preserve
+    compatibility for subclasses, not for independent structural registries.
+    Keep the existing methods stable during the current compatibility window.
+    Prefer a separate opt-in capability protocol and typed lookup for new
+    contributions; adding a baseline method requires a host-wide justification.
     The host's concrete registry additionally carries host-only machinery
     (attribution, positional rollback, build) that is deliberately absent here.
     """
@@ -296,6 +304,16 @@ class ExtensionRegistry(Protocol):
 
     def workspace_search(self, provider: Any) -> bool:
         """Register one WorkspaceSearchProvider; False on hosts without search."""
+        return False
+
+    def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
+        """Register a run-event store backend selectable as ``run_events.backend: <name>``.
+
+        ``factory`` receives a read-only snapshot of the ``run_events`` config and
+        returns a store. False means the host does not support this contribution;
+        a host that does raises ``ValueError`` for a name that is malformed,
+        reserved for a built-in, or already registered.
+        """
         return False
 
     def middlewares(self, contributor: MiddlewareContributor) -> None:
@@ -334,7 +352,9 @@ ExtensionInstall = Callable[[ExtensionRegistry, Mapping[str, Any]], None]
 
 
 def extension(*, api: str, name: str | None = None) -> Callable[[F], F]:
-    """Stamp an install function with the API version it was written against.
+    """Stamp an install function with the minimum API version it supports.
+
+    A guarded optional capability must not increase this minimum version.
 
     Optional. pip's dependency resolution is the primary compatibility
     mechanism; this covers `--no-deps` installs and editable monorepo checkouts

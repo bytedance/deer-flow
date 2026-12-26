@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +38,7 @@ from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, has_bash_tool
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.configured_extensions import load_configured_extension_middlewares
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
@@ -58,8 +59,9 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
-from deerflow.config.agents_config import AgentConfig, load_agent_config, validate_agent_name
+from deerflow.config.agents_config import AgentConfig, load_agent_definition, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
+from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
     effective_subagent_concurrency,
@@ -67,6 +69,7 @@ from deerflow.config.subagents_config import (
 )
 from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, AgentMcpAuthority
 from deerflow.models import create_chat_model
+from deerflow.models.fallbacks import resolve_model_fallbacks
 from deerflow.models.reasoning import resolve_reasoning_contract, resolve_reasoning_request
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
@@ -380,7 +383,7 @@ You have access to the `write_todos` tool to help you manage and track complex m
 - Update todos at meaningful milestones; group related status changes in one call
 - Mark a task `completed` only after it is fully finished and verified
 - Use `in_progress` only for work that is actively underway; do not keep a task active just to show progress
-- DO NOT use this tool for simple tasks (< 3 steps) - just complete them directly
+- Unless the user asks for a todo list, DO NOT use this tool for simple tasks (< 3 steps); just complete them directly
 
 **When to Use:**
 This tool is designed for complex objectives that require systematic tracking:
@@ -410,7 +413,7 @@ Writing todos takes time and tokens - use it when helpful for managing complex p
 
     tool_description = """Use this tool to create and manage a structured task list for complex work sessions.
 
-**IMPORTANT: Only use this tool for complex tasks (3+ steps). For simple requests, just do the work directly.**
+**IMPORTANT: Only use this tool for complex tasks (3+ steps) or when the user asks for a todo list. For other simple requests, just do the work directly.**
 
 ## When to Use
 
@@ -504,6 +507,8 @@ def build_middlewares(
     skill_authorization=None,
     extensions=None,
     subagent_execution_capacity: int | None = None,
+    computer_takeover_registered: bool = False,
+    model_fallbacks: Sequence[object] = (),
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -562,6 +567,12 @@ def build_middlewares(
         runtime_middleware_kwargs["owns_agent_skill_projection"] = False
     if authorization_provider is not None:
         runtime_middleware_kwargs["authorization_provider"] = authorization_provider
+    if model_fallbacks:
+        runtime_middleware_kwargs["model_fallbacks"] = model_fallbacks
+        if model_name is not None:
+            # Names the primary in the llm_model_fallback stream event so the
+            # recorded switch does not have to infer it from provider internals.
+            runtime_middleware_kwargs["primary_model_name"] = model_name
     if skill_authorization is not None:
         # Shared with the runtime chain (ToolErrorHandlingMiddleware gates the
         # skill-file-load stamp on the same skill:activate decision the
@@ -697,6 +708,19 @@ def build_middlewares(
     if model_config is not None and model_config.supports_vision:
         middlewares.append(ViewImageMiddleware())
 
+    computer_cfg = getattr(resolved_app_config, "computer_use", None)
+    computer_use_enabled = isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerObservationMiddleware
+
+        middlewares.append(
+            ComputerObservationMiddleware(
+                supports_vision=bool(model_config is not None and model_config.supports_vision),
+                max_frames=computer_cfg.observation.max_frames,
+                pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+            )
+        )
+
     # Auto-promote deferred MCP schemas from PR1 routing metadata before the
     # deferred filter decides which schemas to hide for this model call.
     if mcp_routing_middleware is not None:
@@ -713,6 +737,22 @@ def build_middlewares(
         from deerflow.agents.middlewares.mcp_routing_middleware import assert_mcp_routing_before_deferred_filter
 
         assert_mcp_routing_before_deferred_filter(middlewares)
+
+    # Record the context-window composition of the final request. It must run
+    # before SystemMessageCoalescingMiddleware below: coalescing merges every
+    # SystemMessage into one block and overwrites its provenance, after which
+    # the date reminder, recalled memory and durable-context contract can no
+    # longer be attributed. Read-only: it stamps counts on the response's last
+    # AIMessage for GET /api/threads/{id}/token-usage.
+    if resolved_app_config.token_usage.enabled:
+        from deerflow.agents.middlewares.context_usage_middleware import ContextUsageMiddleware
+
+        middlewares.append(
+            ContextUsageMiddleware(
+                model_name=model_name,
+                context_window=getattr(model_config, "context_window", None),
+            )
+        )
 
     # Coalesce every SystemMessage into a single leading one before the request
     # reaches the provider. Strict backends (vLLM, SGLang, Qwen, Anthropic)
@@ -740,6 +780,17 @@ def build_middlewares(
         effective_max_subagents_per_run = max_total_subagents
         middlewares.append(SubagentLimitMiddleware(max_concurrent=max_concurrent_subagents, max_total=max_total_subagents))
 
+    from deerflow.runtime.runs.input_control import run_input_control
+
+    has_run_input_control = run_input_control(cfg) is not None
+    if has_run_input_control:
+        from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+
+        # after_model runs in reverse order: replan after billable-token and
+        # finish-reason guards, but before SubagentLimit, LoopDetection,
+        # TokenUsage, Todo, and DurableContext record obsolete tool calls.
+        middlewares.append(RunInputReplanMiddleware())
+
     # TokenBudgetMiddleware - enforce per-run token limits
     token_budget_config = resolved_app_config.token_budget
     if token_budget_config.enabled:
@@ -748,9 +799,11 @@ def build_middlewares(
         middlewares.append(TokenBudgetMiddleware.from_config(token_budget_config))
 
     # https://docs.langchain.com/oss/python/langchain/middleware/custom#execution-order
-    # Backfill only completed child usage before budget enforcement. Keep
-    # current-step attribution after the guards that can change tool calls.
-    if token_budget_config.enabled and resolved_app_config.token_usage.enabled:
+    # Backfill completed child usage before budget enforcement and before a
+    # steer replan can separate the child ToolMessage from its dispatch.
+    # Current-step attribution stays on TokenUsageMiddleware, outside the
+    # guards that can still change tool calls.
+    if resolved_app_config.token_usage.enabled and (token_budget_config.enabled or has_run_input_control):
         middlewares.append(CompletedSubagentUsageMiddleware())
 
     # Downgrade persisted URL-sourced file/image blocks (pre-fix MCP
@@ -760,7 +813,29 @@ def build_middlewares(
     # after every built-in content transform so it sanitizes the near-final
     # message list, and outer of the MODEL_PHYSICAL extension anchor so
     # extensions placed there keep their final-request guarantee.
-    middlewares.append(ModelContentCompatibilityMiddleware(supports_vision=model_config.supports_vision if model_config is not None else True))
+    middlewares.append(
+        ModelContentCompatibilityMiddleware(
+            supports_vision=model_config.supports_vision if model_config is not None else None,
+            fallback_models=model_fallbacks,
+        )
+    )
+
+    # Backstop for turns where compaction was skipped or failed: keep the
+    # outbound request inside the declared context window by trimming the
+    # request copy only. Appended last so it sees the final message list; with
+    # no declared context_window it passes through and the overflow recovery
+    # in LLMErrorHandlingMiddleware still applies.
+    middlewares.append(
+        ContextBudgetMiddleware.from_model_config(
+            model_config,
+            fallback_models=model_fallbacks,
+        )
+    )
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+
+    for middleware in middlewares:
+        if isinstance(middleware, LLMErrorHandlingMiddleware):
+            middleware.enable_inner_context_budget()
 
     # Inject custom middlewares before ClarificationMiddleware
     if custom_middlewares:
@@ -790,16 +865,17 @@ def build_middlewares(
     if safety_config.enabled:
         middlewares.append(SafetyFinishReasonMiddleware.from_config(safety_config))
 
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerTakeoverMiddleware
+
+        middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
+
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
 
-    from deerflow.runtime.runs.input_control import run_input_control
-
-    if run_input_control(cfg) is not None:
+    if has_run_input_control:
         from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware
 
-        # New direct input goes through the ordinary sanitization chain.
-        middlewares.insert(0, RunInputAdmissionMiddleware())
         # after_agent runs in reverse order: decide whether to continue before
         # sandbox and other terminal cleanup hooks execute.
         middlewares.append(RunInputMiddleware())
@@ -812,17 +888,13 @@ def build_middlewares(
 
     from deerflow.extensions.stack import compose_with_extensions
 
-    if not resolved_extensions.has_middleware_contributors:
-        return compose_with_extensions(middlewares, AgentScope.LEAD, None, resolved_extensions)
+    extension_context = None
+    if resolved_extensions.has_middleware_contributors:
+        from deerflow_extension_api import AgentBuildContext
 
-    from deerflow_extension_api import AgentBuildContext
+        from deerflow.extensions.policy import project_host_policy
 
-    from deerflow.extensions.policy import project_host_policy
-
-    return compose_with_extensions(
-        middlewares,
-        AgentScope.LEAD,
-        AgentBuildContext(
+        extension_context = AgentBuildContext(
             scope=AgentScope.LEAD,
             agent_name=agent_name,
             model_name=model_name,
@@ -831,9 +903,15 @@ def build_middlewares(
                 token_budget_config=token_budget_config,
                 max_subagents_per_run=effective_max_subagents_per_run,
             ),
-        ),
-        resolved_extensions,
-    )
+        )
+
+    stack = compose_with_extensions(middlewares, AgentScope.LEAD, extension_context, resolved_extensions)
+    if has_run_input_control:
+        # Keep admission outside extensions too. Direct input goes through the
+        # normal sanitization chain, and the reverse after_model pass rechecks
+        # for a steer immediately before the graph routes to tools.
+        stack.insert(0, RunInputAdmissionMiddleware())
+    return stack
 
 
 def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:
@@ -1024,6 +1102,9 @@ def _assemble_lead_agent(
     # Lazy import to avoid circular dependency
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
+    from deerflow.agents.factory import coordination_task_tools
+    from deerflow.coordination_runtime import is_coordination_worker_context
+    from deerflow.runtime.run_origin import origin_kind_of
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
@@ -1038,18 +1119,21 @@ def _assemble_lead_agent(
         resolved_app_config.database.checkpoint_channel_mode,
     )
 
-    # Resolve one authoritative identity for every user-scoped factory input.
-    # Agent Server's reserved auth fields win over ordinary client-supplied
-    # context/configurable values; the embedded Gateway path uses context.user_id.
-    from deerflow.runtime.user_context import resolve_config_user_id
+    from deerflow.runtime.user_context import resolve_config_owner, resolve_config_user_id
 
+    owner = resolve_config_owner(config)
+    # Keep the legacy storage fallback out of model and tool authorization.
+    cfg["user_id"] = owner
     resolved_user_id = resolve_config_user_id(config)
     if skill_storage is not None:
         validate_injected_skill_storage(skill_storage, container_root=resolved_app_config.skills.container_path, user_id=resolved_user_id)
 
     requested_model_name: str | None = cfg.get("model_name") or cfg.get("model")
     is_plan_mode = cfg.get("is_plan_mode", False)
-    requested_subagent_enabled = cfg.get("subagent_enabled", False)
+    wakeup = any(origin_kind_of(config.get(section)) == "coordination_wakeup" for section in ("metadata", "configurable"))
+    requested_subagent_enabled = cfg.get("subagent_enabled", False) and not wakeup
+    runtime_context = config.get("context")
+    batch_options = {"batch_enabled": False} if is_coordination_worker_context(runtime_context) else {}
     subagent_execution_capacity = configured_subagent_max_running()
     max_concurrent_subagents = effective_subagent_concurrency(
         cfg.get("max_concurrent_subagents"),
@@ -1061,7 +1145,6 @@ def _assemble_lead_agent(
     interaction_policy = resolve_run_interaction_policy(config)
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
-    runtime_context = config.get("context")
     scheduler_capability = runtime_context.get(SCHEDULER_CAPABILITY_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
     if is_bootstrap or cfg.get("is_subagent") or not is_scheduler_capability(scheduler_capability) or scheduler_capability.mode != interaction_policy.mode.value:
         scheduler_capability = None
@@ -1071,10 +1154,14 @@ def _assemble_lead_agent(
     pinned_agent = isinstance(agent_authority, AgentMcpAuthority) and not is_bootstrap and not cfg.get("is_subagent")
     if pinned_agent:
         agent_config = agent_authority.agent_config()
-        if agent_authority.user_id != resolved_user_id or agent_config is None or agent_config.name != agent_name:
+        if agent_authority.user_id != owner or agent_config is None or agent_config.name != agent_name:
             raise ValueError("Admitted MCP agent definition does not match this run")
+        agent_soul = agent_authority.soul
     else:
-        agent_config = load_agent_config(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        # Take tools and prompt from one definition: a share can change while the run is assembled.
+        agent_definition = load_agent_definition(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        agent_config = agent_definition.config if agent_definition is not None else None
+        agent_soul = (agent_definition.soul or "") if agent_definition is not None else None
     memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
     # Keep compatibility with lightweight AgentConfig-shaped objects used by
     # integrations that predate caller-level subagent restrictions.
@@ -1184,6 +1271,17 @@ def _assemble_lead_agent(
         # contracts hand the factory the provider value they resolved to.
         reasoning_effort = resolved_reasoning.reasoning_effort
 
+    # Provider-availability fallbacks are resolved once per assembly: unknown or
+    # unauthorized names are dropped, and each model is built here so the
+    # middleware's error path never constructs a provider mid-failure.
+    model_fallbacks = resolve_model_fallbacks(
+        model_name,
+        app_config=resolved_app_config,
+        context=cfg,
+        thinking_enabled=thinking_enabled,
+        reasoning_effort=reasoning_effort,
+    )
+
     logger.info(
         "Create Agent(%s) -> thinking_enabled: %s, reasoning_effort: %s, model_name: %s, is_plan_mode: %s, subagent_enabled: %s, max_concurrent_subagents: %s, max_total_subagents: %s",
         agent_name or "default",
@@ -1204,6 +1302,7 @@ def _assemble_lead_agent(
         {
             "agent_name": agent_name or "default",
             "model_name": model_name or "default",
+            "model_fallbacks": [fallback.name for fallback in model_fallbacks] or None,
             "thinking_enabled": thinking_enabled,
             "reasoning_effort": reasoning_effort,
             "is_plan_mode": is_plan_mode,
@@ -1255,7 +1354,7 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id) + [setup_agent]
+        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=owner, **batch_options) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1300,6 +1399,7 @@ def _assemble_lead_agent(
             authorization_provider=_authz_provider,
             skill_authorization=skill_authorization,
             subagent_execution_capacity=subagent_execution_capacity,
+            model_fallbacks=model_fallbacks,
         )
         middlewares, declared_authorized = narrow_declared_tools(
             middlewares,
@@ -1334,6 +1434,7 @@ def _assemble_lead_agent(
             interaction_policy=interaction_policy,
             memory_enabled=memory_enabled,
             bash_available=has_bash_tool(authorized_tools),
+            **batch_options,
         )
         bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
@@ -1409,7 +1510,7 @@ def _assemble_lead_agent(
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
     raw_tools = get_available_tools(
-        mcp_user_id=resolved_user_id,
+        mcp_user_id=owner,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
@@ -1419,6 +1520,8 @@ def _assemble_lead_agent(
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
         chat_model=chat_model,
+        include_computer_tools=(not bool(cfg.get("is_subagent")) and not is_bootstrap and interaction_policy.allows_clarification and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False)),
+        **batch_options,
     )
     selected_child_model = cfg.get("subagent_model_name")
     if selected_child_model is not None:
@@ -1428,6 +1531,10 @@ def _assemble_lead_agent(
             raise ValueError("A child model selection requires enabled subagents and a configured model name.")
         authorize_selected_model(selected_child_model, context=cfg, app_config=resolved_app_config)
         raw_tools = bind_selected_task_model(raw_tools, selected_child_model)
+    background_tools = coordination_task_tools(subagent_enabled=subagent_enabled and not wakeup and not agent_name and not cfg.get("is_subagent"), context=runtime_context, thread_id=cfg.get("thread_id"))
+    if background_tools:
+        raw_tools = [tool for tool in raw_tools if tool.name != "cancel_background_task"]
+        extra_tools.extend(background_tools)
     configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available) + extra_tools
     configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
     authorization_candidates = [*configured_tools]
@@ -1454,6 +1561,11 @@ def _assemble_lead_agent(
         top_k=resolved_app_config.tool_search.auto_promote_top_k,
     )
     mcp_routing_hints_section = get_mcp_routing_hints_prompt_section(authorized_tools, deferred_names=setup.deferred_names)
+    from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
+
+    has_computer_takeover_tool = any(
+        getattr(tool, "name", None) == "computer_request_takeover" and isinstance(getattr(tool, "metadata", None), Mapping) and tool.metadata.get(COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY) is True for tool in final_tools
+    )
     middlewares = build_middlewares(
         config,
         model_name=model_name,
@@ -1470,6 +1582,8 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
+        computer_takeover_registered=has_computer_takeover_tool,
+        model_fallbacks=model_fallbacks,
     )
     middlewares, declared_authorized = narrow_declared_tools(
         middlewares,
@@ -1484,7 +1598,7 @@ def _assemble_lead_agent(
         max_concurrent_subagents=max_concurrent_subagents,
         max_total_subagents=max_total_subagents,
         agent_name=agent_name,
-        agent_soul=agent_authority.soul if pinned_agent else None,
+        agent_soul=agent_soul,
         available_skills=available_skills,
         app_config=resolved_app_config,
         skill_storage=skill_storage,
@@ -1497,6 +1611,8 @@ def _assemble_lead_agent(
         interaction_policy=interaction_policy,
         memory_enabled=memory_enabled,
         bash_available=has_bash_tool(authorized_tools),
+        background_task_available=any(tool.name == "start_background_task" for tool in authorized_tools),
+        **batch_options,
     )
     attach_agent_context_window_guard(middlewares, system_prompt, final_tools, setup.deferred_names)
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)

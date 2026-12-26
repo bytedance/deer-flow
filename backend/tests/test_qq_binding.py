@@ -77,6 +77,9 @@ async def test_binding_transfer_rejects_queued_old_owner(repo, tmp_path, monkeyp
         assert fresh.owner_user_id == "owner-b"
         assert await manager._get_bound_identity_rejection(fresh) is None
 
+        # Redelivery of the original event acknowledges it without undoing the transfer.
+        await channel._handle_inbound(incoming("bind-a", "/connect code-a"))
+        assert channel.send.await_args.args[0].text == "QQ connection request was already processed."
         # A used browser code cannot transfer the identity back.
         await channel._handle_inbound(incoming("replay-a", "/connect code-a"))
         await channel._handle_inbound(incoming("after-replay"))

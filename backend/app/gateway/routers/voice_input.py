@@ -5,12 +5,11 @@ import json
 import logging
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config
-from deerflow.config.app_config import AppConfig
 from deerflow.config.voice_input_config import VoiceInputConfig
 from deerflow.utils.file_io import await_drained
 
@@ -61,11 +60,11 @@ async def _transcribe(audio: bytes, mime: str, config: VoiceInputConfig) -> str:
             # Load TLS trust before owning HTTP handles, so cancellation during
             # this filesystem work cannot leak a client built in a worker thread.
             verify = await asyncio.to_thread(httpx.create_ssl_context)
-            client = httpx.AsyncClient(timeout=config.timeout_seconds, follow_redirects=False, verify=verify)
+            client = httpx.AsyncClient(base_url=config.base_url, timeout=config.timeout_seconds, follow_redirects=False, verify=verify)
             try:
                 async with client.stream(
                     "POST",
-                    f"{config.base_url}/audio/transcriptions",
+                    "audio/transcriptions",
                     headers=headers,
                     data=data,
                     files={"file": (f"recording.{_AUDIO_TYPES[mime]}", audio, mime)},
@@ -101,13 +100,13 @@ async def _transcribe(audio: bytes, mime: str, config: VoiceInputConfig) -> str:
 
 @router.post("/transcribe", response_model=TranscriptionResponse, summary="Transcribe Composer Audio")
 @require_permission("runs", "create")
-async def transcribe_audio(request: Request, config: AppConfig = Depends(get_config)) -> TranscriptionResponse:
-    voice = config.voice_input
+async def transcribe_audio(request: Request) -> TranscriptionResponse:
+    # FastAPI resolves dependencies before the permission decorator runs.
+    voice = (await asyncio.to_thread(get_config)).voice_input
     if voice is None:
         raise HTTPException(404, "Voice input is disabled")
     mime = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if mime not in _AUDIO_TYPES:
         raise HTTPException(415, "Unsupported audio format")
-    # Authentication/authorization runs before reading any audio or contacting STT.
     audio = await _read_audio(request, voice.max_audio_bytes)
     return TranscriptionResponse(text=await _transcribe(audio, mime, voice))

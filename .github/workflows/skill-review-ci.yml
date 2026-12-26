@@ -29,7 +29,7 @@ on:
       - ".github/workflows/skill-review-ci.yml"
 
 concurrency:
-  group: skill-review-ci-${{ github.event.pull_request.number || github.ref }}
+  group: skill-review-ci-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 permissions:

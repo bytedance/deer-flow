@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -7,8 +8,12 @@ from pydantic import BaseModel, Field
 import deerflow.utils.llm_text as llm_text
 from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
 from app.gateway.deps import get_config, get_current_user_from_request
+from deerflow.agents.middlewares.model_length_termination_detectors import (
+    OllamaLengthDetector,
+    default_detectors,
+)
 from deerflow.config.app_config import AppConfig
-from deerflow.utils.oneshot_llm import run_oneshot_llm
+from deerflow.utils.oneshot_llm import run_oneshot_llm_detailed
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +29,12 @@ class InputPolishRequest(BaseModel):
 class InputPolishResponse(BaseModel):
     rewritten_text: str = Field(..., description="Polished draft text")
     changed: bool = Field(..., description="Whether the model changed the original draft")
+
+
+def _is_length_capped(message: Any) -> bool:
+    """Provider-normalized length-cap detection."""
+    detectors = (*default_detectors(), OllamaLengthDetector())
+    return any(detector.detect(message) is not None for detector in detectors)
 
 
 def _clean_rewritten_text(text: str) -> str:
@@ -43,6 +54,7 @@ def _build_system_instruction() -> str:
         "Rewrite the user's rough draft into a clearer instruction for an AI agent before it is sent.\n"
         "Do not answer the task.\n"
         "Preserve the user's language, intent, entities, file paths, URLs, code blocks, and any leading slash command prefix exactly.\n"
+        "Copy each [[DEERFLOW_REF_...]] placeholder exactly once and keep it attached to the same clause if you reorder the draft.\n"
         "Improve the draft by making the goal, scope, constraints, and desired output explicit when they are implied by the draft.\n"
         "For vague quality words such as 'better', 'good-looking', or 'polished', translate them into concrete but generic quality criteria.\n"
         "Do not invent facts, business context, tools, file names, dates, metrics, or user preferences that are not implied.\n"
@@ -92,7 +104,7 @@ async def polish_input(
         app_config=config,
     )
     try:
-        raw = await run_oneshot_llm(
+        result = await run_oneshot_llm_detailed(
             system_instruction=_build_system_instruction(),
             user_content=_build_user_content(text, body.locale),
             run_name="input_polish",
@@ -100,10 +112,14 @@ async def polish_input(
             model_name=model_name,
             thread_id=body.thread_id,
         )
-        rewritten = _clean_rewritten_text(raw)
+        rewritten = _clean_rewritten_text(result.text)
     except Exception as exc:
         logger.exception("Failed to polish input: thread_id=%s err=%s", body.thread_id, exc)
         raise HTTPException(status_code=503, detail="Failed to polish input") from exc
+
+    if _is_length_capped(result.message):
+        logger.warning("Input polish response was length-capped: thread_id=%s", body.thread_id)
+        raise HTTPException(status_code=503, detail="Failed to polish input")
 
     if not rewritten:
         raise HTTPException(status_code=503, detail="Failed to polish input")

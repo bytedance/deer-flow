@@ -31,7 +31,8 @@ from langgraph.types import Command
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
-from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge
+from app.gateway.checkpoint_lineage import checkpoint_exists
+from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
     INTERNAL_OWNER_USER_ID_HEADER_NAME,
@@ -47,18 +48,22 @@ from app.mcp_tasks.errors import PermanentNotificationError
 from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
+from deerflow.agents.middlewares.context_usage_middleware import CONTEXT_USAGE_KEY
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
+from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
+from deerflow.coordination_runtime import COORDINATION_WORKER_CONTEXT_KEY
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -85,6 +90,7 @@ from deerflow.runtime import (
     UnsupportedStrategyError,
     build_state_mutation_graph,
     run_agent,
+    serialize_channel_values_for_api,
 )
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
@@ -92,7 +98,7 @@ from deerflow.runtime.checkpoint_mode import (
     checkpoint_tuple_uses_delta,
     inject_checkpoint_mode,
 )
-from deerflow.runtime.checkpoint_state import graph_state_schema
+from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
@@ -110,6 +116,7 @@ from deerflow.runtime.secret_context import (
 from deerflow.runtime.stream_modes import normalize_stream_modes
 from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_enabled
 from deerflow.scheduler.schedules import validate_timezone
 from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_RECEIPT_VERDICT_KEY, SUBAGENT_STATUS_VALUES, SUBAGENT_STOP_REASON_VALUES, SUBAGENT_TOOL_RECEIPTS_KEY
@@ -117,7 +124,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_con
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_synthetic_hint_metadata, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
 
 if TYPE_CHECKING:
@@ -141,6 +148,13 @@ class BusyThreadConflict(HTTPException):
 
     def __init__(self, detail: str) -> None:
         super().__init__(status_code=409, detail=detail)
+
+
+class ModelNotConfigured(HTTPException):
+    """Model selection failed before run admission."""
+
+    def __init__(self, model_name: str) -> None:
+        super().__init__(status_code=400, detail=f"Model {model_name!r} is not in the configured model allowlist")
 
 
 @asynccontextmanager
@@ -168,6 +182,7 @@ _TERMINAL_RUN_STATUSES = {
     RunStatus.timeout,
     RunStatus.interrupted,
 }
+_TERMINAL_STREAM_MISSING = "missing"
 _TERMINAL_STREAM_RECOVERED = "recovered"
 _TERMINAL_STREAM_PRODUCER_EXPIRED = "producer_expired"
 
@@ -187,9 +202,14 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             # Only the scheduler's internal launch may mark a message as a
             # scheduled run prompt.
             SCHEDULED_ORIGIN_KEY,
+            # Framework-written durable projections are not caller-owned metadata.
+            "durable_context_data",
+            "durable_context_sections",
             _DYNAMIC_CONTEXT_REMINDER_KEY,
             _REMINDER_DATE_KEY,
             _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
+            COMPUTER_OBSERVATION_MARKER_KEY,
+            COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
@@ -197,6 +217,15 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             TOOL_TRANSFORMS_KEY,
             SKILL_USAGE_KEY,
             SKILL_USAGES_KEY,
+            # Written by the tool-result middleware after it validates the
+            # configured read tool and skills root. A caller-supplied copy
+            # would be trusted as skill-read evidence by extract_skills and the
+            # context-composition fallback.
+            SKILL_CONTEXT_ENTRY_KEY,
+            SKILL_CONTEXT_DENIED_KEY,
+            # Written by ContextUsageMiddleware on the response that produced
+            # the snapshot; a caller-supplied copy would display forged counts.
+            CONTEXT_USAGE_KEY,
             # Attached when a values frame is serialized, for display ordering only.
             # A replayed message carrying it back would write a thread-scoped seq
             # into the checkpoint, which a fork then re-seeds and reassigns (#4380).
@@ -216,6 +245,10 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             "run_input_source",
             "origin_task_id",
             "subagent_pending",
+            "background_task_id",
+            "worker_thread_id",
+            "background_task_title",
+            "background_task_status",
         }
     )
     | PROVENANCE_KEYS
@@ -418,6 +451,8 @@ async def _orphan_recovery_observed_after_heartbeat(
     record: RunRecord,
     run_mgr: RunManager,
     bridge: StreamBridge,
+    *,
+    check_missing_stream: bool = False,
 ) -> str | None:
     """Return why durable state proves that the stream producer is gone.
 
@@ -434,6 +469,12 @@ async def _orphan_recovery_observed_after_heartbeat(
     retain the historical conservative behavior.
     """
     refreshed = await run_mgr.get(record.run_id, user_id=record.user_id)
+    if check_missing_stream:
+        # A peer's admission snapshot can still say running after the owner
+        # finished and cleaned up. Reuse this heartbeat's owner-scoped read.
+        current = refreshed if record.store_only and refreshed is not None else record
+        if await _terminal_record_stream_missing(bridge, current):
+            return _TERMINAL_STREAM_MISSING
     if refreshed is None or not _run_is_terminal(refreshed):
         return None
     if refreshed.stop_reason in (
@@ -472,11 +513,15 @@ def _skips_input_guardrail(additional_kwargs: dict[str, Any], name: Any) -> bool
     """Whether these markers would make ``InputSanitizationMiddleware`` skip a message.
 
     Mirrors ``is_genuine_user_message`` exactly, truthiness included: a
-    ``summary`` name, or a truthy ``hide_from_ui`` without a valid human-input
-    reply. Keying off key presence instead would mark ``hide_from_ui: False``,
-    which never skipped the guardrail and so needs no mark.
+    ``summary`` name, a transient synthetic hint name (unless the untrusted or
+    framed-caller markers override it), or a truthy ``hide_from_ui`` without a
+    valid human-input reply. Keying off key presence instead would mark
+    ``hide_from_ui: False``, which never skipped the guardrail and so needs no
+    mark.
     """
     if name == _SUMMARY_MESSAGE_NAME:
+        return True
+    if is_synthetic_hint_metadata(additional_kwargs, name):
         return True
     return bool(additional_kwargs.get("hide_from_ui")) and read_human_input_response(additional_kwargs) is None
 
@@ -484,11 +529,12 @@ def _skips_input_guardrail(additional_kwargs: dict[str, Any], name: Any) -> bool
 def _mark_untrusted_framework_markers(additional_kwargs: dict[str, Any], name: Any) -> dict[str, Any]:
     """Mark a caller's message whose markers would skip the input guardrail.
 
-    ``is_genuine_user_message`` reads ``hide_from_ui`` and a human
-    ``name="summary"`` as proof the framework wrote the message, and the guardrail
-    skips those — so a caller able to set either one placed raw
-    ``<system-reminder>`` text outside the user-input boundary markers, which the
-    lead-agent prompt declares trusted internal framework data.
+    ``is_genuine_user_message`` reads ``hide_from_ui``, a human
+    ``name="summary"``, or a transient synthetic hint name as proof the framework
+    wrote the message, and the guardrail skips those — so a caller able to set
+    any of them placed raw ``<system-reminder>`` text outside the user-input
+    boundary markers, which the lead-agent prompt declares trusted internal
+    framework data.
 
     The markers are deliberately *kept*. ``hide_from_ui`` has a second,
     legitimate role: three frontend senders (quoted conversation context, sidecar
@@ -651,9 +697,16 @@ def _normalize_input_messages(
 
 #: State channels only the server writes. ``goal_outcome`` is the "goal met"
 #: record that clearing a satisfied goal writes; a caller copy would forge one.
+#: ``durable_context_snapshot`` is the durable-context anchor; a caller copy
+#: would forge the prefix the cache key is derived from.
 #: Older checkpoints can contain loop detection's record of frequency-capped
 #: tools. Reserve its channel for server-owned state.
-SERVER_OWNED_STATE_CHANNELS = frozenset({"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL})
+#: ``shared_thread_skill_view`` and its revision are written by
+#: ``SandboxMiddleware``; a caller copy could make a restricted subagent reuse
+#: the lead's thread sandbox, or forge the revision that gates that reuse.
+SERVER_OWNED_STATE_CHANNELS = frozenset(
+    {"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY}
+)
 
 #: The ``write_todos`` status contract the todo middleware renders.
 _TODO_STATUSES = frozenset({"pending", "in_progress", "completed", "blocked", "waiting"})
@@ -1241,6 +1294,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "__run_loop_detection_recorder",
             "__run_tool_promotion_recorder",
             "__run_tool_progress_recorder",
+            "__run_guardrail_recorder",
             "__run_input_control",
             "__tool_approval_runtime",
             "langgraph_auth_user",
@@ -1250,6 +1304,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             # at admission from threads_meta; a client-supplied value must
             # never survive in either run-config section.
             PROJECT_CONTEXT_KEY,
+            COORDINATION_WORKER_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
@@ -1426,6 +1481,40 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
         client_context = _sanitize_request_client_context(context["client"])
         if client_context is not None and isinstance(runtime_context, dict):
             runtime_context.setdefault("client", client_context)
+
+
+DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL = "Only an admin can set up the default agent. Put agent_name in the run context to set up your own custom agent."
+
+
+def is_default_agent_bootstrap(config: Mapping[str, Any]) -> bool:
+    """Whether this run's ``setup_agent`` would write the default agent's SOUL.md.
+
+    The lead agent binds ``setup_agent`` when ``is_bootstrap`` is set in either
+    run-config section. The tool reads ``agent_name`` from the runtime context
+    alone and writes the shared ``{base_dir}/SOUL.md`` when it is absent, so
+    that is the value checked here. A name only in ``configurable`` still
+    reaches agent assembly but not the tool, so it does not count.
+    """
+    configurable = config.get("configurable")
+    runtime_context = config.get("context")
+    sections = [section for section in (configurable, runtime_context) if isinstance(section, Mapping)]
+    if not any(section.get("is_bootstrap") for section in sections):
+        return False
+    return not (isinstance(runtime_context, Mapping) and runtime_context.get("agent_name"))
+
+
+async def may_set_up_default_agent(request: Request, internal_owner_user: Any | None) -> bool:
+    """Whether the caller may replace the default agent's SOUL.md.
+
+    That file is not owned by any user: every user's default agent reads it into
+    its system prompt. Replacing it is therefore a deployment-wide write and
+    needs an admin, like the other admin-only routes. An internal caller (an IM
+    channel or the scheduler) acts for the owner it names, so the owner's role
+    decides, and a request without a resolved owner is refused.
+    """
+    if getattr(getattr(request.state, "user", None), "system_role", None) == INTERNAL_SYSTEM_ROLE:
+        return getattr(internal_owner_user, "system_role", None) == "admin"
+    return await is_admin_user(request)
 
 
 async def resolve_trusted_internal_owner_for_attribution(request: Request, owner_user_id: str | None) -> Any | None:
@@ -1921,10 +2010,14 @@ class _RawCheckpointSnapshot:
 
     def __init__(self, config: dict[str, Any], tup: Any | None) -> None:
         self.checkpoint_exists = tup is not None
-        self.config = getattr(tup, "config", None) or config
-        checkpoint = getattr(tup, "checkpoint", None) or {}
-        self.values = dict(checkpoint.get("channel_values") or {})
-        self.metadata = dict(getattr(tup, "metadata", None) or {})
+        saved_config = getattr(tup, "config", None)
+        self.config = (saved_config if isinstance(saved_config, Mapping) else None) or config
+        raw_checkpoint = getattr(tup, "checkpoint", None)
+        checkpoint = raw_checkpoint if isinstance(raw_checkpoint, Mapping) else {}
+        channel_values = checkpoint.get("channel_values")
+        self.values = dict(channel_values) if isinstance(channel_values, Mapping) else {}
+        raw_metadata = getattr(tup, "metadata", None)
+        self.metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
         self.parent_config = getattr(tup, "parent_config", None)
         self.created_at = checkpoint.get("ts") or self.metadata.get("created_at", "")
         self.tasks: tuple = ()
@@ -1950,6 +2043,9 @@ class _RawCheckpointReadAccessor:
 
     @staticmethod
     def _gate(tup: Any) -> None:
+        metadata = getattr(tup, "metadata", None)
+        if metadata is not None and not isinstance(metadata, Mapping):
+            return
         if checkpoint_tuple_uses_delta(tup):
             raise CheckpointModeMismatchError("Thread requires delta mode; materialize and convert its checkpoints before using full mode.")
 
@@ -1957,6 +2053,26 @@ class _RawCheckpointReadAccessor:
         tup = await self.checkpointer.aget_tuple(config)
         self._gate(tup)
         return _RawCheckpointSnapshot(config, tup)
+
+    async def aget_with_pending_writes(self, config: dict[str, Any]) -> CheckpointStateRead:
+        """Full-mode degraded read retaining task confidence from the same tuple."""
+
+        tup = await self.checkpointer.aget_tuple(config)
+        self._gate(tup)
+        if tup is None:
+            return CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+        helper = CheckpointStateAccessor(graph=None, checkpointer=self.checkpointer, mode="full")
+        snapshot = _RawCheckpointSnapshot(config, tup)
+        materializable = helper._has_materializable_shape(tup)
+        classification = await helper._classify_head(tup) if materializable else "unresolved"
+        writes, writes_known, statuses = helper._read_pending_task_statuses(tup, snapshot)
+        raw_config = getattr(tup, "config", None)
+        raw_configurable = raw_config.get("configurable", {}) if isinstance(raw_config, Mapping) else {}
+        configurable = raw_configurable if isinstance(raw_configurable, Mapping) else {}
+        raw_checkpoint = getattr(tup, "checkpoint", None)
+        checkpoint = raw_checkpoint if isinstance(raw_checkpoint, Mapping) else {}
+        checkpoint_id = configurable.get("checkpoint_id") or checkpoint.get("id")
+        return CheckpointStateRead(snapshot, checkpoint_id if isinstance(checkpoint_id, str) else None, writes, writes_known, False, False, classification, statuses)
 
     async def ahistory(self, config: dict[str, Any], *, limit: int | None = None) -> list[_RawCheckpointSnapshot]:
         if limit is not None and limit <= 0:
@@ -2537,8 +2653,9 @@ class RunStart:
     and it is never cleared.
 
     A managed coordination worker's run is admitted by the task driver, so a
-    request on that thread is never the creator. Its ``reused`` still comes
-    from the record, as the wait route's response shape did before.
+    request on that thread is never the creator. Its ``reused`` reports
+    whether managed chat had already accepted this input (same message ID or
+    resume key), rather than run admission reuse.
     """
 
     record: RunRecord
@@ -2667,10 +2784,7 @@ async def start_run_reporting_reuse(
     if model_name:
         resolved = app_config.get_model_config(model_name)
         if resolved is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Model {model_name!r} is not in the configured model allowlist",
-            )
+            raise ModelNotConfigured(model_name)
 
     owner_user_id = get_trusted_internal_owner_user_id(request)
     # Stateless run endpoints carry thread_id in the request *body*, so the
@@ -2712,12 +2826,12 @@ async def start_run_reporting_reuse(
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     from app.gateway.coordination_workers import direct_worker_run, managed_task
-    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WORKER_CHECKPOINT_RUN
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, WORKER_CHECKPOINT_RUN
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
-            record = await direct_worker_run(request, task_id, body, idempotency_key)
-            return RunStart(record, created=False, reused=bool(record.idempotency_reused))
+            record, reused = await direct_worker_run(request, task_id, body, idempotency_key)
+            return RunStart(record, created=False, reused=reused)
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -2798,6 +2912,7 @@ async def start_run_reporting_reuse(
         run_metadata = _admit_scheduler_metadata(body.metadata, trusted=scheduled_task_runtime is not None)
         run_metadata.pop(RUN_GRANT_METADATA, None)
         run_metadata.pop(WORKER_CHECKPOINT_RUN, None)
+        run_metadata.pop(WAKEUP_PARENT_RUN_METADATA, None)
         run_metadata.pop(DEERFLOW_ORIGIN_KEY, None)
         if origin is not None:
             run_metadata[DEERFLOW_ORIGIN_KEY] = origin
@@ -2812,6 +2927,7 @@ async def start_run_reporting_reuse(
             config["metadata"] = _admit_scheduler_metadata(config["metadata"], trusted=scheduled_task_runtime is not None)
             config["metadata"].pop(RUN_GRANT_METADATA, None)
             config["metadata"].pop(WORKER_CHECKPOINT_RUN, None)
+            config["metadata"].pop(WAKEUP_PARENT_RUN_METADATA, None)
             config["metadata"].pop(DEERFLOW_ORIGIN_KEY, None)
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
@@ -2897,6 +3013,9 @@ async def start_run_reporting_reuse(
                 assistant_id=body.assistant_id,
             )
         run_record_input = _canonical_run_record_input(body.input, graph_input)
+        run_record_config = redact_config_secrets(body.config)
+        if isinstance(run_record_config, dict) and isinstance(run_record_config.get("metadata"), dict):
+            run_record_config["metadata"].pop(WAKEUP_PARENT_RUN_METADATA, None)
 
         internal_owner_user = await resolve_trusted_internal_owner_for_attribution(request, owner_user_id)
         if internal_owner_user is None and owner_user_id == AUTH_DISABLED_USER_ID and is_auth_disabled():
@@ -2914,6 +3033,8 @@ async def start_run_reporting_reuse(
                 status_code=401,
                 detail=AuthErrorResponse(code=AuthErrorCode.ACCOUNT_DISABLED, message="Account disabled").model_dump(),
             )
+        if is_default_agent_bootstrap(config) and not await may_set_up_default_agent(request, internal_owner_user):
+            raise HTTPException(status_code=403, detail=DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL)
         inject_authenticated_user_context(
             config,
             request,
@@ -3045,6 +3166,8 @@ async def start_run_reporting_reuse(
                 owner_input=admitted_origin == "interactive" and not is_internal_caller and origin is None and not replay_kind,
             )
             config["context"][PROJECT_CONTEXT_KEY] = project_context
+        if getattr(request.state, "coordination_execution_id", None):
+            config["context"][COORDINATION_WORKER_CONTEXT_KEY] = True
 
         async def run_after_metadata(record: RunRecord) -> None:
             metadata_task = asyncio.create_task(
@@ -3250,10 +3373,10 @@ async def start_run_reporting_reuse(
                 if artifact_lifetime is not None:
                     await await_drained(artifact_lifetime.aclose())
             if execution_context.agent_runs is not None and run_mgr.input_store is not None:
-                from app.gateway.run_inputs import dispatch_queued_inputs
+                from app.gateway.run_inputs import dispatch_queued_inputs, thread_awaiting_reply
                 from deerflow.runtime.runs.inputs import RunInputs
 
-                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id)
+                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id, awaiting_reply=lambda: thread_awaiting_reply(request, thread_id))
 
         try:
             async with goal_thread_lock(thread_id):
@@ -3304,6 +3427,8 @@ async def start_run_reporting_reuse(
                             await reject_new_run_when_approval_pending(request, thread_id)
                         if (grant_id := getattr(request.state, "coordination_grant_id", None)) is not None:
                             run_metadata[RUN_GRANT_METADATA] = grant_id
+                        if origin and origin["kind"] == "coordination_wakeup":
+                            run_metadata[WAKEUP_PARENT_RUN_METADATA] = request.state.coordination_parent_run_id
                         return await run_mgr.create_or_reject(
                             thread_id,
                             body.assistant_id,
@@ -3317,7 +3442,7 @@ async def start_run_reporting_reuse(
                                 "input": run_record_input,
                                 **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
                                 **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
-                                "config": redact_config_secrets(body.config),
+                                "config": run_record_config,
                                 **({"conversation_references": conversation_references} if conversation_references else {}),
                             },
                             idempotency_request=idempotency_request,
@@ -3387,6 +3512,13 @@ async def start_run_reporting_reuse(
                             return RunStart(record, created=False, reused=True)
                     else:
                         return RunStart(record, created=False, reused=True)
+                if check_queue := getattr(request.state, "check_queued_run", None):
+                    # The durable slot now excludes competing turns, including on other Gateway workers.
+                    try:
+                        await check_queue(record.run_id)
+                    except BaseException:
+                        await await_drained(run_mgr.cancel(record.run_id))
+                        raise
                 worker = run_after_metadata(record)
                 answered_approval = None
                 try:
@@ -3695,7 +3827,7 @@ async def sse_consumer(
     """Async generator that yields SSE frames from the bridge.
 
     The ``finally`` block implements ``on_disconnect`` semantics, but only for
-    the stream returned by the *creating* endpoint (``apply_on_disconnect=True``):
+    the stream returned to the *creating* request (``apply_on_disconnect=True``):
 
     - ``cancel``: abort the background task on client disconnect.
     - ``continue``: let the task run; events are discarded.
@@ -3704,21 +3836,24 @@ async def sse_consumer(
     cancel-on-disconnect policy expresses the creator's intent for their own
     connection, and a read-only observer closing a join must not cancel the
     run (a runs:read-only credential would otherwise cancel without
-    runs:cancel just by disconnecting).
+    runs:cancel just by disconnecting). The ``/runs/stream`` routes pass
+    ``RunStart.created``, so a same-key retry, which streams the creator's own
+    cached record, only observes the run too.
 
     ``emit_gap_on_missing_stream`` is a separate creating-retry signal, default
     ``False``. ``create_or_reject`` sets ``record.idempotency_reused`` on the
     shared cached record and never clears it, so this function must not read
     that flag. Thread-scoped ``/runs/stream`` passes True only for this
-    request's reuse; default callers (joins, stateless ``/api/runs/stream``,
-    tests) keep ``end`` when a terminal record's stream is gone.
+    request's reuse. A valid reconnect cursor also requests replay
+    explicitly, so it receives a gap if the terminal stream is gone.
     """
     last_event_id = request.headers.get("Last-Event-ID")
-    if await _terminal_record_stream_missing(bridge, record):
-        if emit_gap_on_missing_stream:
-            # Creating-endpoint retry: a bare `end` looks like the run
-            # produced nothing. Point the client at durable state instead.
-            yield format_sse(
+
+    def missing_stream_frame() -> str:
+        if emit_gap_on_missing_stream or bridge.is_replay_cursor(last_event_id):
+            # A bare `end` can hide events the client has not seen.
+            # Point the client at durable state instead.
+            return format_sse(
                 "gap",
                 {
                     "code": "stream_replay_gap",
@@ -3729,14 +3864,17 @@ async def sse_consumer(
                     "recovery": "reload_durable_state",
                 },
             )
-            return
-        yield format_sse("end", None)
+        return format_sse("end", None)
+
+    if await _terminal_record_stream_missing(bridge, record):
+        yield missing_stream_frame()
         return
 
     gap_emitted = False
     terminal_emitted = False
     disconnect_observed = False
     expired_heartbeat_seen = False
+    stream_entry_seen = False
     try:
         async for entry in bridge.subscribe(record.run_id, last_event_id=last_event_id):
             if await request.is_disconnected():
@@ -3759,11 +3897,20 @@ async def sse_consumer(
                 return
 
             if entry is HEARTBEAT_SENTINEL:
+                # Cleanup can delete the stream after the check above but before
+                # the first read. The bridge then idles as if the producer had not
+                # published yet, so recheck once the subscription goes quiet.
+                # Keep this first-entry guard in sync with _consume_until_terminal.
                 completion_reason = await _orphan_recovery_observed_after_heartbeat(
                     record,
                     run_mgr,
                     bridge,
+                    check_missing_stream=not stream_entry_seen,
                 )
+                if completion_reason == _TERMINAL_STREAM_MISSING:
+                    terminal_emitted = True
+                    yield missing_stream_frame()
+                    return
                 if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                     if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
                         bridge,
@@ -3779,6 +3926,7 @@ async def sse_consumer(
                 yield ": heartbeat\n\n"
                 continue
 
+            stream_entry_seen = True
             expired_heartbeat_seen = False
             if entry is END_SENTINEL:
                 terminal_emitted = True
@@ -3806,16 +3954,71 @@ async def sse_consumer(
                 await await_drained(run_mgr.cancel(record.run_id))
 
 
+async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str, Any]:
+    if record.status != RunStatus.error and record.final_checkpoint_id and not record.ownership_lost:
+        try:
+            accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=record.thread_id, assistant_id=record.assistant_id, checkpoint_id=record.final_checkpoint_id)
+            snapshot = await accessor.aget(config)
+            if checkpoint_exists(snapshot):
+                return serialize_channel_values_for_api(snapshot.values)
+        except Exception:
+            logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
+    return serialize_wait_run_status(record)
+
+
+async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
+    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    if not getattr(record, "store_only", False):
+        return record
+    store = getattr(run_mgr, "_store", None)
+    get = getattr(store, "get", None)
+    if get is None:
+        return record
+    try:
+        row = get(record.run_id)
+        if hasattr(row, "__await__"):
+            row = await row
+    except Exception:
+        logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
+        return record
+    if not isinstance(row, dict):
+        return record
+    raw_status = row.get("status")
+    if raw_status:
+        try:
+            record.status = RunStatus(raw_status)
+        except ValueError:
+            pass
+    if "error" in row:
+        record.error = row.get("error")
+    if "stop_reason" in row:
+        record.stop_reason = row.get("stop_reason")
+    return record
+
+
+RUN_FAILED_FALLBACK_MESSAGE = "Run failed."
+STEP_LIMIT_FALLBACK_MESSAGE = "The run stopped at its step limit before finishing. Send a message to continue."
+
+
+def format_step_limit_fallback_message(recursion_limit: int | None = None) -> str:
+    if recursion_limit is None:
+        return STEP_LIMIT_FALLBACK_MESSAGE
+    return f"The run stopped at its step limit (recursion_limit={recursion_limit}) before finishing. Send a message to continue."
+
+
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     """Return durable status and the error envelope recognized by the SDK."""
-    result: dict[str, Any] = {"status": record.status.value, "error": record.error}
-    if record.status == RunStatus.error:
-        # A run stopped at its step limit keeps the error name of its stream
-        # error frame, so callers such as IM channels can show its message
-        # instead of a generic failure.
-        name = "GraphRecursionError" if getattr(record, "stop_reason", None) == "recursion_capped" else "RunError"
-        result["__error__"] = {"error": name, "message": record.error or "Run failed."}
-    return result
+    if record.status != RunStatus.error:
+        return {"status": record.status.value, "error": record.error}
+    is_step_limit = getattr(record, "stop_reason", None) == "recursion_capped"
+    error = record.error if isinstance(record.error, str) and record.error.strip() else None
+    if error is None:
+        error = format_step_limit_fallback_message() if is_step_limit else RUN_FAILED_FALLBACK_MESSAGE
+    # A run stopped at its step limit keeps the error name of its stream
+    # error frame, so callers such as IM channels can show its message
+    # instead of a generic failure.
+    name = "GraphRecursionError" if is_step_limit else "RunError"
+    return {"status": record.status.value, "error": error, "__error__": {"error": name, "message": error}}
 
 
 async def _wait_for_client_disconnect(request: Request, stop: asyncio.Event) -> None:
@@ -3870,10 +4073,16 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
+    # Probe in the consumer task so memory cleanup cannot run between the
+    # check and subscribe, which would recreate an empty stream.
+    if await _terminal_record_stream_missing(bridge, record):
+        return True
+
     resume_from_event_id: str | None = None
     expired_heartbeat_seen = False
     while True:
         gap_seen = False
+        stream_entry_seen = False
         entries = bridge.subscribe(record.run_id, last_event_id=resume_from_event_id)
         try:
             async for entry in entries:
@@ -3891,12 +4100,15 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                     gap_seen = True
                     break
                 if entry is HEARTBEAT_SENTINEL:
+                    # As in sse_consumer, Redis can lose the stream between EXISTS
+                    # and the first read. Each resubscription has its own window.
                     completion_reason = await _orphan_recovery_observed_after_heartbeat(
                         record,
                         run_mgr,
                         bridge,
+                        check_missing_stream=not stream_entry_seen,
                     )
-                    if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
+                    if completion_reason in (_TERMINAL_STREAM_MISSING, _TERMINAL_STREAM_RECOVERED) or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                         if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
                             bridge,
                             record.run_id,
@@ -3906,6 +4118,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                         return True
                     expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
                 else:
+                    stream_entry_seen = True
                     expired_heartbeat_seen = False
                 # Heartbeats and regular events: keep waiting for END_SENTINEL.
         finally:
@@ -3926,7 +4139,7 @@ async def wait_for_run_completion(
     *,
     apply_on_disconnect: bool,
 ) -> bool:
-    """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
+    """Wait for run completion, honouring on_disconnect.
 
     *apply_on_disconnect* is the caller's statement that this request created
     the run (``RunStart.created``). Only then does a disconnect apply the
@@ -3959,8 +4172,8 @@ async def wait_for_run_completion(
     Both helper tasks are stopped before this function returns.
 
     Returns:
-        ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
-        state), ``False`` when the client disconnected first.  Callers must
+        ``True`` when the run completed, even if its stream was already
+        cleaned up, ``False`` when the client disconnected first.  Callers must
         skip checkpoint serialization on ``False`` so a partial checkpoint
         is not returned as a normal response.
 
@@ -3968,9 +4181,6 @@ async def wait_for_run_completion(
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
-    if await _terminal_record_stream_missing(bridge, record):
-        return True
-
     completed = False
     disconnect_observed = False
     stop_watching = asyncio.Event()
