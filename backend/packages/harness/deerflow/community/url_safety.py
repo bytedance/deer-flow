@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 import string
 from collections.abc import Callable
@@ -12,7 +13,9 @@ import idna
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 _BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
-_FORBIDDEN_HOST_CHARS = frozenset("#/<>?@[\\]^|%")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WHITESPACE_RE = re.compile(r"\s")
+_INVALID_HOST_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s#/<>?@\[\\\]^|%]")
 _IPV4_BASE_DIGITS = {
     8: frozenset(string.octdigits),
     10: frozenset(string.digits),
@@ -23,18 +26,21 @@ _HTTP_URL = TypeAdapter(AnyHttpUrl)
 
 
 def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    return _CONTROL_CHARS_RE.search(value) is not None
 
 
 def _normalize_hostname(host: str) -> str | None:
-    """Canonicalize whitespace, UTS #46 IDNA mappings, case, and trailing dots.
+    """Canonicalize whitespace, UTS #46 / IDNA2008 A-labels, case, and trailing dots.
 
-    Returns ``None`` when the hostname contains parser-divergence characters
-    (percent-encoding, control characters, whitespace, or forbidden host
-    delimiters) or fails UTS #46 / IDNA2008 validation, so callers fail closed.
+    Returns an ASCII hostname (Punycode A-labels for internationalized names) so
+    DNS resolution uses the same IDNA2008 target as ``httpx`` and ``pydantic``,
+    rather than Python ``socket``'s IDNA2003 encoding. Returns ``None`` when the
+    hostname contains parser-divergence characters (percent-encoding, control
+    characters, whitespace, or forbidden host delimiters) or fails UTS #46 /
+    IDNA2008 validation, so callers fail closed.
     """
     raw = host.strip()
-    if not raw or _has_control_chars(raw) or any(ch.isspace() for ch in raw) or any(ch in _FORBIDDEN_HOST_CHARS for ch in raw):
+    if not raw or _INVALID_HOST_CHARS_RE.search(raw) is not None:
         return None
     try:
         # UTS #46 mapping is context-sensitive; run it before lowercasing.
@@ -42,13 +48,11 @@ def _normalize_hostname(host: str) -> str | None:
     except UnicodeError:
         return None
     normalized = remapped.lower().rstrip(".")
-    if not normalized or _has_control_chars(normalized) or any(ch.isspace() for ch in normalized) or any(ch in _FORBIDDEN_HOST_CHARS for ch in normalized):
+    if not normalized or _INVALID_HOST_CHARS_RE.search(normalized) is not None:
         return None
     if not normalized.isascii():
         try:
-            for label in normalized.split("."):
-                if label and not label.isascii():
-                    idna.encode(label)
+            normalized = idna.encode(normalized).decode("ascii")
         except UnicodeError:
             return None
     return normalized
@@ -216,7 +220,7 @@ def resolve_public_addresses(
         candidates = [literal_ip]
     else:
         resolve = resolver or resolve_host_addresses
-        candidates = resolve(hostname)
+        candidates = resolve(normalized_host)
         if not candidates:
             raise ValueError("Error: URL host could not be resolved")
 
@@ -248,7 +252,7 @@ def _parse_url(value: str) -> ParseResult | None:
     except ValueError:
         return None
     netloc = parsed.netloc
-    if "\\" in netloc or netloc.count("@") > 1 or any(ch.isspace() for ch in netloc):
+    if "\\" in netloc or netloc.count("@") > 1 or _WHITESPACE_RE.search(netloc) is not None:
         return None
     userinfo, _, _ = netloc.rpartition("@")
     if "[" in userinfo or "]" in userinfo:

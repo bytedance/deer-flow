@@ -340,19 +340,69 @@ def test_resolve_public_addresses_blocks_localhost_subdomains_idna_dots_and_nonc
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "expected_host"),
     [
-        "https://b\u00fccher.example/path",
-        "https://stra\u00dfe.de/",
-        "https://\u4f8b\u5b50.\u6d4b\u8bd5/",
-        "https://docs.example/catalog?filter[tag][]=api#details[1]",
+        ("https://b\u00fccher.example/path", "xn--bcher-kva.example"),
+        ("https://stra\u00dfe.de/", "xn--strae-oqa.de"),
+        ("https://STRA\u00dfE.DE./", "xn--strae-oqa.de"),
+        ("https://stra\u00dfe\u3002de/", "xn--strae-oqa.de"),
+        ("https://\u03b2\u03cc\u03bb\u03bf\u03c2.com/", "xn--nxasmm1c.com"),
+        ("https://\u4f8b\u5b50.\u6d4b\u8bd5/", "xn--fsqu00a.xn--0zwm56d"),
+        ("https://docs.example/catalog?filter[tag][]=api#details[1]", "docs.example"),
     ],
 )
-def test_legitimate_idn_and_bracketed_query_urls_remain_allowed(url):
+def test_legitimate_idn_and_bracketed_query_urls_remain_allowed(url, expected_host):
     public = [ipaddress.ip_address("93.184.216.34")]
+    looked_up = []
+
+    def resolver(host):
+        looked_up.append(host)
+        return public
 
     assert safe_public_result_url(url) == url
-    assert validate_public_http_url(url, resolver=lambda _host: public) is None
+    assert validate_public_http_url(url, resolver=resolver) is None
+    assert looked_up == [expected_host]
+
+
+@pytest.mark.parametrize(
+    ("hostname", "expected_host"),
+    [
+        ("stra\u00dfe.de", "xn--strae-oqa.de"),
+        ("STRA\u00dfE.DE.", "xn--strae-oqa.de"),
+        ("b\u00fccher.example", "xn--bcher-kva.example"),
+        ("\u03b2\u03cc\u03bb\u03bf\u03c2.com", "xn--nxasmm1c.com"),
+    ],
+)
+def test_resolve_public_addresses_passes_idna2008_ascii_host_to_resolver(hostname, expected_host):
+    public = [ipaddress.ip_address("93.184.216.34")]
+    looked_up = []
+
+    def resolver(host):
+        looked_up.append(host)
+        return public
+
+    assert resolve_public_addresses(hostname, resolver=resolver) == public
+    assert looked_up == [expected_host]
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "a..stra\u00dfe.de",
+        ".stra\u00dfe.de",
+        f"stra\u00dfe.{'a' * 64}.de",
+        f"{'.'.join(['\u00e4'] * 40)}.com",
+    ],
+)
+def test_invalid_idn_structure_fails_closed_without_dns(hostname):
+    url = f"https://{hostname}/"
+
+    assert safe_public_result_url(url) == ""
+    error = validate_public_http_url(url, resolver=_must_not_resolve_blocked_host)
+    assert error is not None
+    assert error.startswith("Error: Refusing to fetch ")
+    with pytest.raises(ValueError, match="Refusing to connect to "):
+        resolve_public_addresses(hostname, resolver=_must_not_resolve_blocked_host)
 
 
 @pytest.mark.parametrize("hostname", ["localhost.example", "notlocalhost.example"])
