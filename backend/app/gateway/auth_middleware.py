@@ -18,6 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
+from app.gateway.a2a.protocol import A2A_AGENT_CARD_PATHS
 from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse
 from app.gateway.auth_disabled import (
     AUTH_SOURCE_AUTH_DISABLED,
@@ -65,6 +66,10 @@ def _is_public(path: str, method: str = "GET") -> bool:
     # A share token grants only these reads. Forks and any future write routes
     # under /shares still pass through session authentication and permissions.
     if method in {"GET", "HEAD"} and re.fullmatch(r"/api/shares/[A-Za-z0-9_-]{43}(?:/artifacts/.+)?", path):
+        return True
+    # A2A Agent Cards are discovery documents; the JSON-RPC endpoint itself
+    # remains authenticated and permission-checked.
+    if method in {"GET", "HEAD"} and path.rstrip("/") in A2A_AGENT_CARD_PATHS:
         return True
     stripped = path.rstrip("/")
     if stripped in _PUBLIC_EXACT_PATHS:

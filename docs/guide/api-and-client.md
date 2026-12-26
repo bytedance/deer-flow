@@ -69,6 +69,8 @@ thread, run, and project operations. A valid PAT can call
 PostgreSQL. Revocation takes effect on the next request.
 [PAT API reference](../../backend/docs/API.md#personal-access-tokens)
 
+Other agents can call DeerFlow through the [Agent2Agent (A2A) protocol](a2a.md), using the same personal access tokens for Bearer authentication.
+
 A CI pipeline can deploy agents, schedules, and managed subagents with their
 respective scopes. Set `agents_api.enabled` to `true` in `config.yaml` to use
 the agent management API. The PAT exception for admin operations applies only to
