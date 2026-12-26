@@ -250,6 +250,12 @@ def _make_harness_guard_middleware():
     return HarnessGuardMiddleware()
 
 
+def _make_tool_progress_middleware():
+    from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+
+    return ToolProgressMiddleware()
+
+
 # Single source of truth for "which middlewares declare a release policy" so
 # the existence check and the construct-call-hash check below can never drift
 # apart into two separately-maintained middleware lists. Every entry here is
@@ -286,6 +292,7 @@ _MIDDLEWARE_DECLARATIONS = [
     ("deerflow.agents.middlewares.dynamic_context_middleware", "DynamicContextMiddleware", _make_dynamic_context_middleware),
     ("deerflow.agents.middlewares.dynamic_context_middleware", "SubagentDateContextMiddleware", _make_subagent_date_context_middleware),
     ("deerflow.agents.middlewares.harness_guard_middleware", "HarnessGuardMiddleware", _make_harness_guard_middleware),
+    ("deerflow.agents.middlewares.tool_progress_middleware", "ToolProgressMiddleware", _make_tool_progress_middleware),
 ]
 
 
@@ -509,5 +516,57 @@ def test_each_harness_guard_policy_field_changes_assembly_identity(field, value)
 
     original = HarnessGuardMiddleware(HarnessGuardConfig())
     changed = HarnessGuardMiddleware(HarnessGuardConfig(**{field: value}))
+    assert original.release_policy_parameters() != changed.release_policy_parameters()
+    assert _middleware_fingerprint(original) != _middleware_fingerprint(changed)
+
+
+def test_tool_progress_policy_is_declared_not_probed():
+    from deerflow.agents.assembly_descriptor import describe_middleware
+    from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+    from deerflow.config.tool_progress_config import ToolProgressConfig
+
+    default_progress = ToolProgressMiddleware()
+    explicit_default = ToolProgressMiddleware.from_config(ToolProgressConfig())
+    expected = {
+        "stagnation_threshold": 3,
+        "warn_escalation_count": 2,
+        "inject_assessment": True,
+        "jaccard_threshold": 0.8,
+        "min_words": 10,
+        "exempt_tools": ["ask_clarification", "computer_observe", "present_files", "task", "write_todos"],
+        "max_tracked_threads": 100,
+    }
+
+    assert collect_release_policies([default_progress]) == {"ToolProgressMiddleware": expected}
+    descriptor = describe_middleware(default_progress)
+    assert descriptor.policy_parameters == expected
+    assert "probed" not in descriptor.policy_parameters
+    assert _middleware_fingerprint(default_progress) == _middleware_fingerprint(explicit_default)
+
+    first = ToolProgressMiddleware.from_config(ToolProgressConfig(exempt_tools={"b", "a"}))
+    second = ToolProgressMiddleware.from_config(ToolProgressConfig(exempt_tools={"a", "b"}))
+    assert first.release_policy_parameters()["exempt_tools"] == ["a", "b"]
+    assert second.release_policy_parameters()["exempt_tools"] == ["a", "b"]
+    assert _middleware_fingerprint(first) == _middleware_fingerprint(second)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("stagnation_threshold", 5),
+        ("warn_escalation_count", 3),
+        ("inject_assessment", False),
+        ("jaccard_similarity_threshold", 0.6),
+        ("min_word_count_for_similarity", 20),
+        ("exempt_tools", {"task"}),
+        ("max_tracked_threads", 200),
+    ],
+)
+def test_each_tool_progress_policy_field_changes_assembly_identity(field, value):
+    from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+    from deerflow.config.tool_progress_config import ToolProgressConfig
+
+    original = ToolProgressMiddleware.from_config(ToolProgressConfig())
+    changed = ToolProgressMiddleware.from_config(ToolProgressConfig(**{field: value}))
     assert original.release_policy_parameters() != changed.release_policy_parameters()
     assert _middleware_fingerprint(original) != _middleware_fingerprint(changed)

@@ -362,6 +362,35 @@ class TestLeadAgentAssembly:
         assert guard_descriptor.policy_parameters == {"config": app_config.harness_guard.model_dump(mode="python")}
         assert baseline.descriptor.fingerprint != updated.descriptor.fingerprint
 
+    def test_tool_progress_config_changes_assembled_lead_descriptor(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.tool_progress_config import ToolProgressConfig
+        from deerflow.extensions import bind_agent_build_extensions
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        observer_extensions = self._extensions_with_an_agent_assembly_observer()
+        app_config.tool_progress = ToolProgressConfig(enabled=True)
+
+        with bind_agent_build_extensions(observer_extensions):
+            baseline = assemble_lead_agent({"configurable": {"thread_id": "t-progress"}})
+
+        app_config.tool_progress = ToolProgressConfig(enabled=True, stagnation_threshold=5, exempt_tools={"task"})
+        with bind_agent_build_extensions(observer_extensions):
+            updated = assemble_lead_agent({"configurable": {"thread_id": "t-progress"}})
+
+        progress_descriptor = next(mw for mw in updated.descriptor.middlewares if mw.name == "ToolProgressMiddleware")
+        assert "probed" not in progress_descriptor.policy_parameters
+        assert progress_descriptor.policy_parameters == {
+            "stagnation_threshold": 5,
+            "warn_escalation_count": 2,
+            "inject_assessment": True,
+            "jaccard_threshold": 0.8,
+            "min_words": 10,
+            "exempt_tools": ["task"],
+            "max_tracked_threads": 100,
+        }
+        assert baseline.descriptor.fingerprint != updated.descriptor.fingerprint
+
 
 class TestFactoryConsumersUnwrapTheGraph:
     """A missed unwrap fails at request time, not at import time."""
