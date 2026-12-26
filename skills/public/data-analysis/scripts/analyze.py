@@ -19,7 +19,7 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -49,10 +49,10 @@ class ExportOverInputError(ValueError):
     """The export destination refers to one of the source files."""
 
 
-def compute_files_hash(files: list[str]) -> str:
+def compute_files_hash(files: Iterable[str]) -> str:
     """Hash the ordered names and contents that determine the loaded table map."""
-    # Older generations could silently omit a requested input.
-    hasher = hashlib.sha256(b"data-analysis-inputs-v3\0")
+    # Older generations could contain bytes read after the cache key was computed.
+    hasher = hashlib.sha256(b"data-analysis-inputs-v4\0")
     for file_path in files:
         name = os.fsencode(os.path.basename(file_path))
         hasher.update(len(name).to_bytes(8, "big"))
@@ -166,6 +166,23 @@ def _prepare_cache_manifest(
             os.unlink(temporary)
 
 
+def _snapshot_inputs(files: list[str], directory: Path) -> dict[str, str]:
+    """Keep duplicate basenames separate and retain the source paths for errors."""
+    copies = {}
+    for index, source in enumerate(files):
+        folder = directory / str(index)
+        target = folder / os.path.basename(source)
+        try:
+            folder.mkdir()
+            shutil.copyfile(source, target)
+        except FileNotFoundError as exc:
+            raise ValueError(f"File not found: {source}") from exc
+        except OSError as exc:
+            raise ValueError(f"Failed to copy input '{source}': {exc}") from exc
+        copies[str(target)] = source
+    return copies
+
+
 @contextmanager
 def open_analysis_cache(files: list[str]):
     """Own a read-only analysis connection backed by an immutable generation."""
@@ -191,7 +208,12 @@ def open_analysis_cache(files: list[str]):
     try:
         logger.info("Loading files into a private cache generation...")
         con = duckdb.connect(str(database))
-        table_map = load_files(con, files)
+        # Rechecking the live paths after import would miss a save followed
+        # by a restore. Hash the same private copies that the readers open.
+        with tempfile.TemporaryDirectory() as staging:
+            copies = _snapshot_inputs(files, Path(staging))
+            same_inputs = compute_files_hash(copies) == files_hash
+            table_map = load_files(con, copies)
         if not table_map:
             logger.error("No tables were loaded. Check file paths and formats.")
             raise SystemExit(1)
@@ -200,6 +222,10 @@ def open_analysis_cache(files: list[str]):
         # Never expose a database still owned by a writer, including the first
         # invocation's analysis action. Other processes may already be readers.
         con = duckdb.connect(str(database), read_only=True)
+        if not same_inputs:
+            logger.warning("Inputs changed during import. Skipping cache publication.")
+            yield con, table_map
+            return
         destination = root / f"{files_hash}.json"
         with _prepare_cache_manifest(root, generation, table_map) as temporary:
             # Replacement may succeed before an interruption reaches Python.
@@ -248,36 +274,44 @@ def _allocate_table_names(name: str, table_map: dict[str, str]) -> tuple[str, st
     return alias, table_name
 
 
-def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, str]:
+def load_files(
+    con: duckdb.DuckDBPyConnection, files: list[str] | dict[str, str]
+) -> dict[str, str]:
     """
     Load Excel/CSV files into DuckDB tables.
 
+    Accept paths or an ordered mapping from private copies to source paths.
     Returns unique lookup aliases mapped to their canonical SQL table names.
     """
     table_map: dict[str, str] = {}
 
     for file_path in files:
+        original = files[file_path] if isinstance(files, dict) else file_path
         if not os.path.exists(file_path):
-            raise ValueError(f"File not found: {file_path}")
+            raise ValueError(f"File not found: {original}")
 
         ext = os.path.splitext(file_path)[1].lower()
 
         if ext in (".xlsx", ".xls"):
-            _load_excel(con, file_path, table_map)
+            _load_excel(con, file_path, table_map, original=original)
         elif ext == ".csv":
-            _load_csv(con, file_path, table_map)
+            _load_csv(con, file_path, table_map, original=original)
         else:
-            raise ValueError(f"Unsupported file format: {ext} ({file_path})")
+            raise ValueError(f"Unsupported file format: {ext} ({original})")
 
     return table_map
 
 
 def _load_excel(
-    con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
+    con: duckdb.DuckDBPyConnection,
+    file_path: str,
+    table_map: dict[str, str],
+    *,
+    original: str | None = None,
 ) -> None:
     """Load all sheets from an Excel file into DuckDB tables."""
     if os.path.splitext(file_path)[1].lower() == ".xls":
-        _load_legacy_excel(con, file_path, table_map)
+        _load_legacy_excel(con, file_path, table_map, original=original)
         return
 
     con.execute("INSTALL spatial; LOAD spatial;")
@@ -314,7 +348,11 @@ def _load_excel(
 
 
 def _load_legacy_excel(
-    con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
+    con: duckdb.DuckDBPyConnection,
+    file_path: str,
+    table_map: dict[str, str],
+    *,
+    original: str | None = None,
 ) -> None:
     """Read BIFF workbooks with xlrd through pandas, preserving inferred types."""
     try:
@@ -329,7 +367,7 @@ def _load_legacy_excel(
     try:
         workbook = pandas.ExcelFile(file_path, engine="xlrd")
     except Exception as exc:
-        logger.warning(f"  Failed to load workbook '{file_path}': {exc}")
+        logger.warning(f"  Failed to load workbook '{original or file_path}': {exc}")
         return
 
     with workbook:
@@ -394,7 +432,11 @@ def _csv_source(file_path: str):
 
 
 def _load_csv(
-    con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
+    con: duckdb.DuckDBPyConnection,
+    file_path: str,
+    table_map: dict[str, str],
+    *,
+    original: str | None = None,
 ) -> None:
     """Load a CSV file into a DuckDB table."""
     base_name = os.path.splitext(os.path.basename(file_path))[0]
@@ -421,7 +463,9 @@ def _load_csv(
                 "the file is not valid UTF-8. Convert it to UTF-8 (for example, "
                 'save it as "CSV UTF-8" in Excel) and run the analysis again.'
             )
-        raise ValueError(f"Failed to load CSV '{file_path}': {reason}") from e
+        raise ValueError(
+            f"Failed to load CSV '{original or file_path}': {reason}"
+        ) from e
 
 
 def _is_readable_non_utf8(file_path: str) -> bool:

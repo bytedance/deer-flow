@@ -186,7 +186,7 @@ def test_cli_does_not_publish_partial_input(
     failed = query(second, "SELECT SUM(value) AS total FROM report")
     assert failed.returncode == 1, failed.stdout + failed.stderr
     assert diagnostic in failed.stderr
-    assert bad_name in failed.stderr
+    assert str(second) in failed.stderr
     assert not export.exists()
     generations = tmp_path / ".data-analysis-cache" / "generations-v1"
     assert not list(generations.iterdir())

@@ -118,9 +118,44 @@ def test_relocating_the_same_named_inputs_reuses_cache(analysis, tmp_path):
     relocated.write_bytes(first.read_bytes())
     key = analysis["compute_files_hash"]([str(first)])
     # The pre-#9215 loader cached two 2025 rows under this key for these bytes.
-    legacy_key = "c7c61b7761d92a6173ad13c644ade10132e26384be48da6769d9e56604d6c279"
-    assert key != legacy_key
+    hive_key = "c7c61b7761d92a6173ad13c644ade10132e26384be48da6769d9e56604d6c279"
+    # The subsequent loader could cache another version saved during import.
+    live_path_key = "bcc1c64a2d6590f7af8a311de1b44d3cc8a7b64e176a19266d8dd3faed1a8a72"
+    assert key not in {hive_key, live_path_key}
     assert key == analysis["compute_files_hash"]([str(relocated)])
+
+
+@pytest.mark.parametrize(
+    "save_at", ["_open_cached_generation", "load_files"], ids=["replace", "restore"]
+)
+def test_save_during_import_does_not_change_an_archived_csv(
+    analysis, tmp_path, monkeypatch, save_at
+):
+    live = Path(csv_file(tmp_path / "live", "sales.csv", 100))
+    archive = csv_file(tmp_path / "archive", "sales.csv", 100)
+    replacement = Path(csv_file(tmp_path, "next.csv", 900))
+    scope = analysis["main"].__globals__
+    scope["CACHE_DIR"] = str(tmp_path / "cache")
+    original = scope[save_at]
+
+    def save(*args):
+        replacement.replace(live)
+        try:
+            return original(*args)
+        finally:
+            # A second save can restore the original bytes before publication.
+            if save_at == "load_files":
+                live.write_bytes(Path(archive).read_bytes())
+
+    with monkeypatch.context() as patch:
+        patch.setitem(scope, save_at, save)
+        with analysis["open_analysis_cache"]([str(live)]):
+            assert not replacement.exists()
+
+    for _ in range(2):
+        with analysis["open_analysis_cache"]([archive]) as (con, _):
+            assert con.execute("SELECT value FROM sales").fetchall() == [(100,)]
+        scope["load_files"] = lambda *_: pytest.fail("stable archive must be cached")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX surrogateescaped filenames")

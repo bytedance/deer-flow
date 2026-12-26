@@ -537,6 +537,8 @@ def test_main_closes_connection_without_swallowing_unexpected_errors(
 def test_empty_cache_is_closed_before_removal(
     analysis, opened_connections, tmp_path, monkeypatch
 ):
+    source = tmp_path / "input.csv"
+    source.write_bytes(b"id\n1\n")
     namespace = analysis["main"].__globals__
     monkeypatch.setitem(namespace, "CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setitem(namespace, "load_files", lambda con, files: {})
@@ -554,12 +556,12 @@ def test_empty_cache_is_closed_before_removal(
     monkeypatch.setitem(
         namespace,
         "shutil",
-        SimpleNamespace(rmtree=remove_closed_generation),
+        SimpleNamespace(rmtree=remove_closed_generation, copyfile=shutil.copyfile),
     )
     monkeypatch.setattr(
         sys,
         "argv",
-        [str(SCRIPT), "--files", str(tmp_path / "missing.csv"), "--action", "inspect"],
+        [str(SCRIPT), "--files", str(source), "--action", "inspect"],
     )
     with pytest.raises(SystemExit) as error:
         analysis["main"]()

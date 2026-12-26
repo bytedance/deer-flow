@@ -330,6 +330,12 @@ The script automatically caches loaded data to avoid re-parsing files on every c
 - Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
 
+On a cache miss, allow temporary space for one copy of each input in addition
+to the database. The script hashes and imports the same private copies, then
+removes them. If their contents differ from the initial lookup, the command
+can still return results but leaves them uncached. Rerun after saving finishes
+if you need the final version. Caches built before this check rebuild on demand.
+
 Concurrent cold calls may build separate complete generations. Failed private
 builds are removed, while complete generations are retained so active readers
 remain valid. Stop analyses before manually clearing `.data-analysis-cache/`;
