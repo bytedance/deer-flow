@@ -129,6 +129,95 @@ def next_run_at(
     raise ValueError(f"Unsupported schedule_type: {schedule_type}")
 
 
+def _parse_stored_instant(value: object) -> datetime | None:
+    """Parse a persisted cursor the way the repository coerces it back.
+
+    The SQL repository serializes task timestamps as ISO strings and treats
+    a stored string without an offset as UTC (``_coerce_datetime``), so a
+    cursor that lost its offset must not shift by the local offset. A value
+    the repository could not have produced (None, non-string garbage) yields
+    None and the caller falls back to the plain computation.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if not isinstance(value, str):
+        return None
+    try:
+        text = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _next_fixed_time_after_consumed_date(
+    cron_expr: str,
+    zone: ZoneInfo,
+    *,
+    now: datetime,
+    consumed_utc: datetime,
+) -> datetime:
+    """First fixed-time cron occurrence on a local date after the consumed one.
+
+    The scan starts after 23:59 of the consumed local date, so the next
+    occurrence is necessarily on the following local date: a five-field cron
+    fires no later than 23:59. When that candidate is already behind ``now``
+    (a cursor that stayed overdue for days), the schedule falls back to the
+    plain anchor-at-now computation instead of firing every missed date in a
+    burst — the same overdue semantics a launch from ``next_run_at`` uses.
+    """
+    consumed_local = consumed_utc.astimezone(zone)
+    start = consumed_local.replace(hour=23, minute=59, second=59, microsecond=999999)
+    candidate = croniter(cron_expr, start).get_next(datetime)
+    if candidate.tzinfo is None:
+        candidate = candidate.replace(tzinfo=zone)
+    candidate = candidate.astimezone(UTC)
+    if candidate > now:
+        return candidate
+    return next_run_at("cron", {"cron": cron_expr}, zone.key, now=now)
+
+
+def advanced_next_run_at(
+    schedule_type: str,
+    schedule_spec: dict[str, object],
+    timezone_name: str,
+    *,
+    now: datetime,
+    consumed_run_at: object,
+) -> tuple[datetime | None, str | None]:
+    """``next_run_at`` for a scheduled launch that consumed the stored cursor.
+
+    A timezone-rule update can move a fixed daily instant's UTC time between
+    the moment the schedule was admitted and the moment the stored cursor
+    fires. The cursor's occurrence has then already delivered the task's
+    single run for its nominal local date, but recomputing from ``now``
+    under the new rules can land on the same local date again and admit a
+    second launch that day. For fixed-time cron schedules (one minute and
+    one hour, one occurrence per local date), the next occurrence is taken
+    from the local date after the consumed cursor instead of from ``now``.
+    Wildcard schedules (hourly, step, range, list hours), ``interval`` and
+    ``once`` keep the anchor-at-now behavior, and a manual trial never
+    advances the cursor at all (``should_advance_schedule_cursor``).
+
+    The consumed date is read with the currently installed rules, so a rule
+    update that moves the stored instant across local midnight attributes it
+    to the neighboring date. That still launches at most one fixed-time
+    occurrence per local date, which is the contract the double launch
+    broke.
+    """
+    try:
+        validate_timezone(timezone_name)
+        if schedule_type == "cron":
+            cron_expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
+            consumed = _parse_stored_instant(consumed_run_at)
+            if consumed is not None and _is_fixed_time_cron(cron_expr):
+                zone = ZoneInfo(timezone_name)
+                return _next_fixed_time_after_consumed_date(cron_expr, zone, now=now, consumed_utc=consumed), None
+        return next_run_at(schedule_type, schedule_spec, timezone_name, now=now), None
+    except (ValueError, OverflowError, AttributeError) as exc:
+        return None, f"{UNSCHEDULABLE_ERROR_PREFIX}{exc}"
+
+
 def stored_next_run_at(
     schedule_type: str,
     schedule_spec: dict[str, object],

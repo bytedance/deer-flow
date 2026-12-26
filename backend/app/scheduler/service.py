@@ -31,7 +31,7 @@ from deerflow.runtime import ConflictError, RunRecord
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_INTERRUPTED, RUN_ERROR_LEASE_LOST, RUN_ERROR_PAUSED_WHILE_QUEUED, RUN_ERROR_QUEUE_TIMEOUT, RUN_ERROR_RESTARTED
 from deerflow.scheduler.runtime import ScheduledLaunchClaim
-from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at, validate_timezone
+from deerflow.scheduler.schedules import advanced_next_run_at, pauses_unschedulable, should_advance_schedule_cursor, validate_timezone
 from deerflow.scheduler.stop_rule import launch_prompt
 from deerflow.trace_context import ensure_trace_context
 from deerflow.utils.file_io import await_drained
@@ -630,17 +630,22 @@ class ScheduledTaskService:
         A manual run is an extra trial and must not consume the task's next
         scheduled occurrence. One-time tasks retain their existing boundary
         semantics, so only recurring manual launches keep the stored value.
-        The second value is why a stored schedule no longer computes; the
-        launch bookkeeping then pauses the task instead of raising out of the
-        poll (see ``_unschedulable_outcome``).
+        A scheduled launch consumes the stored cursor, so the schedule is
+        recomputed from it: a timezone-rule update that moves the fixed
+        instant between admission and firing must not readmit the same local
+        date's occurrence (see ``advanced_next_run_at``). The second value is
+        why a stored schedule no longer computes; the launch bookkeeping then
+        pauses the task instead of raising out of the poll (see
+        ``_unschedulable_outcome``).
         """
         if not should_advance_schedule_cursor(task["schedule_type"], trigger=trigger):
             return task.get("next_run_at"), None
-        return stored_next_run_at(
+        return advanced_next_run_at(
             task["schedule_type"],
             task["schedule_spec"],
             task["timezone"],
             now=now,
+            consumed_run_at=task.get("next_run_at"),
         )
 
     @staticmethod

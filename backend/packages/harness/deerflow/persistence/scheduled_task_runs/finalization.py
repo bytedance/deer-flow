@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import advanced_next_run_at, should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -166,7 +166,13 @@ async def finalize_occurrence(
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence; only scheduled runs and once-task boundary logic advance it.
         if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
-            task.next_run_at, schedule_error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=launched_at)
+            task.next_run_at, schedule_error = advanced_next_run_at(
+                task.schedule_type,
+                task.schedule_spec,
+                task.timezone,
+                now=launched_at,
+                consumed_run_at=task.next_run_at,
+            )
         task.lease_owner = None
         task.lease_expires_at = None
         if task.schedule_type != "once" and task.status == "running":

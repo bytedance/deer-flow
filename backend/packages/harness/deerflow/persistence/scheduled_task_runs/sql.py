@@ -24,7 +24,7 @@ from deerflow.persistence.scheduled_tasks.model import (
 )
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import advanced_next_run_at, should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
@@ -252,11 +252,12 @@ class ScheduledTaskRunRepository:
         # cadence while repairing launch bookkeeping after a crash.
         schedule_error = None
         if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger):
-            task.next_run_at, schedule_error = stored_next_run_at(
+            task.next_run_at, schedule_error = advanced_next_run_at(
                 task.schedule_type,
                 task.schedule_spec,
                 task.timezone,
                 now=launched_at,
+                consumed_run_at=task.next_run_at,
             )
         task.lease_owner = None
         task.lease_expires_at = None
@@ -792,11 +793,12 @@ class ScheduledTaskRunRepository:
                                 next_at = task.next_run_at
                                 task_status = task.status or "enabled"
                             else:
-                                next_at, schedule_error = stored_next_run_at(
+                                next_at, schedule_error = advanced_next_run_at(
                                     task.schedule_type,
                                     task.schedule_spec,
                                     task.timezone,
                                     now=now,
+                                    consumed_run_at=task.next_run_at,
                                 )
                                 task_status = "failed" if task.schedule_type == "once" else "enabled"
                             task.status = task_status
@@ -858,11 +860,12 @@ class ScheduledTaskRunRepository:
                     next_at = task.next_run_at
                 else:
                     task_status = "failed" if task.schedule_type == "once" else "enabled"
-                    next_at, schedule_error = stored_next_run_at(
+                    next_at, schedule_error = advanced_next_run_at(
                         task.schedule_type,
                         task.schedule_spec,
                         task.timezone,
                         now=now,
+                        consumed_run_at=task.next_run_at,
                     )
                 task.status = task_status
                 task.next_run_at = next_at

@@ -1,9 +1,11 @@
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from deerflow.scheduler.schedules import (
     UNSCHEDULABLE_ERROR_PREFIX,
+    advanced_next_run_at,
     next_run_at,
     normalize_cron_expression,
     parse_interval_seconds,
@@ -236,3 +238,189 @@ def test_stored_next_run_at_reports_instead_of_raising():
 )
 def test_only_a_live_recurring_task_is_paused(schedule_type, status, schedule_error, expected):
     assert pauses_unschedulable(schedule_type, status, schedule_error) is expected
+
+
+def _wall(name: str, *args: int) -> datetime:
+    return datetime(*args, tzinfo=ZoneInfo(name)).astimezone(UTC)
+
+
+def test_advanced_next_run_at_skips_consumed_date_after_timezone_rule_update():
+    """A rule update that moves the fixed instant must not readmit the same date.
+
+    Reports the #9842 shape: a daily 09:30 Africa/Casablanca task admitted
+    under one tz database fired its stored instant (08:30Z). The next
+    computation ran with updated rules, under which the same local date's
+    09:30 sits at 09:30Z — still ahead of the dispatch clock — so the
+    scheduler readmitted the occurrence and launched a second run that day.
+    The cursor is consumed: the next occurrence comes from the following
+    local date, not from the dispatch clock.
+    """
+    cursor = datetime(2027, 7, 15, 8, 30, tzinfo=UTC)
+    now = datetime(2027, 7, 15, 8, 30, 5, tzinfo=UTC)
+
+    # The plain anchor-at-now computation reproduces the double admission.
+    plain, _ = stored_next_run_at("cron", {"cron": "30 9 * * *"}, "Africa/Casablanca", now=now)
+    assert plain is not None and plain.date() == now.astimezone(ZoneInfo("Africa/Casablanca")).date()
+
+    next_at, error = advanced_next_run_at(
+        "cron",
+        {"cron": "30 9 * * *"},
+        "Africa/Casablanca",
+        now=now,
+        consumed_run_at=cursor,
+    )
+    assert error is None
+    assert next_at == _wall("Africa/Casablanca", 2027, 7, 16, 9, 30)
+
+
+def test_advanced_next_run_at_monthly_rule_update_skips_consumed_date():
+    # The monthly variant from the report: 30 9 15 * * fired its old-rules
+    # instant on the 15th; the new rules' 15th 09:30 must not run again.
+    next_at, error = advanced_next_run_at(
+        "cron",
+        {"cron": "30 9 15 * *"},
+        "Africa/Casablanca",
+        now=datetime(2027, 7, 15, 8, 30, 5, tzinfo=UTC),
+        consumed_run_at=datetime(2027, 7, 15, 8, 30, tzinfo=UTC),
+    )
+    assert error is None
+    assert next_at == _wall("Africa/Casablanca", 2027, 8, 15, 9, 30)
+
+
+def test_advanced_next_run_at_keeps_plain_result_without_a_rule_update():
+    """Consistent rules: a launch consumed the cursor, next is the ordinary cadence."""
+    zone = "Asia/Shanghai"
+    fired = datetime(2027, 7, 15, 1, 30, tzinfo=UTC)  # 09:30 +08:00
+    now = datetime(2027, 7, 15, 1, 30, 5, tzinfo=UTC)
+
+    next_at, error = advanced_next_run_at("cron", {"cron": "30 9 * * *"}, zone, now=now, consumed_run_at=fired)
+    assert error is None
+    assert next_at == next_run_at("cron", {"cron": "30 9 * * *"}, zone, now=now)
+    assert next_at == datetime(2027, 7, 16, 1, 30, tzinfo=UTC)
+
+    utc_fired = datetime(2026, 7, 15, 9, 30, tzinfo=UTC)
+    next_at, _ = advanced_next_run_at("cron", {"cron": "30 9 * * *"}, "UTC", now=utc_fired, consumed_run_at=utc_fired)
+    assert next_at == datetime(2026, 7, 16, 9, 30, tzinfo=UTC)
+
+
+def test_advanced_next_run_at_midnight_cron_does_not_skip_the_consumed_day_boundary():
+    fired = datetime(2026, 7, 15, 0, 0, tzinfo=UTC)
+    next_at, _ = advanced_next_run_at("cron", {"cron": "0 0 * * *"}, "UTC", now=fired, consumed_run_at=fired)
+    assert next_at == datetime(2026, 7, 16, 0, 0, tzinfo=UTC)
+
+
+def test_advanced_next_run_at_dst_fallback_and_spring_forward_dates():
+    """DST transition days keep the #6066 one-run-per-day outcome."""
+    # Berlin fall-back: 02:30 fired as CEST (fold=0); the repeated CET
+    # occurrence must stay skipped and the next run is the following day.
+    fired = datetime(2026, 10, 25, 0, 30, tzinfo=UTC)
+    next_at, _ = advanced_next_run_at("cron", {"cron": "30 2 * * *"}, "Europe/Berlin", now=fired, consumed_run_at=fired)
+    assert next_at == datetime(2026, 10, 26, 1, 30, tzinfo=UTC)
+
+    # Berlin spring-forward: 02:30 resolved to 03:00 CEST; the next run is
+    # the following day, not a same-day repeat.
+    fired = datetime(2027, 3, 28, 1, 0, tzinfo=UTC)
+    next_at, _ = advanced_next_run_at("cron", {"cron": "30 2 * * *"}, "Europe/Berlin", now=fired, consumed_run_at=fired)
+    assert next_at == datetime(2027, 3, 29, 0, 30, tzinfo=UTC)
+
+
+def test_advanced_next_run_at_overdue_cursor_falls_back_to_anchor_at_now():
+    """A cursor overdue by days must not fire every missed date in a burst."""
+    now = datetime(2026, 7, 15, 10, 0, tzinfo=UTC)
+    next_at, error = advanced_next_run_at(
+        "cron",
+        {"cron": "30 9 * * *"},
+        "UTC",
+        now=now,
+        consumed_run_at=datetime(2026, 7, 13, 9, 30, tzinfo=UTC),
+    )
+    assert error is None
+    assert next_at == next_run_at("cron", {"cron": "30 9 * * *"}, "UTC", now=now)
+    assert next_at == datetime(2026, 7, 16, 9, 30, tzinfo=UTC)
+
+
+def test_advanced_next_run_at_wildcard_cron_keeps_anchor_at_now():
+    """Schedules that legitimately repeat within a date are not date-skipped."""
+    now = datetime(2026, 7, 15, 5, 5, tzinfo=UTC)
+    next_at, _ = advanced_next_run_at(
+        "cron",
+        {"cron": "0 * * * *"},
+        "UTC",
+        now=now,
+        consumed_run_at=datetime(2026, 7, 15, 5, 0, tzinfo=UTC),
+    )
+    assert next_at == datetime(2026, 7, 15, 6, 0, tzinfo=UTC)
+
+
+def test_advanced_next_run_at_interval_and_once_keep_boundary_semantics():
+    now = datetime(2026, 7, 15, 5, 0, tzinfo=UTC)
+    # Interval cadence is elapsed-time based: the cursor is irrelevant.
+    next_at, _ = advanced_next_run_at(
+        "interval",
+        {"every_seconds": 60},
+        "UTC",
+        now=now,
+        consumed_run_at=datetime(2026, 7, 15, 4, 0, tzinfo=UTC),
+    )
+    assert next_at == now + timedelta(seconds=60)
+
+    # A past once run_at has no later occurrence; a future one keeps its instant.
+    next_at, _ = advanced_next_run_at(
+        "once",
+        {"run_at": "2026-07-15T04:00:00+00:00"},
+        "UTC",
+        now=now,
+        consumed_run_at=datetime(2026, 7, 15, 4, 0, tzinfo=UTC),
+    )
+    assert next_at is None
+    next_at, _ = advanced_next_run_at(
+        "once",
+        {"run_at": "2026-07-15T06:00:00+00:00"},
+        "UTC",
+        now=now,
+        consumed_run_at=datetime(2026, 7, 15, 4, 0, tzinfo=UTC),
+    )
+    assert next_at == datetime(2026, 7, 15, 6, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        datetime(2027, 7, 15, 8, 30, tzinfo=UTC),
+        "2027-07-15T08:30:00+00:00",
+        "2027-07-15T08:30:00Z",
+        # The repository coerces an offset-less stored timestamp as UTC.
+        "2027-07-15T08:30:00",
+    ],
+)
+def test_advanced_next_run_at_parses_stored_cursor_forms(cursor):
+    now = datetime(2027, 7, 15, 8, 30, 5, tzinfo=UTC)
+    next_at, error = advanced_next_run_at("cron", {"cron": "30 9 * * *"}, "Africa/Casablanca", now=now, consumed_run_at=cursor)
+    assert error is None
+    assert next_at == _wall("Africa/Casablanca", 2027, 7, 16, 9, 30)
+
+
+@pytest.mark.parametrize("cursor", [None, 123, "not-a-date"])
+def test_advanced_next_run_at_unusable_cursor_falls_back_to_plain_computation(cursor):
+    now = datetime(2026, 7, 15, 5, 5, tzinfo=UTC)
+    next_at, error = advanced_next_run_at("cron", {"cron": "30 9 * * *"}, "UTC", now=now, consumed_run_at=cursor)
+    assert error is None
+    assert next_at == next_run_at("cron", {"cron": "30 9 * * *"}, "UTC", now=now)
+
+
+def test_advanced_next_run_at_reports_instead_of_raising():
+    now = datetime(2026, 11, 8, tzinfo=UTC)
+
+    next_at, error = advanced_next_run_at("cron", {"cron": "61 * * * *"}, "UTC", now=now, consumed_run_at=now)
+    assert next_at is None
+    assert error.startswith(UNSCHEDULABLE_ERROR_PREFIX)
+
+    next_at, error = advanced_next_run_at(
+        "cron",
+        {"cron": "30 9 * * *"},
+        "Mars/Base",
+        now=now,
+        consumed_run_at=now,
+    )
+    assert next_at is None
+    assert error.startswith(UNSCHEDULABLE_ERROR_PREFIX)
