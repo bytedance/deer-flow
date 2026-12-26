@@ -52,10 +52,11 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemM
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger
+from deerflow.agents.middlewares import delegation_ledger, skill_context
+from deerflow.agents.middlewares.delegation_ledger import extract_delegations
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_content, redact_text
-from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context, render_skill_context_entry
+from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context_entry
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, without_response_chain_id
 from deerflow.agents.task_continuity.state import normalize_task_history, normalize_task_notes
 from deerflow.agents.thread_state import _DELEGATION_LEDGER_MAX_ENTRIES, TERMINAL_STATUSES, delegation_key, find_delegation_key
@@ -63,7 +64,7 @@ from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
-from deerflow.tools.artifact_registry import render_artifact_registry
+from deerflow.tools import artifact_registry
 
 _DURABLE_CONTEXT_DATA_KEY = "durable_context_data"
 # Section digests recorded on every emitted data message: the set of fields in
@@ -71,10 +72,8 @@ _DURABLE_CONTEXT_DATA_KEY = "durable_context_data"
 # message's record, so a compaction that drops the earlier messages re-triggers
 # a full refresh instead of silently losing the updates they carried.
 _DURABLE_CONTEXT_SECTIONS_KEY = "durable_context_sections"
-# Consolidation budget for the update tail: every update since the last full
-# refresh is rescued from every compaction, so past this many updates (or this
-# many accumulated bytes) the next emission restates everything still in effect
-# and the superseded updates become compressible (#7334 review).
+# Bound the update tail even when no compaction occurs. At either limit
+# the next emission restates everything still in effect (#7334 review).
 _UPDATE_CONSOLIDATION_LIMIT = 8
 _UPDATE_CONSOLIDATION_BYTES = 32 * 1024
 _DATA_BLOCK_OPEN = "<durable_context_data>"
@@ -96,6 +95,8 @@ _AUTHORITY_CONTRACT = "\n".join(
         f"A {_DATA_BLOCK_OPEN} message restates every field still in effect; an {_UPDATE_BLOCK_OPEN} message restates only the fields it lists.",
     ]
 )
+_SUMMARY_HEADING = "## Conversation summary so far"
+_TASK_NOTES_HEADING = "## Task working notes"
 # The exception names the element by position: the one that opens the data
 # message. Within that message only the renderer can emit a raw <active_goal>,
 # since every other field value is HTML-escaped. In the lead agent chain the
@@ -167,23 +168,23 @@ def _render_durable_sections(
 
     if summary_text:
         bounded_summary = _bound_text(str(summary_text), _SUMMARY_RENDER_CHAR_BUDGET)
-        sections["summary"] = f"## Conversation summary so far\n{escape(bounded_summary, quote=False)}"
+        sections["summary"] = f"{_SUMMARY_HEADING}\n{escape(bounded_summary, quote=False)}"
 
-    ledger_block = render_delegation_ledger(ledger or [])
+    ledger_block = delegation_ledger.render_delegation_ledger(ledger or [])
     if ledger_block:
         sections["delegations"] = ledger_block
 
-    skill_block = render_skill_context(skills or [])
+    skill_block = skill_context.render_skill_context(skills or [])
     if skill_block:
         sections["skills"] = skill_block
 
-    artifact_block = render_artifact_registry(artifacts or [])
+    artifact_block = artifact_registry.render_artifact_registry(artifacts or [])
     if artifact_block:
         sections["artifacts"] = artifact_block
     if task_notes is not None:
         history = normalize_task_history(task_history)
         note_data = json.dumps({"notes": normalize_task_notes(task_notes), "history_status": history.get("status", "no_compaction_yet"), "omitted_records": history.get("omitted_records", 0)}, ensure_ascii=False)
-        sections["task_notes"] = "## Task working notes\n" + escape(note_data[:12000], quote=False)
+        sections["task_notes"] = f"{_TASK_NOTES_HEADING}\n" + escape(note_data[:12000], quote=False)
     return sections
 
 
@@ -222,7 +223,10 @@ def _read_rendered_sections(body: str, digests: dict[str, str]) -> dict[str, str
     for end in chain(boundaries, (len(body),)):
         if end < start:
             continue
-        fingerprint.update(body[hashed_until:end].encode("utf-8"))
+        try:
+            fingerprint.update(body[hashed_until:end].encode("utf-8"))
+        except UnicodeEncodeError:
+            return None
         hashed_until = end
         name = names_by_digest.get(fingerprint.hexdigest()[:16])
         if name is None:
@@ -355,6 +359,85 @@ def durable_context_messages_to_rescue(candidates: list[AnyMessage], *, later: l
     if last_refresh is None:
         return [message for message in candidates if is_durable_context_data(message)]
     return [message for index, message in enumerate(candidates) if index >= last_refresh and is_durable_context_data(message)]
+
+
+def _restated_update_fields(message: AnyMessage) -> set[str]:
+    """Return only fields proved to be in this update's body, or none on ambiguity."""
+    if not isinstance(message, HumanMessage) or message.additional_kwargs.get("hide_from_ui") is not True:
+        return set()
+    content = message.content
+    if isinstance(content, list):
+        if len(content) != 1:
+            return set()
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") != "text":
+            return set()
+    text = _durable_message_text(message)
+    opening, _, rest = text.partition("\n")
+    body, _, closing = rest.rpartition("\n")
+    if opening != _UPDATE_BLOCK_OPEN or closing != _UPDATE_BLOCK_CLOSE or not body:
+        return set()
+
+    # The digest map describes the entire effective view, including fields
+    # that this update did not emit. Match the actual rendered sections.
+    digests = message.additional_kwargs.get(_DURABLE_CONTEXT_SECTIONS_KEY)
+    if not isinstance(digests, dict) or not digests:
+        return set()
+    if not all(isinstance(name, str) and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16}", value) for name, value in digests.items()):
+        return set()
+    if len(set(digests.values())) != len(digests):
+        return set()
+    sections = _read_rendered_sections(body, digests)
+    if not sections or _render_data_block(sections, replace=False) != text:
+        return set()
+    # Digests prove the bytes, but restored metadata can assign those bytes to
+    # the wrong field. Only the renderer's own heading or goal wrapper names it.
+    headers = {
+        "summary": _SUMMARY_HEADING,
+        "delegations": delegation_ledger.DELEGATION_LEDGER_HEADING,
+        "skills": skill_context.SKILL_CONTEXT_HEADING,
+        "artifacts": artifact_registry.ARTIFACT_REGISTRY_HEADING,
+        "task_notes": _TASK_NOTES_HEADING,
+    }
+    for name, section in sections.items():
+        if name == "goal":
+            if not section.startswith(f"{_ACTIVE_GOAL_OPEN}\n") or not section.endswith(f"\n{_ACTIVE_GOAL_CLOSE}"):
+                return set()
+        elif section.partition("\n")[0] != headers.get(name):
+            return set()
+    return set(sections)
+
+
+def durable_context_compaction_rescue(candidates: list[AnyMessage], *, later: list[AnyMessage], boundaries: Collection[AnyMessage] = ()) -> list[AnyMessage]:
+    """Prune fully superseded updates only on the summary side of the cutoff.
+
+    A newer update in the retained conversation may come *after* a reply
+    that depends on the older view. Only a full refresh has the existing
+    cross-cutoff replacement semantics. Normal request trimming and emission
+    accounting still use the unpruned tail. Separately rescued conversation
+    messages bound coverage too: their references may depend on the older view.
+    """
+    tail_ids = set(map(id, durable_context_messages_to_rescue(candidates, later=later)))
+    boundary_ids = set(map(id, boundaries))
+    covered: set[str] = set()
+    kept = []
+    for message in reversed(candidates):
+        if id(message) in boundary_ids:
+            covered.clear()
+        if id(message) not in tail_ids:
+            continue
+        fields = _restated_update_fields(message)
+        if not fields:
+            # A refresh or an unreadable checkpoint bounds what we can prove.
+            covered.clear()
+        elif fields <= covered:
+            continue
+        else:
+            # Only whole-field replacements can retire an earlier update.
+            # Authorization can filter skill rows individually on replay.
+            covered.update(fields & {"goal", "summary", "delegations", "artifacts", "task_notes"})
+        kept.append(message)
+    return kept[::-1]
 
 
 def durable_context_history_to_keep(messages: list[AnyMessage]) -> list[AnyMessage]:
@@ -807,9 +890,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             # earlier values standing. One that ends a field — or the first one,
             # when nothing was ever shown — restates everything still in effect
             # so omission can carry the removal. So does one that follows a long
-            # update chain: every update since the last full refresh is rescued
-            # from every compaction, so past a budget the tail is consolidated
-            # into a refresh and the superseded updates become compressible.
+            # update chain. Count every update still in history, including
+            # those a future compaction might retire.
             tail = durable_context_messages_to_rescue(messages)
             tail_updates = [message for message in tail if not is_durable_context_refresh(message)]
             tail_bytes = sum(len(str(message.content)) for message in tail_updates)

@@ -17,6 +17,8 @@ from deerflow.subagents.status_contract import (
     read_subagent_result_metadata,
 )
 
+DELEGATION_LEDGER_HEADING = "## Work already delegated"
+
 _RESULT_BRIEF_CAP = 2000
 _DESCRIPTION_CAP = 200
 _LEDGER_RENDER_CHAR_BUDGET = 6000
@@ -207,7 +209,7 @@ def render_delegation_ledger(entries: list[DelegationEntry], *, max_chars: int =
         return ""
 
     lines = [
-        "## Work already delegated",
+        DELEGATION_LEDGER_HEADING,
         "Newest entries first. In-progress work is already delegated. Completed means execution ended, not task acceptance. Retain useful work and address remaining gaps within the current budget.",
     ]
     omitted = 0

@@ -24,6 +24,8 @@ from markdown_it.helpers import parseLinkDestination
 
 from deerflow.agents.thread_state import ArtifactEntry
 
+ARTIFACT_REGISTRY_HEADING = "## Available artifact handles"
+
 _HANDLE_PREFIX = "art_"
 _HANDLE_LENGTH = 8
 
@@ -618,7 +620,7 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     from html import escape
 
     lines = [
-        "## Available artifact handles",
+        ARTIFACT_REGISTRY_HEADING,
         "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
     ]
     lines.append("Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.")
