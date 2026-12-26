@@ -284,6 +284,14 @@ external boundaries. Ordinary `type`/`value` fields remain compatible.
 `goal: null` retains its existing semantics: it clears a state update's goal,
 but does not replace a goal through run input.
 
+Each `delegations` entry requires a non-empty string `id` and a valid `status`.
+Run input and thread state updates accept strings, `null`, or omitted values
+for `run_id`, `dispatch_message_id`, `description`, and `subagent_type`. Other
+types return HTTP 400. The Gateway drops `null` descriptions and sub-agent
+types so clients can write back older entries without supplying display text.
+When a thread resumes, the ledger skips entries with an invalid ID or status
+and keeps the valid entries.
+
 A state update's optional `as_node` names the graph node recorded as the
 writer, and defaults to `manual_state_update`. It must be a name LangGraph can
 register as a node: `__start__`, `__end__`, LangGraph's other reserved names and

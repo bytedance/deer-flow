@@ -882,21 +882,16 @@ def _normalize_external_delegations(value: Any, *, location: str) -> list[dict[s
     """Reject ledger entries the reducer and renderer cannot read.
 
     ``delegations`` is a reducer channel a caller may Overwrite. ``merge_delegations``
-    keys on ``id`` and indexes ``status``, and the ledger renderer reads
-    ``description``/``subagent_type`` on every model call. A non-list value, a
-    non-object entry or a missing field raises while the state update merges —
-    failing the run with an unhandled ``TypeError``/``KeyError`` instead of a
-    400 at this boundary. On the thread-state route the bad shape would also be
-    persisted, so every later genuine ledger write would keep failing on it.
+    keys on ``(run_id, id, dispatch_message_id)`` and indexes ``status``. The
+    renderer supplies placeholders for missing display fields, so clients
+    can write back minimal entries read from older checkpoints.
 
     The id must be non-empty because it is the reducer's identity key (an empty
     id can never be matched by the runtime's write-back), and the status must be
     one the runtime produces so a caller cannot inject its own steering line into
-    the model-visible ledger. Optional fields the reducer and renderer read as
-    text are validated when present: an unhashable ``run_id`` breaks the
-    reducer's identity key, a non-string ``result_brief`` breaks the renderer's
-    length bound, and an unknown ``stop_reason`` renders guardrail-cap guidance
-    the runtime never stamped.
+    the model-visible ledger. An unhashable run or dispatch ID breaks the
+    reducer's identity key, and an unknown ``stop_reason`` renders guardrail-cap
+    guidance the runtime never stamped.
     """
     if value is None:
         return None
@@ -909,22 +904,25 @@ def _normalize_external_delegations(value: Any, *, location: str) -> list[dict[s
     for index, entry in enumerate(value):
         if not isinstance(entry, Mapping):
             raise HTTPException(status_code=400, detail=f"{location}[{index}] must be an object")
-        for field in ("id", "description", "subagent_type"):
-            if not isinstance(entry.get(field), str):
-                raise HTTPException(status_code=400, detail=f"{location}[{index}].{field} must be a string")
+        if not isinstance(entry.get("id"), str):
+            raise HTTPException(status_code=400, detail=f"{location}[{index}].id must be a string")
         if not entry["id"]:
             raise HTTPException(status_code=400, detail=f"{location}[{index}].id must be non-empty")
         status = entry.get("status")
         if not isinstance(status, str) or status not in _DELEGATION_STATUSES:
             raise HTTPException(status_code=400, detail=f"{location}[{index}].status must be one of {', '.join(sorted(_DELEGATION_STATUSES))}")
-        for field in ("run_id", "result_brief"):
+        for field in ("description", "subagent_type", "run_id", "dispatch_message_id", "result_brief"):
             optional_text = entry.get(field)
             if optional_text is not None and not isinstance(optional_text, str):
                 raise HTTPException(status_code=400, detail=f"{location}[{index}].{field} must be a string or null")
         stop_reason = entry.get("stop_reason")
         if stop_reason is not None and (not isinstance(stop_reason, str) or stop_reason not in SUBAGENT_STOP_REASON_VALUES):
             raise HTTPException(status_code=400, detail=f"{location}[{index}].stop_reason must be one of {', '.join(SUBAGENT_STOP_REASON_VALUES)}")
-        normalized.append(dict(entry))
+        item = dict(entry)
+        for field in ("description", "subagent_type"):
+            if item.get(field) is None:
+                item.pop(field, None)
+        normalized.append(item)
     return normalized
 
 
