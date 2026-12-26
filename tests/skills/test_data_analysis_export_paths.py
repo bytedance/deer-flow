@@ -47,13 +47,6 @@ def run_cached_export(tmp_path, sources, sql, output, *, encoding="utf-8"):
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(cache_dir)
 
-    def load_csv(con, files):
-        table_map = {}
-        for path in files:
-            analysis["_load_csv"](con, path, table_map)
-        return table_map
-
-    scope["load_files"] = load_csv
     with analysis["open_analysis_cache"]([str(source) for source in sources]):
         pass
     return subprocess.run(

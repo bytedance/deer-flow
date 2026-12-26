@@ -61,9 +61,9 @@ def compute_files_hash(files: list[str]) -> str:
         if extension == ".csv":
             # Older imports could take rows from a glob match or values from Hive paths.
             hasher.update(b"literal-csv-path-v2\0")
-        elif extension == ".xls":
-            # Rebuild legacy caches that might have dropped a mixed-type sheet.
-            hasher.update(b"legacy-xls-v2\0")
+        elif extension in (".xls", ".xlsx"):
+            # Older Excel generations could include only the sheets that succeeded.
+            hasher.update(b"complete-excel-v1\0")
         file_hasher = hashlib.sha256()
         try:
             with open(file_path, "rb") as f:
@@ -191,7 +191,7 @@ def open_analysis_cache(files: list[str]):
     try:
         logger.info("Loading files into a private cache generation...")
         con = duckdb.connect(str(database))
-        table_map = load_files(con, files)
+        table_map, complete = load_files(con, files)
         if not table_map:
             logger.error("No tables were loaded. Check file paths and formats.")
             raise SystemExit(1)
@@ -200,6 +200,13 @@ def open_analysis_cache(files: list[str]):
         # Never expose a database still owned by a writer, including the first
         # invocation's analysis action. Other processes may already be readers.
         con = duckdb.connect(str(database), read_only=True)
+        if not complete:
+            # Keep the readable tables for this action. The next call must
+            # retry failed sheets even if the input bytes have not changed.
+            logger.warning("Skipping cache publication after an Excel import failure.")
+            yield con, table_map
+            return
+
         destination = root / f"{files_hash}.json"
         with _prepare_cache_manifest(root, generation, table_map) as temporary:
             # Replacement may succeed before an interruption reaches Python.
@@ -248,13 +255,12 @@ def _allocate_table_names(name: str, table_map: dict[str, str]) -> tuple[str, st
     return alias, table_name
 
 
-def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, str]:
-    """
-    Load Excel/CSV files into DuckDB tables.
-
-    Returns unique lookup aliases mapped to their canonical SQL table names.
-    """
+def load_files(
+    con: duckdb.DuckDBPyConnection, files: list[str]
+) -> tuple[dict[str, str], bool]:
+    """Return the alias-to-table map and whether all inputs loaded successfully."""
     table_map: dict[str, str] = {}
+    complete = True
 
     for file_path in files:
         if not os.path.exists(file_path):
@@ -263,22 +269,22 @@ def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, st
         ext = os.path.splitext(file_path)[1].lower()
 
         if ext in (".xlsx", ".xls"):
-            _load_excel(con, file_path, table_map)
+            if not _load_excel(con, file_path, table_map):
+                complete = False
         elif ext == ".csv":
             _load_csv(con, file_path, table_map)
         else:
             raise ValueError(f"Unsupported file format: {ext} ({file_path})")
 
-    return table_map
+    return table_map, complete
 
 
 def _load_excel(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
-) -> None:
-    """Load all sheets from an Excel file into DuckDB tables."""
+) -> bool:
+    """Load the workbook's sheets and return True if all imports succeeded."""
     if os.path.splitext(file_path)[1].lower() == ".xls":
-        _load_legacy_excel(con, file_path, table_map)
-        return
+        return _load_legacy_excel(con, file_path, table_map)
 
     con.execute("INSTALL spatial; LOAD spatial;")
     import openpyxl
@@ -287,6 +293,7 @@ def _load_excel(
     sheet_names = wb.sheetnames
     wb.close()
 
+    complete = True
     for sheet_name in sheet_names:
         alias, table_name = _allocate_table_names(sheet_name, table_map)
 
@@ -310,12 +317,14 @@ def _load_excel(
                 f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({row_count} rows)"
             )
         except Exception as e:
+            complete = False
             logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
+    return complete
 
 
 def _load_legacy_excel(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
-) -> None:
+) -> bool:
     """Read BIFF workbooks with xlrd through pandas, preserving inferred types."""
     try:
         import pandas
@@ -330,8 +339,9 @@ def _load_legacy_excel(
         workbook = pandas.ExcelFile(file_path, engine="xlrd")
     except Exception as exc:
         logger.warning(f"  Failed to load workbook '{file_path}': {exc}")
-        return
+        return False
 
+    complete = True
     with workbook:
         for sheet_name in workbook.sheet_names:
             alias, table_name = _allocate_table_names(sheet_name, table_map)
@@ -367,7 +377,9 @@ def _load_legacy_excel(
                     f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({len(frame)} rows)"
                 )
             except Exception as e:
+                complete = False
                 logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
+    return complete
 
 
 @contextmanager

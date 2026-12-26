@@ -114,6 +114,35 @@ def test_legacy_xls_cache_reopens_complete_read_only_tables(
         )
 
 
+def test_failed_sheet_is_retried_with_unchanged_inputs(analysis, tmp_path, monkeypatch):
+    import pandas
+
+    cache = tmp_path / "cache"
+    analysis["main"].__globals__["CACHE_DIR"] = str(cache)
+    files = [str(FIXTURE)]
+    parse = pandas.ExcelFile.parse
+
+    def fail_one_sheet(workbook, sheet_name, **kwargs):
+        if sheet_name == "Mixed":
+            raise OSError("temporary read failure")
+        return parse(workbook, sheet_name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pandas.ExcelFile, "parse", fail_one_sheet)
+        with analysis["open_analysis_cache"](files) as (con, tables):
+            assert tables == {"owner's sales": "owner_s_sales"}
+            assert con.execute("SELECT SUM(amount) FROM owner_s_sales").fetchone() == (
+                10,
+            )
+            with pytest.raises(duckdb.Error, match="read-only"):
+                con.execute("CREATE TABLE forbidden (value INTEGER)")
+
+    assert not list((cache / "generations-v1").iterdir())
+    with analysis["open_analysis_cache"](files) as (con, tables):
+        assert tables["Mixed"] == "Mixed"
+        assert con.execute('SELECT COUNT(*) FROM "Mixed"').fetchone() == (3,)
+
+
 def test_missing_legacy_dependency_cleans_unpublished_cache(
     analysis,
     tmp_path,
@@ -273,7 +302,7 @@ def test_legacy_xls_cli_runs_offline_with_empty_extension_directory(
     assert "owner's sales" in inspected.stdout
     assert "Mixed" in inspected.stdout
 
-    # A second process reopens the published cache and reads the actual cells.
+    # A second process should only reuse a complete import.
     queried = subprocess.run(
         [
             *command,
@@ -290,6 +319,12 @@ def test_legacy_xls_cli_runs_offline_with_empty_extension_directory(
     )
     assert queried.returncode == 0, queried.stderr
     assert queried.stdout.splitlines()[2].strip() == "10"
+    if unreadable_kind:
+        assert "Failed to load workbook" in queried.stderr
+        assert str(unreadable) in queried.stderr
+        assert not list((tmp_path / "cache" / "generations-v1").iterdir())
+    else:
+        assert "Cache hit!" in queried.stderr
     assert not list((tmp_path / "extensions").rglob("*"))
 
 
