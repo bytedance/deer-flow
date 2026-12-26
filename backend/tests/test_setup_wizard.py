@@ -24,6 +24,15 @@ from wizard.writer import (
 
 
 class TestProviders:
+    def test_worldrouter_uses_versioned_chat_endpoint_and_bare_model_id(self):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "worldrouter")
+        assert provider.use == "langchain_openai:ChatOpenAI"
+        assert provider.package == "langchain-openai"
+        assert provider.env_var == "WORLDROUTER_API_KEY"
+        assert provider.models == ["claude-opus-5-5:value-lite", "claude-sonnet-4-6:value-lite", "deepseek-v4-pro", "deepseek-v4-flash"]
+        assert provider.default_model == "claude-opus-5-5:value-lite"
+        assert provider.extra_config["base_url"] == "https://inference-api.worldrouter.ai/v1"
+
     def test_llm_providers_not_empty(self):
         assert len(LLM_PROVIDERS) >= 8
 
@@ -409,6 +418,28 @@ class TestProviders:
 
 
 class TestBuildMinimalConfig:
+    def test_worldrouter_generated_config_preserves_key_reference_and_model(self):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "worldrouter")
+        config = yaml.safe_load(
+            build_minimal_config(
+                provider_use=provider.use,
+                model_name=provider.default_model,
+                display_name=provider.display_name,
+                api_key_field=provider.api_key_field,
+                env_var=provider.env_var,
+                extra_model_config=provider.extra_config_for(provider.default_model),
+            )
+        )
+        model = config["models"][0]
+        assert model["model"] == "claude-opus-5-5:value-lite"
+        assert model["api_key"] == "$WORLDROUTER_API_KEY"
+        assert model["base_url"] == "https://inference-api.worldrouter.ai/v1"
+        assert model["use"] == "langchain_openai:ChatOpenAI"
+        assert model["temperature"] == 0.7
+        assert "use_responses_api" not in model
+        assert not model.get("supports_vision", False)
+        assert not model.get("supports_thinking", False)
+
     def test_produces_valid_yaml(self):
         content = build_minimal_config(
             provider_use="langchain_openai:ChatOpenAI",
@@ -674,6 +705,17 @@ class TestThinkingSupport:
 
 
 class TestLLMStep:
+    def test_worldrouter_wizard_selects_preset_and_collects_key(self, monkeypatch):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "worldrouter")
+        monkeypatch.setattr(llm_step, "LLM_PROVIDERS", [provider])
+        monkeypatch.setattr(llm_step, "ask_choice", lambda *_args, **_kwargs: 0)
+        monkeypatch.setattr(llm_step, "ask_secret", lambda prompt: "test-worldrouter-key" if prompt == "WORLDROUTER_API_KEY" else None)
+        result = llm_step.run_llm_step()
+        assert result.model_name == "claude-opus-5-5:value-lite"
+        assert result.provider.extra_config["base_url"] == "https://inference-api.worldrouter.ai/v1"
+        assert result.provider.env_var == "WORLDROUTER_API_KEY"
+        assert result.api_key == "test-worldrouter-key"
+
     @pytest.mark.parametrize("override", [False, True])
     def test_nvidia_nim_self_hosted_config(self, monkeypatch, tmp_path, override):
         provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "nvidia")
