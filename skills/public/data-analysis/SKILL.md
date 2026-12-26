@@ -327,7 +327,8 @@ The script automatically caches loaded data to avoid re-parsing files on every c
 - On first load, files are parsed into a private DuckDB generation under the system temporary directory (.data-analysis-cache/generations-v1/). Its writer closes before a complete generation and table map become visible together through an atomic manifest replacement
 - The cache key hashes the ordered input basenames and a separate SHA256 digest of each file. Renaming, reordering, or changing inputs creates a new cache; moving unchanged, identically named inputs to another directory preserves reuse. Older flat caches are ignored and rebuilt from source without deleting the old files
 - Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Caches that may omit an input or contain CSV values inferred from directory names such as `year=2025` are rebuilt on demand.
-- If the reader skips an unreadable workbook or a failed sheet, the current command can still use the other tables. It leaves the partial import uncached so the next command retries it. Empty `.xls` sheets do not prevent caching.
+- If the reader skips an unreadable workbook or a failed sheet, `query` and `summary` can still use the readable tables. The partial import stays uncached so the next command retries it. Empty `.xls` sheets do not prevent caching.
+- `inspect` stops on a partial import because SQL names can switch sources on retry. Run `inspect` again after fixing the input or with only the readable files. Use the same files in the same order for subsequent queries.
 - Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
 

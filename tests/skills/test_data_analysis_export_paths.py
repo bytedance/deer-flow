@@ -311,7 +311,7 @@ def test_cli_rechecks_export_target_after_directory_preparation(
         ],
     )
     with duckdb.connect() as con, pytest.raises(SystemExit) as exc:
-        scope["open_analysis_cache"] = lambda files: nullcontext((con, {}))
+        scope["open_analysis_cache"] = lambda files, **kwargs: nullcontext((con, {}))
         analysis["main"]()
     assert exc.value.code == 2
     assert parent_prepared

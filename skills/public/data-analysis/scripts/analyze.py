@@ -167,7 +167,7 @@ def _prepare_cache_manifest(
 
 
 @contextmanager
-def open_analysis_cache(files: list[str]):
+def open_analysis_cache(files: list[str], *, require_complete: bool = False):
     """Own a read-only analysis connection backed by an immutable generation."""
     files_hash = compute_files_hash(files)
     root = Path(CACHE_DIR) / "generations-v1"
@@ -195,6 +195,12 @@ def open_analysis_cache(files: list[str]):
         if not table_map:
             logger.error("No tables were loaded. Check file paths and formats.")
             raise SystemExit(1)
+        if require_complete and not complete:
+            # A recovered sheet can claim a SQL name assigned to a later input.
+            raise ValueError(
+                "Incomplete Excel import. SQL table names may change on retry. "
+                "Run inspect again after fixing the input or with only readable files."
+            )
         con.close()
         con = None
         # Never expose a database still owned by a writer, including the first
@@ -313,9 +319,7 @@ def _load_excel(
             row_count = con.execute(
                 f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"
             ).fetchone()[0]
-            logger.info(
-                f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({row_count} rows)"
-            )
+            logger.info(f"  Loaded sheet '{sheet_name}' ({row_count} rows)")
         except Exception as e:
             complete = False
             logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
@@ -373,9 +377,7 @@ def _load_legacy_excel(
                 finally:
                     con.execute("SET pandas_analyze_sample = ?", [original_sample])
                 table_map[alias] = table_name
-                logger.info(
-                    f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({len(frame)} rows)"
-                )
+                logger.info(f"  Loaded sheet '{sheet_name}' ({len(frame)} rows)")
             except Exception as e:
                 complete = False
                 logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
@@ -422,9 +424,7 @@ def _load_csv(
         row_count = con.execute(
             f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"
         ).fetchone()[0]
-        logger.info(
-            f"  Loaded CSV '{base_name}' -> table '{table_name}' ({row_count} rows)"
-        )
+        logger.info(f"  Loaded CSV '{base_name}' ({row_count} rows)")
     except (duckdb.Error, OSError) as e:
         reason = str(e).strip().split("\n", 1)[0]
         # DuckDB's wording differs between versions, so decode the bytes instead.
@@ -992,7 +992,9 @@ def main():
         if args.action == "query" and args.output_file:
             _validate_export_target(args.output_file, args.files)
 
-        with open_analysis_cache(args.files) as (con, table_map):
+        with open_analysis_cache(
+            args.files, require_complete=args.action == "inspect"
+        ) as (con, table_map):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
