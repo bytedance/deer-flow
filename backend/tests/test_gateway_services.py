@@ -6967,6 +6967,22 @@ def test_context_usage_snapshot_key_is_server_owned_and_stripped_from_external_i
     assert CONTEXT_USAGE_KEY not in state_message.additional_kwargs
 
 
+def test_response_source_key_is_server_owned_and_stripped_from_external_input():
+    from app.gateway.services import _SERVER_OWNED_MESSAGE_METADATA_KEYS, normalize_input, strip_server_owned_state_metadata
+    from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
+
+    assert RESPONSE_SOURCE_KEY == "deerflow_response_model"
+    assert RESPONSE_SOURCE_KEY in _SERVER_OWNED_MESSAGE_METADATA_KEYS
+    forged = {"messages": [{"role": "user", "content": "hi", "id": "forged-source", "additional_kwargs": {RESPONSE_SOURCE_KEY: "primary", "keep": 1}}]}
+
+    (external,) = normalize_input(forged)["messages"]
+    assert RESPONSE_SOURCE_KEY not in external.additional_kwargs
+    assert external.additional_kwargs["keep"] == 1
+
+    (state_message,) = strip_server_owned_state_metadata({"messages": forged["messages"]})["messages"]
+    assert RESPONSE_SOURCE_KEY not in state_message.additional_kwargs
+
+
 def test_imported_history_key_is_server_owned_and_stripped_from_external_input():
     from app.gateway.services import _SERVER_OWNED_MESSAGE_METADATA_KEYS, normalize_input, strip_server_owned_state_metadata
     from deerflow.utils.messages import IMPORTED_HISTORY_KEY

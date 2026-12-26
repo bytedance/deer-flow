@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, override
 
 import httpx
@@ -17,6 +17,7 @@ import openai
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import (
+    ExtendedModelResponse,
     ModelCallResult,
     ModelRequest,
     ModelResponse,
@@ -32,6 +33,7 @@ from deerflow.agents.middlewares.context_window import (
     trim_messages_for_overflow,
 )
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
 from deerflow.models.response_errors import EmptyModelResponseError
@@ -49,6 +51,10 @@ _NON_CIRCUIT_FAILURE_REASONS = {"burst_rate", "empty_response"}
 # model "this run" is on cannot live on the instance.
 _FALLBACK_STATE_CONTEXT_KEY = "__deerflow_model_fallback_state"
 _CIRCUIT_DEFAULT_KEY = ""
+#: Server-owned ``AIMessage.additional_kwargs`` key naming the configured model
+#: that produced a response so cross-turn switches can verify ``resp_`` chains.
+#: Stripped from untrusted caller input at the Gateway boundary.
+RESPONSE_SOURCE_KEY = "deerflow_response_model"
 
 
 @dataclass(slots=True)
@@ -77,6 +83,91 @@ class _ModelFallbackState:
     tried: set[str] = field(default_factory=set)
     inner_budget_observed: bool = False
     inner_budget_known_models: tuple[Any, ...] = ()
+
+
+def _read_response_source(message: AIMessage) -> str | None:
+    additional_kwargs = getattr(message, "additional_kwargs", None)
+    if not isinstance(additional_kwargs, Mapping):
+        return None
+    value = additional_kwargs.get(RESPONSE_SOURCE_KEY)
+    return value if isinstance(value, str) and value else None
+
+
+def _is_resp_chain_message(message: AIMessage) -> bool:
+    response_metadata = getattr(message, "response_metadata", None)
+    if not isinstance(response_metadata, Mapping):
+        return False
+    response_id = response_metadata.get("id")
+    return isinstance(response_id, str) and response_id.startswith("resp_")
+
+
+def _needs_response_chain_clear(messages: Any, current_source: str | None) -> bool:
+    """Return True when outbound history carries a foreign or unverified ``resp_`` chain."""
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return False
+    saw_resp = False
+    latest_resp_source: str | None = None
+    saw_source = False
+    latest_source: str | None = None
+    for message in reversed(messages):
+        if not isinstance(message, AIMessage):
+            continue
+        if not saw_resp and _is_resp_chain_message(message):
+            saw_resp = True
+            latest_resp_source = _read_response_source(message)
+        if not saw_source:
+            source = _read_response_source(message)
+            if source is not None:
+                saw_source = True
+                latest_source = source
+        if saw_resp and saw_source:
+            break
+    if not saw_resp:
+        return False
+    if current_source is None:
+        return True
+    return latest_resp_source != current_source or latest_source != current_source
+
+
+def _stamp_ai_message_source(message: AIMessage, source: str) -> AIMessage:
+    additional_kwargs = message.additional_kwargs if isinstance(message.additional_kwargs, Mapping) else {}
+    if additional_kwargs.get("deerflow_error_fallback") or additional_kwargs.get(RESPONSE_SOURCE_KEY) == source:
+        return message
+    return message.model_copy(update={"additional_kwargs": {**additional_kwargs, RESPONSE_SOURCE_KEY: source}})
+
+
+def _stamp_response_source(response: ModelCallResult, source: str | None) -> ModelCallResult:
+    """Record which configured model produced the last AIMessage in ``response``."""
+    if not source:
+        return response
+    if isinstance(response, ExtendedModelResponse):
+        updated = _stamp_response_source(response.model_response, source)
+        return response if updated is response.model_response else replace(response, model_response=updated)
+    if isinstance(response, AIMessage):
+        return _stamp_ai_message_source(response, source)
+    result = getattr(response, "result", None)
+    if isinstance(result, (list, tuple)):
+        for index in range(len(result) - 1, -1, -1):
+            message = result[index]
+            if isinstance(message, AIMessage):
+                stamped = _stamp_ai_message_source(message, source)
+                if stamped is message:
+                    return response
+                updated_result = list(result)
+                updated_result[index] = stamped
+                return replace(response, result=updated_result)
+    return response
+
+
+def _strip_response_chain_ids(request: ModelRequest) -> ModelRequest:
+    """Clear OpenAI ``resp_`` chain IDs on the outbound request copy only."""
+    messages = getattr(request, "messages", None)
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return request
+    stripped = [without_response_chain_id(message) for message in messages]
+    if not any(after is not before for after, before in zip(stripped, messages, strict=True)):
+        return request
+    return replace_request_messages(request, stripped) or request
 
 
 def _raise_for_empty_response(response: ModelCallResult) -> None:
@@ -1066,11 +1157,38 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             request,
             state.active,
             apply_budget=not self._defers_fallback_budget(state, state.active),
+            clear_response_chain=False,
         )
 
-    def _prepare_fallback_request(self, request: ModelRequest, fallback: Any, *, apply_budget: bool = True) -> ModelRequest:
-        """Rebind to ``fallback`` and optionally apply the fallback's own context budget."""
+    def _response_source(self, request: ModelRequest, state: _ModelFallbackState) -> str | None:
+        """Identify the configured model that serves this request."""
+        if state.active is not None:
+            name = getattr(state.active, "name", None)
+            if isinstance(name, str) and name:
+                return name
+            return self._model_label(getattr(state.active, "model", None) or getattr(request, "model", None))
+        if isinstance(self.primary_model_name, str) and self.primary_model_name:
+            return self.primary_model_name
+        return self._model_label(getattr(request, "model", None))
+
+    def _clear_mismatched_response_chain(self, request: ModelRequest, state: _ModelFallbackState) -> ModelRequest:
+        """Clear ``resp_`` IDs when the latest response belongs to another or unknown model."""
+        if not _needs_response_chain_clear(getattr(request, "messages", None), self._response_source(request, state)):
+            return request
+        return _strip_response_chain_ids(request)
+
+    def _prepare_fallback_request(
+        self,
+        request: ModelRequest,
+        fallback: Any,
+        *,
+        apply_budget: bool = True,
+        clear_response_chain: bool = True,
+    ) -> ModelRequest:
+        """Rebind to ``fallback``, optionally clear prior response chain IDs, and optionally apply its context budget."""
         rebound = request.override(model=fallback.model)
+        if clear_response_chain:
+            rebound = _strip_response_chain_ids(rebound)
         if not apply_budget:
             return rebound
         window = getattr(fallback, "context_window", None)
@@ -1247,6 +1365,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         entry_request = request
         state = self._fallback_state(entry_request)
         request = self._bind_active_fallback(entry_request, state)
+        request = self._clear_mismatched_response_chain(request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # Each model has its own breaker, so an open circuit means *this* model
@@ -1287,7 +1406,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 self._record_inner_budget_probe(state, budget_probe)
                 _raise_for_empty_response(response)
                 self._record_success(circuit_key, admission=admission)
-                return response
+                return _stamp_response_source(response, self._response_source(request, state))
             except GraphBubbleUp:
                 # Preserve LangGraph control-flow signals (interrupt/pause/resume).
                 self._release_half_open_probe(circuit_key, admission=admission)
@@ -1395,6 +1514,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         entry_request = request
         state = self._fallback_state(entry_request)
         request = self._bind_active_fallback(entry_request, state)
+        request = self._clear_mismatched_response_chain(request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # See the sync path: each model has its own breaker, so an open circuit
@@ -1436,7 +1556,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     self._record_inner_budget_probe(state, budget_probe)
                     _raise_for_empty_response(response)
                     self._record_success(circuit_key, admission=admission)
-                    return response
+                    return _stamp_response_source(response, self._response_source(request, state))
                 except GraphBubbleUp:
                     # Preserve LangGraph control-flow signals (interrupt/pause/resume).
                     self._release_half_open_probe(circuit_key, admission=admission)
