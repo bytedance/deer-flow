@@ -202,15 +202,18 @@ def _iter_email_matches(text: str) -> Iterator[re.Match[str]]:
             pos = glued.end()
 
 
+# ASCII lookarounds instead of Unicode \b for the same CJK reason as the
+# digit-anchored patterns below: a key glued to Chinese/Japanese/Korean text
+# ("密钥是sk-…") has no \b at either end and would leak unredacted.
 _API_KEY_PATTERN = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9_-])(?:"
     r"sk-[A-Za-z0-9_-]{20,}"  # OpenAI-style
     r"|AKIA[0-9A-Z]{16}"  # AWS access key id
     r"|gh[pousr]_[A-Za-z0-9]{30,}"  # GitHub token
     r"|github_pat_[A-Za-z0-9_]{20,}"  # GitHub fine-grained token
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"  # Slack token
     r"|AIza[0-9A-Za-z_-]{35}"  # Google API key
-    r")\b"
+    r")(?![A-Za-z0-9_-])"
 )
 
 # Digit-anchored patterns use digit-aware lookarounds instead of Unicode \b:

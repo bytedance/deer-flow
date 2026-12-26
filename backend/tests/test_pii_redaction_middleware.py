@@ -280,6 +280,16 @@ class TestDetectors:
         assert ID_X in content and PHONE_CN in content and CARD_VISA in content
         assert "11010519491231002X" not in content and "13800138000" not in content and "4111" not in content
 
+    def test_cjk_adjacent_api_keys_redacted(self):
+        # Same \b trap as the digit identifiers above, for API keys glued to
+        # CJK text on either side.
+        key = "sk-" + "a" * 24
+        expected = redact_text(key, _PII_CFG)
+        for text in (f"密钥是{key}请保密", f"{key}是密钥", f"キーは{key}です"):
+            messages, _ = _run_model_call(_make_middleware(), [HumanMessage(text)])
+            assert key not in messages[0].content
+            assert expected in messages[0].content
+
     def test_international_phone_does_not_consume_next_line(self):
         messages, _ = _run_model_call(
             _make_middleware(),
