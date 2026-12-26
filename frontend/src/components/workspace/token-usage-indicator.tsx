@@ -26,6 +26,7 @@ import {
   type TokenUsagePreferences,
   type TokenUsageViewPreset,
 } from "@/core/messages/usage-model";
+import { useActiveThreadTokenUsage } from "@/core/threads/hooks";
 import type { ContextUsage } from "@/core/threads/token-usage";
 import { cn } from "@/lib/utils";
 
@@ -33,6 +34,7 @@ import { formatContextUsagePercentage } from "./context-usage-format";
 
 interface TokenUsageIndicatorProps {
   threadId?: string;
+  isStreamActive: boolean;
   messages: Message[];
   pendingMessages?: Message[];
   backendUsage?: TokenUsage | null;
@@ -45,6 +47,7 @@ interface TokenUsageIndicatorProps {
 
 export function TokenUsageIndicator({
   threadId,
+  isStreamActive,
   messages,
   pendingMessages,
   backendUsage,
@@ -55,15 +58,20 @@ export function TokenUsageIndicator({
   className,
 }: TokenUsageIndicatorProps) {
   const { t } = useI18n();
+  const activeUsage = useActiveThreadTokenUsage(
+    enabled && preferences.headerTotal ? threadId : undefined,
+    isStreamActive,
+  );
 
   const usage = useMemo(
     () =>
       selectHeaderTokenUsage({
+        activeUsage,
         backendUsage: threadId ? backendUsage : null,
         messages,
         pendingMessages,
       }),
-    [backendUsage, messages, pendingMessages, threadId],
+    [activeUsage, backendUsage, messages, pendingMessages, threadId],
   );
   const preset = getTokenUsageViewPreset(preferences);
   const contextPercentage = formatContextUsagePercentage(

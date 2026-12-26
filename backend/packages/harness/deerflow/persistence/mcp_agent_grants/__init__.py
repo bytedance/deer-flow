@@ -48,7 +48,7 @@ def make_mcp_agent_grant_store(config: AppConfig) -> McpAgentGrantStore:
             raise ValueError("MCP agent grant database storage requires database.backend to be 'sqlite' or 'postgres'.")
         from deerflow.persistence.mcp_agent_grants.sql import SqlMcpAgentGrantStore
 
-        return SqlMcpAgentGrantStore(config.database.app_sync_sqlalchemy_url)
+        return SqlMcpAgentGrantStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
     global _file_store_singleton
     if _file_store_singleton is None:
         from deerflow.persistence.mcp_agent_grants.file import FileMcpAgentGrantStore
