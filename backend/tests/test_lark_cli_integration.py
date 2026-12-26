@@ -178,6 +178,20 @@ def _windows_os_stub() -> SimpleNamespace:
     return SimpleNamespace(name="nt", SEEK_END=os.SEEK_END)
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _whoami_result(args, **kwargs) -> subprocess.CompletedProcess:
+    """Run the real ``whoami /user`` that the Windows credential-tree path makes.
+
+    Tests that replace ``lark_cli.subprocess.run`` wholesale also intercept this call
+    when they run on Windows, so their fakes must delegate it here. The real SID is
+    required because the credential tree is hardened with real DACL calls, which
+    reject a made-up owner SID.
+    """
+    return _REAL_SUBPROCESS_RUN(args, **kwargs)
+
+
 def _patch_windows_hardening(monkeypatch, tmp_path, sid: str = "S-1-5-21-111-222-333-1001"):
     """Set up the Windows path: mock whoami and record handle-bound DACL applies."""
     _patch_paths(monkeypatch, tmp_path / "home")
@@ -1778,6 +1792,8 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     monkeypatch.setenv("LARK_APP_SECRET", "test-only")
 
     def list_skills(cmd, **kwargs):
+        if cmd[0] == "whoami":
+            return _whoami_result(cmd, **kwargs)
         assert kwargs["env"]["LARKSUITE_CLI_CONFIG_DIR"] != "private"
         assert "LARK_APP_SECRET" not in kwargs["env"]
         assert cmd == ["/managed/bin/lark-cli", "skills", "list"]
@@ -1815,6 +1831,8 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
     target = "1.0.65"
 
     def run(args, **kwargs):
+        if args[0] == "whoami":
+            return _whoami_result(args, **kwargs)
         if args[0] == "npm":
             binary = Path(args[args.index("--prefix") + 1]) / "node_modules" / ".bin" / "lark-cli"
             binary.parent.mkdir(parents=True, exist_ok=True)
