@@ -820,6 +820,50 @@ async def test_edit_replay_allows_confirmed_hidden_reply_in_the_user_turn():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["same-run-goal-after-reply", "wakeup-after-reply", "wakeup-before-reply"])
+async def test_edit_replay_tracks_confirmed_reply_run_ownership_for_controls(case: str):
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "original"})
+    reply = HumanMessage(
+        id="choice",
+        content="yes",
+        additional_kwargs={"hide_from_ui": True, "human_input_response": _human_input_response("yes", request_id="confirm"), "run_id": "run-old"},
+    )
+    goal = HumanMessage(
+        id="goal",
+        content="continue",
+        additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True, "run_id": "run-old"},
+    )
+    wakeup = HumanMessage(
+        id="wakeup",
+        content="worker update",
+        additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "run-wakeup"},
+    )
+    ai = AIMessage(id="ai-1", content="answer v1")
+
+    if case == "same-run-goal-after-reply":
+        messages = [human, reply, goal, ai]
+    elif case == "wakeup-after-reply":
+        messages = [human, reply, goal, wakeup, ai]
+    else:
+        messages = [human, wakeup, reply, ai]
+
+    events, manager = _answer_run_fixtures()
+    events.rows[:0] = [{"run_id": m.additional_kwargs["run_id"], "event_type": "llm.human.input", "content": m.model_dump()} for m in (human, reply)]
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), events, run_manager=manager)
+
+    if case == "same-run-goal-after-reply":
+        prepared = await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+        assert prepared.target_run_id == "run-old"
+        assert prepared.source_message_ids == [human.id, reply.id, goal.id, ai.id]
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+        assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("new_branch_wakeup", [False, True], ids=["seeded-wakeup-only", "new-wakeup-after-branch"])
 async def test_branch_seed_allows_inherited_wakeup_regenerate_until_new_cross_run_update(new_branch_wakeup):
     from app.gateway.routers import thread_runs

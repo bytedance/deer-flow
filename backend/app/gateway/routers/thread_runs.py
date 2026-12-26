@@ -646,20 +646,26 @@ def _is_visible_ai_message(message: Any) -> bool:
 
 def _check_replay_turn(messages: list[Any], source_human: Any, *, seeded_until: int | None = None) -> None:
     """A replay rewinds to the prompt but hides only one run in history."""
-    source_run_id = _message_additional_kwargs(source_human).get("run_id")
-    for index in range(len(messages) - 1, -1, -1):
+    source_index = next((i for i, message in enumerate(messages) if message is source_human), None)
+    if source_index is None:
+        return
+    active_run_id = _message_additional_kwargs(source_human).get("run_id")
+    for index in range(source_index + 1, len(messages)):
         message = messages[index]
-        if message is source_human or (seeded_until is not None and index <= seeded_until):
-            return
-        if _message_type(message) != "human" or _message_name(message) == "summary" or _is_regenerate_human_message(message):
+        if _message_type(message) != "human" or _message_name(message) == "summary":
+            continue
+        if _is_regenerate_human_message(message):
+            active_run_id = _message_additional_kwargs(message).get("run_id")
+            continue
+        if seeded_until is not None and index <= seeded_until:
             continue
         # Check the whole tail, even if a stopped reply only reached the journal.
         # Without ThreadDataMiddleware stamps, worker and batch wakeups still
         # carry the external-input marker, unlike in-run goal continuations.
         extra = _message_additional_kwargs(message)
         control_run_id = extra.get("run_id")
-        if source_run_id and control_run_id:
-            if source_run_id == control_run_id:
+        if active_run_id and control_run_id:
+            if active_run_id == control_run_id:
                 continue
         elif extra.get(UNTRUSTED_INPUT_KEY) is not True:
             continue
