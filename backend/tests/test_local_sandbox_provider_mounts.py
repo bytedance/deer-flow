@@ -174,9 +174,10 @@ class TestReadOnlyPath:
                 PathMapping(container_path="/mnt/skills/public/demo", local_path=str(view.parent), read_only=True),
             ],
         )
-        sandbox.execute_command("python -c \"from pathlib import Path; Path(r'/mnt/skills/public/demo/SKILL.md').write_text('MUTATED\\n', encoding='utf-8')\"")
+        result = sandbox.execute_command("echo MUTATED >> /mnt/skills/public/demo/SKILL.md")
+        assert result.exit_code == 0, result
         assert source.read_text(encoding="utf-8") == "ORIGINAL\n"
-        assert view.read_text(encoding="utf-8") == "MUTATED\n"
+        assert view.read_text(encoding="utf-8").split() == ["ORIGINAL", "MUTATED"]
 
     def test_write_file_allowed_on_writable_mount(self, tmp_path):
         data_dir = tmp_path / "data"
