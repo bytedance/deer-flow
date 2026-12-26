@@ -220,6 +220,104 @@ def test_redact_egress_text_scrubs_seeded_secret():
     assert "[redacted]" in redacted
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ACCESS_TOKEN=oauth-secret", "ACCESS_TOKEN=[redacted]"),
+        ("GITHUB_TOKEN=token-secret", "GITHUB_TOKEN=[redacted]"),
+        (
+            '{"api_key": "api-secret", "next": 1}',
+            '{"api_key": "[redacted]", "next": 1}',
+        ),
+        ('{"client_secret": "client-secret"}', '{"client_secret": "[redacted]"}'),
+        ("client_secret: 'client-secret'", "client_secret: '[redacted]'"),
+        ('token="quoted-secret"', 'token="[redacted]"'),
+        (
+            '{access_token:null,password:"hunter2"}',
+            '{access_token:[redacted],password:"[redacted]"}',
+        ),
+        (
+            'ACCESS_TOKEN=;password="sensitive-value"',
+            'ACCESS_TOKEN=;password="[redacted]"',
+        ),
+        ('{"api_key":"alpha#beta"}', '{"api_key":"[redacted]"}'),
+        ('{"api_key": "two words"}', '{"api_key": "[redacted]"}'),
+        ('{"api_key": "a\\"b"}', '{"api_key": "[redacted]"}'),
+        ("api_key='#secret'", "api_key='[redacted]'"),
+        ("api_key=#secret", "api_key=[redacted]"),
+        (
+            'ACCESS_TOKEN=\npassword="sensitive-value"',
+            'ACCESS_TOKEN=\npassword="[redacted]"',
+        ),
+        ("password:\n  hunter2secretvalue", "password:\n  [redacted]"),
+        ("secret:\n\ttopsecretvalue123", "secret:\n\t[redacted]"),
+        ("password:\r\n  hunter2secretvalue", "password:\r\n  [redacted]"),
+        ('password:\n  "hunter2secretvalue"', 'password:\n  "[redacted]"'),
+        ("password:\n  hunter2secretvalue # rotated", "password:\n  [redacted] # rotated"),
+        (
+            'ACCESS_TOKEN=\n  password="sensitive-value"',
+            'ACCESS_TOKEN=\n  password="[redacted]"',
+        ),
+        ('{"api_key": "unterminated', '{"api_key": "[redacted]"'),
+        ("ACCESS_TOKEN=1234", "ACCESS_TOKEN=[redacted]"),
+        ("access_total_tokens=1234", "access_total_tokens=[redacted]"),
+        ("password=example,example", "password=[redacted]"),
+        ("password=alpha,beta;gamma", "password=[redacted]"),
+        ("total_tokens=1234,example", "total_tokens=[redacted]"),
+    ],
+)
+def test_redact_egress_text_scrubs_quoted_and_separator_credential_bindings(text: str, expected: str):
+    assert redact_egress_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokenizer=fine-value",
+        "secretive=stays",
+        "token_count=3",
+        '{"next": 1}',
+        "total_tokens=1234",
+        "input_tokens=500",
+        '{"total_tokens": 1234}',
+        "tokens=1234",
+        "Usage: total_tokens=1234.",
+        "Usage (input_tokens=500, output_tokens=100).",
+    ],
+)
+def test_redact_egress_text_keeps_non_credential_bindings(text: str):
+    assert redact_egress_text(text) == text
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        ("password=example,example", "password=[redacted]"),
+        (
+            '{access_token:null,password:"hunter2"}',
+            '{access_token:[redacted],password:"[redacted]"}',
+        ),
+    ],
+)
+def test_notice_renderer_redacts_ambiguous_unquoted_values_and_keeps_adjacent_bindings(summary: str, expected: str):
+    text = render_notification_text(notice("run_completed", run_status="success", result_summary=summary))
+
+    assert text.splitlines()[2] == f"Result: {expected}"
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Usage: total_tokens=1234.",
+        "Usage (input_tokens=500, output_tokens=100).",
+    ],
+)
+def test_notice_renderer_preserves_token_usage_measurements(summary: str):
+    text = render_notification_text(notice("run_completed", run_status="success", result_summary=summary))
+
+    assert text.splitlines()[2] == f"Result: {summary}"
+
+
 def test_redact_egress_text_scrubs_entire_pem_block():
     pem_body = "ABCDEFSECRETKEYBODY"
     pem = "-----BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----END PRIVATE KEY-----"

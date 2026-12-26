@@ -57,7 +57,50 @@ _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"(?im)\b(token|password|passwd|api[_-]?key|secret|credential|signature)s?\b\s*[:=]\s*[\"']?([^\"'\s#]+)"),
+)
+# A quoted key or a separator-prefixed name (`access_token`, `client_secret`,
+# `MY_API_KEY`) still binds a credential. The leading guard is not `\b` so the
+# separator before the credential word is allowed, while `tokenizer` and
+# `secretive` stay quiet. Matching starts at the credential word, leaving any
+# prefix such as `ACCESS_` in place; quoted keys and values keep their quotes.
+# A value on the next indented line is matched only when that line contains
+# just the value, so an empty binding cannot swallow a following assignment.
+_CREDENTIAL_KEY_PATTERN = r"(?:token|password|passwd|api[_-]?key|secret|credential|signature)s?"
+_NEXT_CREDENTIAL_BINDING = rf"(?![ \t]*[\"']?[A-Za-z0-9_.-]*{_CREDENTIAL_KEY_PATTERN}[\"']?[ \t]*[:=])"
+_EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    rf"""
+    (?<![A-Za-z0-9])
+    (?P<key>{_CREDENTIAL_KEY_PATTERN})
+    (?P<between>["']?[ \t]*[:=][ \t]*)
+    (?:
+        "(?P<double>(?:\\.|[^"\\\r\n])*)"?
+        |
+        '(?P<single>(?:\\.|[^'\\\r\n])*)'?
+        |
+        (?P<block_newline>\r?\n[ \t]+)(?:
+            "(?P<block_double>(?:\\.|[^"\\\r\n])*)"
+            |
+            '(?P<block_single>(?:\\.|[^'\\\r\n])*)'
+            |
+            (?P<block_bare>[^\s"']+)
+        )(?P<block_tail>[ \t]*(?:[#][^\r\n]*)?)(?=\r?$)
+        |
+        (?P<bare>[^\s"',;}}\]]+(?:[,;]{_NEXT_CREDENTIAL_BINDING}[^\s"',;}}\]]+)*)
+    )
+    """,
+    re.IGNORECASE | re.MULTILINE | re.VERBOSE,
+)
+_TOKEN_USAGE_KEYS = frozenset(
+    {
+        "tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    }
 )
 # The patterns above only reach a value that follows a secret-like key. Two
 # credential carriers have no such key: a URL's user info
@@ -98,6 +141,38 @@ def _redact_cookie_header(match: re.Match[str]) -> str:
     return f"{match.group(1)}{_EGRESS_REDACTION}"
 
 
+def _redact_credential_assignment(match: re.Match[str]) -> str:
+    if _is_token_usage_measurement(match):
+        return match.group(0)
+    prefix = match.group("key") + match.group("between")
+    if match.group("block_newline") is not None:
+        if match.group("block_double") is not None:
+            value = f'"{_EGRESS_REDACTION}"'
+        elif match.group("block_single") is not None:
+            value = f"'{_EGRESS_REDACTION}'"
+        else:
+            value = _EGRESS_REDACTION
+        return f"{prefix}{match.group('block_newline')}{value}{match.group('block_tail')}"
+    if match.group("double") is not None:
+        return f'{prefix}"{_EGRESS_REDACTION}"'
+    if match.group("single") is not None:
+        return f"{prefix}'{_EGRESS_REDACTION}'"
+    return f"{prefix}{_EGRESS_REDACTION}"
+
+
+def _is_token_usage_measurement(match: re.Match[str]) -> bool:
+    text = match.string
+    start = match.start("key")
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_.-"):
+        start -= 1
+    name = text[start : match.end("key")].lower()
+    if name not in _TOKEN_USAGE_KEYS:
+        return False
+    if match.group("double") is not None or match.group("single") is not None:
+        return False
+    return re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[.,;:!?)]*", match.group("bare") or "") is not None
+
+
 def redact_egress_text(text: str) -> str:
     """Scrub likely secrets from text before it is pushed to external IM."""
     if not text:
@@ -109,11 +184,9 @@ def redact_egress_text(text: str) -> str:
     redacted = _DIGEST_HEADER_RE.sub(_redact_digest_header, redacted)
     redacted = _AUTH_HEADER_RE.sub(_redact_auth_header, redacted)
     redacted = _COOKIE_HEADER_RE.sub(_redact_cookie_header, redacted)
+    redacted = _EGRESS_CREDENTIAL_ASSIGNMENT_RE.sub(_redact_credential_assignment, redacted)
     for pattern in _EGRESS_SECRET_PATTERNS:
-        if pattern.groups:
-            redacted = pattern.sub(lambda match: f"{match.group(1)}={_EGRESS_REDACTION}", redacted)
-        else:
-            redacted = pattern.sub(_EGRESS_REDACTION, redacted)
+        redacted = pattern.sub(_EGRESS_REDACTION, redacted)
     return redacted
 
 
