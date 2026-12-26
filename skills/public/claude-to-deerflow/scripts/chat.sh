@@ -11,6 +11,7 @@
 #   DEERFLOW_URL          — Unified proxy base URL (default: http://localhost:2026)
 #   DEERFLOW_GATEWAY_URL  — Gateway API base URL (default: $DEERFLOW_URL)
 #   DEERFLOW_LANGGRAPH_URL — LangGraph API base URL (default: $DEERFLOW_URL/api/langgraph)
+#   DEERFLOW_TOKEN        — Personal access token (dfp_...), sent as a Bearer credential
 #
 # Modes: flash, standard, pro (default), ultra
 
@@ -23,6 +24,17 @@ MESSAGE="${1:?Usage: chat.sh <message> [thread_id] [mode]}"
 THREAD_ID="${2:-}"
 MODE="${3:-pro}"
 
+# Send the personal access token, if set, on API requests.
+api_curl() {
+  if [ -n "${DEERFLOW_TOKEN-}" ]; then
+    # Pass the header on stdin (curl >= 7.55) so the token stays out of
+    # the process list; printf is a builtin, so it never shows up there.
+    printf 'Authorization: Bearer %s\n' "$DEERFLOW_TOKEN" | curl -H @- "$@"
+  else
+    curl "$@"
+  fi
+}
+
 # --- Health check ---
 HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${GATEWAY_URL}/health" 2>/dev/null || echo "000")
 if [ "$HTTP_CODE" = "000" ] || [ "$HTTP_CODE" -ge 400 ]; then
@@ -33,12 +45,15 @@ fi
 
 # --- Create or reuse thread ---
 if [ -z "$THREAD_ID" ]; then
-  THREAD_RESP=$(curl -s -X POST "${LANGGRAPH_URL}/threads" \
+  THREAD_RESP=$(api_curl -s -X POST "${LANGGRAPH_URL}/threads" \
     -H "Content-Type: application/json" \
     -d '{}')
-  THREAD_ID=$(echo "$THREAD_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['thread_id'])" 2>/dev/null)
+  THREAD_ID=$(echo "$THREAD_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['thread_id'])" 2>/dev/null || true)
   if [ -z "$THREAD_ID" ]; then
     echo "ERROR: Failed to create thread. Response: ${THREAD_RESP}" >&2
+    if [ -z "${DEERFLOW_TOKEN-}" ]; then
+      echo "If DeerFlow has authentication enabled, set DEERFLOW_TOKEN to a personal access token." >&2
+    fi
     exit 1
   fi
   echo "Thread: ${THREAD_ID}" >&2
@@ -94,7 +109,7 @@ ENDJSON
 TMPFILE=$(mktemp)
 trap "rm -f '$TMPFILE'" EXIT
 
-curl -s -N -X POST "${LANGGRAPH_URL}/threads/${THREAD_ID}/runs/stream" \
+api_curl -s -N -X POST "${LANGGRAPH_URL}/threads/${THREAD_ID}/runs/stream" \
   -H "Content-Type: application/json" \
   -d "$BODY" > "$TMPFILE"
 

@@ -507,6 +507,14 @@ class ScheduledTaskRepository:
             )
             if limit <= 0:
                 return []
+            if session.get_bind().dialect.name == "sqlite":
+                # FOR UPDATE is ignored on SQLite, so a plain candidate
+                # SELECT can read a pre-pause snapshot while a pause or
+                # reschedule holds the writer, then claim the stale row
+                # once that edit commits. Take the writer first (as in
+                # _serialize_owner_quota) so the candidate read sees every
+                # edit that committed before the claim.
+                await session.execute(text("BEGIN IMMEDIATE"))
             stmt = (
                 select(ScheduledTaskRow)
                 .where(

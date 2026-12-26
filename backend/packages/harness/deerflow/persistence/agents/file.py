@@ -150,11 +150,13 @@ class FileAgentStore(AgentStore):
             shutil.rmtree(agent_dir, ignore_errors=True)
             raise
 
-    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
+    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         name = validate_agent_name(name)
         paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
         agent_dir = paths.user_agent_dir(effective_user, name)
+        if must_exist and not (agent_dir / "config.yaml").is_file():
+            raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
         # ``update`` is an upsert: setup_agent and a first write mint a record.
         # Apply the reserved-name rule only when neither layout already holds a
         # definition. A memory-only directory is not an agent, and a directory

@@ -14,6 +14,7 @@ Implements two credential strategies:
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -167,7 +168,7 @@ def _extract_claude_code_credential(data: dict[str, Any], source: str) -> Claude
         return None
 
     expires_at = oauth.get("expiresAt", 0)
-    if not isinstance(expires_at, (int, float)):
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or (isinstance(expires_at, float) and not math.isfinite(expires_at)):
         logger.debug("Claude Code credentials source %s has a non-numeric expiresAt; skipping", source)
         return None
 
@@ -268,10 +269,13 @@ def load_codex_cli_credential() -> CodexCliCredential | None:
         if isinstance(candidate, str) and candidate.strip():
             access_token = candidate.strip()
             break
-    account_id = data.get("account_id") or tokens.get("account_id", "")
-    if not isinstance(account_id, str):
+    account_id = ""
+    for candidate in (data.get("account_id"), tokens.get("account_id")):
+        if isinstance(candidate, str) and candidate.strip():
+            account_id = candidate.strip()
+            break
+    if not account_id and any(c is not None and not isinstance(c, str) for c in (data.get("account_id"), tokens.get("account_id"))):
         logger.debug("Codex CLI credentials file has a non-string account_id; using no account")
-        account_id = ""
     if not access_token:
         logger.debug("Codex CLI credentials file exists but no string token found")
         return None

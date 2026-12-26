@@ -68,26 +68,49 @@ provider-reported usage estimates, not a measurement of money saved by DeerFlow.
 
 ## Model request admission
 
-For request-per-minute limits, opt into pacing on each relevant `models[]`
-entry. For example, add this alongside its `name`, `use`, and `model` fields:
+To pace requests per minute (RPM) and optionally limit estimated tokens per
+minute (TPM), add this block alongside `name`, `use`, and `model` on each
+relevant `models[]` entry.
 
 ```yaml
 request_admission:
   requests_per_minute: 60
+  tokens_per_minute: 100000
+  output_reserve_tokens: 0
   group: shared-provider-account
   max_wait_seconds: 300
   max_queue_size: 256
 ```
 
-Like every other field, these accept `$VAR` environment references; an integer
-field such as `requests_per_minute: $RPM` validates when the variable holds a
-decimal integer.
+`requests_per_minute` is required. Omit `tokens_per_minute` for RPM alone.
+Both limits take positive integers. All fields accept `$VAR` environment
+references, including decimal integer strings such as `tokens_per_minute: $TPM`.
 
 Calls wait in a bounded FIFO before dispatch. At 60 RPM, admissions are spaced
 at least one second apart, even after idle periods. The first call can proceed
 immediately. Async waiting is cancellable; a cancelled or expired waiter spends
 no admission. Queue overflow and wait expiry fail locally before dispatch.
 The deadline covers admission waiting only, not the provider's response time.
+
+With TPM enabled, each attempt reserves its estimated input plus
+`output_reserve_tokens` (a non-negative integer, default 0), with a minimum
+charge of one token. The head of the queue must fit both budgets. Each
+reservation expires 60 seconds after admission, even for failed attempts.
+For example, at 1,000 TPM, the second of two 604-token calls must wait until
+60 seconds after the first admission. A single estimate over the limit raises
+a local `AdmissionError` before queueing. Cache hits spend nothing.
+Middleware retries use the new attempt's messages and tools. There is no
+adjustment for actual usage.
+
+The factory uses LangChain's offline `count_tokens_approximately` on chat
+messages (including system prompts), `tools` and legacy `functions` schemas.
+The factory snapshots message content and schemas before estimating each
+attempt. Queued requests and lazy streams send the same snapshot.
+The estimate uses roughly four characters per token and a fixed cost for
+images, with a text-length fallback for unsupported schemas. Provider
+formatting, media, language and generated output can change actual usage.
+Leave headroom and set the output reserve to match the calls you expect.
+The reserve does not cap generation.
 
 An explicit `group` shares the budget across model profiles using the same
 provider quota. Omit it for a separate budget per configured model name.
@@ -114,15 +137,17 @@ warning when reducing a larger value. Agent middleware retries still work,
 including HTTP 529 overloads and Anthropic `overloaded_error`, `api_error` and
 `rate_limit_error` events sent after an HTTP 200 stream started, and each new attempt is paced. Calls outside that
 middleware no longer get SDK or Claude/Codex wrapper retries.
-Custom providers that bypass BaseChatModel admission hooks or perform hidden
-retries need their own integration. A caller-supplied `rate_limiter` cannot be
-combined with `request_admission`.
 
-This is **process-local RPM pacing**, not TPM accounting or a distributed quota
-service. Divide the provider allowance among Gateway workers/replicas and allow
-headroom for other applications. Provider token limits, external consumption,
-billing failures and permanent errors can still fail a task. Existing
-`llm_call.max_concurrent_calls` remains independent: when enabled, its slot is
+TPM covers standard sync and async `BaseChatModel` invocation, generation
+(per prompt), streaming and LangChain's beta v3 event streams. Custom providers
+that bypass these hooks, add payloads after estimation or perform hidden
+retries need their own integration. A caller-supplied `rate_limiter` cannot
+be combined with `request_admission`.
+
+Budgets are **process-local**. Divide the provider allowance among Gateway
+workers/replicas and allow headroom for other applications. Provider token
+limits, external consumption, billing failures and permanent errors can still
+fail a task. When `llm_call.max_concurrent_calls` is enabled, its slot is
 held while the underlying model waits for admission, so use shared groups and
 concurrency settings deliberately. Waiting contributes to model-call latency
 and remains subject to the enclosing run's timeout. This option is off by
@@ -142,6 +167,24 @@ Run `make config-upgrade` to merge new fields into your config.
 - When changing the config schema, bump `config_version` in `config.example.yaml`.
 
 ## Configuration Sections
+
+### Follow-up suggestions
+
+```yaml
+suggestions:
+  enabled: true
+```
+
+After a successful reply, the web client can request one editable next
+message for the empty composer. It sends the six most recent nonempty,
+visible user and assistant messages to the selected chat model. The
+request excludes the unsent draft. The composer keeps its usual
+placeholder when there is no clear next step.
+
+Set `suggestions.enabled` to `false` to turn off suggestions and reload open
+chat pages. Existing `max_suggestions` settings and request counts (`n`) are
+ignored. The suggestions endpoint still returns an array with zero or one
+entry. The configuration endpoint returns only `enabled`.
 
 ### Extensions
 
@@ -903,13 +946,14 @@ Notes:
 - **Upgrade note:** in multi-instance mode, `max_concurrent_runs` is cluster-wide rather than per Pod and counts `launching`/`running` occurrences. Waiting `queued` rows remain outside the execution cap; capacity does not multiply with the replica count.
 - **Upgrade note:** `scheduler.multi_instance` and its related scheduler, ownership, and run-event settings are startup-only. Restart all Gateway Pods together after changing them; a ConfigMap update without a coordinated restart leaves the running service on its previous mode.
 - Multi-worker deployments (`GATEWAY_WORKERS > 1`) and declared multi-instance deployments (`deployment.multi_instance: true` / `DEER_FLOW_MULTI_INSTANCE=1`, see [Deployment topology](#deployment-topology-multi-instance)) must use the Postgres database backend, enable run ownership heartbeats, set `run_events.backend: db`, and use the Redis stream bridge. SQLite silently ignores row-level locks, while memory and JSONL run-event stores are process-local and cannot enforce singleton delivery receipts across workers; startup rejects these combinations. The process-local agentic browser tool group is incompatible with multiple Gateway workers; keep the Gateway to one worker process while `browser_navigate` is enabled — `GATEWAY_WORKERS=1`, plus `WEB_CONCURRENCY` unset or `1` on launches that pass uvicorn no worker count (`backend/Dockerfile`, `scripts/serve.sh`), where uvicorn takes the process count from it. Browser control also requires the backend `browser` extra (`cd backend && uv sync --extra browser && uv run playwright install chromium`); startup detects enabled browser config and fails fast when Playwright is missing, and `/api/features` reports `browser_control.enabled=false` until the runtime is available.
+- Run heartbeats also require a PostgreSQL checkpointer. The Gateway rejects memory and SQLite savers when heartbeats are enabled. A legacy checkpointer override must use the run database and schema. The URL check accepts an omitted default port and reordered query parameters. It still compares host, credentials, database, and connection options.
 - The MVP supports thread reuse and fresh-thread-per-run execution modes.
 - Create/update accept optional `assistant_id` (`lead_agent` by default, or an existing custom agent for the task owner).
 - Create/update accept `once`, `cron`, and `interval`. Interval uses `schedule_spec.every_seconds` (UTC `now + N`, no missed-beat catch-up). N is at least `min_once_delay_seconds` (default 60) and at most 30 days.
 - Manual trigger uses the same scheduled-task resource and run lifecycle.
 - Scheduled task definitions and task-run history are persisted in the application database.
 - With `channel_connections.enabled: true`, the scheduler sends IM notices ("scheduled task updates") to the task owner's connected identities. A delivery worker (same poll cadence as the scheduler) pushes them.
-  - **Which apps:** only providers whose channel implements proactive push get notices; today those are WeCom, Feishu/Lark, WeChat and QQ (`proactive_notifications` in `app/channels/capabilities.py`, also returned by `GET /api/channels/providers`). Other providers get no outbox rows, and unsupported queued rows end as `failed` without retries.
+  - **Which apps:** only providers whose channel implements proactive push get notices; today those are WeCom, Feishu/Lark, WeChat, QQ and opt-in DingTalk private chat (`proactive_notifications` in `app/channels/capabilities.py`, also returned by `GET /api/channels/providers`). Other providers get no outbox rows, and unsupported queued rows end as `failed` without retries.
   - **Optional group:** each task may select one additional owner-bound Feishu, QQ or WeCom group through the task form or `notification_group_connection_id` in REST. No group is selected automatically; personal delivery is retained. QQ/WeCom bindings take an owner-chosen group name; Feishu can read names with `im:chat:read`. A new private binding never authorizes an unbound group. [Group setup and delivery](IM_CHANNEL_CONNECTIONS.md#group-notifications).
   - **Events:** `run_completed`, `run_failed`, `run_unmet` (goal missed), `task_paused` (automatic pause after three missed goals), `task_stopped` (paused by the agent because its stop condition was met) and `task_finished` (all `max_runs` done or `end_at` reached).
   - **One message per occurrence:** when one occurrence produces several events, only the first of `task_stopped` > `task_paused` > `task_finished` > `run_failed` > `run_unmet` > `run_completed` is sent, and that message still says how the last run went ("The last run failed." / "didn't meet the goal"). A one-time task sends only its run's outcome, never a separate `task_finished`.
@@ -917,6 +961,29 @@ Notes:
   - **Text:** the task title, what happened, a one-line result (the same run summary the tasks page shows, redacted, only when the agent replied) and "Open DeerFlow → Scheduled tasks for details." Notices carry no task, run or thread IDs, no timestamps and no links: most deployments run on localhost or a LAN, where a link would be dead on the phone that receives it.
   - **Language:** the owner's web UI language (the `locale` user preference, which the web app keeps in sync), else `channel_connections.notification_locale` (`en-US` or `zh-CN`, default `en-US`; startup-scoped). Auth-disabled installs always use the config value.
   - **Delivery:** channel/transport outages park rows without consuming the retry budget, for up to about a day; platform rejections exhaust ~15 minutes of counted retries then settle `failed`. The worker re-checks the binding right before sending: a target the owner has disconnected since enqueue is dropped as `failed`, never pushed.
+
+### Chat history across Gateway restarts
+
+The Gateway stores chat messages and execution traces in the configured
+SQLite or PostgreSQL database by default (`run_events.backend: db`). Allow
+for these records when planning database storage and backups. Checkpoints
+save the agent's working context, which can omit older messages after
+compaction.
+
+An explicit `run_events.backend: memory` keeps events in the Gateway process
+even with SQLite or PostgreSQL. The same applies when `run_events.backend: db`
+uses `database.backend: memory`. The Gateway logs a startup warning in both
+cases because a restart discards the events.
+
+If your existing configuration uses memory, export the chats you want to
+keep **before restarting**. Set `run_events.backend: db` with
+`database.backend: sqlite` or `postgres`, then restart the Gateway.
+
+The Gateway writes new events to the selected store without migrating old
+events. If a thread has no messages in the new store, starting a run or
+searching the workspace can copy messages from the thread's latest
+checkpoint. This cannot recover messages removed by compaction or past
+execution traces.
 
 ### Run event timestamps
 
@@ -940,6 +1007,7 @@ Notes:
 
 - `GATEWAY_WORKERS` / `WEB_CONCURRENCY` only count the uvicorn workers of one process tree. A Kubernetes Deployment with `replicas > 1` runs one worker per Pod, so every Pod reports a single worker and the multi-worker startup gate stays inert — while each Pod's startup orphan reconciliation still writes the other Pods' lease-less runs off as crashed on every rolling update.
 - Set `multi_instance: true` (or export `DEER_FLOW_MULTI_INSTANCE=1`, which lets deploy tooling such as a Helm chart set it from its replica count) on every instance that shares one database. Startup then enforces the same prerequisites as `GATEWAY_WORKERS > 1`: `database.backend: postgres`, `run_events.backend: db`, `run_ownership.heartbeat_enabled: true`, and a Redis stream bridge (`stream_bridge.type: redis` or `DEER_FLOW_STREAM_BRIDGE_REDIS_URL`). It refuses an explicit `sandbox.ownership.type: memory`, process-local browser tools, and `scheduler.enabled: true` without `scheduler.multi_instance: true`.
+- With PostgreSQL run heartbeats, use the unified `database` settings for checkpoints. A legacy `checkpointer` override must use the same PostgreSQL URL and schema. The Gateway checks this before it opens the database.
 - `DEER_FLOW_MULTI_INSTANCE` treats blank, `0`, `false`, `no` and `off` as "not declared"; any other value declares a multi-instance deployment, so a typo fails closed.
 - `GET /health/ready` pings the Redis stream bridge on every probe and answers 503 (`stream_bridge: unreachable`) while Redis is down, so the orchestrator drains that instance instead of routing it runs it cannot publish or stream; the memory bridge reports `not_configured`. When `sandbox.provisioner_url` is set, the body also carries the provisioner's `/health` verdict (`provisioner: ok|unreachable`), which never changes the status code because every instance shares one provisioner. That probe follows the sandbox clients' proxy policy: loopback, private, link-local and cluster-local provisioner addresses bypass `HTTP_PROXY`, external hosts keep the environment's proxy settings.
 - `stream_bridge.legacy_end_scan_enabled` defaults to `true` for Redis: when the tail is not END, END publication scans all retained entries, including a normal run's first END. Cost grows with the retained entry count and total payload bytes inside atomic Lua, blocking other Redis clients; `queue_maxsize` bounds entries, not bytes. Stop every old writer and expire or remove every legacy replay buffer before setting this to `false` on all Gateways and restarting them. With `stream_ttl_seconds: 0`, remove those buffers explicitly. Disabled mode detects END only at the tail, so both data and END checks have constant cost relative to retained history; it cannot deduplicate an old mid-stream END. No performance ceiling is implied by the default entry cap.
@@ -1032,6 +1100,35 @@ export DEER_FLOW_CREDENTIALS_KEY=<key>
 - **Backup:** losing the key makes every stored credential unreadable. Unreadable values are treated as missing (logged), never as a crash — Slack, for example, falls back to the deployment bot token, and a bot configured from the web UI reads as not configured until its credentials are saved again. If no key can be loaded at all (an unreadable key file), saving bot credentials from the web UI answers `503` instead of storing them in plaintext.
 - **Deployment tooling:** the Helm chart generates the key into its app Secret and preserves it across upgrades; `make up` (`scripts/deploy.sh`) honors a shell or `.env` value and otherwise generates and persists `$DEER_FLOW_HOME/.credentials_key` — the same file the Gateway would generate, so whichever side created it first wins.
 - The persisted `.jwt_secret` (used when `AUTH_JWT_SECRET` is unset) is created the same exclusive way, so replicas cold-starting on a shared volume no longer keep different session-signing secrets.
+
+### SQLite commit durability (`database.sqlite_synchronous`)
+
+With `database.backend: sqlite`, application tables, checkpoints and the Store share
+one `deerflow.db` in WAL mode. This setting selects when SQLite syncs a commit to disk:
+
+```yaml
+database:
+  backend: sqlite
+  sqlite_synchronous: full   # normal | full, unset by default
+```
+
+| Value | After a power loss or an OS crash | Syncs |
+| --- | --- | --- |
+| unset | Application tables can lose their latest commits. The checkpointer, Store and migrations follow the SQLite build, which is usually `full`. | Mixed |
+| `normal` | All of these, including checkpoints, can lose their latest commits. | At WAL checkpoints |
+| `full` | Committed data is kept if the disk honors sync requests. | At every commit |
+
+A Gateway crash or `SIGKILL` alone loses no committed data at any level. In WAL mode,
+on a disk that honors sync requests, the database also stays consistent after a power
+loss. On macOS, a sync does not flush the drive cache, so `full` does not cover a
+power loss there.
+
+- The level applies to each connection that writes the database: application tables, startup migrations, the checkpointer and the Store. A legacy `checkpointer` section inherits it, also when that section names another SQLite file. Set `checkpointer.sqlite_synchronous` to use a different level there.
+- When the level is set, each connection reads it back, and the Gateway refuses to start if SQLite reports that WAL is not active.
+- Keep the database on a local disk. SQLite does not support WAL over a network filesystem, and the check above cannot detect one.
+- The skill publication journal always uses `full`.
+- Other SQLite files keep their own settings: the DeerMem search index, the task history archive and the sandbox network policy database.
+- Restart the Gateway after a change. Until then, its connections can use different levels.
 
 ### Agent Storage
 
@@ -1783,6 +1880,8 @@ externalized to `.tool-results`. To allow larger pages, raise
 ### Sandbox
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
+
+> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
 
 **Local Workspace** (provides workspace file tools):
 ```yaml
@@ -2855,6 +2954,11 @@ An embedded `DeerFlowClient` uses the `acp_agents` settings it loaded at
 construction for both the `invoke_acp_agent` tool and its system prompt.
 After changing these settings, create a new client to pick up the new agent
 list. Calling `reset_agent()` rebuilds the graph with the same client settings.
+
+When calling `invoke_acp_agent` outside a LangGraph graph, pass a valid
+`configurable.thread_id` to use the current user's thread workspace. Without
+a thread ID, the process and its ACP session use the shared
+`{base_dir}/acp-workspace/` directory.
 
 MiniMax Code is a native ACP agent, so it does not need an adapter. For local
 Gateway runs, install it with `npm install --global @minimax-ai/code`, run

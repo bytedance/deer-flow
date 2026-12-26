@@ -6,9 +6,19 @@ import threading
 from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict
 
+from deerflow.runtime.user_context import DEFAULT_USER_ID
+
 BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
 BATCH_SUBMISSION_KEY_PREFIX = "batch-v1:"
 BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"
+
+
+def batch_execution_owner(user_id: str, spec: dict[str, Any]) -> str | None:
+    """Legacy batches only recorded the storage owner, including named 'default'."""
+    anonymous = spec.get("anonymous", False)
+    if not isinstance(anonymous, bool) or (anonymous and (user_id != DEFAULT_USER_ID or "mcp_agent_auth" in spec)):
+        raise ValueError("Invalid batch execution identity")
+    return None if anonymous else user_id
 
 
 def batch_continuation_key(batch_id: str) -> str:
