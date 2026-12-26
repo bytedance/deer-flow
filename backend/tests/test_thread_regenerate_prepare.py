@@ -227,7 +227,7 @@ class FakeRunManager:
     def __init__(self, records):
         self.records = records
 
-    async def list_by_thread(self, thread_id, *, user_id=None, limit=100):
+    async def list_by_thread(self, thread_id, *, user_id=None, allow_legacy_default=False, limit=100):
         return self.records[:limit]
 
     async def get(self, run_id, *, user_id=None):
