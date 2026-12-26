@@ -347,3 +347,74 @@ def test_restore_assistant_payloads_matches_empty_block_list_content_with_tool_c
 
     assert payload_messages[1]["content"] is None
     assert payload_messages[1]["reasoning_content"] == "second-list-thought"
+
+
+def test_restore_assistant_payloads_reused_id_with_stripped_blocks_and_empty_string():
+    for stripped_block in (
+        {"type": "thinking", "thinking": "Sydney hidden reasoning"},
+        {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {"city": "Sydney"}},
+    ):
+        sydney_ai = AIMessage(
+            content=[stripped_block],
+            tool_calls=[{"id": "call_1", "name": "lookup", "args": {"city": "Sydney"}}],
+            additional_kwargs={"reasoning_content": "Sydney thought"},
+        )
+        london_ai = AIMessage(
+            content="",
+            tool_calls=[{"id": "call_1", "name": "lookup", "args": {"city": "London"}}],
+            additional_kwargs={"reasoning_content": "London thought"},
+        )
+        payload_messages = [
+            _convert_message_to_dict(sydney_ai),
+            _convert_message_to_dict(london_ai),
+        ]
+
+        restore_assistant_payloads(payload_messages, [sydney_ai, london_ai], _restore_reasoning)
+
+        assert payload_messages[0]["content"] is None
+        assert payload_messages[1]["content"] is None
+        assert payload_messages[0]["reasoning_content"] == "Sydney thought"
+        assert payload_messages[1]["reasoning_content"] == "London thought"
+
+
+def test_restore_assistant_payloads_flatten_text_blocks_aligns_reused_id_turns():
+    first_ai = AIMessage(
+        content=[{"type": "text", "text": "same"}],
+        invalid_tool_calls=[
+            {
+                "type": "invalid_tool_call",
+                "id": "call_0",
+                "name": "lookup",
+                "args": "{}",
+                "error": "parse error",
+            }
+        ],
+        additional_kwargs={"reasoning_content": "first thought"},
+    )
+    second_ai = AIMessage(
+        content="same",
+        invalid_tool_calls=[
+            {
+                "type": "invalid_tool_call",
+                "id": "call_0",
+                "name": "lookup",
+                "args": "{}",
+                "error": "parse error",
+            }
+        ],
+        additional_kwargs={"reasoning_content": "second thought"},
+    )
+    first_payload = _convert_message_to_dict(first_ai)
+    # Mirror ChatDeepSeek._get_request_payload text-block flattening.
+    first_payload["content"] = "".join(block.get("text", "") for block in first_payload["content"] if isinstance(block, dict) and block.get("type") == "text")
+    payload_messages = [first_payload, _convert_message_to_dict(second_ai)]
+
+    restore_assistant_payloads(
+        payload_messages,
+        [first_ai, second_ai],
+        _restore_reasoning,
+        flatten_text_blocks=True,
+    )
+
+    assert payload_messages[0]["reasoning_content"] == "first thought"
+    assert payload_messages[1]["reasoning_content"] == "second thought"

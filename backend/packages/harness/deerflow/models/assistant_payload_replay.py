@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage
+from langchain_openai.chat_models.base import _format_message_content
 
 AssistantPayloadRestorer = Callable[[dict[str, Any], AIMessage], None]
 
@@ -21,6 +22,8 @@ def restore_assistant_payloads(
     payload_messages: Sequence[dict[str, Any]],
     original_messages: Sequence[BaseMessage],
     restore: AssistantPayloadRestorer,
+    *,
+    flatten_text_blocks: bool = False,
 ) -> None:
     """Restore provider-specific fields onto serialized assistant payloads."""
     ai_messages = [m for m in original_messages if isinstance(m, AIMessage)]
@@ -28,7 +31,13 @@ def restore_assistant_payloads(
     used_ai_indexes: set[int] = set()
 
     for ordinal, payload_msg in enumerate(assistant_payloads):
-        ai_msg = _match_ai_message(payload_msg, ai_messages, used_ai_indexes, ordinal)
+        ai_msg = _match_ai_message(
+            payload_msg,
+            ai_messages,
+            used_ai_indexes,
+            ordinal,
+            flatten_text_blocks=flatten_text_blocks,
+        )
         if ai_msg is not None:
             restore(payload_msg, ai_msg)
 
@@ -50,10 +59,12 @@ def _match_ai_message(
     ai_messages: Sequence[AIMessage],
     used_ai_indexes: set[int],
     fallback_ordinal: int,
+    *,
+    flatten_text_blocks: bool,
 ) -> AIMessage | None:
     payload_key = _assistant_signature(payload_msg)
     if payload_key is not None:
-        matches = [index for index, ai_msg in enumerate(ai_messages) if index not in used_ai_indexes and _ai_signature(ai_msg) == payload_key]
+        matches = [index for index, ai_msg in enumerate(ai_messages) if index not in used_ai_indexes and _ai_signature(ai_msg, flatten_text_blocks=flatten_text_blocks) == payload_key]
         if len(matches) == 1:
             used_ai_indexes.add(matches[0])
             return ai_messages[matches[0]]
@@ -99,12 +110,22 @@ def _assistant_signature(payload_msg: dict[str, Any]) -> tuple[str, str] | None:
 def _ai_tool_calls(message: AIMessage) -> Sequence[Any]:
     # Mirror langchain_openai._convert_message_to_dict precedence and order.
     if message.tool_calls or message.invalid_tool_calls:
-        return [*message.tool_calls, *message.invalid_tool_calls]
+        return [*_sequence_or_empty(message.tool_calls), *_sequence_or_empty(message.invalid_tool_calls)]
     return _sequence_or_empty((message.additional_kwargs or {}).get("tool_calls"))
 
 
-def _ai_signature(message: AIMessage) -> tuple[str, str] | None:
-    return _signature(message.content, _tool_call_ids(_ai_tool_calls(message)))
+def _ai_signature(message: AIMessage, *, flatten_text_blocks: bool) -> tuple[str, str] | None:
+    tool_call_ids = _tool_call_ids(_ai_tool_calls(message))
+    # Mirror langchain_openai._convert_message_to_dict so stripped blocks (e.g.
+    # thinking, tool_use) produce the same signature as the serialized payload.
+    formatted = _format_message_content(message.content, api="chat/completions", role=message.type)
+    if tool_call_ids and not formatted:
+        formatted = None
+    if flatten_text_blocks and isinstance(formatted, list):
+        # Mirror ChatDeepSeek._get_request_payload text-block flattening.
+        text_parts = [block.get("text", "") for block in formatted if isinstance(block, dict) and block.get("type") == "text"]
+        formatted = "".join(str(part) for part in text_parts) if text_parts else ""
+    return _signature(formatted, tool_call_ids)
 
 
 def _signature(content: Any, tool_call_ids: tuple[str, ...]) -> tuple[str, str] | None:

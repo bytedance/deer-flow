@@ -7,13 +7,14 @@ subsequent API calls, which causes errors with APIs that require reasoning_conte
 on all assistant messages when thinking mode is enabled.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
 import openai
 from langchain_core.language_models import LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_deepseek import ChatDeepSeek
 
@@ -62,44 +63,220 @@ def _thinking_enabled(*sources: Any) -> bool:
     return False
 
 
-_REQUIRED_STRUCTURED_TOOL_CALL_KEYS = ("id", "name", "args")
+def _is_json_serializable(value: Any) -> bool:
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
 
 
-def _is_serializable_structured_tool_calls(tool_calls: Any) -> bool:
-    """Return whether structured tool_calls / invalid_tool_calls entries can be serialized."""
+def _sanitize_structured_tool_calls(tool_calls: Any) -> tuple[list[dict[str, Any]], bool]:
     if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
-        return False
-    return bool(tool_calls) and all(isinstance(tool_call, Mapping) and all(key in tool_call for key in _REQUIRED_STRUCTURED_TOOL_CALL_KEYS) for tool_call in tool_calls)
+        return [], tool_calls is not None
+    sanitized: list[dict[str, Any]] = []
+    changed = not isinstance(tool_calls, list)
+    for tool_call in tool_calls:
+        if not isinstance(tool_call, Mapping):
+            changed = True
+            continue
+        tc_id = tool_call.get("id")
+        tc_name = tool_call.get("name")
+        if not isinstance(tc_id, str) or not tc_id.strip():
+            changed = True
+            continue
+        if not isinstance(tc_name, str) or not tc_name.strip():
+            changed = True
+            continue
+        if "args" not in tool_call or not _is_json_serializable(tool_call["args"]):
+            changed = True
+            continue
+        sanitized.append(dict(tool_call) if not isinstance(tool_call, dict) else tool_call)
+    return sanitized, changed
 
 
-def _has_valid_raw_tool_calls(raw_tool_calls: Any) -> bool:
-    """Return whether raw additional_kwargs tool_calls can be safely serialized."""
+def _sanitize_invalid_tool_calls(invalid_tool_calls: Any) -> tuple[list[dict[str, Any]], bool]:
+    if not isinstance(invalid_tool_calls, Sequence) or isinstance(invalid_tool_calls, (str, bytes)):
+        return [], invalid_tool_calls is not None
+    sanitized: list[dict[str, Any]] = []
+    changed = not isinstance(invalid_tool_calls, list)
+    for tool_call in invalid_tool_calls:
+        if not isinstance(tool_call, Mapping):
+            changed = True
+            continue
+        tc_id = tool_call.get("id")
+        tc_name = tool_call.get("name")
+        if not isinstance(tc_id, str) or not tc_id.strip():
+            changed = True
+            continue
+        if not isinstance(tc_name, str) or not tc_name.strip():
+            changed = True
+            continue
+        if "args" not in tool_call:
+            changed = True
+            continue
+        tc_args = tool_call["args"]
+        if tc_args is None:
+            sanitized.append({**tool_call, "args": "{}"})
+            changed = True
+            continue
+        if not isinstance(tc_args, str):
+            changed = True
+            continue
+        sanitized.append(dict(tool_call) if not isinstance(tool_call, dict) else tool_call)
+    return sanitized, changed
+
+
+def _sanitize_raw_tool_calls(raw_tool_calls: Any) -> tuple[list[dict[str, Any]], bool]:
     if not isinstance(raw_tool_calls, Sequence) or isinstance(raw_tool_calls, (str, bytes)):
-        return False
-    return bool(raw_tool_calls) and all(isinstance(tool_call, Mapping) for tool_call in raw_tool_calls)
+        return [], True
+    sanitized: list[dict[str, Any]] = []
+    changed = not isinstance(raw_tool_calls, list)
+    for tool_call in raw_tool_calls:
+        if not isinstance(tool_call, Mapping):
+            changed = True
+            continue
+        tc_id = tool_call.get("id")
+        if not isinstance(tc_id, str) or not tc_id.strip():
+            changed = True
+            continue
+        if tool_call.get("type", "function") != "function":
+            changed = True
+            continue
+        function = tool_call.get("function")
+        if not isinstance(function, Mapping):
+            changed = True
+            continue
+        fn_name = function.get("name")
+        fn_args = function.get("arguments")
+        if not isinstance(fn_name, str) or not fn_name.strip() or not isinstance(fn_args, str):
+            changed = True
+            continue
+        if "type" not in tool_call or not isinstance(tool_call, dict) or not isinstance(function, dict):
+            sanitized.append({**tool_call, "type": "function", "function": dict(function)})
+            changed = True
+            continue
+        sanitized.append(tool_call)
+    return sanitized, changed
+
+
+def _sanitize_deepseek_message_for_request(message: BaseMessage) -> BaseMessage:
+    """Drop unserializable tool-call entries per item so valid siblings stay paired."""
+    if not isinstance(message, AIMessage):
+        return message
+
+    update: dict[str, Any] = {}
+
+    if message.tool_calls:
+        sanitized_calls, calls_changed = _sanitize_structured_tool_calls(message.tool_calls)
+        if calls_changed:
+            update["tool_calls"] = sanitized_calls
+    elif message.tool_calls is not None and not isinstance(message.tool_calls, list):
+        update["tool_calls"] = []
+
+    if message.invalid_tool_calls:
+        sanitized_invalid, invalid_changed = _sanitize_invalid_tool_calls(message.invalid_tool_calls)
+        if invalid_changed:
+            update["invalid_tool_calls"] = sanitized_invalid
+    elif message.invalid_tool_calls is not None and not isinstance(message.invalid_tool_calls, list):
+        update["invalid_tool_calls"] = []
+
+    additional_kwargs = message.additional_kwargs or {}
+    if isinstance(additional_kwargs, Mapping) and "tool_calls" in additional_kwargs:
+        sanitized_raw, raw_changed = _sanitize_raw_tool_calls(additional_kwargs["tool_calls"])
+        if not sanitized_raw:
+            updated_kwargs = dict(additional_kwargs)
+            updated_kwargs.pop("tool_calls", None)
+            update["additional_kwargs"] = updated_kwargs
+        elif raw_changed:
+            update["additional_kwargs"] = {**additional_kwargs, "tool_calls": sanitized_raw}
+
+    if not update:
+        return message
+    return message.model_copy(update=update)
 
 
 def _has_assistant_tool_calls(message: AIMessage) -> bool:
-    """Return whether an AIMessage carries serializable tool calls that pair with ToolMessages."""
+    """Return whether a sanitized AIMessage carries surviving tool calls."""
     if message.tool_calls or message.invalid_tool_calls:
-        valid_structured = not message.tool_calls or _is_serializable_structured_tool_calls(message.tool_calls)
-        valid_invalid = not message.invalid_tool_calls or _is_serializable_structured_tool_calls(message.invalid_tool_calls)
-        return valid_structured and valid_invalid
+        return True
     raw_tool_calls = (message.additional_kwargs or {}).get("tool_calls")
-    return _has_valid_raw_tool_calls(raw_tool_calls)
+    return isinstance(raw_tool_calls, list) and bool(raw_tool_calls)
 
 
 def _is_plain_error_fallback_assistant(message: BaseMessage) -> bool:
     """Return whether a message is a text-only error fallback AIMessage.
 
-    Fallback messages that still carry tool calls must stay in the request so
-    synthetic ToolMessages injected by DanglingToolCallMiddleware remain paired.
+    Fallback messages that still carry surviving tool calls must stay in the
+    request so synthetic ToolMessages injected by DanglingToolCallMiddleware
+    remain paired.
     """
     if not isinstance(message, AIMessage):
         return False
     if not (message.additional_kwargs or {}).get("deerflow_error_fallback"):
         return False
     return not _has_assistant_tool_calls(message)
+
+
+def _extract_mapping_tool_call_ids(container: Any) -> set[str]:
+    if not isinstance(container, Sequence) or isinstance(container, (str, bytes)):
+        return set()
+    ids: set[str] = set()
+    for item in container:
+        if not isinstance(item, Mapping):
+            continue
+        call_id = item.get("id")
+        if isinstance(call_id, str) and call_id.strip():
+            ids.add(call_id)
+    return ids
+
+
+def _all_assistant_tool_call_ids(message: AIMessage) -> set[str]:
+    additional_kwargs = message.additional_kwargs or {}
+    raw_tool_calls = additional_kwargs.get("tool_calls") if isinstance(additional_kwargs, Mapping) else None
+    return _extract_mapping_tool_call_ids(message.tool_calls) | _extract_mapping_tool_call_ids(message.invalid_tool_calls) | _extract_mapping_tool_call_ids(raw_tool_calls)
+
+
+def _serialized_assistant_tool_call_ids(message: AIMessage) -> set[str]:
+    if message.tool_calls or message.invalid_tool_calls:
+        return _extract_mapping_tool_call_ids(message.tool_calls) | _extract_mapping_tool_call_ids(message.invalid_tool_calls)
+    additional_kwargs = message.additional_kwargs or {}
+    raw_tool_calls = additional_kwargs.get("tool_calls") if isinstance(additional_kwargs, Mapping) else None
+    return _extract_mapping_tool_call_ids(raw_tool_calls)
+
+
+def _prepare_deepseek_request_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    """Sanitize assistant tool calls and drop trailing ToolMessages for removed calls.
+
+    When callers invoke PatchedChatDeepSeek directly without DanglingToolCallMiddleware,
+    stripping a malformed call or removing a fallback AIMessage would otherwise leave
+    matching ToolMessages from the same turn orphaned on the wire.
+    """
+    prepared: list[BaseMessage] = []
+    dropped_tool_call_ids: set[str] = set()
+
+    for message in messages:
+        if isinstance(message, ToolMessage):
+            if message.tool_call_id in dropped_tool_call_ids:
+                continue
+            prepared.append(message)
+            continue
+
+        dropped_tool_call_ids = set()
+        if not isinstance(message, AIMessage):
+            prepared.append(message)
+            continue
+
+        original_ids = _all_assistant_tool_call_ids(message)
+        sanitized = _sanitize_deepseek_message_for_request(message)
+        if _is_plain_error_fallback_assistant(sanitized):
+            dropped_tool_call_ids = original_ids
+            continue
+
+        dropped_tool_call_ids = original_ids - _serialized_assistant_tool_call_ids(sanitized)
+        prepared.append(sanitized)
+
+    return prepared
 
 
 def _restore_deepseek_assistant_payload(
@@ -191,7 +368,7 @@ class PatchedChatDeepSeek(GuardedChatDeepSeek):
         additional_kwargs into assistant messages in the payload.
         """
         original_messages = self._convert_input(input_).to_messages()
-        request_messages = [message for message in original_messages if not _is_plain_error_fallback_assistant(message)]
+        request_messages = _prepare_deepseek_request_messages(original_messages)
 
         # Call parent to get the base payload
         payload = super()._get_request_payload(request_messages, stop=stop, **kwargs)
@@ -213,6 +390,7 @@ class PatchedChatDeepSeek(GuardedChatDeepSeek):
                 orig_msg,
                 thinking_enabled=request_thinking_enabled,
             ),
+            flatten_text_blocks=True,
         )
 
         return payload
