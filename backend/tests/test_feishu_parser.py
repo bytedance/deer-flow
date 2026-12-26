@@ -2020,7 +2020,16 @@ def test_feishu_batches_top_level_file_messages_from_same_user(monkeypatch):
     _run(go())
 
 
-def test_feishu_batched_files_download_through_their_own_messages(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("card_threads", "expected"),
+    [
+        pytest.param([], {"new-thread": "abc"}, id="no-card"),
+        pytest.param(["thread-1"], {"thread-1": "abc"}, id="one-card"),
+        pytest.param(["thread-1", "thread-1"], {"thread-1": "abc"}, id="two-cards-in-one-thread"),
+        pytest.param(["thread-1", "thread-2"], {"thread-1": "a", "thread-2": "bc"}, id="two-cards"),
+    ],
+)
+def test_feishu_batched_files_download_into_their_own_thread(tmp_path, monkeypatch, card_threads, expected):
     import lark_oapi as lark
     from lark_oapi.api.im.v1 import GetMessageResourceRequest
 
@@ -2054,18 +2063,22 @@ def test_feishu_batched_files_download_through_their_own_messages(tmp_path, monk
         channel._main_loop = asyncio.get_running_loop()
         channel._add_reaction = AsyncMock()
         channel._ensure_running_card_started = MagicMock()
+        channel._pending_clarifications[channel._pending_key("chat_1", "user_1")] = [_pending(f"topic-of-{thread_id}", thread_id=thread_id) for thread_id in card_threads]
 
         for message_id, content in (("msg_1", {"file_key": "file_a"}), ("msg_2", {"file_key": "file_b"}), ("msg_3", {"image_key": "img_c"})):
             event = _make_file_event("", message_id=message_id)
             event.event.message.content = json.dumps(content)
             channel._on_message(event)
-        inbound = await asyncio.wait_for(bus.get_inbound(), timeout=0.5)
-        received = await channel.receive_file(inbound, "thread-1", user_id="ou-user")
 
-        names = ["feishu_file_a.bin", "feishu_file_b.bin", "feishu_img_c.png"]
-        assert received.text.split("\n\n") == [f"/mnt/user-data/uploads/{name}" for name in names]
-        uploads = tmp_path / "users" / "ou-user" / "threads" / "thread-1" / "user-data" / "uploads"
-        assert [(uploads / name).read_bytes() for name in names] == [b"FIRST", b"SECOND", PNG_BYTES]
+        sent = {"a": ("feishu_file_a.bin", b"FIRST"), "b": ("feishu_file_b.bin", b"SECOND"), "c": ("feishu_img_c.png", PNG_BYTES)}
+        for thread_id, letters in expected.items():
+            files = dict(sent[letter] for letter in letters)
+            inbound = await asyncio.wait_for(bus.get_inbound(), timeout=0.5)
+            assert inbound.topic_id == (f"topic-of-{thread_id}" if card_threads else "msg_1")
+            received = await channel.receive_file(inbound, thread_id, user_id="ou-user")
+            assert received.text.split("\n\n") == [f"/mnt/user-data/uploads/{name}" for name in files]
+            uploads = tmp_path / "users" / "ou-user" / "threads" / thread_id / "user-data" / "uploads"
+            assert {path.name: path.read_bytes() for path in uploads.iterdir()} == files
 
     _run(go())
 

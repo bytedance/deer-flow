@@ -2055,7 +2055,10 @@ class FeishuChannel(Channel):
             if batch:
                 batched_inbound = batch["inbound"]
                 same_binding = (batched_inbound.connection_id, batched_inbound.owner_user_id) == (inbound.connection_id, inbound.owner_user_id)
-                if same_binding and now - batch["created_at"] <= FEISHU_INBOUND_BATCH_WINDOW_SECONDS:
+                # A file that answers a clarification from another conversation starts its own batch.
+                # Other files join, although each group message has its own default topic.
+                other_conversation = inbound.metadata.get(RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY) and inbound.topic_id != batched_inbound.topic_id
+                if same_binding and not other_conversation and now - batch["created_at"] <= FEISHU_INBOUND_BATCH_WINDOW_SECONDS:
                     batch["message_ids"].append(msg_id)
                     batch["text_parts"].append(inbound.text)
                     batched_inbound.text = "\n\n".join(part for part in batch["text_parts"] if part)
