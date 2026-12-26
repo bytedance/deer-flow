@@ -26,7 +26,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
 
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: cache)
-    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda owner, *, selection, discovery_status: ([], ExtensionsConfig()))
     monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
     monkeypatch.setattr("deerflow.tools.tools.resolve_variable", lambda use, _: SimpleNamespace(name="bash" if "bash" in use else "ls"))
     monkeypatch.setattr("deerflow.tools.tools.get_app_config", _make_config)

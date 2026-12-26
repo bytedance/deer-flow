@@ -80,9 +80,13 @@ mark, number, "_" or "-" is a longer word unless that text closes the opening
 markers, as in "_@label_". As when the composer restores labels,
 the longest label is matched first, so "@Alice Chen" does not also keep a
 selection labeled "Alice". Selections that share a label, such as two members
-shown as "Release / Alice", cannot be told apart in plain text: they are kept
-only while the edited text still has every "@label" the source text had, and are
-all dropped otherwise. Other metadata is not copied.
+shown as "Release / Alice", cannot be told apart in plain text. They are kept
+only while the edited text still has every non-worker "@label" the source text
+had, and are all dropped otherwise. Both counts exclude verified worker spans.
+For older messages without positions, each inline worker accounts for one
+full-title match without binding a task ID to a guessed position. A worker with
+no spare match beyond the original same-label selections stays detached.
+Other metadata is not copied.
 
 A branch reserves the child thread and creates its ownership record before
 writing its replay base and head. The gateway checks the child reservation

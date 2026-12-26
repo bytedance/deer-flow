@@ -7,7 +7,7 @@ import { Callout } from "nextra/components";
 
 # 参考
 
-本页说明契约版本 **0.2.4** 时 `deerflow_extension_api.__all__` 中的每一个名称，以及 0.2.10 为 `CompactionEvent` 新增的身份字段。0.2.4 之后新增的其他名称列在[版本历史](#版本历史)中，本页尚未展开说明。所有名称都从包根导入：
+本页说明契约版本 **0.2.4** 时 `deerflow_extension_api.__all__` 中的每一个名称，以及 0.2.10 为 `CompactionEvent` 新增的身份字段。下文也介绍部分后续新增的接口，包括可选注册能力；各接口首次引入的版本见[版本历史](#版本历史)。所有名称都从包根导入：
 
 ```python
 from deerflow_extension_api import ExtensionRegistry, MiddlewarePlacement, Placement
@@ -27,7 +27,7 @@ ExtensionInstall = Callable[[ExtensionRegistry, Mapping[str, Any]], None]
 
 ### `extension(*, api, name=None)`
 
-装饰器，为 install 函数标记编写时所用的契约版本（`__deerflow_api__`）和一个可选名称（`__deerflow_name__`）。可选；见[兼容性规则](#兼容性规则)。
+装饰器，为 install 函数标记所支持的最低契约版本（`__deerflow_api__`）和一个可选名称（`__deerflow_name__`）。可选；见[兼容性规则](#兼容性规则)。
 
 ```python
 @extension(api="0.2.0", name="hello")
@@ -36,7 +36,7 @@ def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None: ...
 
 ### `ExtensionRegistry`
 
-一个 `runtime_checkable` 的 Protocol：传给 `install()` 的只写接口。每个方法都有一个什么都不注册的默认实现。如果宿主的注册表早于某个方法，就会继承这个默认实现，于是调用成功，但贡献并没有被注册。只有 `plugin()` 会通过返回 `False` 报告这一点；对其他方法，要靠版本标记和包元数据来防止这种情况。
+一个 `runtime_checkable` 的 Protocol：传给 `install()` 的只写注册接口。子类会继承不注册任何贡献的默认实现，返回布尔值的方法默认返回 `False`。独立注册表也可以不继承 Protocol，按结构实现同样的方法。
 
 | 方法                                                       | 返回值  | 注册内容                                                                     |
 | ---------------------------------------------------------- | ------- | ---------------------------------------------------------------------------- |
@@ -48,6 +48,43 @@ def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None: ...
 | `service(service: ExtensionService)`                       | `None`  | 与 Gateway 同寿的服务                                                        |
 | `routers(routers: Sequence[Any])`                          | `None`  | 在 `install()` 期间构建的 FastAPI 路由器                                      |
 | `plugin(contribution: PluginContribution)`                 | `bool`  | 全栈插件。被接受时返回 `True`，宿主不支持插件时返回 `False`。实验性           |
+| `knowledge_provider(name: str, provider: Any)` | `bool` | 只读知识检索提供方；宿主不支持时返回 `False`。 |
+| `workspace_search(provider: Any)` | `bool` | 工作区搜索提供方；宿主不支持时返回 `False`。 |
+| `run_event_store(name: str, factory: RunEventStoreFactory)` | `bool` | 命名的运行事件存储后端；成功返回 `True`，不支持返回 `False`，名称无效、保留或冲突时抛出 `ValueError`。 |
+
+### 可选能力
+
+从 `deerflow-extension-api>=0.2.15,<0.3` 开始，宿主可以独立于 `ExtensionRegistry` 实现 `CapabilityLookup`。扩展必须有某项能力才能工作时，使用 `require_capability`：
+
+```python
+from deerflow_extension_api import RunEventStoreRegistry, require_capability
+
+def install(registry, config):
+    stores = require_capability(registry, RunEventStoreRegistry)
+    stores.run_event_store("example", create_store)
+```
+
+宿主不提供查找接口或指定能力时，`lookup_capability(registry, RunEventStoreRegistry)` 返回 `None`；必需能力的查找则抛出 `CapabilityUnavailableError`，指出缺少的接口。宿主返回不匹配的能力句柄时，两种辅助函数都会抛出 `TypeError`。宿主提供某项能力仍可能拒绝具体的注册，例如名称冲突时抛出 `ValueError`。现有 `registry.run_event_store()` 调用保持可用。
+
+可选能力缺失有两种情况：旧版 `deerflow-extension-api` 尚未导出该 Protocol 或查找函数；或者新版契约已提供类型，但实际宿主没有该能力。仅对可选 API 导入做保护，不能掩盖具体的注册错误或扩展自身实现中的导入失败。例如，核心功能支持旧版 API 的扩展可以按需接入 0.2.16 引入的文档转换能力：
+
+```python
+def register_optional_converter(registry, convert_document):
+    try:
+        from deerflow_extension_api import DocumentConverterRegistry, lookup_capability
+    except ImportError:
+        return  # 当前契约尚未提供这个可选 API。
+
+    converters = lookup_capability(registry, DocumentConverterRegistry)
+    if converters is not None:
+        converters.document_converter("example", [".hwp"], convert_document)
+```
+
+在 `install()` 中调用这个辅助函数，不影响其他贡献的注册。如果使用 `@extension(api=...)`，应声明扩展必需功能实际支持的最低 API 版本，而不是可选能力首次引入的版本；包元数据使用相同的最低版本。例如，必需功能在 0.2.10 上可用的扩展，可以声明 `@extension(api="0.2.10")` 和 `deerflow-extension-api>=0.2.10,<0.3`，同时按需使用 0.2.16 引入的文档转换能力。如果标记为 0.2.16，0.2.10 宿主会在进入 `install()` 的可选路径之前拒绝整个扩展。如果文档转换是必需功能，则声明 `deerflow-extension-api>=0.2.16,<0.3`，使用入口标记时声明 `@extension(api="0.2.16")`，并使用 `require_capability`。宿主拒绝注册时保留其诊断信息，不要把拒绝视为能力缺失。先完成注册，再执行外部副作用（例如设置环境变量）；运行时资源优先交由注册的服务管理。安装失败时宿主能回滚注册表中的贡献，但无法撤销扩展代码产生的任意副作用。对于接受类或 factory 的 Provider 能力，应注册类或 factory，而不是在 `install()` 中提前构建实际运行的 Provider。由宿主在注册成功后的适当生命周期节点创建或启动它；否则构造函数启动线程或注册 `atexit` 回调等操作在安装回滚后仍可能存在。
+
+不要假定宿主解析 Provider 类、读取类属性或调用 factory 时，`ExtensionService.start()` 已经完成。例如，Gateway 可能在启动扩展服务之前解析并预热 Memory Backend。应遵循该能力明确约定的生命周期：如果 Provider 可以在服务就绪前被解析或构造，这个阶段就不能依赖服务初始化的资源。在 `ExtensionService.stop()` 后不要再使用服务拥有的资源。
+
+使用 `TestRegistry()` 模拟不提供能力的宿主；使用 `TestRegistry(run_event_stores=True)` 检查 `registry.run_event_store_factories` 和 `registry.services`；使用 `TestRegistry(document_converters=True)` 检查 `registry.document_converters`，或使用 `registry.provide(RunEventStoreRegistry, handle)` 注入自定义策略。`TestRegistry` 只验证安装注册流程，并不复现完整宿主校验：例如真实宿主会拒绝保留的存储名称和自己已有的文档后缀，文档转换测试替身会拒绝重复名称和后缀，但不检查宿主保留的后缀或后缀语法。两种测试替身都不会执行已注册的 factory 或 converter。提供方仍需要契约一致性测试和真实宿主验证。
 
 ## 中间件
 
@@ -525,7 +562,7 @@ class ReleasePolicyProvider(Protocol):
 
 ## 兼容性规则
 
-- **增量演进。** 每个 Protocol 方法都有默认实现，每个可选的 dataclass 字段都有默认值。新增方法或字段的契约发布不会破坏基于更早版本构建的扩展。
+- **增量演进有边界。** 现有 Protocol 方法和可选 dataclass 字段的默认值可以保护许多旧版调用方，但新增方法会改变结构化契约。不继承 `ExtensionRegistry` 的注册表可能无法通过静态类型检查或 `isinstance(registry, ExtensionRegistry)`。不应要求无关的独立注册表或测试替身为新功能补充空实现。
 - **1.0 之前**，minor 版本可以有不兼容变更，patch 版本只做增量。**1.0 之后**，不兼容变更会升 major。
 - **`@extension(api=...)` 检查。** install 函数带有标记时，宿主只在以下情况接受它：
   - 1.0 之前：major 和 minor 相同，且宿主版本不低于声明版本（`0.2.4` 宿主接受 `0.2.0` 到 `0.2.4`，拒绝 `0.2.5`、`0.1.x` 和 `0.3.x`）；
@@ -534,6 +571,17 @@ class ReleasePolicyProvider(Protocol):
   不是点分数字字符串的标记会被拒绝。没有标记的 install 函数不做检查。
 - **包元数据**是主要机制：声明 `deerflow-extension-api>=0.2,<0.3`，让依赖解析器在任何东西加载之前就拒绝不匹配的宿主。标记用来覆盖绕过依赖解析的安装方式。
 - **自己声明框架依赖。** 契约不依赖任何东西。导入 LangChain、LangGraph 或 FastAPI 的扩展需要自己声明它们。
+
+### 注册 API 的演进原则
+
+当前兼容性窗口内保留 `ExtensionRegistry` 已有的 11 个方法。新扩展点遵循 [RFC #9188](https://github.com/bytedance/deer-flow/issues/9188) 的方向：
+
+- 语义适用时优先复用现有能力；否则定义职责单一、可在运行时检查的独立 Capability Protocol，通过类型化查找获得接口，与基础注册表分离。新增基础方法应当是例外，需要论证每种受支持的宿主都能提供一致的语义。
+- 明确约定注册契约、校验和拒绝规则、生命周期及并发假设，以及首次导出该能力的 API 版本。对于 Provider 类或 factory，明确宿主相对于 `ExtensionService.start()` 和 `ExtensionService.stop()` 何时解析类、读取属性、调用及关闭 Provider，并说明并发约束。发现能力不等于获得授权，也不代表具体注册一定成功。
+- 测试不继承 Protocol 的旧注册表、缺少能力的宿主、接受注册的宿主以及拒绝注册的句柄。使用 `TestRegistry` 或独立的小型替身验证 `install()` 注册逻辑；必要时在声明支持的最低契约版本上测试可选导入。只要注册或行为依赖宿主规则（如保留名称或文件后缀），就必须在真实的受支持宿主上验证，并记录测试所用的宿主和 API 版本。
+- 对于复杂的 Provider 契约，优先提供可独立安装的 SDK 和契约一致性测试套件，避免依赖私有 harness 接口或宿主测试源码树。SDK 应按领域逐步推进，公开契约不等同于完整宿主实现。Sandbox SDK 的工作见 [#9270](https://github.com/bytedance/deer-flow/issues/9270)。现有基于类路径的 Provider 配置（例如 `sandbox.use` 和 `memory.manager_class` 中的 `pkg.mod:Cls`）在对应能力开发期间保持支持。使用这些路径的 Provider 不需要迁移到 `ExtensionRegistry`；在相应注册能力实际提供之前，继续使用现有配置。
+
+采用这一模式不需要删除或悄悄改变现有方法。将来若需对基础注册表做不兼容的重构，应在允许不兼容变更的版本边界实施，并提供弃用说明、迁移示例和针对独立实现的测试。
 
 ## 版本历史
 
@@ -553,5 +601,8 @@ class ReleasePolicyProvider(Protocol):
 | 0.2.8 | [#6920](https://github.com/bytedance/deer-flow/pull/6920)、[#5645](https://github.com/bytedance/deer-flow/pull/5645)、[#7075](https://github.com/bytedance/deer-flow/pull/7075) | `AgentRuns.configuration_evidence()`、`read_artifact()`、`configuration_revision()`，以及 `ActionContext.interaction`（#6920）。已完成运行的证据，以及由宿主执行的已有自定义技能更新：`ExtensionRuntimeDeps.completed_run_evidence` 和 `skill_mutations`，以及 `CompletedRunEvidenceReader`、`CompletedRunSnapshot`、`CompletedRunEvent`、`CompletedRunEventPage`、`EvidenceLimits`、`SkillMutationService`、`MutationCapabilities`、`Proposal`、`ProposalBundle`、`BundleFile`、`Operation`、`AssessmentRef`、`AssetRevision`、`HostCheckResult`、`SkillRevisionView` 和共用的 `HostCapabilityError`（#5645）。`configuration_revision()` 的 `durable` 参数（#7075） |
 | 0.2.9 | [#7138](https://github.com/bytedance/deer-flow/pull/7138) | `ExecutionFence`，以及 `AgentRuns.start()` 和 `cancel()` 的 `execution_fence` 参数 |
 | 0.2.10 | [#7729](https://github.com/bytedance/deer-flow/pull/7729)、[#7831](https://github.com/bytedance/deer-flow/pull/7831) | `AgentRuns.send_input()`、`list_inputs()`、`authorize_control()`、`dispatch_input()`（#7729）。`CompactionEvent.task_id`、`run_id`、`thread_id`；压缩观察者收到活跃的任务存储，每个任务存储都带有自己的 `TaskInfo`（#7831） |
+| 0.2.14 | [#9178](https://github.com/bytedance/deer-flow/pull/9178) | `run_event_store` 注册和 `RunEventStoreFactory` |
+| 0.2.15 | [#9374](https://github.com/bytedance/deer-flow/pull/9374) | [可选能力](#可选能力)：`CapabilityLookup`、`RunEventStoreRegistry` 和 `TestRegistry` |
+| 0.2.16 | [#9465](https://github.com/bytedance/deer-flow/pull/9465) | `DocumentConverterRegistry`、`DocumentConverter` 和 `TestRegistry(document_converters=True)` |
 
 至今没有任何版本移除过公开名称。

@@ -34,7 +34,7 @@ from langchain_core.tools import tool
 from langgraph.types import Command
 from pydantic import BaseModel, BeforeValidator
 
-from deerflow.config.agents_config import load_agent_config, preserve_non_managed_fields, validate_agent_name
+from deerflow.config.agents_config import preserve_non_managed_fields, shared_agent_owner, validate_agent_name
 from deerflow.config.app_config import get_app_config
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents import get_agent_store
@@ -140,6 +140,9 @@ def update_agent(
         return _err("soul content is empty; refusing to update agent with an empty SOUL.md. Omit the soul field if you do not want to change it.")
 
     try:
+        # update_agent only edits the agent already bound to this chat. Keep
+        # the name check permissive so a legacy reserved name stays editable;
+        # the store rejects a reserved name only when the upsert would create.
         agent_name = validate_agent_name(agent_name_raw)
     except ValueError as e:
         return _err(str(e))
@@ -162,6 +165,11 @@ def update_agent(
     if model is not None and get_app_config().get_model_config(model) is None:
         return _err(f"Unknown model '{model}'. Pass a model name that exists in config.yaml's models section.")
 
+    def _not_owned() -> Command:
+        if shared_agent_owner(agent_name, user_id=user_id) is not None:
+            return _err(f"Agent '{agent_name}' is shared with the current user by an administrator and can only be changed by its owner.")
+        return _err(f"Agent '{agent_name}' does not exist for the current user. Use setup_agent to create a new agent first.")
+
     # SQL definitions are already owner-scoped; the importer leaves their
     # file-backed sources in place for rollback (#6743).
     if isinstance(get_agent_store(), FileAgentStore):
@@ -174,14 +182,12 @@ def update_agent(
             return _err(f"Agent '{agent_name}' only exists in the legacy shared layout and is not scoped to a user. Run scripts/migrate_user_isolation.py to move legacy agents into the per-user layout before updating.")
 
     try:
-        existing_cfg = load_agent_config(agent_name, user_id=user_id)
+        # Only the user's own agent: the loaders would also return a shared one.
+        existing_cfg = get_agent_store().get(agent_name, user_id=user_id)
     except FileNotFoundError:
-        return _err(f"Agent '{agent_name}' does not exist for the current user. Use setup_agent to create a new agent first.")
+        return _not_owned()
     except ValueError as e:
         return _err(f"Agent '{agent_name}' has an unreadable config: {e}")
-
-    if existing_cfg is None:
-        return _err(f"Agent '{agent_name}' could not be loaded.")
 
     updated_fields: list[str] = []
 
@@ -252,7 +258,9 @@ def update_agent(
     # and no soul was supplied.
     if config_changed or soul is not None:
         try:
-            get_agent_store().update(agent_name, config_data if config_changed else None, soul, user_id=user_id)
+            get_agent_store().update(agent_name, config_data if config_changed else None, soul, user_id=user_id, must_exist=True)
+        except FileNotFoundError:
+            return _not_owned()
         except Exception as e:
             logger.error("[update_agent] Failed to update agent '%s' (user=%s): %s", agent_name, user_id, e, exc_info=True)
             return _err(f"Failed to update agent '{agent_name}': {e}")

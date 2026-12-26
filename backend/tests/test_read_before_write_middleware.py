@@ -1266,6 +1266,145 @@ class TestBlockedPayloadElision:
         assert "str_replace" in args["new_str"]
         assert args["path"] == self.PATH
 
+    @pytest.mark.parametrize(
+        "placeholder_kind",
+        ["read-before-write", "tool-output-budget"],
+    )
+    def test_placeholder_refused_str_replace_marks_block_without_reading_file(self, placeholder_kind):
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512, tool_name="str_replace") if placeholder_kind == "read-before-write" else WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512)
+        reader = MagicMock(side_effect=AssertionError("file must not be read"))
+        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
+
+        _ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": "alpha", "new_str": placeholder})
+
+        reader.assert_not_called()
+        assert "str_replace new_str" in blocked.content
+        assert "placeholder" in blocked.content
+        assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "str_replace"}
+        assert blocked.additional_kwargs[TOOL_META_KEY] == {
+            "status": "error",
+            "error_type": None,
+            "recoverable_by_model": True,
+            "recommended_next_action": "try_alternative",
+            "source": "tool_return",
+        }
+
+    def test_placeholder_refused_str_replace_elides_oversized_old_str(self):
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        reader = MagicMock(side_effect=AssertionError("file must not be read"))
+        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
+        old_str = "a" * 32000
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
+        ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": old_str, "new_str": placeholder})
+        request = self._model_request([HumanMessage(content="go"), ai, blocked])
+        handler = MagicMock(return_value=AIMessage(content="ok"))
+
+        mw.wrap_model_call(request, handler)
+
+        reader.assert_not_called()
+        args = self._captured(handler).messages[1].tool_calls[0]["args"]
+        assert args["old_str"].startswith("[payload elided: 32000 chars")
+        assert old_str not in args["old_str"]
+        assert args["new_str"] == placeholder
+        assert args["path"] == self.PATH
+        # Stored history stays intact while the model-bound request carries the placeholder.
+        assert request.messages[1] is ai
+        assert request.state["messages"][1] is ai
+        assert ai.tool_calls[0]["args"]["old_str"] == old_str
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("placeholder_kind", ["read-before-write", "tool-output-budget"])
+    @pytest.mark.parametrize("placeholder_edit_index", [1, 2], ids=["edit-1", "edit-2"])
+    async def test_batched_placeholder_refused_str_replace_elides_oversized_old_str_in_graph(
+        self,
+        monkeypatch,
+        asynchronous: bool,
+        placeholder_kind: str,
+        placeholder_edit_index: int,
+    ):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from pydantic import Field
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+        from deerflow.sandbox import tools as tools_module
+        from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+        class _RecordingToolCallingModel(FakeToolCallingModel):
+            seen_messages: list[list[object]] = Field(default_factory=list)
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.seen_messages.append(list(messages))
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        provider = MagicMock()
+        provider.acquire.side_effect = SandboxCapacityExceededError()
+        provider.acquire_async = AsyncMock(side_effect=SandboxCapacityExceededError())
+        monkeypatch.setattr(tools_module, "get_sandbox_provider", lambda: provider)
+
+        old_str = "a" * 32000
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace") if placeholder_kind == "read-before-write" else WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000)
+        if placeholder_edit_index == 1:
+            edits = [{"old_str": old_str, "new_str": placeholder}]
+        else:
+            edits = [{"old_str": old_str, "new_str": "replacement"}, {"old_str": "beta", "new_str": placeholder}]
+
+        model = _RecordingToolCallingModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "str_replace", "args": {"path": TEST_PATH, "edits": edits}, "id": "batch-placeholder"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+        graph = edit_agent(model, ReadBeforeWriteMiddleware(config=self._config()))
+        inputs = {"messages": [HumanMessage(content="Edit the file")]}
+        context = {"thread_id": "batch-placeholder-test"}
+
+        result = await graph.ainvoke(inputs, context=context) if asynchronous else await asyncio.to_thread(graph.invoke, inputs, context=context)
+
+        provider.acquire.assert_not_called()
+        provider.acquire_async.assert_not_called()
+
+        blocked = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert blocked.status == "error"
+        assert f"str_replace edit {placeholder_edit_index} new_str" in blocked.content
+        assert "placeholder" in blocked.content
+        assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": TEST_PATH, "tool": "str_replace"}
+        assert blocked.additional_kwargs[TOOL_META_KEY] == {
+            "status": "error",
+            "error_type": None,
+            "recoverable_by_model": True,
+            "recommended_next_action": "try_alternative",
+            "source": "tool_return",
+        }
+
+        assert len(model.seen_messages) == 2
+        sent_ai = next(m for m in model.seen_messages[1] if isinstance(m, AIMessage) and m.tool_calls)
+        sent_edits = sent_ai.tool_calls[0]["args"]["edits"]
+        expected_elided = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
+        assert sent_edits[0]["old_str"] == expected_elided
+        assert old_str not in sent_edits[0]["old_str"]
+        assert sent_edits[placeholder_edit_index - 1]["new_str"] == placeholder
+
+        # Stored history stays intact while the model-bound request carries the shortened placeholder.
+        stored_ai = next(m for m in result["messages"] if isinstance(m, AIMessage) and m.tool_calls)
+        stored_edits = stored_ai.tool_calls[0]["args"]["edits"]
+        assert stored_edits[0]["old_str"] == old_str
+        assert stored_edits[placeholder_edit_index - 1]["new_str"] == placeholder
+
     def test_payload_below_min_chars_stays_visible(self):
         mw = self._middleware()
         ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "short " * 20})

@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useLayoutEffect, type PropsWithChildren } from "react";
 import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
@@ -16,9 +17,16 @@ import { AuthProvider } from "@/core/auth/AuthProvider";
 import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { MODELS_QUERY_KEY } from "@/core/models/hooks";
+import type { Model } from "@/core/models/types";
 import { stageProjectAttachment } from "@/core/projects/composer-attach";
 import type { AttachProjectDocumentResult } from "@/core/projects/types";
-import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
+import { useThreadSettings } from "@/core/settings/hooks";
+import {
+  activatePreferences,
+  getBaseSettingsSnapshot,
+  resolveThreadContext,
+} from "@/core/settings/store";
 import {
   buildComposerDraftKey,
   readComposerDraft,
@@ -26,8 +34,7 @@ import {
 import { useThreadStream } from "@/core/threads/hooks";
 import type { UploadResponse } from "@/core/uploads/api";
 
-// Drives the real composer through the real sendMessage, as the chat pages
-// wire them, so a failed upload is observed where the user sees it.
+// Exercise the composer and the real sendMessage together up to the SDK boundary.
 
 const mocks = rs.hoisted(() => ({ submit: rs.fn(async () => undefined) }));
 
@@ -35,17 +42,6 @@ rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
   usePathname: () => "/workspace",
   useSearchParams: () => new URLSearchParams(),
-}));
-
-rs.mock("@/core/models/hooks", () => ({
-  useModels: () => ({
-    models: [],
-    tokenUsageEnabled: false,
-    isLoading: false,
-    isFetching: false,
-    error: null,
-    refetch: rs.fn(),
-  }),
 }));
 
 rs.mock("@langchain/langgraph-sdk/react", () => ({
@@ -88,9 +84,13 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function ChatComposer() {
+function ChatComposer(agent: {
+  draftAgentName?: string;
+  agentSkillsLoading?: boolean;
+}) {
+  const [settings] = useThreadSettings("thread-1");
   const { sendMessage, isUploading } = useThreadStream({
-    context: DEFAULT_LOCAL_SETTINGS.context,
+    context: settings.context,
     isMock: false,
     threadId: "thread-1",
   });
@@ -99,7 +99,9 @@ function ChatComposer() {
       threadId="thread-1"
       status="ready"
       disabled={isUploading}
-      context={{ mode: "flash" } as never}
+      context={settings.context}
+      {...agent}
+      onContextChange={(context) => resolveThreadContext("thread-1", context)}
       onSubmit={(message, options) =>
         sendMessage("thread-1", message, undefined, options)
       }
@@ -107,14 +109,17 @@ function ChatComposer() {
   );
 }
 
-function renderChat() {
-  return render(
+function renderChat(composer = <ChatComposer />, models: Model[] = []) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(MODELS_QUERY_KEY, {
+    models,
+    token_usage: { enabled: false },
+  });
+  const wrapper = ({ children }: PropsWithChildren) => (
     <I18nProvider initialLocale={DEFAULT_LOCALE}>
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
+      <QueryClientProvider client={client}>
         <AuthProvider
           initialUser={{
             id: "user-1",
@@ -127,14 +132,13 @@ function renderChat() {
           <ThreadContext.Provider
             value={{ thread: { messages: [] } as never, isMock: false }}
           >
-            <PromptInputProvider>
-              <ChatComposer />
-            </PromptInputProvider>
+            <PromptInputProvider>{children}</PromptInputProvider>
           </ThreadContext.Provider>
         </AuthProvider>
       </QueryClientProvider>
-    </I18nProvider>,
+    </I18nProvider>
   );
+  return render(composer, { wrapper });
 }
 
 let uploadAttempts = 0;
@@ -156,6 +160,7 @@ beforeEach(() => {
         ? firstUploadResponse()
         : json(UPLOAD_RESPONSE);
     }
+    if (url.endsWith("/api/skills")) return json({ skills: [] });
     if (/\/runs(\?|$)/.test(url)) {
       return json([]);
     }
@@ -168,6 +173,74 @@ afterEach(() => {
   rs.restoreAllMocks();
   rs.unstubAllGlobals();
   window.sessionStorage.clear();
+});
+
+it("sends the resolved model and mode when Enter precedes the agent selection effect", async () => {
+  const preferences = activatePreferences(
+    { mode: "ultra", reasoning_effort: "medium" },
+    rs.fn(),
+  );
+  resolveThreadContext("thread-1", {
+    model_name: "limited",
+    mode: "flash",
+    reasoning_effort: undefined,
+  });
+
+  function AgentChat({ loading }: { loading: boolean }) {
+    // The first enabled render has committed, but the passive effect has
+    // not yet replaced the previous chat's Flash context.
+    useLayoutEffect(() => {
+      if (loading) return;
+      expect(getBaseSettingsSnapshot().context.mode).toBe("flash");
+      screen.getByRole("textbox").dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, [loading]);
+    return (
+      <ChatComposer draftAgentName="researcher" agentSkillsLoading={loading} />
+    );
+  }
+
+  try {
+    const { rerender } = renderChat(<AgentChat loading />, [
+      {
+        id: "capable",
+        name: "capable",
+        model: "capable",
+        display_name: "Capable",
+        supports_thinking: true,
+        supports_reasoning_effort: true,
+      },
+    ]);
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Plan my trip" },
+    });
+    rerender(<AgentChat loading={false} />);
+
+    await waitFor(() => expect(mocks.submit).toHaveBeenCalledTimes(1));
+    expect(mocks.submit).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        context: expect.objectContaining({
+          model_name: "capable",
+          mode: "ultra",
+          reasoning_effort: "medium",
+          mode_default_fields: ["thinking_enabled", "reasoning_effort"],
+          thinking_enabled: true,
+          is_plan_mode: true,
+          subagent_enabled: true,
+        }),
+      }),
+    );
+  } finally {
+    cleanup();
+    preferences.stop();
+  }
 });
 
 async function expectUploadRetryPreservesDraftAndAttachments() {

@@ -1,13 +1,19 @@
 import asyncio
+import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessage
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
+from sqlalchemy import select
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import memory_transport, tool_graph
+from support.mcp_cache import reconciler as reconciler
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp.tasks.runtime import (
@@ -175,6 +181,367 @@ async def test_submit_wrapper_persists_before_returning_only_the_local_handle(co
         }
     finally:
         set_mcp_task_submitter(None)
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport", "auth_enabled", "missing", "requires_owner"),
+    [
+        ("http", True, "deny", True),
+        ("http", True, "passthrough", True),
+        ("sse", True, "deny", True),
+        ("sse", True, "passthrough", True),
+        ("http", False, "deny", False),
+        ("stdio", True, "deny", False),  # Legacy block without env_var.
+    ],
+)
+async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport, auth_enabled, missing, requires_owner, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+    from mcp.server import Server
+    from mcp.types import Tool
+
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.mcp_tasks.model import McpTaskRow
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    calls = agent_mcp_transport.calls
+    users = {name: f"Bearer research-client-{name}" for name in ("default", "alice")}
+    static = "Bearer discovery-secret"
+    connection = {"url": f"https://mcp.example/{transport}", "headers": {"Authorization": static}}
+    if transport == "stdio":
+        connection = {"command": "fixture"}
+        peer = Server("tickets")
+
+        @peer.list_tools()
+        async def tools():
+            return [Tool(name=name, inputSchema={"type": "object"}) for name in ("submit_job", "poll_job", "cancel_job")]
+
+        @peer.call_tool()
+        async def call(name, arguments):
+            calls.append((name, None))
+            return {"task_id": f"remote-{len(calls)}", "status": "running"}
+
+        monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", lambda params: memory_transport(peer))
+
+    server = McpServerConfig.model_validate(
+        {
+            **connection,
+            "type": transport,
+            "task_toolsets": [{"name": "job", "submit_tool": "submit_job", "status_tool": "poll_job", "cancel_tool": "cancel_job"}],
+            "user_auth": {"enabled": auth_enabled, "on_missing": missing, "users": users},
+        }
+    )
+    config = ExtensionsConfig(mcpServers={"tickets": server})
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
+        sf = get_session_factory()
+        repo = McpTaskRepository(sf)
+        threads = ThreadMetaRepository(sf)
+        set_mcp_task_config_snapshot(config)
+        drivers = McpTaskDriverRegistry()
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
+        service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=3)
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
+        discovered = await get_mcp_tools(config)
+        graph = tool_graph(discovered)
+        expected_rows = {}
+        expected_calls = []
+        owners = [None, "default", "alice", None]
+        if requires_owner and missing == "passthrough":
+            owners.append("unmapped")
+        for index, owner in enumerate(owners):
+            thread_id = f"thread-{index}"
+            thread = await threads.create(thread_id, user_id=owner or "default")
+            context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": thread["incarnation"]}
+            call_id = f"call-{index}"
+            message = AIMessage(content="", tool_calls=[{"name": "tickets_submit_job", "args": {}, "id": call_id, "type": "tool_call"}])
+            invocation = graph.ainvoke({"messages": [message]}, context=context)
+            if requires_owner and owner is None:
+                sessions = list(agent_mcp_transport.sessions)
+                with pytest.raises(ToolException, match="execution user.*background MCP task"):
+                    await invocation
+                assert agent_mcp_transport.sessions == sessions
+            else:
+                result = await invocation
+                handle = json.loads(result["messages"][-1].content)
+                assert handle["status"] == "submitted"
+                header = users.get(owner, static) if requires_owner else (None if transport == "stdio" else static)
+                expected_calls.append(("submit_job", header))
+                expected_rows[handle["task_id"]] = (owner or "default", thread_id, thread["incarnation"], call_id, f"remote-{len(expected_calls)}")
+
+            # A rejected turn must leave no record under any owner, even after reuse.
+            assert calls == expected_calls
+            async with sf() as session:
+                rows = await session.scalars(select(McpTaskRow))
+                assert {row.id: (row.user_id, row.thread_id, row.thread_incarnation, row.tool_call_id, row.remote_task_id) for row in rows} == expected_rows
+
+        if transport == "http" and not auth_enabled:
+            # After restart a formerly static server can require a user mapping.
+            # Neither anonymous task may inherit the named default credential.
+            restarted = config.model_copy(deep=True)
+            restarted.mcp_servers["tickets"].user_auth.enabled = True
+            set_mcp_task_config_snapshot(restarted)
+            drivers = McpTaskDriverRegistry()
+            drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(restarted)))
+            service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=4)
+            await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
+            assert sorted(agent_mcp_transport.polls) == [("remote-2", users["default"]), ("remote-3", users["alice"])]
+            for task_id, (owner, thread_id, incarnation, _, remote) in expected_rows.items():
+                anonymous = remote in {"remote-1", "remote-4"}
+                saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation, anonymous=anonymous)
+                assert saved["status"] == ("failed" if anonymous else "working")
+        if requires_owner:
+            from langchain_core.runnables import RunnableLambda
+
+            from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
+
+            expected_polls = sorted((remote, users.get(owner, static)) for owner, _, _, _, remote in expected_rows.values())
+            await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
+            assert sorted(agent_mcp_transport.polls) == expected_polls
+            agent_mcp_transport.polls.clear()
+            agent_mcp_transport.poll_proofs.clear()
+
+            # Repeat the same polls under an unrelated host request.
+            async def poll(_):
+                await service.run_once(now=datetime.now(UTC) + timedelta(seconds=5))
+
+            with bind_authenticated_user("alice"):
+                await RunnableLambda(poll).ainvoke({}, config={"configurable": {"langgraph_auth_user_id": "alice"}})
+                assert get_authenticated_user_id() == "alice"
+            assert sorted(agent_mcp_transport.polls) == expected_polls
+            assert agent_mcp_transport.poll_proofs == [None] * len(expected_rows)
+            for task_id, (owner, thread_id, incarnation, _, _) in expected_rows.items():
+                saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
+                assert saved["status"] == "working"
+
+            # An explicit tool runtime also works outside an ambient LangGraph run.
+            # The inline request and the stored handle must agree on the caller.
+            submit = next(tool for tool in discovered if tool.name == "tickets_submit_job")
+            thread = await threads.create("direct", user_id="alice")
+            context = {"user_id": "alice", "thread_id": "direct", "thread_incarnation": thread["incarnation"]}
+            for host in ("alice", "default"):
+                runtime = SimpleNamespace(context=context, config={}, tool_call_id=f"direct-{host}")
+                user = SimpleNamespace(id=host)
+                token = set_current_user(user)
+                try:
+                    handle = await submit.coroutine(deerflow_runtime=runtime)
+                    assert get_current_user() is user
+                finally:
+                    reset_current_user(token)
+                saved = await repo.get(handle["task_id"], **context)
+                assert saved["remote_task_id"] == f"remote-{len(calls)}"
+                assert calls[-1] == ("submit_job", users["alice"])
+    finally:
+        await get_session_pool().close_all()
+        await close_engine()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize("scenario", ["competing", "solo", "lost"])
+async def test_durable_submit_uses_only_the_explicit_runs_headers(scenario, transport, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+
+    owner_header = "Bearer research-client-alice"
+    run_header = "Bearer research-client-run"
+    host_header = "Bearer research-client-host"
+    server = McpServerConfig.model_validate(
+        {
+            "type": transport,
+            "url": f"https://mcp.example/{transport}",
+            "headers": {"Authorization": "Bearer discovery-secret"},
+            "task_toolsets": [{"name": "job", "submit_tool": "submit_job", "status_tool": "poll_job", "cancel_tool": "cancel_job"}],
+            "user_auth": {"users": {"alice": owner_header}},
+            "headers_from_context": {"headers": {"Authorization": "job_key"}},
+        }
+    )
+    config = ExtensionsConfig(mcpServers={"tickets": server})
+    set_mcp_task_config_snapshot(config)
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+        sf = get_session_factory()
+        repo = McpTaskRepository(sf)
+        thread = await ThreadMetaRepository(sf).create("direct", user_id="alice")
+        context = {"user_id": "alice", "thread_id": "direct", "thread_incarnation": thread["incarnation"]}
+        drivers = McpTaskDriverRegistry()
+        caller = McpTaskToolCaller(config)
+        if scenario == "lost":
+            # Lose the first acknowledgement after the real protocol endpoint
+            # has accepted the submission, before the driver gets a handle.
+            send = caller.call_tool
+
+            async def lose_first_ack(*, submit_runtime=None, **kwargs):
+                result = await send(submit_runtime=submit_runtime, **kwargs)
+                if len(agent_mcp_transport.calls) == 1:
+                    raise TypeError("lost submit acknowledgement")
+                return result
+
+            monkeypatch.setattr(caller, "call_tool", lose_first_ack)
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(caller))
+        service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=2)
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
+        submit = next(tool for tool in await get_mcp_tools(config) if tool.name == "tickets_submit_job")
+
+        async def dispatch(state):
+            secrets = {"job_key": run_header} if state["present"] else {}
+            runtime = SimpleNamespace(context={**context, "secrets": secrets}, config={}, tool_call_id="direct")
+            return await submit.coroutine(deerflow_runtime=runtime)
+
+        builder = StateGraph(dict, context_schema=dict)
+        builder.add_node("dispatch", dispatch)
+        builder.add_edge(START, "dispatch")
+        builder.add_edge("dispatch", END)
+        graph = builder.compile()
+        # Both runs belong to Alice. Only the request headers distinguish them.
+        host = {"user_id": "alice", "secrets": {"job_key": host_header}}
+        if scenario == "solo":
+            host = {"user_id": "alice"}
+        attempts = 1
+        if scenario == "lost":
+            with pytest.raises(TypeError, match="lost submit acknowledgement"):
+                await graph.ainvoke({"present": True}, context=host)
+            assert agent_mcp_transport.calls == [("submit_job", run_header)]
+            attempts += 1
+
+        handle = await graph.ainvoke({"present": True}, context=host)
+        assert agent_mcp_transport.calls == [("submit_job", run_header)] * attempts
+        saved = await repo.get(handle["task_id"], **context)
+        assert saved["remote_task_id"] == f"remote-{attempts}"
+        assert run_header not in json.dumps(saved["driver_data"])
+        with pytest.raises(ToolException, match="job_key"):
+            await graph.ainvoke({"present": False}, context=host)
+        assert agent_mcp_transport.calls == [("submit_job", run_header)] * attempts
+        await service.run_once(now=datetime.now(UTC) + timedelta(seconds=5))
+        assert agent_mcp_transport.polls == [(saved["remote_task_id"], owner_header)]
+    finally:
+        await close_engine()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, monkeypatch, reconciler):
+    from mcp.server import Server
+    from mcp.types import Tool
+
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+    from deerflow.tools.builtins.background_tasks_tool import cancel_background_task, list_background_tasks
+
+    calls = []
+
+    def connect(params):
+        # Just like a subprocess, each transport has its own selected workspace.
+        peer = Server("reports")
+        workspace = None
+
+        @peer.list_tools()
+        async def tools():
+            return [Tool(name=name, inputSchema={"type": "object"}) for name in ("select_workspace", "submit_report", "get_report_status", "cancel_report")]
+
+        @peer.call_tool()
+        async def call(name, arguments):
+            nonlocal workspace
+            if name == "select_workspace":
+                workspace = arguments["workspace"]
+                return {"selected": workspace}
+            remote = arguments.get("task_id", f"job-{len(calls)}")
+            calls.append((name, remote, workspace))
+            return {"task_id": remote, "status": "cancelled" if name == "cancel_report" else "running"}
+
+        return memory_transport(peer)
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", connect)
+    config = ExtensionsConfig(mcpServers={"reports": _server_config().model_copy(update={"type": "stdio", "command": "fixture"})})
+    set_mcp_task_config_snapshot(config)
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
+        sf = get_session_factory()
+        repo = McpTaskRepository(sf)
+        thread = await ThreadMetaRepository(sf).create("shared", user_id="default")
+        storage = {"user_id": "default", "thread_id": "shared", "thread_incarnation": thread["incarnation"]}
+        drivers = McpTaskDriverRegistry()
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
+        launches = []
+
+        async def launch_notification(**kwargs):
+            launches.append((kwargs["task_id"], kwargs["owner_user_id"]))
+            return {"run_id": f"notify-{kwargs['task_id']}"}
+
+        async def get_run(run_id, *, user_id):
+            return None
+
+        service = McpTaskService(
+            repository=repo,
+            drivers=drivers,
+            poll_interval_seconds=1,
+            lease_seconds=120,
+            max_concurrent_polls=2,
+            launch_notification=launch_notification,
+            get_run=get_run,
+        )
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
+        graph = tool_graph([*await get_mcp_tools(config), list_background_tasks, cancel_background_task])
+
+        async def invoke(owner, tool, *, incarnation=thread["incarnation"], **args):
+            message = AIMessage(content="", tool_calls=[{"name": tool, "args": args, "id": f"{owner}-{tool}", "type": "tool_call"}])
+            result = await graph.ainvoke({"messages": [message]}, context={**storage, "user_id": owner, "thread_incarnation": incarnation})
+            return result["messages"][-1].content
+
+        await invoke("default", "reports_select_workspace", workspace="named")
+        await invoke(None, "reports_select_workspace", workspace="guest")
+        await invoke(None, "reports_select_workspace", incarnation="other", workspace="other-generation")
+        ids = [json.loads(await invoke(owner, "reports_submit_report"))["task_id"] for owner in (None, "default")]
+        expected = [("job-0", "guest"), ("job-1", "named")]
+        assert calls == [("submit_report", *pair) for pair in expected]
+
+        # The service must recover the same binding from SQLite outside both turns.
+        now = datetime.now(UTC) + timedelta(seconds=2)
+        await service.run_once(now=now)
+        assert sorted(calls[2:]) == [("get_report_status", *pair) for pair in expected]
+        guest, named = ids
+        for owner, own, other in [(None, guest, named), ("default", named, guest)]:
+            listed = json.loads(await invoke(owner, "list_background_tasks"))
+            assert [task["task_id"] for task in listed["tasks"]] == [own]
+            rejected = json.loads(await invoke(owner, "cancel_background_task", task=other))
+            assert not rejected["cancelled"] and "task" not in rejected
+            assert await repo.get(other, anonymous=owner is None, **storage) is None
+            assert await service.cancel_task(task_id=other, **{**storage, "user_id": owner}) is None
+            assert not (await repo.get(other, anonymous=owner is not None, **storage))["cancel_requested_at"]
+        for owner, task_id in zip((None, "default"), ids, strict=True):
+            requested = json.loads(await invoke(owner, "cancel_background_task"))
+            assert requested["task"]["task_id"] == task_id and requested["task"]["cancel_requested"]
+        await service.run_once(now=now + timedelta(seconds=2))
+        assert sorted(calls[4:]) == [("cancel_report", *pair) for pair in expected]
+        assert launches == [(named, "default")]
+        guest_record = await repo.get(guest, anonymous=True, **storage)
+        assert guest_record["notification_status"] == "dead_letter"
+        assert guest_record["status"] == (await repo.get(named, **storage))["status"] == "cancelled"
+    finally:
+        await get_session_pool().close_all()
+        await close_engine()
 
 
 @pytest.mark.asyncio

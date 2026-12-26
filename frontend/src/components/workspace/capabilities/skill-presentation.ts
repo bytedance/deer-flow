@@ -1,14 +1,21 @@
 import {
   BookOpenIcon,
+  BotIcon,
   ChartNoAxesCombinedIcon,
   CodeIcon,
+  CompassIcon,
   FileSearchIcon,
+  FileTextIcon,
+  GithubIcon,
   ImageIcon,
   MicIcon,
+  PaletteIcon,
   PresentationIcon,
+  RocketIcon,
   SearchIcon,
   ShieldCheckIcon,
   SparklesIcon,
+  VideoIcon,
   type LucideIcon,
 } from "lucide-react";
 
@@ -68,6 +75,74 @@ export const builtinSkillPresentation: Readonly<
     title: "系统文献综述",
     description: "系统检索和整理研究文献，梳理主题、证据与尚待解决的问题。",
     icon: FileSearchIcon,
+  },
+  bootstrap: {
+    title: "智能体初始化",
+    description:
+      "通过对话了解你的偏好，生成专属的 SOUL.md，定义 AI 伙伴的身份与个性。",
+    icon: BotIcon,
+  },
+  "chart-visualization": {
+    title: "图表可视化",
+    description:
+      "从多种图表类型中选择最合适的一种，把数据转化为清晰直观的图表。",
+    icon: ChartNoAxesCombinedIcon,
+  },
+  "claude-to-deerflow": {
+    title: "连接 DeerFlow",
+    description:
+      "通过 API 与 DeerFlow 对话、委派研究任务，并管理模型、技能与记忆。",
+    icon: BotIcon,
+  },
+  "code-documentation": {
+    title: "代码文档",
+    description: "为代码与项目生成 README、API 参考、架构说明和开发者指南。",
+    icon: FileTextIcon,
+  },
+  "consulting-analysis": {
+    title: "咨询分析",
+    description: "围绕市场、行业与竞争格局开展分析，产出咨询级研究报告。",
+    icon: ChartNoAxesCombinedIcon,
+  },
+  "find-skills": {
+    title: "查找技能",
+    description: "发现并安装适合当前任务的 Agent 技能，扩展可用能力。",
+    icon: CompassIcon,
+  },
+  "github-deep-research": {
+    title: "GitHub 深度研究",
+    description: "多轮调研 GitHub 仓库，梳理时间线、指标与竞争格局并生成报告。",
+    icon: GithubIcon,
+  },
+  "music-generation": {
+    title: "音乐创作",
+    description: "根据风格、情绪与歌词生成歌曲、配乐和主题曲。",
+    icon: MicIcon,
+  },
+  "newsletter-generation": {
+    title: "通讯写作",
+    description: "调研并整理多方资讯，生成结构清晰、可直接发布的通讯与简报。",
+    icon: FileTextIcon,
+  },
+  "surprise-me": {
+    title: "惊喜时刻",
+    description: "组合现有技能，创造意想不到的趣味体验与作品。",
+    icon: SparklesIcon,
+  },
+  "vercel-deploy": {
+    title: "Vercel 部署",
+    description: "将应用与网站部署到 Vercel，快速获得可分享的预览链接。",
+    icon: RocketIcon,
+  },
+  "video-generation": {
+    title: "视频创作",
+    description: "根据提示与参考图生成视频、产品广告和多镜头短片。",
+    icon: VideoIcon,
+  },
+  "web-design-guidelines": {
+    title: "网页设计审查",
+    description: "按 Web 界面规范审查 UI 代码，指出可用性与无障碍问题。",
+    icon: PaletteIcon,
   },
 };
 

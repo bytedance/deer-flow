@@ -24,6 +24,23 @@ The page reuses the existing `/api/console` APIs; their optional cost and curren
 fields and server-side pricing configuration remain supported.
 See [dashboard behavior and design](../../frontend/docs/token-usage-dashboard.md).
 
+With token tracking enabled, `llm_call_count` includes completed calls from
+the lead agent and middleware such as title generation and summarization.
+For these calls, an explicit zero counts as known usage. A later report
+updates the token totals without counting the call again.
+
+When a provider omits usage, token totals still include all reported tokens.
+The Console API returns `null` for the affected run's cost and for cost
+totals that include the missing report, including the model, day, selected
+period and overall statistics.
+
+For subagent batches, a missing usage report also makes these costs unknown.
+A retry with reported usage cannot fill in the earlier attempt's cost.
+Only windows that include the missing report are affected. Batch item counts
+and token summaries still reflect measured usage only. A batch model with
+only missing usage reports does not add a row to the per-model breakdown.
+Previously discarded reports cannot be recovered.
+
 ## Workspace
 
 The workspace keeps a collapsed icon sidebar visible on narrow screens. Its
@@ -41,16 +58,26 @@ a running task when those controls are available.
 A steer pending at the final check before tool dispatch sends the agent back
 to the model with the new input so it can reconsider the planned actions.
 
+When a chat recovers a gap in its live stream, it keeps the submitted question
+visible while it reloads the saved conversation and resumes the same run.
+
 If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
-When follow-up suggestions are enabled, they can appear after a successful
-reply even if the settings finish loading later. Stopped or failed replies
-do not trigger suggestions. Switching chats discards pending suggestions.
+After a successful reply in a regular or custom-agent chat, you may see a
+suggested next message in gray in the empty composer. Press **Tab** or click
+**Accept** to copy it into your draft. You can edit the text before pressing
+**Enter** to send. Press **Esc** or start typing to dismiss it for this turn.
 
-Fill in selected template fields before sending, appending a follow-up, or
-using **Send update**. You can send bracketed text you type yourself, including
+[Suggestions](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
+can appear even if the settings finish loading after the reply. Stopped or
+failed replies do not trigger suggestions. Switching chats or models, attaching
+a file, or adding a quote dismisses the suggestion, even if it is still loading.
+Searching the model picker keeps the suggestion available.
+
+Fill in selected template fields before sending or using **Send update**.
+You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
 only part of the field and preserves its text keeps the field unfinished.
 A partially changed field becomes unfinished again if consecutive edits in

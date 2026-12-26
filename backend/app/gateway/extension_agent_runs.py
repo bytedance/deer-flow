@@ -91,6 +91,21 @@ class GatewayAgentRunsHost:
             raise AgentRunError(403, "Background tasks require a user session")
         return authority
 
+    async def authorize_cancellation(self, runs, *, user_id: str, required_permissions: frozenset[str]) -> None:
+        """Check a caller's live authority before an irreversible cancellation fence is committed.
+
+        A fence outlives the request that asked for it, so the caller's own
+        handle must still pass the checks every run operation makes, and must
+        hold every permission the cancellation needs afterwards. The handle
+        must be one this host issued for the owner. Its issued ceiling is
+        intersected with the current policy in one snapshot, and every required
+        permission must be present; a delegated handle stays bound by its grant
+        validator.
+        """
+        if not isinstance(runs, _BoundAgentRuns) or runs._host is not self or runs._user_id != user_id:
+            raise AgentRunError(403, "Cancellation requires the caller's Agent run authority")
+        await runs._require_permissions(required_permissions)
+
     async def restore_batch_authority(self, *, user_id: str, grant: dict):
         """Restore a persisted native batch grant with its original permission ceiling."""
         source, version, permissions = grant.get("source"), grant.get("token_version"), grant.get("permissions")
@@ -196,8 +211,7 @@ class _BoundAgentRuns:
             return self
         return _BoundAgentRuns(self._host, self._user_id, self._token_version, self._source, self._permissions, namespace, self._origin, self._delegation_validator)
 
-    @asynccontextmanager
-    async def _request(self, permission: str, thread_id: str | None = None):
+    async def _resolve_live_permissions(self):
         if not self._host.active:
             raise AgentRunError(503, "Agent run host unavailable")
         if self._source == AUTH_SOURCE_AUTH_DISABLED:
@@ -214,6 +228,19 @@ class _BoundAgentRuns:
             except Exception as exc:
                 raise AgentRunError(403, "Delegated authorization revoked") from exc
         permissions = self._permissions.intersection(await resolve_route_permissions(user, is_internal=False))
+        return user, permissions
+
+    async def _require_permissions(self, required_permissions: frozenset[str]):
+        _user, permissions = await self._resolve_live_permissions()
+        missing = sorted(required_permissions - permissions)
+        if missing:
+            raise AgentRunError(403, f"Permission denied: {missing[0]}")
+        if not self._host.active:
+            raise AgentRunError(503, "Agent run host unavailable")
+
+    @asynccontextmanager
+    async def _request(self, permission: str, thread_id: str | None = None):
+        user, permissions = await self._resolve_live_permissions()
         if permission not in permissions:
             raise AgentRunError(403, f"Permission denied: {permission}")
         if not self._host.active:
@@ -309,7 +336,7 @@ class _BoundAgentRuns:
                 raise AgentRunError(409, "Recipient conversation is busy") from exc
 
     async def configuration_revision(self, *, assistant_ids: list[str], durable: bool = False) -> str:
-        from deerflow.config.agents_config import load_agent_config, load_agent_soul
+        from deerflow.config.agents_config import load_agent_definition
         from deerflow.config.app_config import get_app_config
         from deerflow.config.extensions_config import get_extensions_config
 
@@ -324,13 +351,10 @@ class _BoundAgentRuns:
                     if name == "lead_agent":
                         continue
                     try:
-                        config = load_agent_config(name, user_id=self._user_id)
+                        agent = load_agent_definition(name, user_id=self._user_id)
                     except FileNotFoundError:
-                        config = None
-                    if config is None:
-                        agents[name] = None
-                        continue
-                    agents[name] = [config.model_dump(mode="python"), load_agent_soul(name, user_id=self._user_id)]
+                        agent = None
+                    agents[name] = [agent.config.model_dump(mode="python"), agent.soul] if agent is not None else None
                 value = [get_app_config().model_dump(mode="python"), get_extensions_config().model_dump(mode="python"), names, agents]
                 # JSON-mode Pydantic dumps turn sets into arbitrarily ordered lists.
                 # Keep set identity until encoding so independent hash seeds agree,
@@ -746,13 +770,31 @@ class _BoundAgentRuns:
                 await cancel_run(thread_id, run_id, request, wait=False, action="interrupt")
 
     async def wait(self, *, thread_id, run_id, timeout=60) -> AgentRun:
+        from app.gateway.deps import get_run_store
+
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 3600:
             raise AgentRunError(422, "Wait timeout must be between 0 and 3600 seconds")
         async with asyncio.timeout(timeout):
             delay = 0.25
             while True:
-                run = await self.get(thread_id=thread_id, run_id=run_id)
-                if run.status not in ("pending", "running"):
-                    return run
+                # The worker stages pauses and terminal outcomes in memory before
+                # the run store releases the thread for resume or another start.
+                async with self._request("runs:read", thread_id) as request:
+                    row = await get_run_store(request).get(run_id, user_id=self._user_id)
+                    if row is None or row["thread_id"] != thread_id or row.get("operation_kind", "run") != "run":
+                        raise AgentRunError(404, f"Run {run_id} not found")
+                    if row["status"] not in ("pending", "running") and not await self._blocks_next_run(request, run_id):
+                        return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
+
+    async def _blocks_next_run(self, request: Request, run_id: str) -> bool:
+        """Whether this process still rejects a new run because of a stored outcome.
+
+        The worker finishes its cleanup, such as the finalization of a scheduled
+        goal, after the store commits the status.
+        """
+        from app.gateway.deps import get_run_manager
+
+        record = await get_run_manager(request).get(run_id, user_id=self._user_id)
+        return record is not None and (record.status in ("pending", "running") or record.finalizing or record.scheduled_goal_cleanup_pending)

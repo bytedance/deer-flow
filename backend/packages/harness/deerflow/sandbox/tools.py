@@ -11,6 +11,7 @@ import string
 from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import islice, pairwise
 from pathlib import Path
@@ -35,7 +36,7 @@ from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner, resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox.command_scope import command_owner
 from deerflow.sandbox.exceptions import (
     SandboxAuthorizationError,
@@ -77,26 +78,33 @@ from deerflow.sandbox.read_file_contract import (
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
-from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
+from deerflow.sandbox.search import GrepCoverage, GrepMatch, normalize_sandbox_path
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
 from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.host_paths import windows_incompatible_segment
+from deerflow.utils.messages import is_real_user_message
 
 logger = logging.getLogger(__name__)
 
-# The read-before-write middleware can enter the sandbox before or after the
-# tool body. Scope this marker to the complete composed invocation so all of
-# those entries share one live provider decision. Context variables are copied
-# into ``asyncio.to_thread`` workers, keeping the handoff task-local.
 # The async wrapper admits the operation before dispatching its sync body.
 # Pin that exact client so execution and its cancellation signal share a generation.
 _ADMITTED_SANDBOX: ContextVar[tuple[Runtime, Sandbox] | None] = ContextVar("admitted_tool_sandbox", default=None)
-_SANDBOX_AUTHORIZATION_CHECKED: ContextVar[bool] = ContextVar(
-    "deerflow_sandbox_authorization_checked",
-    default=False,
-)
+
+
+_EXPIRED_SANDBOX_GRANT = object()
+
+
+@dataclass
+class _SandboxGrant:
+    """Share a live decision across read-before-write and the tool's worker thread."""
+
+    runtime: object
+    owner: str | None
+
+
+_SANDBOX_GRANT: ContextVar[_SandboxGrant | None] = ContextVar("deerflow_sandbox_grant", default=None)
 
 _ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w])(?<!:/)/(?:[^\s\"'`;&|<>()]+)")
 # ``$NAME/...`` expands to a host path at runtime (``$HOME/.ssh/id_rsa``), but
@@ -728,6 +736,36 @@ def _format_grep_results(root_path: str, matches: list[GrepMatch], truncated: bo
     if truncated:
         lines.append("Results truncated. Narrow the path or add a glob filter.")
     return "\n".join(lines)
+
+
+def _grep_long_line_result(runtime: Runtime, text: str, coverage: GrepCoverage, query: dict, *, literal: bool, has_matches: bool, truncated: bool) -> str | ToolMessage:
+    if truncated:
+        return text if literal else f"{text}\nSkipped {coverage.long_lines} long line(s) before the result limit."
+
+    # Keep retry identity with the originating result, never on the shared sandbox.
+    if not literal:
+        if any(char in query["pattern"] for char in r"\.^$*+?{}[]|()"):
+            return f"{text}\nSkipped {coverage.long_lines} long line(s). Check relevant fixed terms with literal=true. Cite exact lines and timestamps only."
+        text += f"\nIncomplete: {coverage.long_lines} long line(s) skipped. Repeat this search once with literal=true. Keep all other arguments unchanged."
+        call_id = getattr(runtime, "tool_call_id", None)
+        if not call_id:
+            return text
+        return ToolMessage(content=text, name="grep", tool_call_id=call_id, artifact={"grep_retry": query})
+
+    for message in reversed(runtime.state.get("messages", [])):
+        if is_real_user_message(message):
+            break
+        if isinstance(message, ToolMessage) and message.name == "grep" and isinstance(message.artifact, dict) and message.artifact.get("grep_retry") == query:
+            if coverage.skipped_files:
+                return f"{text}\nSome files were skipped. Results may be incomplete."
+            if has_matches:
+                return (
+                    f"{text}\nLiteral search finished. Long lines included. No result limit reached. "
+                    "If these hits answer the question, respond now without further checks. "
+                    "Copy line numbers, timestamps and IDs exactly, including punctuation."
+                )
+            return f"{text}\nChecked {coverage.files} file(s), {coverage.lines} lines including {coverage.long_lines} long. 0 matches. Answer now for this keyword. No extra searches, reads or inferred details."
+    return text
 
 
 def _path_variants(path: str) -> set[str]:
@@ -2220,40 +2258,47 @@ async def _rollback_failed_sandbox_lookup_async(
         )
 
 
-@contextmanager
-def sandbox_authorization_scope(runtime: Runtime) -> Iterator[None]:
-    """Authorize once for one complete synchronous sandbox tool invocation."""
-    if _SANDBOX_AUTHORIZATION_CHECKED.get():
-        yield
-        return
+def _has_sandbox_grant(runtime: Runtime) -> bool:
+    grant = _SANDBOX_GRANT.get()
+    return grant is not None and grant.runtime is runtime and grant.owner == resolve_runtime_owner(runtime)
 
-    authorize_sandbox_execution(
-        context=runtime.context or {},
-        app_config=safe_app_config(),
-    )
-    token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
+
+@contextmanager
+def _share_sandbox_grant(runtime: Runtime, owner: str | None) -> Iterator[None]:
+    grant = _SandboxGrant(runtime, owner)
+    token = _SANDBOX_GRANT.set(grant)
     try:
         yield
     finally:
-        _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
+        # A child task may still hold a copy of this context after the call.
+        grant.runtime = _EXPIRED_SANDBOX_GRANT
+        _SANDBOX_GRANT.reset(token)
+
+
+@contextmanager
+def sandbox_authorization_scope(runtime: Runtime) -> Iterator[None]:
+    """Authorize once for one complete synchronous sandbox tool invocation."""
+    if _has_sandbox_grant(runtime):
+        yield
+        return
+
+    context = runtime_authorization_context(runtime)
+    authorize_sandbox_execution(context=context, app_config=safe_app_config())
+    with _share_sandbox_grant(runtime, context["user_id"]):
+        yield
 
 
 @asynccontextmanager
 async def sandbox_authorization_scope_async(runtime: Runtime) -> AsyncIterator[None]:
     """Authorize once for one complete asynchronous sandbox tool invocation."""
-    if _SANDBOX_AUTHORIZATION_CHECKED.get():
+    if _has_sandbox_grant(runtime):
         yield
         return
 
-    await authorize_sandbox_execution_async(
-        context=runtime.context or {},
-        app_config=await safe_app_config_async(),
-    )
-    token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
-    try:
+    context = runtime_authorization_context(runtime)
+    await authorize_sandbox_execution_async(context=context, app_config=await safe_app_config_async())
+    with _share_sandbox_grant(runtime, context["user_id"]):
         yield
-    finally:
-        _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
@@ -2363,9 +2408,9 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     # Authorization is a live execution policy, not a lifetime property of a
     # sandbox id. Re-check before both reuse and acquisition so a role or policy
     # change takes effect on the next sandbox-backed tool call.
-    if not _SANDBOX_AUTHORIZATION_CHECKED.get():
+    if not _has_sandbox_grant(runtime):
         authorize_sandbox_execution(
-            context=runtime.context or {},
+            context=runtime_authorization_context(runtime),
             app_config=safe_app_config(),
         )
 
@@ -2464,9 +2509,9 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
 
     # Keep the async path aligned with the sync path: persisted sandbox state
     # must not bypass a newly-revoked sandbox:execute grant.
-    if not _SANDBOX_AUTHORIZATION_CHECKED.get():
+    if not _has_sandbox_grant(runtime):
         await authorize_sandbox_execution_async(
-            context=runtime.context or {},
+            context=runtime_authorization_context(runtime),
             app_config=await safe_app_config_async(),
         )
 
@@ -3411,13 +3456,19 @@ def grep_tool(
             if thread_data is None:
                 raise SandboxRuntimeError("Thread data not available for local sandbox")
             path = _resolve_local_read_path(path, thread_data)
-        matches, truncated = sandbox.grep(
+        # Overrides may implement only the public Sandbox.grep signature.
+        grep = sandbox.grep
+        uses_local_grep = getattr(grep, "__func__", None) is LocalSandbox.grep
+        # Skill trees may include disabled descendants whose counts must stay hidden.
+        coverage = GrepCoverage() if uses_local_grep and not _is_skills_path(normalize_sandbox_path(requested_path)) else None
+        matches, truncated = grep(
             path,
             pattern,
             glob=glob,
             literal=literal,
             case_sensitive=case_sensitive,
             max_results=effective_max_results,
+            **({"coverage": coverage} if coverage is not None else {}),
         )
         if thread_data is not None:
             matches = [
@@ -3431,8 +3482,15 @@ def grep_tool(
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its file contents.
         allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id, sandbox=sandbox))
-        matches = [match for match in matches if match.path in allowed]
-        return _format_grep_results(requested_path, matches, truncated)
+        visible = [match for match in matches if match.path in allowed]
+        text = _format_grep_results(requested_path, visible, truncated)
+        if coverage is None or len(visible) != len(matches):
+            return text
+        # The only long file may have grown past the directory size limit between calls.
+        if not coverage.long_lines and not (literal and coverage.skipped_files):
+            return text
+        query = {"path": requested_path, "pattern": pattern, "glob": glob, "case_sensitive": case_sensitive}
+        return _grep_long_line_result(runtime, text, coverage, query, literal=literal, has_matches=bool(visible), truncated=truncated)
     except SandboxCapacityExceededError as e:
         return _sandbox_capacity_result(runtime, e, "grep")
     except SandboxError as e:

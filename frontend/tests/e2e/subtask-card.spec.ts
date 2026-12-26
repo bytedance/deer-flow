@@ -103,9 +103,11 @@ async function expectSingleLineEllipsis(title: Locator) {
  * `closeAllConnections` in test teardown.
  */
 async function startRunningSubtaskStream() {
+  let finish: (() => void) | undefined;
   const aiMessage = {
     type: "ai",
     id: "msg-ai-running-subtask",
+    usage_metadata: { input_tokens: 30, output_tokens: 7, total_tokens: 37 },
     content: "",
     additional_kwargs: {},
     response_metadata: {},
@@ -193,6 +195,7 @@ async function startRunningSubtaskStream() {
         "Content-Type": "text/event-stream",
       });
       response.write(frames);
+      finish = () => response.end("event: end\ndata: {}\n\n");
     });
   });
 
@@ -208,6 +211,7 @@ async function startRunningSubtaskStream() {
   const { port } = server.address() as AddressInfo;
   return {
     url: `http://127.0.0.1:${port}/runs/stream`,
+    finish: () => finish?.(),
     async close() {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => {
@@ -217,7 +221,208 @@ async function startRunningSubtaskStream() {
   };
 }
 
+for (const workspace of ["chats", "agents/test-agent/chats"]) {
+  test(`header counts subagent progress before the parent finishes in ${workspace}`, async ({
+    page,
+  }) => {
+    const stream = await startRunningSubtaskStream();
+    mockLangGraphAPI(page, {
+      agents: [{ name: "test-agent", description: "Test agent" }],
+      threads: [
+        {
+          thread_id: MOCK_THREAD_ID,
+          title: "Usage",
+          agent_name: workspace === "chats" ? undefined : "test-agent",
+          messages: [{ id: "prior", type: "ai", content: "Previous answer" }],
+        },
+      ],
+      runStreamHandler: (route) => route.continue({ url: stream.url }),
+    });
+    await page.route("**/api/models", (route) =>
+      route.fulfill({
+        json: {
+          models: [
+            { name: "test-model", model: "test-model", display_name: "Test" },
+          ],
+          token_usage: { enabled: true },
+        },
+      }),
+    );
+    let settled = 100;
+    let finishing = false;
+    let release: (() => void) | undefined;
+    let activeReads = 0;
+    await page.route(
+      `**/api/threads/${MOCK_THREAD_ID}/token-usage*`,
+      async (route) => {
+        const active =
+          new URL(route.request().url()).searchParams.get("include_active") ===
+          "true";
+        if (active) activeReads++;
+        const subagent = activeReads > 1 ? 23 : 0;
+        const total = active ? 137 + subagent : settled;
+        if (!active && finishing && settled === 100) {
+          settled = 144;
+          if (workspace === "chats") {
+            // A slow pre-settlement read must not swallow the follow-up.
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+          }
+        }
+        return route.fulfill({
+          json: {
+            thread_id: MOCK_THREAD_ID,
+            total_tokens: total,
+            total_input_tokens: total - 7,
+            total_output_tokens: 7,
+            by_caller: {
+              lead_agent: active ? 137 : total,
+              subagent: active ? subagent : 0,
+              middleware: 0,
+            },
+          },
+        });
+      },
+    );
+
+    try {
+      await page.goto(`/workspace/${workspace}/${MOCK_THREAD_ID}`);
+      const header = page.getByRole("button", { name: /^Tokens/ });
+      await expect(header).toContainText("100", { timeout: 15000 });
+      expect(activeReads).toBe(0);
+      const composer = page.getByPlaceholder(/how can i assist you/i);
+      await composer.fill("Delegate a task");
+      await composer.press("Enter");
+      await expect(
+        page.getByTitle(LONG_TASK_PROMPT, { exact: true }),
+      ).toBeVisible();
+      await expect(header).toContainText("137");
+      // No new message arrives. Only the Gateway's next snapshot changes.
+      await expect(header).toContainText("160", { timeout: 8000 });
+      expect(activeReads).toBeGreaterThanOrEqual(2);
+      await header.click();
+      const menu = page.getByRole("menu");
+      await expect(menu.getByText("153", { exact: true })).toBeVisible();
+      await expect(menu.getByText("7", { exact: true })).toBeVisible();
+      await page.keyboard.press("Escape");
+      finishing = true;
+      if (workspace === "chats") stream.finish();
+      else
+        await page.getByRole("button", { name: "Stop current task" }).click();
+      await expect(header).toContainText("144");
+    } finally {
+      release?.();
+      await stream.close();
+    }
+  });
+}
+
 test.describe("Subtask card", () => {
+  test("keeps separate results and usage when dispatches reuse a call ID in one run", async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const dispatch = (
+      prompt: string,
+      tokens: number,
+      result: Record<string, string>,
+    ) => [
+      {
+        type: "ai",
+        id: "dispatch-" + prompt,
+        run_id: MOCK_RUN_ID,
+        content: "",
+        tool_calls: [{ id: "call_0", name: "task", args: { prompt } }],
+      },
+      {
+        type: "tool",
+        id: "result-" + prompt,
+        run_id: MOCK_RUN_ID,
+        name: "task",
+        tool_call_id: "call_0",
+        content: "",
+        additional_kwargs: {
+          ...result,
+          subagent_token_usage: {
+            input_tokens: tokens,
+            output_tokens: 0,
+            total_tokens: tokens,
+          },
+        },
+      },
+    ];
+    const messages = [
+      { type: "human", id: "request", content: "Run two tasks" },
+      ...dispatch("First task", 1000, {
+        subagent_status: "completed",
+        subagent_result_brief: "First answer",
+      }),
+      ...dispatch("Second task", 500, {
+        subagent_status: "failed",
+        subagent_error: "Second error",
+      }),
+    ];
+    mockLangGraphAPI(page, {
+      threads: [{ thread_id: MOCK_THREAD_ID, title: "Repeated IDs", messages }],
+    });
+    await page.route("**/api/models", (route) =>
+      route.fulfill({ json: { models: [], token_usage: { enabled: true } } }),
+    );
+    const stepRequests: (string | null)[] = [];
+    // An older server can ignore the new filter and return unowned steps.
+    await page.route(`**/runs/${MOCK_RUN_ID}/events*`, (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      stepRequests.push(query.get("dispatch_message_id"));
+      return route.fulfill({
+        json: [
+          {
+            event_type: "subagent.step",
+            content: {
+              task_id: "call_0",
+              kind: "tool",
+              message_index: 1,
+              tool_name: "unowned_step",
+              text: "",
+            },
+          },
+        ],
+      });
+    });
+    const checkCards = async () => {
+      stepRequests.length = 0;
+      const first = page.getByRole("button", { name: /First task/ });
+      const second = page.getByRole("button", { name: /Second task/ });
+      await expect(first).toContainText("Subtask completed");
+      await expect(first).toContainText("1,000 Tokens");
+      await expect(second).toContainText("Subtask failed");
+      await expect(second).toContainText("500 Tokens");
+      await first.click();
+      await expect(page.getByText("First answer")).toBeVisible();
+      await second.click();
+      await expect(page.getByText("Second error")).toBeVisible();
+      await expect(page.getByText("Step history unavailable")).toHaveCount(2);
+      await expect(page.getByText("unowned_step")).toHaveCount(0);
+      expect(stepRequests).toEqual([
+        "dispatch-First task",
+        "dispatch-Second task",
+      ]);
+    };
+    const url = `/workspace/chats/${MOCK_THREAD_ID}`;
+    try {
+      await page.goto(url);
+      await checkCards();
+      await page.reload();
+      await checkCards();
+      await page.goto("/workspace/chats/new");
+      await page.goto(url);
+      await checkCards();
+    } finally {
+      expect(errors).toEqual([]);
+    }
+  });
+
   test("shows failed after a stopped task thread is reloaded", async ({
     page,
   }) => {
