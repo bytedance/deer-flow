@@ -1328,6 +1328,8 @@ export const zhCN: Translations = {
       runs: "运行时间",
       stopsWhen: "何时停止",
       does: "执行内容",
+      reminder: "私聊提醒",
+      reminderHint: "提醒原文会发到原私聊。“已完成”表示消息已进入发送队列。",
       goal: "每次运行的目标",
       notes: "对话中保存的备注",
       history: "运行记录",

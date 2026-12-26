@@ -13,17 +13,19 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
-from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
+from app.channels.capabilities import supports_private_reminder, supports_proactive_group_notifications, supports_proactive_notifications
 from app.channels.connection_identity import dingtalk_notice_binding, is_dingtalk_private_binding
 from app.channels.notification_groups import is_notification_group
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
-from deerflow.persistence.channel_connections.model import ChannelConnectionRow
+from deerflow.persistence.channel_connections.model import ChannelConnectionRow, ChannelConversationRow
+from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_events import ScheduledTaskEventRepository
 from deerflow.persistence.scheduled_task_runs import ActiveScheduledRunConflict, ScheduledTaskAdmissionRejected
 from deerflow.persistence.scheduled_task_runs.finalization import LIFECYCLE_EVENTS, RUN_EVENT_BY_STATUS, lifecycle_anchor, lifecycle_reason
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.sql import run_number_expression
+from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.persistence.user.im_notifications import ImNotificationPreferencesRepository
 from deerflow.persistence.user.model import UserPreferenceRow
@@ -268,6 +270,53 @@ class ScheduledTaskService:
         self._skip_next_lease_reconciliation = False
         self._install_finalization_observers()
 
+    async def reminder_binding(self, owner_id: str, thread_id: str) -> str | None:
+        """Resolve the current private conversation without accepting a model-supplied recipient."""
+        if self._connection_repo is None or self._notification_repo is None:
+            return None
+        async with self._connection_repo.session_factory() as session:
+            statement = (
+                select(ChannelConnectionRow)
+                .join(ChannelConversationRow, ChannelConversationRow.connection_id == ChannelConnectionRow.id)
+                .where(
+                    ChannelConversationRow.thread_id == thread_id,
+                    ChannelConversationRow.owner_user_id == owner_id,
+                    ChannelConversationRow.provider == ChannelConnectionRow.provider,
+                    ChannelConversationRow.external_conversation_id == ChannelConnectionRow.workspace_id,
+                    ChannelConnectionRow.owner_user_id == owner_id,
+                    ChannelConnectionRow.status == "connected",
+                )
+                .limit(2)
+            )
+            bindings = list(await session.scalars(statement))
+            if len(bindings) != 1:
+                return None
+            binding = bindings[0]
+            if supports_private_reminder(binding.provider, account=binding.external_account_id, workspace=binding.workspace_id, metadata=binding.metadata_json):
+                return ChannelConnectionRepository.binding_id(binding)
+            return None
+
+    async def _enqueue_reminder(self, session, task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:
+        if self._notification_repo is None:
+            # Roll back admission so a healthy worker can reclaim the lease.
+            raise RuntimeError("Reminder outbox unavailable")
+        binding = await ChannelConnectionRepository.get_current_binding(session, owner_id=task.user_id, binding_id=task.reminder_binding_id)
+        if binding is None:
+            return False
+        if not supports_private_reminder(binding.provider, account=binding.external_account_id, workspace=binding.workspace_id, metadata=binding.metadata_json):
+            return False
+        await self._notification_repo.enqueue_in_session(
+            session,
+            task_id=task.id,
+            task_run_id=occurrence.id,
+            event="static_reminder",
+            provider=binding.provider,
+            target=binding.external_account_id,
+            owner_user_id=task.user_id,
+            payload={"binding_id": task.reminder_binding_id, "text": task.prompt},
+        )
+        return True
+
     async def _can_stop_itself(self) -> bool:
         """Whether the launched run will be given stop_scheduled_task.
 
@@ -321,6 +370,9 @@ class ScheduledTaskService:
         lifecycle = tuple(event for event in events if event in LIFECYCLE_EVENTS)
         if lifecycle:
             await self._record_chat_events(session, task, occurrence, lifecycle)
+        if getattr(task, "reminder_binding_id", None) is not None:
+            # A delayed reply belongs only to its originating DM. Never fan it out.
+            return
         if self._notification_repo is not None and self._connection_repo is not None:
             await self._enqueue_notice(session, task, occurrence, events)
 
@@ -525,6 +577,7 @@ class ScheduledTaskService:
                 lease_owner=self._lease_owner,
                 lease_seconds=self._lease_seconds,
                 limit=self._max_concurrent_runs,
+                include_reminders=self._notification_repo is not None,
             )
         )
         try:
@@ -664,6 +717,9 @@ class ScheduledTaskService:
         now: datetime,
         trigger: str,
     ) -> dict[str, Any]:
+        is_reminder = task.get("reminder_binding_id") is not None
+        if is_reminder and trigger != "scheduled":
+            return {"outcome": "conflict", "error": "One-time reminders cannot be run manually"}
         end_check = getattr(self._task_repo, "complete_if_ended", None)
         if trigger == "scheduled" and callable(end_check) and await end_check(task["id"], user_id=task.get("user_id"), now=now):
             return {"outcome": "completed", "task_run_id": None, "run_id": None, "thread_id": task.get("thread_id"), "error": None}
@@ -714,7 +770,7 @@ class ScheduledTaskService:
 
         task_run_id = f"task-run-{uuid.uuid4().hex}"
         try:
-            await self._task_run_repo.create(
+            admitted = await self._task_run_repo.create(
                 run_record_id=task_run_id,
                 task_id=task["id"],
                 thread_id=execution_thread_id,
@@ -727,6 +783,7 @@ class ScheduledTaskService:
                 expected_task_updated_at=task.get("updated_at") if trigger == "manual" else None,
                 expected_task_lease_owner=self._lease_owner if trigger == "scheduled" else None,
                 release_task_lease_status="enabled" if trigger == "scheduled" else None,
+                **({"enqueue_reminder": self._enqueue_reminder} if is_reminder else {}),
             )
         except ActiveScheduledRunConflict:
             active = await self._task_run_repo.get_active_run(task["id"])
@@ -753,6 +810,9 @@ class ScheduledTaskService:
                 "thread_id": execution_thread_id,
                 "error": TASK_CHANGED_ERROR,
             }
+
+        if is_reminder:
+            return {"outcome": "completed" if admitted["status"] == "success" else "failed", "task_run_id": task_run_id, "run_id": None, "thread_id": execution_thread_id, "error": admitted["error"]}
 
         # Scheduled admission inserted the queue row and released its parent
         # lease in one transaction. Manual admission verified that this task

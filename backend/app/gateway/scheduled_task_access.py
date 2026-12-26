@@ -156,6 +156,8 @@ def _task_view(
             "standing_notes": list(task.get("standing_notes") or []),
         }
     )
+    if task.get("reminder_binding_id") is not None:
+        view["reminder_text"] = view.pop("prompt")
     if include_last_run:
         view["last_run"] = _last_run_view(last_run, timezone)
     return view
@@ -207,14 +209,30 @@ def _fields_with_clears(request: Mapping[str, Any], clearable: frozenset[str]) -
     return fields
 
 
-async def _owner(owner_id: str, token_version: int, *, auth_disabled_owner: bool) -> Any | None:
+async def _active_owner(owner_id: str, *, auth_disabled_owner: bool) -> Any | None:
     if auth_disabled_owner:
         user = get_auth_disabled_user() if is_auth_disabled() and owner_id == AUTH_DISABLED_USER_ID else None
     else:
         user = await get_local_provider().get_user(owner_id)
-    if user is None or str(user.id) != owner_id or getattr(user, "disabled", False) or getattr(user, "token_version", 0) != token_version or getattr(user, "needs_setup", False) or getattr(user, "system_role", None) == INTERNAL_SYSTEM_ROLE:
+    if user is None or str(user.id) != owner_id or getattr(user, "disabled", False) or getattr(user, "needs_setup", False) or getattr(user, "system_role", None) == INTERNAL_SYSTEM_ROLE:
         return None
     return user
+
+
+async def _owner(owner_id: str, token_version: int, *, auth_disabled_owner: bool) -> Any | None:
+    user = await _active_owner(owner_id, auth_disabled_owner=auth_disabled_owner)
+    if user is None or getattr(user, "token_version", 0) != token_version:
+        return None
+    return user
+
+
+async def can_deliver_reminder(owner_id: str) -> bool:
+    """Recheck the owner's current schedule permissions for a delayed reply."""
+    user = await _active_owner(owner_id, auth_disabled_owner=owner_id == AUTH_DISABLED_USER_ID and is_auth_disabled())
+    if user is None:
+        return False
+    permissions = await resolve_route_permissions(user, is_internal=False)
+    return _MANAGE_PERMISSIONS["create"] <= frozenset(permissions)
 
 
 @dataclass(frozen=True, repr=False)
@@ -240,6 +258,7 @@ class _SchedulerCapability:
     _display: str = "text"
     # The browser timezone sent with this turn; only new tasks default to it.
     _client_timezone: str | None = None
+    _from_internal_channel: bool = False
 
     async def _require(self, permissions: frozenset[str], *, check_origin: bool = True) -> None:
         if not scheduler_tools_enabled(await asyncio.to_thread(get_config)):
@@ -306,6 +325,8 @@ class _SchedulerCapability:
             if action == "list":
                 return await self._list()
             task = await self._task(request.get("task_id"))
+            if task.get("reminder_binding_id") is not None and action in {"trial", "note"}:
+                raise scheduler_error(422, "invalid_schedule", "One-time reminders do not support trials or standing notes")
             if action == "note":
                 return await self._note(task, request.get("note"))
             if action == "trial":
@@ -343,8 +364,21 @@ class _SchedulerCapability:
     async def _create(self, request: dict[str, Any]) -> dict[str, Any]:
         from app.gateway.routers.scheduled_tasks import ScheduledTaskCreateRequest, resolve_scheduled_task_assistant_id
 
-        if request.keys() - _CREATE_FIELDS:
+        if request.keys() - _CREATE_FIELDS - {"reminder_text"}:
             raise scheduler_error(422, "unsupported_fields", "Unsupported scheduled task fields")
+        binding_id = None
+        if "reminder_text" in request:
+            request = dict(request)
+            text = request.pop("reminder_text")
+            if not isinstance(text, str) or not text.strip() or len(text) > 2000 or text not in self._original_user_text:
+                raise scheduler_error(422, "invalid_schedule", "Provide up to 2000 characters verbatim from the current user message")
+            if request.get("schedule_type") != "once" or request.keys() - {"title", "schedule_type", "schedule_spec", "timezone", "context_mode"}:
+                raise scheduler_error(422, "invalid_schedule", "A reminder requires a one-time schedule without agent instructions or limits")
+            if self._from_internal_channel and self._origin_thread_id:
+                binding_id = await self._service.reminder_binding(self._owner_id, self._origin_thread_id)
+            if not binding_id:
+                raise scheduler_error(422, "invalid_schedule", "Reminders require a linked private chat with reminder delivery enabled")
+            request.update(prompt=text, context_mode="reuse_thread")
         timezone, timezone_source = self._create_timezone(request)
         try:
             # Same model and validation as REST create (identical codes), plus
@@ -366,6 +400,8 @@ class _SchedulerCapability:
             )
         except HTTPException as exc:
             raise _with_now_local(exc, timezone) from None
+        if binding_id is not None:
+            definition["reminder_binding_id"] = binding_id
         task = await self._task_repo.create(task_id=f"task-{uuid.uuid4().hex}", user_id=self._owner_id, origin_thread_id=self._origin_thread_id, standing_notes=None, **definition)
         browser = self._client_timezone if timezone_source == "explicit" and self._client_timezone and self._client_timezone != timezone else None
         view = _task_view(task, used=0, active_run_status=None, timezone_source=timezone_source, browser_timezone=browser)
@@ -590,5 +626,6 @@ async def prepare_scheduler_capability(
         _task_id=task_id,
         _occurrence_id=occurrence_id,
         _display="card" if source in {AUTH_SOURCE_SESSION, AUTH_SOURCE_AUTH_DISABLED} else "text",
+        _from_internal_channel=source == AUTH_SOURCE_INTERNAL,
         _client_timezone=client_timezone if isinstance(client_timezone, str) and client_timezone else None,
     )

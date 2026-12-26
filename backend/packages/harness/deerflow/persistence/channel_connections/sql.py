@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 _UPSERT_MAX_ATTEMPTS = 3
 
 # Legacy upserts replace capabilities, which the browser API already omits.
-# A legacy rebind therefore clears the generation used by earlier receipts.
+# A legacy rebind invalidates the generation used by earlier receipts.
 _BINDING_GENERATION = "_deerflow_binding_generation"
 _BINDING_EVENT = "_deerflow_binding_event"
 
@@ -89,6 +89,22 @@ class ChannelConnectionRepository:
     @staticmethod
     def _new_id() -> str:
         return uuid.uuid4().hex
+
+    @staticmethod
+    def binding_id(row: ChannelConnectionRow) -> str:
+        """Identify one continuous binding, including connections predating receipts."""
+        return (row.capabilities_json or {}).get(_BINDING_GENERATION) or row.id
+
+    @staticmethod
+    async def get_current_binding(session: AsyncSession, *, owner_id: str, binding_id: str) -> ChannelConnectionRow | None:
+        """Resolve only the original binding, even if a reconnect reused its row."""
+        generation = ChannelConnectionRow.capabilities_json[_BINDING_GENERATION].as_string()
+        statement = select(ChannelConnectionRow).where(
+            ChannelConnectionRow.owner_user_id == owner_id,
+            ChannelConnectionRow.status == "connected",
+            func.coalesce(generation, ChannelConnectionRow.id) == binding_id,
+        )
+        return (await session.scalars(statement)).one_or_none()
 
     @staticmethod
     def _normalize_optional_identity(value: str | None) -> str:
@@ -226,7 +242,7 @@ class ChannelConnectionRepository:
             ChannelConnectionRow.workspace_id == workspace,
         )
         stmt = select(ChannelConnectionRow).where(ChannelConnectionRow.owner_user_id == owner_user_id, *identity)
-        if attempt is not None:
+        if attempt is not None or provider == "telegram":
             stmt = stmt.with_for_update()
         row = (await session.execute(stmt)).scalar_one_or_none()
         if status == "connected":
@@ -239,7 +255,13 @@ class ChannelConnectionRepository:
 
         if row is None:
             row = ChannelConnectionRow(id=self._new_id(), owner_user_id=owner_user_id, provider=provider, external_account_id=account, workspace_id=workspace)
-        current_generation = (row.capabilities_json or {}).get(_BINDING_GENERATION) if row.status == "connected" else None
+        current_generation = None
+        if row.status == "connected":
+            current_generation = (row.capabilities_json or {}).get(_BINDING_GENERATION)
+            if provider == "telegram":
+                # Legacy reminders reference the row ID until the first confirmation.
+                current_generation = self.binding_id(row)
+        reconnecting = row.status == "revoked"
         row.status = status
         row.external_account_name = external_account_name
         row.workspace_name = workspace_name
@@ -248,6 +270,8 @@ class ChannelConnectionRepository:
         row.capabilities_json = dict(capabilities or {})
         row.capabilities_json.pop(_BINDING_GENERATION, None)
         row.metadata_json = dict(metadata or {})
+        if attempt is None and provider == "telegram" and (reconnecting or current_generation):
+            row.capabilities_json[_BINDING_GENERATION] = current_generation or self._new_id()
         if attempt is not None:
             generation = current_generation or self._new_id()
             row.capabilities_json[_BINDING_GENERATION] = generation

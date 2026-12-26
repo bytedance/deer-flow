@@ -8,6 +8,7 @@ import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -28,6 +29,7 @@ class _BotAPI:
     def __init__(self, mode):
         self.mode = mode
         self.requests = []
+        self.messages = []
         self.connections = []
         self.release = asyncio.Event()
         self.handlers = set()
@@ -43,7 +45,7 @@ class _BotAPI:
                 while (line := await reader.readline()) not in (b"\r\n", b"\n", b""):
                     key, value = line.decode().split(":", 1)
                     headers[key.lower()] = value.strip()
-                await reader.readexactly(int(headers.get("content-length", "0")))
+                body = await reader.readexactly(int(headers.get("content-length", "0")))
                 self.requests.append(method)
                 if method == "getme" and self.mode == "blocked":
                     gate = asyncio.create_task(self.release.wait())
@@ -62,6 +64,10 @@ class _BotAPI:
                 elif method == "getupdates":
                     await asyncio.sleep(0.01)
                     result = []
+                elif method == "sendmessage":
+                    text = parse_qs(body.decode())["text"][0]
+                    self.messages.append((text, writer))
+                    result = {"message_id": len(self.messages), "date": 123, "chat": {"id": 42, "type": "private"}, "text": text}
                 else:
                     assert method == "deletewebhook", method
                     result = True
@@ -69,7 +75,10 @@ class _BotAPI:
                 payload = {"ok": False, "error_code": 401, "description": "Unauthorized"} if rejected else {"ok": True, "result": result}
                 data = json.dumps(payload).encode()
                 status = "401 Unauthorized" if rejected else "200 OK"
-                writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
+                # Let the first ordinary reply open a fresh gateway-loop socket.
+                close = self.mode == "keepalive" and len(self.requests) == 1
+                connection_header = "Connection: close\r\n" if close else ""
+                writer.write(f"HTTP/1.1 {status}\r\n{connection_header}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
                 await writer.drain()
             connection["eof"].set()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -125,6 +134,19 @@ async def _channel(monkeypatch, *, mode="normal", shutdown_gate=None):
         return original().base_url(f"http://127.0.0.1:{port}/bot").request(Request(httpx_kwargs={"trust_env": False})).get_updates_request(Request(httpx_kwargs={"trust_env": False}))
 
     monkeypatch.setattr(ext, "ApplicationBuilder", builder)
+    if mode == "keepalive":
+        import telegram
+
+        bot_class = telegram.Bot
+
+        def loop_bot(token):
+            assert asyncio.get_running_loop() is channel._tg_loop
+            return bot_class(token, base_url=f"http://127.0.0.1:{port}/bot", request=Request(httpx_kwargs={"trust_env": False}))
+
+        monkeypatch.setattr(telegram, "Bot", loop_bot)
+        # No updates are needed for outbound calls. Avoid racing an in-flight
+        # long poll against the local server's shutdown.
+        monkeypatch.setattr(ext.Updater, "start_polling", AsyncMock())
     channel = TelegramChannel(MessageBus(), {"bot_token": "12345:offline-test-token"})
     owned = []
 
@@ -153,7 +175,6 @@ async def _channel(monkeypatch, *, mode="normal", shutdown_gate=None):
             assert not thread.is_alive(), "test must not leave a Telegram worker"
             await asyncio.to_thread(_cleanup_failed_assertion, loop, application)
         server.close()
-        await server.wait_closed()
         for connection in api.connections:
             connection["writer"].close()
         pending = list(api.handlers)
@@ -161,6 +182,7 @@ async def _channel(monkeypatch, *, mode="normal", shutdown_gate=None):
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.wait_for(server.wait_closed(), timeout=5)
 
 
 async def _assert_closed(api, application, thread, loop):
@@ -169,6 +191,24 @@ async def _assert_closed(api, application, thread, loop):
     await _until(lambda: all(connection["eof"].is_set() for connection in api.connections))
     assert not asyncio.all_tasks(loop)
     assert loop.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_reminder_after_ordinary_reply_keeps_http_connections_on_their_owner_loops(monkeypatch):
+    async with _channel(monkeypatch, mode="keepalive") as (channel, api, start):
+        application, thread, loop = await start()
+        await _until(lambda: application.running)
+        assert await channel._send_new_message(42, "42", "ordinary", _max_retries=1) == 1
+        await channel.send_reminder(target="42", text="reminder")
+        assert await channel._send_new_message(42, "42", "follow-up", _max_retries=1) == 3
+        assert [text for text, _ in api.messages] == ["ordinary", "reminder", "follow-up"]
+        assert api.messages[0][1] is api.messages[2][1]
+        assert api.messages[0][1] is not api.messages[1][1]
+        # The ordinary reply pool belongs to this loop. Leave the reminder
+        # connection open for the channel's Telegram-loop teardown.
+        await application.bot.request.shutdown()
+        await channel.stop()
+        await _assert_closed(api, application, thread, loop)
 
 
 @pytest.mark.asyncio

@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.channels.base import ChannelUnavailable, InvalidNotificationTarget
-from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
+from app.channels.capabilities import supports_private_reminder, supports_proactive_group_notifications, supports_proactive_notifications
 from app.channels.connection_identity import feishu_private_binding, is_dingtalk_private_binding
 from app.channels.notification_groups import is_notification_group
 from app.scheduler.notification_text import DEFAULT_NOTIFICATION_LOCALE, redact_egress_text, render_notification_text, wants_result_summary
@@ -219,8 +219,6 @@ class NotificationDeliveryWorker:
         lookup is scoped to the row's own ``owner_user_id`` so it cannot
         match another owner's binding of the same external account.
         """
-        if self._resolve_connections is None:
-            return None
         owner_user_id = delivery.get("owner_user_id")
         provider = delivery.get("provider")
         target = delivery.get("target")
@@ -229,6 +227,19 @@ class NotificationDeliveryWorker:
         if not owner_user_id or not provider or not target:
             return None
         try:
+            if delivery.get("event") == "static_reminder":
+                from app.gateway.scheduled_task_access import can_deliver_reminder
+                from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
+
+                if not await can_deliver_reminder(owner_user_id):
+                    return False
+                async with self._delivery_repo.session_factory() as session:
+                    binding = await ChannelConnectionRepository.get_current_binding(session, owner_id=owner_user_id, binding_id=payload["binding_id"])
+                    return (
+                        binding is not None and binding.provider == provider and binding.external_account_id == target and supports_private_reminder(provider, account=target, workspace=binding.workspace_id, metadata=binding.metadata_json)
+                    )
+            if self._resolve_connections is None:
+                return None
             connections = self._resolve_connections(owner_user_id)
             if inspect.isawaitable(connections):
                 connections = await connections
@@ -280,6 +291,10 @@ class NotificationDeliveryWorker:
         return False
 
     async def _check_notification_preference(self, delivery: dict[str, Any]) -> bool:
+        # A requested delayed reply is scoped to the originating private chat.
+        # It does not subscribe the owner to proactive run notifications.
+        if delivery.get("event") == "static_reminder":
+            return True
         try:
             if self._resolve_notification_preferences is None:
                 if delivery.get("provider") != "dingtalk":
@@ -374,7 +389,17 @@ class NotificationDeliveryWorker:
         if target_type not in (None, "group") or (target_type == "group" and not supports_proactive_group_notifications(provider)):
             await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error="unsupported notification target type", terminal=True)
             return
-        if not supports_proactive_notifications(provider):
+        reminder = delivery.get("event") == "static_reminder"
+        if reminder and (target_type is not None or delivery.get("source_kind") != "scheduled_task"):
+            await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error="invalid reminder source", terminal=True)
+            return
+        if reminder:
+            payload = delivery.get("payload") or {}
+            text = payload.get("text")
+            if not payload.get("binding_id") or not isinstance(text, str) or not text.strip() or len(text) > 2000:
+                await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error="invalid reminder payload", terminal=True)
+                return
+        if not reminder and not supports_proactive_notifications(provider):
             # The scheduler enqueues only for providers with proactive push;
             # a row for any other provider predates that rule. It can never
             # be sent, so it ends now instead of using up its retries.
@@ -386,7 +411,7 @@ class NotificationDeliveryWorker:
             )
             return
         is_coordination = delivery.get("source_kind") == TASK_NOTIFICATION_SOURCE
-        if self._resolve_connections is not None or target_type == "group" or is_coordination or provider == "dingtalk":
+        if reminder or self._resolve_connections is not None or target_type == "group" or is_coordination or provider == "dingtalk":
             if not await self._check_target(delivery):
                 return
         if not await self._check_notification_preference(delivery):
@@ -418,11 +443,15 @@ class NotificationDeliveryWorker:
             return
         if not await self._check_human_input_pending(delivery):
             return
+        if reminder and not await self._check_target(delivery):
+            return
         is_active_claim = getattr(self._delivery_repo, "is_active_claim", None)
         if callable(is_active_claim) and not await is_active_claim(delivery_id, claim_token=delivery.get("claim_token")):
             return
         try:
-            if is_coordination:
+            if reminder:
+                await channel.send_reminder(target=delivery["target"], text=delivery["payload"]["text"])
+            elif is_coordination:
                 if not await self._send_coordination_delivery(delivery, channel):
                     return
             else:
@@ -443,7 +472,17 @@ class NotificationDeliveryWorker:
         except Exception as exc:
             await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error=str(exc))
             return
-        await self._delivery_repo.mark_sent(delivery_id, claim_token=delivery.get("claim_token"))
+        try:
+            await self._delivery_repo.mark_sent(delivery_id, claim_token=delivery.get("claim_token"))
+        except Exception:
+            if not reminder:
+                raise
+            # The platform acknowledged this send. Retry only the fenced
+            # database write and leave an unresolved claim to stale recovery.
+            try:
+                await self._delivery_repo.mark_sent(delivery_id, claim_token=delivery.get("claim_token"))
+            except Exception:
+                logger.exception("Failed to persist acknowledged reminder %s", delivery_id)
 
     async def _check_target(self, delivery: dict[str, Any]) -> bool:
         # A revoked binding terminates delivery. An unavailable lookup parks it.

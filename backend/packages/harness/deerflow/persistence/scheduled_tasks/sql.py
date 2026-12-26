@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import and_, exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
@@ -120,6 +121,8 @@ class ScheduledTaskRepository:
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRow) -> dict[str, Any]:
         data = row.to_dict(exclude={"last_occurrence_seq", "unmet_streak_after_seq"})
+        if row.reminder_binding_id is None:
+            data.pop("reminder_binding_id", None)
         data["subagent_enabled"] = row.subagent_enabled is True
         data["schedule_spec"] = _canonical_schedule_spec(row.schedule_type, row.schedule_spec)
         for key in _TIMESTAMP_KEYS:
@@ -166,6 +169,7 @@ class ScheduledTaskRepository:
         timezone: str,
         next_run_at: datetime | None,
         origin_thread_id: str | None = None,
+        reminder_binding_id: str | None = None,
         goal_objective: str | None = None,
         max_runs: int | None = None,
         end_at: datetime | str | None = None,
@@ -188,6 +192,7 @@ class ScheduledTaskRepository:
             user_id=user_id,
             thread_id=thread_id,
             origin_thread_id=origin_thread_id,
+            reminder_binding_id=reminder_binding_id,
             goal_objective=goal_objective,
             stop_condition=stop_condition,
             notification_group_connection_id=notification_group_connection_id,
@@ -394,9 +399,25 @@ class ScheduledTaskRepository:
                 run.finished_at = now
                 run.lease_owner = None
                 run.lease_expires_at = None
+            if task.reminder_binding_id is not None:
+                await self._cancel_reminders(session, task, deleting=True)
             await session.delete(task)
             await session.commit()
             return "deleted"
+
+    @staticmethod
+    async def _cancel_reminders(session: AsyncSession, task: ScheduledTaskRow, *, deleting: bool) -> None:
+        deliveries = update(NotificationDeliveryRow).where(
+            NotificationDeliveryRow.task_id == task.id,
+            NotificationDeliveryRow.owner_user_id == task.user_id,
+            NotificationDeliveryRow.event == "static_reminder",
+        )
+        # Preserve the token so an in-flight sender can record its receipt.
+        reason = "reminder_deleted" if deleting else "reminder_rescheduled"
+        await session.execute(deliveries.where(NotificationDeliveryRow.status.in_(("pending", "sending"))).values(status="failed", last_error=reason, payload_json={}))
+        if deleting:
+            # Also forget earlier deliveries, preserving their receipt and error.
+            await session.execute(deliveries.where(NotificationDeliveryRow.status.in_(("sent", "failed"))).values(payload_json={}))
 
     async def update(
         self,
@@ -468,6 +489,8 @@ class ScheduledTaskRepository:
             if moves_boundary:
                 row.unmet_streak_after_seq = row.last_occurrence_seq
             if reactivating:
+                if row.reminder_binding_id is not None:
+                    await self._cancel_reminders(session, row, deleting=False)
                 # Single choke point for every reactivation (REST resume, PATCH
                 # re-arm, chat update/resume). Renewal fields were applied
                 # above, so raising max_runs or moving end_at in the same
@@ -496,6 +519,7 @@ class ScheduledTaskRepository:
         lease_owner: str,
         lease_seconds: int,
         limit: int,
+        include_reminders: bool = True,
     ) -> list[dict[str, Any]]:
         lease_expires_at = now + timedelta(seconds=lease_seconds)
         async with self._sf() as session:
@@ -543,6 +567,8 @@ class ScheduledTaskRepository:
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
+            if not include_reminders:
+                stmt = stmt.where(ScheduledTaskRow.reminder_binding_id.is_(None))
             result = await session.execute(stmt)
             rows = list(result.scalars())
             for row in rows:
@@ -1167,6 +1193,12 @@ class ScheduledTaskRepository:
                         await session.rollback()
                         continue
                     if _lease_is_alive(task.lease_expires_at, now=now, grace_seconds=0):
+                        await session.rollback()
+                        continue
+                    if task.reminder_binding_id is not None and task.lease_expires_at is not None:
+                        # A reminder commits its occurrence, delivery and lease
+                        # release together. An expired claim is still due, even
+                        # when a previous schedule has a terminal occurrence.
                         await session.rollback()
                         continue
                     run_result = await session.execute(

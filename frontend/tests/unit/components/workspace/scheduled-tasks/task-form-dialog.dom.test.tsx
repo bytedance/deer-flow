@@ -140,6 +140,35 @@ function renderForm(
 }
 
 describe("TaskFormDialog", () => {
+  test("a reminder edit keeps the literal message and offers only title and time", async () => {
+    const reminder = task({
+      is_reminder: true,
+      schedule_type: "once",
+      schedule_spec: { run_at: "2099-01-01T09:00:00Z" },
+      context_mode: "reuse_thread",
+      thread_id: "origin",
+      max_runs: null,
+      end_at: null,
+      stop_condition: null,
+      goal_objective: null,
+    });
+    updateTask.mockResolvedValue(reminder);
+    renderForm({ mode: "edit", task: reminder });
+    expect(screen.getByDisplayValue(reminder.prompt)).toHaveProperty(
+      "readOnly",
+      true,
+    );
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    expect(listConnections).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Water" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith("task-1", { title: "Water" }),
+    );
+  });
+
   test("a pending capability preserves the saved group through a title edit and then shows the enabled selector", async () => {
     groupNotifications.value = false;
     groupNotifications.isLoading = true;

@@ -15,7 +15,9 @@ export type ScheduledTask = {
   context_mode: "fresh_thread_per_run" | "reuse_thread";
   assistant_id: string | null;
   title: string;
-  /** The user's task instructions exactly as stored; never contains the stop rule. */
+  /** A private reminder carries literal text and cannot start an agent run. */
+  is_reminder?: boolean;
+  /** The user's task instructions or literal reminder, without the stop rule. */
   prompt: string;
   schedule_type: "once" | "cron" | "interval";
   /** Older persisted rows can contain a non-object JSON value. */

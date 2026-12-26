@@ -1,12 +1,18 @@
 """Gateway schedule grants retain the owner's permissions and origin scope."""
 
+import asyncio
+import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
+import pytest_asyncio
+import sqlalchemy as sa
 from _router_auth_helpers import call_unwrapped
+from support.postgres import asyncpg_test_url
 
 from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, AUTH_SOURCE_SESSION
 from app.gateway.authz import AuthContext
@@ -559,6 +565,428 @@ async def test_rest_and_tool_share_creation_validation_status_and_reason(monkeyp
     assert tool_result["status_code"] == error.value.status_code
     assert tool_result["code"] == error.value.detail["code"]
     assert tool_result["error"] == error.value.detail["message"]
+
+
+@pytest_asyncio.fixture(params=["sqlite", "postgres"])
+async def reminder_store(request, tmp_path, monkeypatch):
+    from app.gateway import scheduled_task_access as access
+    from app.scheduler.service import ScheduledTaskService
+    from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
+    from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine
+    from deerflow.persistence.notification_deliveries.sql import NotificationDeliveryRepository
+    from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
+    from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
+
+    schema = None
+    if request.param == "postgres":
+        uri = os.environ.get("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = f"reminders_{uuid.uuid4().hex}"
+        await init_engine("postgres", url=asyncpg_test_url(uri), postgres_schema=schema)
+    else:
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'reminders.db'}", sqlite_dir=str(tmp_path))
+    try:
+        sessions = get_session_factory()
+        tasks = ScheduledTaskRepository(sessions)
+        runs = ScheduledTaskRunRepository(sessions)
+        connections = ChannelConnectionRepository(sessions)
+        outbox = NotificationDeliveryRepository(sessions)
+        launch = AsyncMock()
+
+        def scheduler(*, multi_instance=False):
+            return ScheduledTaskService(
+                task_repo=tasks, task_run_repo=runs, connection_repo=connections, notification_repo=outbox, launch_run=launch, poll_interval_seconds=1, lease_seconds=30, max_concurrent_runs=2, multi_instance=multi_instance
+            )
+
+        async def bind(state, *, owner="alice", chat_type="private"):
+            await connections.create_oauth_state(owner_user_id=owner, provider="telegram", state=state, expires_at=datetime.now(UTC) + timedelta(minutes=5))
+            confirmation = await connections.confirm_binding(provider="telegram", state=state, external_account_id="42", workspace_id="42", metadata={"chat_type": chat_type, "chat_id": "42"})
+            return confirmation.connection_id
+
+        service = scheduler()
+        body = "喝水 💧\n**no Markdown** <tag>"
+        due = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0)
+        local = due.astimezone(ZoneInfo("Asia/Tehran")).replace(tzinfo=None).isoformat()
+        fields = {"title": "Reminder", "reminder_text": body, "schedule_type": "once", "schedule_spec": {"run_at": local}, "timezone": "Asia/Tehran"}
+        message = f"At {local} Asia/Tehran remind me: {body}"
+        prepare, _, _, _, _, provider, permissions, request = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL, original_text=message)
+        monkeypatch.setattr(access, "get_scheduled_task_repo", lambda _: tasks)
+        monkeypatch.setattr(access, "get_scheduled_task_run_repo", lambda _: runs)
+        monkeypatch.setattr(access, "get_scheduled_task_service", lambda _: service)
+        monkeypatch.setattr(ScheduledTaskService, "is_running", property(lambda self: True))
+        yield SimpleNamespace(
+            service=service,
+            tasks=tasks,
+            runs=runs,
+            outbox=outbox,
+            connections=connections,
+            sessions=sessions,
+            bind=bind,
+            scheduler=scheduler,
+            prepare=prepare,
+            provider=provider,
+            permissions=permissions,
+            request=request,
+            fields=fields,
+            due=due,
+            body=body,
+            message=message,
+        )
+        launch.assert_not_awaited()
+    finally:
+        try:
+            if schema:
+                async with get_engine().begin() as conn:
+                    await conn.execute(sa.schema.DropSchema(schema, cascade=True))
+        finally:
+            await close_engine()
+
+
+@pytest_asyncio.fixture
+async def reminder(reminder_store):
+    store = reminder_store
+    store.connection_id = await store.bind("initial")
+    await store.connections.set_thread_id(connection_id=store.connection_id, owner_user_id="alice", provider="telegram", external_conversation_id="42", thread_id="origin")
+    store.capability = await store.prepare()
+    created = await store.capability.manage(action="create", request=store.fields)
+    store.task_id = created["task"]["id"]
+    assert created["task"]["reminder_text"] == store.body
+    assert store.connection_id not in str(created)
+    return store
+
+
+async def _reminder_rows(store):
+    from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
+
+    async with store.sessions() as session:
+        return list(await session.scalars(sa.select(NotificationDeliveryRow)))
+
+
+async def _deliver_reminder(store, scenario="deliver"):
+    from urllib.parse import parse_qs
+
+    import httpx
+    from telegram import Bot
+    from telegram.request import HTTPXRequest
+
+    from app.channels.message_bus import MessageBus
+    from app.channels.telegram import TelegramChannel
+    from app.scheduler.notification_delivery import NotificationDeliveryWorker
+
+    sent = []
+    attempts = []
+
+    def bot_api(request):
+        if request.url.path.endswith("/getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"id": 456, "is_bot": True, "first_name": "Fixture"}})
+        assert request.url.path.endswith("/sendMessage")
+        attempts.append(request)
+        if len(attempts) == 1:
+            if scenario == "bridge_cancel":
+                raise asyncio.CancelledError
+            if scenario == "network":
+                raise httpx.ConnectError("offline")
+        sent.append(parse_qs(request.content.decode()))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1, "date": 123, "chat": {"id": 42, "type": "private"}, "text": store.body}})
+
+    channel = TelegramChannel(MessageBus(), {"allowed_users": [43]} if scenario == "disallowed" else {})
+    channel._running = True
+    transport = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(bot_api)})
+    async with Bot("456:fixture", request=transport) as bot:
+        channel._application = SimpleNamespace(running=True)
+        channel._download_bot = bot
+        channel._tg_loop = asyncio.get_running_loop()
+        resolver = None if scenario == "no_resolver" else store.connections.list_connections
+        worker = NotificationDeliveryWorker(delivery_repo=store.outbox, resolve_channel=lambda _: channel, resolve_connections=resolver)
+        if scenario in {"retry", "starting"}:
+            channel._running = scenario == "starting"
+            channel._application.running = False
+            await worker.run_once(now=store.due)
+            assert not attempts
+            (parked,) = await _reminder_rows(store)
+            assert parked.parked_attempts == 1
+            assert parked.payload_json["text"] == store.body and parked.payload_json["binding_id"]
+            channel._running = True
+            channel._application.running = True
+        await worker.run_once(now=store.due + timedelta(hours=1))
+        await worker.run_once(now=store.due + timedelta(hours=2))
+    assert len(attempts) == len(sent) + int(scenario in {"bridge_cancel", "network"})
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_one_time_reminder_from_bound_conversation(reminder_store):
+    from telegram import Update
+
+    from app.channels.manager import ChannelManager
+    from app.channels.message_bus import MessageBus
+    from app.channels.telegram import TelegramChannel
+    from app.gateway import scheduled_task_access as access
+    from deerflow.agents.interaction_policy import resolve_run_interaction_policy
+    from deerflow.tools.scheduled_tasks import schedule_task
+
+    store = reminder_store
+    connection_id = await store.bind("initial")
+    bus = MessageBus()
+    channel = TelegramChannel(bus, {"connection_repo": store.connections})
+    channel._main_loop = asyncio.get_running_loop()
+    message = {"message_id": 17, "date": 123, "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "first_name": "Alice", "is_bot": False}, "text": store.message}
+    await channel._on_text(Update.de_json({"update_id": 41, "message": message}, None), None)
+    inbound = await asyncio.wait_for(bus.get_inbound(), timeout=5)
+    assert (inbound.connection_id, inbound.owner_user_id, inbound.topic_id) == (connection_id, "alice", None)
+    manager = ChannelManager(bus, store=None, connection_repo=store.connections, require_bound_identity=True)
+    thread_id = await manager._claim_thread_id(inbound, "origin")
+    assert await manager._lookup_thread_id(inbound) == thread_id
+    assistant, config, context = manager._resolve_run_params(inbound, thread_id)
+    await manager._apply_channel_policy(inbound, context)
+    assert (context["user_id"], context["channel_user_id"]) == ("alice", "42")
+    policy = resolve_run_interaction_policy({**config, "context": context})
+    capability = await access.prepare_scheduler_capability(store.request, user=store.request.state.user, thread_id=thread_id, run_id="run-1", assistant_id=assistant, original_user_text=inbound.text, interaction_policy=policy)
+    context.update(app_config=access.get_config(), __scheduler_capability=capability)
+    runtime = SimpleNamespace(context=context, config=config, state={})
+    created = await schedule_task.coroutine(runtime=runtime, action="create", **store.fields)
+    task_id = created["task"]["id"]
+    task = await store.tasks.get(task_id, user_id="alice")
+    assert scheduled_tasks._owner_task(task)["is_reminder"] is True
+    assert "reminder_binding_id" not in scheduled_tasks._owner_task(task)
+    assert task["reminder_binding_id"] not in str(created)
+    assert (await store.service.dispatch_task(task, now=store.due, trigger="manual"))["outcome"] == "conflict"
+    for change in ({"prompt": "different text"}, {"schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}}):
+        result = await capability.manage(action="update", request={"task_id": task_id, **change})
+        assert result["code"] == "invalid_schedule"
+    new_time = store.due + timedelta(minutes=5)
+    updated = await capability.manage(action="update", request={"task_id": task_id, "schedule_spec": {"run_at": new_time.isoformat()}})
+    assert updated["task"]["reminder_text"] == store.body
+    await store.service.run_once(now=new_time - timedelta(seconds=1))
+    assert not await store.runs.list_by_task(task_id)
+    await store.service.run_once(now=new_time)
+    assert await _deliver_reminder(store) == [{"chat_id": ["42"], "text": [store.body]}]
+    assert (await _reminder_rows(store))[0].status == "sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["group", "unbound", "other_owner"])
+async def test_reminder_requires_bound_private_thread(reminder_store, scenario):
+    store = reminder_store
+    owner = "bob" if scenario == "other_owner" else "alice"
+    connection_id = await store.bind("initial", owner=owner, chat_type="group" if scenario == "group" else "private")
+    if scenario != "unbound":
+        await store.connections.set_thread_id(connection_id=connection_id, owner_user_id=owner, provider="telegram", external_conversation_id="42", thread_id="origin")
+    capability = await store.prepare()
+    result = await capability.manage(action="create", request=store.fields)
+    assert result["code"] == "invalid_schedule"
+    assert not await store.tasks.list_by_user("alice")
+
+
+@pytest.mark.asyncio
+async def test_reminder_survives_confirmation_of_existing_legacy_binding(reminder_store):
+    store = reminder_store
+    connection = await store.connections.upsert_connection(owner_user_id="alice", provider="telegram", external_account_id="42", workspace_id="42", metadata={"chat_type": "private", "chat_id": "42"})
+    await store.connections.set_thread_id(connection_id=connection["id"], owner_user_id="alice", provider="telegram", external_conversation_id="42", thread_id="origin")
+    capability = await store.prepare()
+    created = await capability.manage(action="create", request=store.fields)
+    assert created["task"]["reminder_text"] == store.body
+    assert await store.bind("confirm") == connection["id"]
+    await store.service.run_once(now=store.due)
+    assert await _deliver_reminder(store) == [{"chat_id": ["42"], "text": [store.body]}]
+
+
+@pytest.mark.asyncio
+async def test_reminder_time_edits_across_dst(reminder):
+    async def change(run_at):
+        return await reminder.capability.manage(action="update", request={"task_id": reminder.task_id, "timezone": "America/New_York", "schedule_spec": {"run_at": run_at}})
+
+    assert (await change("2099-03-08T02:30:00"))["code"] == "invalid_schedule"
+    for local, hour in [("2099-11-01T01:30:00", 5), ("2099-11-01T01:30:00-05:00", 6)]:
+        assert "error" not in await change(local)
+        task = await reminder.tasks.get(reminder.task_id, user_id="alice")
+        assert datetime.fromisoformat(task["next_run_at"]) == datetime(2099, 11, 1, hour, 30, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "thread_exists"), [({"assistant_id": None}, True), ({"title": "A new title"}, False)])
+async def test_reminder_patch_only_edits_the_schedule_or_title(reminder, change, thread_exists):
+    from fastapi import HTTPException
+
+    from app.gateway.scheduled_task_validation import validate_scheduled_task_update
+
+    task = await reminder.tasks.get(reminder.task_id, user_id="alice")
+    task["assistant_id"] = "custom-agent"
+    body = scheduled_tasks.ScheduledTaskUpdateRequest(**change)
+    validated = validate_scheduled_task_update(
+        task,
+        body.model_dump(exclude_unset=True),
+        user_id="alice",
+        thread_store=SimpleNamespace(check_access=AsyncMock(return_value=thread_exists)),
+        scheduler_config=None,
+        assistant_resolver=scheduled_tasks.resolve_scheduled_task_assistant_id,
+        used=0,
+        now=datetime.now(UTC),
+    )
+    if "assistant_id" in change:
+        with pytest.raises(HTTPException) as exc:
+            await validated
+        assert exc.value.status_code == 422
+    else:
+        assert await validated == change
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["pause", "delete", "revoked", "rebind", "transfer"])
+async def test_reminder_cancel_before_due(reminder, scenario):
+    if scenario in {"pause", "delete"}:
+        assert "error" not in await reminder.capability.manage(action=scenario, request={"task_id": reminder.task_id})
+    elif scenario == "transfer":
+        await reminder.bind("other", owner="bob")
+    else:
+        await reminder.connections.disconnect_connection(connection_id=reminder.connection_id, owner_user_id="alice")
+        if scenario == "rebind":
+            assert await reminder.bind("fresh") == reminder.connection_id
+    await reminder.service.run_once(now=reminder.due)
+    assert not await _reminder_rows(reminder)
+    if scenario in {"revoked", "rebind", "transfer"}:
+        assert (await reminder.tasks.get(reminder.task_id, user_id="alice"))["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["restart", "detached", "rollback", "concurrent", "resume"])
+async def test_reminder_admission_once(reminder, scenario, monkeypatch):
+    service = reminder.service
+    due = reminder.due
+    if scenario == "resume":
+        assert "error" not in await reminder.capability.manage(action="pause", request={"task_id": reminder.task_id})
+        assert (await reminder.capability.manage(action="resume", request={"task_id": reminder.task_id, "max_runs": 3}))["code"] == "invalid_schedule"
+        assert "error" not in await reminder.capability.manage(action="resume", request={"task_id": reminder.task_id})
+    if scenario == "restart":
+        assert len(await reminder.tasks.claim_due_tasks(now=due, lease_owner="dead", lease_seconds=30, limit=1)) == 1
+    if scenario == "detached":
+        service.detach_notification_outbox()
+        await service.run_once(now=due)
+        assert (await reminder.tasks.get(reminder.task_id, user_id="alice"))["status"] == "enabled"
+    if scenario == "rollback":
+        enqueue = reminder.outbox.enqueue_in_session
+        inserted = []
+
+        async def fail_after_insert(*args, **kwargs):
+            inserted.append(await enqueue(*args, **kwargs))
+            raise RuntimeError("storage unavailable after insert")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reminder.outbox, "enqueue_in_session", fail_after_insert)
+            await service.run_once(now=due)
+            assert len(inserted) == 1
+    if scenario in {"restart", "detached", "rollback"}:
+        assert not await reminder.runs.list_by_task(reminder.task_id)
+        assert not await _reminder_rows(reminder)
+        service = reminder.scheduler(multi_instance=True)
+        if scenario != "detached":
+            due += timedelta(seconds=31)
+    if scenario == "concurrent":
+        await asyncio.gather(service.run_once(now=due), reminder.scheduler().run_once(now=due))
+    else:
+        await service.run_once(now=due)
+    await service.run_once(now=due + timedelta(seconds=1))
+    assert len(await _reminder_rows(reminder)) == 1
+    assert (await reminder.tasks.get(reminder.task_id, user_id="alice"))["status"] == "completed"
+    assert len(await reminder.runs.list_by_task(reminder.task_id)) == 1
+    assert await _deliver_reminder(reminder) == [{"chat_id": ["42"], "text": [reminder.body]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["disconnect", "rebind_pending", "transfer_pending", "disallowed", "disabled", "lost_permission", "delete_pending", "reschedule_pending"])
+async def test_reminder_cancel_after_enqueue(reminder, scenario):
+    await reminder.service.run_once(now=reminder.due)
+    assert len(await _reminder_rows(reminder)) == 1
+    if scenario in {"disconnect", "rebind_pending"}:
+        await reminder.connections.disconnect_connection(connection_id=reminder.connection_id, owner_user_id="alice")
+        if scenario == "rebind_pending":
+            assert await reminder.bind("fresh") == reminder.connection_id
+    if scenario == "disabled":
+        reminder.provider.get_user.return_value = _user(disabled=True)
+    if scenario == "transfer_pending":
+        await reminder.bind("other", owner="bob")
+    if scenario == "lost_permission":
+        reminder.permissions.return_value = ["threads:read"]
+    if scenario == "delete_pending":
+        assert "error" not in await reminder.capability.manage(action="delete", request={"task_id": reminder.task_id})
+    if scenario == "reschedule_pending":
+        updated = await reminder.capability.manage(action="update", request={"task_id": reminder.task_id, "schedule_spec": {"run_at": (reminder.due + timedelta(days=1)).isoformat()}})
+        assert "error" not in updated
+    assert not await _deliver_reminder(reminder, scenario)
+    assert (await _reminder_rows(reminder))[0].status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "status"), [("deliver", "sent"), ("disallowed", "failed")])
+async def test_reminder_deletion_scrubs_terminal_payload_but_keeps_receipt(reminder, scenario, status):
+    await reminder.service.run_once(now=reminder.due)
+    (queued,) = await _reminder_rows(reminder)
+    assert queued.payload_json["text"] == reminder.body and queued.payload_json["binding_id"]
+    sent = await _deliver_reminder(reminder, scenario)
+    assert len(sent) == int(status == "sent")
+    (before,) = await _reminder_rows(reminder)
+    assert before.status == status
+    assert before.payload_json == queued.payload_json
+    assert "error" not in await reminder.capability.manage(action="delete", request={"task_id": reminder.task_id})
+    assert await reminder.tasks.get(reminder.task_id, user_id="alice") is None
+    (after,) = await _reminder_rows(reminder)
+    assert after.payload_json == {}
+    assert (after.id, after.status, after.sent_at, after.last_error, after.claim_token) == (before.id, before.status, before.sent_at, before.last_error, before.claim_token)
+
+
+@pytest.mark.asyncio
+async def test_reminder_acknowledged_before_deletion_preserves_receipt(reminder, monkeypatch):
+    await reminder.service.run_once(now=reminder.due)
+    mark_sent = reminder.outbox.mark_sent
+
+    async def delete_before_recording(delivery_id, *, claim_token):
+        result = await reminder.capability.manage(action="delete", request={"task_id": reminder.task_id})
+        assert "error" not in result
+        assert not await reminder.outbox.is_active_claim(delivery_id, claim_token=claim_token)
+        assert (await mark_sent(delivery_id, claim_token="stale"))["status"] == "failed"
+        return await mark_sent(delivery_id, claim_token=claim_token)
+
+    monkeypatch.setattr(reminder.outbox, "mark_sent", delete_before_recording)
+    assert await _deliver_reminder(reminder) == [{"chat_id": ["42"], "text": [reminder.body]}]
+    (row,) = await _reminder_rows(reminder)
+    assert row.status == "sent" and row.sent_at is not None
+    assert row.payload_json == {} and row.claim_token is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["retry", "starting", "no_resolver", "network", "bridge_cancel", "receipt"])
+async def test_reminder_delivery_retries(reminder, scenario, monkeypatch):
+    await reminder.service.run_once(now=reminder.due)
+    writes = []
+    if scenario == "receipt":
+        mark_sent = reminder.outbox.mark_sent
+
+        async def fail_once(*args, **kwargs):
+            writes.append(args)
+            if len(writes) == 1:
+                raise RuntimeError("temporary database outage")
+            return await mark_sent(*args, **kwargs)
+
+        monkeypatch.setattr(reminder.outbox, "mark_sent", fail_once)
+    assert await _deliver_reminder(reminder, scenario) == [{"chat_id": ["42"], "text": [reminder.body]}]
+    if scenario == "receipt":
+        assert len(writes) == 2
+    assert (await _reminder_rows(reminder))[0].status == "sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", [{"reminder_text": "invented"}, {"reminder_text": " "}, {"prompt": "do work"}, {"schedule_type": "cron"}, {"goal_objective": "write a report"}, {"reminder_connection_id": "other"}, {"reminder_binding_id": "other"}]
+)
+async def test_reminders_require_user_words_and_a_single_private_destination(monkeypatch, change):
+    prepare, repo, _, service, *_ = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL, original_text="remind me: hello")
+    service.reminder_binding = AsyncMock(return_value="bound-private-chat")
+    capability = await prepare()
+    result = await capability.manage(action="create", request={"title": "Reminder", "reminder_text": "hello", "schedule_type": "once", "schedule_spec": {"run_at": _FUTURE}, **change})
+    assert result["status_code"] == 422
+    service.reminder_binding.assert_not_awaited()
+    repo.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
