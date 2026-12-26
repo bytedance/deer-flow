@@ -105,9 +105,11 @@ reports are not copied into every dependent's context.
 performs that work in the original conversation through ordinary Run admission
 after the batch results and the source Run's successful outcome are both saved.
 Preserve the originating model selection, reasoning, limits and admitted
-retrieval scope. Busy conversations wait. While a question is
-unanswered the claim is kept until its lease expires, so the conversation is not
-reread on every poll.
+retrieval scope. Busy conversations wait. If the source Run or the latest Run
+for the same Goal is waiting for approval (`waiting_for_input`), the follow-up
+stays eligible. As with an unanswered question, the worker keeps the claim until
+its lease expires and then rechecks eligibility. Approval alone does not
+dispatch a follow-up while the Run is still in progress.
 
 A stable idempotency key reconciles lost admission replies without another Run.
 Pending claims rotate so busy conversations do not starve others. Manual item retries
