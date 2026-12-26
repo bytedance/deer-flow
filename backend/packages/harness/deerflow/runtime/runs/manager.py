@@ -838,6 +838,17 @@ class RunManager:
             return
         await self._mark_ownership_lost(record, reason="This worker's terminal write was rejected or could not be confirmed.", require_active=False)
 
+    @staticmethod
+    def _status_fields(record: RunRecord, outcome: TerminalCommitProof) -> dict[str, Any]:
+        """Snapshot optional fields before the first store attempt or retry."""
+        fields: dict[str, Any] = {}
+        if outcome.goal_verdict is not None:
+            fields["goal_verdict"] = copy.deepcopy(outcome.goal_verdict)
+        if outcome.status == RunStatus.waiting_for_input and record.metadata:
+            # The approval answer checks the request ID on the paused row.
+            fields["pause_metadata"] = copy.deepcopy(record.metadata)
+        return fields
+
     async def _persist_status(self, record: RunRecord, status: RunStatus, *, error: str | None = None, stop_reason: str | None = None) -> bool:
         """Best-effort persist a status transition to the backing store."""
         if record.ownership_lost:
@@ -854,6 +865,7 @@ class RunManager:
             if terminal and not record.store_only:
                 self._acknowledge_terminal(record, outcome, staged_revision)
             return True
+        fields = self._status_fields(record, outcome)
         if self.heartbeat_enabled and not record.store_only:
             if terminal and self._has_terminal_ack(record, outcome):
                 return True
@@ -868,7 +880,7 @@ class RunManager:
                         error=outcome.error,
                         stop_reason=outcome.stop_reason,
                         owner_worker_id=self._worker_id,
-                        **({"goal_verdict": copy.deepcopy(outcome.goal_verdict)} if outcome.goal_verdict is not None else {}),
+                        **fields,
                     ),
                 )
 
@@ -892,7 +904,7 @@ class RunManager:
             updated = await self._call_store_with_retry(
                 "update_status",
                 record.run_id,
-                lambda: self._store.update_status(record.run_id, status.value, error=error, stop_reason=stop_reason, **({"goal_verdict": record.goal_verdict} if record.goal_verdict is not None else {})),
+                lambda: self._store.update_status(record.run_id, status.value, error=error, stop_reason=stop_reason, **fields),
             )
             # Preserve legacy single-worker recovery below, but only an explicit
             # successful write can authorize a new terminal event. A matching row
@@ -1022,6 +1034,9 @@ class RunManager:
                 # metadata must target the acknowledged row, not resurrect it.
                 kwargs["status"] = record.status.value
             if record is not None:
+                if not self.heartbeat_enabled and not record.terminal_status_persisted and kwargs.get("status") == RunStatus.waiting_for_input.value:
+                    # Completion can publish the pause after a failed status write.
+                    kwargs["pause_metadata"] = copy.deepcopy(record.metadata)
                 if record.goal_verdict is not None:
                     # This fallback can be the first successful terminal write
                     # after a transient status-store failure. Carry the verdict
@@ -1899,6 +1914,7 @@ class RunManager:
                 return None
             if record.terminal_commit_proof is not None and record.terminal_commit_proof.status != RunStatus.interrupted:
                 return None
+            fields = self._status_fields(record, outcome)
         try:
             result = await self._terminal_operation(
                 record,
@@ -1912,7 +1928,7 @@ class RunManager:
                         error=outcome.error,
                         stop_reason=outcome.stop_reason,
                         owner_worker_id=self._worker_id,
-                        **({"goal_verdict": copy.deepcopy(outcome.goal_verdict)} if outcome.goal_verdict is not None else {}),
+                        **fields,
                     ),
                 ),
                 cas=True,

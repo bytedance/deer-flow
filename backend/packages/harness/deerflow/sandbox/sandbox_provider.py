@@ -466,10 +466,16 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
         factory_path: Optional ``pkg.mod:Class`` path associated with ``provider``.
     """
     global _default_sandbox_provider, _default_sandbox_factory_path
+    normalized_factory_path = factory_path
+    if isinstance(factory_path, str) and factory_path.strip():
+        try:
+            normalized_factory_path = resolve_sandbox_factory_path(factory_path)
+        except ValueError:
+            normalized_factory_path = factory_path.strip()
     with _provider_lock:
         previous = _default_sandbox_provider
         _default_sandbox_provider = provider
-        _default_sandbox_factory_path = factory_path
+        _default_sandbox_factory_path = normalized_factory_path
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 

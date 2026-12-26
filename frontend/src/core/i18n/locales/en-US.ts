@@ -784,12 +784,7 @@ export const enUS: Translations = {
     reasoningEffortMaxDescription: "The provider's deepest reasoning budget",
     surpriseMe: "Surprise",
     surpriseMePrompt: "Surprise me",
-    followupLoading: "Generating follow-up questions...",
-    followupConfirmTitle: "Send suggestion?",
-    followupConfirmDescription:
-      "You already have text in the input. Choose how to send it.",
-    followupConfirmAppend: "Append & send",
-    followupConfirmReplace: "Replace & send",
+    acceptSuggestion: "Accept",
     suggestionPlaceholderRequired:
       "Replace the suggestion placeholder before sending.",
     goalCommandDescription: "Set, show, or clear an active goal",
@@ -1267,6 +1262,14 @@ export const enUS: Translations = {
     title: "Subagent batches",
     description: "Background batch work with saved progress.",
     followUpPending: "The requested follow-up will continue after this batch.",
+    followUpUnknown:
+      "Follow-up is waiting for unknown outcomes to be resolved.",
+    outcomeUnknown: "Outcome unknown",
+    outcomeUnknownCount: (count) => `${count} outcome unknown`,
+    outcomeUnknownHint:
+      "The operation may have taken effect before its result was saved. It will not be retried automatically; dependent items remain blocked.",
+    errorDetails: "Error details",
+    attemptId: "Attempt ID",
     followUpStopped: "Automatic follow-up has stopped.",
     workerUnavailable:
       "The batch worker is not running. Historical batches remain available in read-only mode.",
@@ -2046,6 +2049,7 @@ export const enUS: Translations = {
     reconnect: "Reconnect",
     addConnection: "Add connection",
     reconnectForNotifications: "Reconnect for notifications",
+    linkPrivateChat: "Link private chat",
     unlinkMyAccount: "Unlink my account",
     accountUnlinked: "Account unlinked",
     channelAdministration: "Channel administration",
@@ -2168,6 +2172,10 @@ export const enUS: Translations = {
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "To enable DingTalk notifications, get the /connect command in Settings → Channels and send it privately to the bot.",
+      dingtalkRestricted:
+        "The administrator limits who this DingTalk bot can message, and your linked account isn't on the list. Ask to be added, or link another private chat.",
       supported:
         "Scheduled task updates: supported; manage in Notification settings",
       supportedAfterConnect:
@@ -3075,6 +3083,7 @@ export const enUS: Translations = {
           wecom: "WeCom",
           wechat: "WeChat",
           qq: "QQ",
+          dingtalk: "DingTalk (private chat only)",
         },
         toggleLabel: (provider: string) =>
           `${provider} scheduled task notifications`,

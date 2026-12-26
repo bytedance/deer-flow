@@ -18,6 +18,33 @@ from deerflow.config.auth_config import OIDCProviderConfig
 
 logger = logging.getLogger(__name__)
 
+_MAX_GROUP_LENGTH = 255  # user_groups.group_name
+
+
+def is_usable_group_name(group: str) -> bool:
+    """Whether a login can store ``group``. Usable names are kept exactly as the provider sends them."""
+    return bool(group.strip()) and len(group) <= _MAX_GROUP_LENGTH and "\x00" not in group
+
+
+def groups_from_claims(provider_id: str, provider_config: OIDCProviderConfig, identity: OIDCIdentity) -> frozenset[str]:
+    """Return the groups the provider asserts for this login.
+
+    A missing or malformed claim means no groups: a membership is never kept
+    because the provider stopped reporting it.
+    """
+    if provider_config.groups_claim is None:
+        return frozenset()
+    value = identity.claims.get(provider_config.groups_claim)
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        logger.warning("OIDC provider %s sent no usable '%s' claim; the user gets no groups", provider_id, provider_config.groups_claim)
+        return frozenset()
+    groups = frozenset(group for group in value if isinstance(group, str) and is_usable_group_name(group))
+    if len(groups) < len(value):
+        logger.warning("OIDC provider %s: ignored duplicate or unusable entries in the '%s' claim", provider_id, provider_config.groups_claim)
+    return groups
+
 
 async def get_or_provision_oidc_user(
     provider_id: str,
