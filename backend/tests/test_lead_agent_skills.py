@@ -25,7 +25,7 @@ def _make_skill(name: str, allowed_tools: list[str] | None = None, *, enabled: b
     )
 
 
-def _mock_skill_storages(monkeypatch, skills):
+def _mock_skill_storages(monkeypatch, skills, *, skill_evolution_enabled=False):
     """Patch storage factories and config so get_skills_prompt_section works without config.yaml."""
     from types import SimpleNamespace
 
@@ -36,7 +36,7 @@ def _mock_skill_storages(monkeypatch, skills):
         "deerflow.config.get_app_config",
         lambda: SimpleNamespace(
             skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-            skill_evolution=SimpleNamespace(enabled=False),
+            skill_evolution=SimpleNamespace(enabled=skill_evolution_enabled),
         ),
     )
 
@@ -57,6 +57,17 @@ def test_get_skills_prompt_section_returns_empty_when_available_skills_empty(mon
 
     result = get_skills_prompt_section(available_skills=set())
     assert result == ""
+
+
+def test_get_skills_prompt_section_keeps_evolution_rules_when_no_skill_matches(monkeypatch):
+    skills = [_make_skill("skill1"), _make_skill("skill2")]
+    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
+    _mock_skill_storages(monkeypatch, skills, skill_evolution_enabled=True)
+
+    result = get_skills_prompt_section(available_skills={"non_existent_skill"})
+
+    assert "Skill Self-Evolution" in result
+    assert "Before creating a new skill or deleting a skill, confirm with the user first" in result
 
 
 def test_get_skills_prompt_section_returns_skills(monkeypatch):
