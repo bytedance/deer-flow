@@ -51,6 +51,48 @@ _B64_CHUNK = 60000
 # split()/join() pair would allocate one Python string per line of a large log.
 _B64_WHITESPACE = str.maketrans("", "", " \t\r\n")
 
+# SimpleBox.exec keeps every stdout line in memory, so a read must bound what
+# the box sends and how long it may take, as the local and boxd sandboxes do.
+_MAX_READ_FILE_SIZE = _MAX_DOWNLOAD_SIZE
+_READ_TIMEOUT_SECONDS = 120.0
+_READ_STATUS_TAG = "__DF_READ_STATUS__:"
+_READ_STATUS_MARKER = f"\n{_READ_STATUS_TAG}"
+_NOT_REGULAR_STATUS = "not-regular"
+_DIRECTORY_STATUS = "directory"
+_TOO_LARGE_STATUS = "too-large"
+
+
+def _bounded_read_script(path: str, limit: int, *, encode: bool) -> str:
+    """Return a shell script that prints at most ``limit + 1`` bytes of ``path``.
+
+    The byte past the cap tells an oversized file apart from one that fits.
+    A FIFO or device is refused before it is opened: ``open`` on a FIFO
+    without a writer waits forever and ``/dev/zero`` never ends. The exec
+    deadline covers a path swapped between the check and the read. A
+    directory gets its own status because ``head`` implementations word that
+    error differently. A file whose size already exceeds the cap is refused
+    without sending it: base64 through SimpleBox.exec holds several times the
+    payload in Gateway memory. ``head`` stays the bound for a file that grows
+    after the check. ``sh`` has no pipefail, so the read status travels after
+    the payload.
+    """
+    quoted = shlex.quote(path)
+    # find has no "--": a relative path such as "-delete" would parse as an action.
+    operand = shlex.quote(path if path.startswith("/") else f"./{path}")
+    oversized = f'[ -n "$(find -H {operand} -prune -size +{limit}c 2>/dev/null)" ]'
+    checks = f"if [ -d {quoted} ]; then s={_DIRECTORY_STATUS}; elif [ -e {quoted} ] && [ ! -f {quoted} ]; then s={_NOT_REGULAR_STATUS}; elif {oversized}; then s={_TOO_LARGE_STATUS}"
+    read = f"head -c {limit + 1} -- {quoted}"
+    script = f"{{ {checks}; else {read}; s=$?; fi; printf '\\n{_READ_STATUS_TAG}%s\\n' \"$s\"; }}"
+    return f"{script} | base64" if encode else script
+
+
+def _raise_for_file_type(status: str, path: str) -> None:
+    """Raise LocalSandbox's errors for a directory or a FIFO, socket or device."""
+    if status == _DIRECTORY_STATUS:
+        raise IsADirectoryError(errno.EISDIR, "Is a directory", path)
+    if status == _NOT_REGULAR_STATUS:
+        raise OSError(errno.EINVAL, "Not a regular file", path)
+
 
 class BoxliteBox(Sandbox):
     """Adapter that delegates to a running BoxLite ``SimpleBox``.
@@ -249,23 +291,30 @@ class BoxliteBox(Sandbox):
         return "\n".join(lines[start - 1 : end])
 
     def _read_text(self, resolved: str) -> str:
+        script = _bounded_read_script(resolved, _MAX_READ_FILE_SIZE, encode=True)
         try:
             # Base64 keeps the bytes intact: SimpleBox.exec decodes stdout with
-            # errors="replace", so a plain cat would already carry U+FFFD here.
-            result = self._exec("base64", "--", resolved)
+            # errors="replace", so a plain read would already carry U+FFFD here.
+            result = self._exec_read(script, resolved)
+        except TimeoutError:
+            raise
         except Exception:
-            # A missing command can surface as "not found", an execvp ENOENT,
-            # or an errno tuple. Do not classify from the message: cat is safe
-            # for valid UTF-8, and its failure classifies the file below.
+            # Do not classify from the message: the plain read is safe for
+            # valid UTF-8, and its failure classifies the file below.
             return self._read_text_via_cat(resolved)
 
         if result.exit_code not in (0, None):
+            # Without pipefail this is base64's status, so the image lacks it.
             return self._read_text_via_cat(resolved)
 
         try:
-            data = base64.b64decode((result.stdout or "").translate(_B64_WHITESPACE), validate=True)
+            payload = base64.b64decode((result.stdout or "").translate(_B64_WHITESPACE), validate=True)
         except Exception as exc:
             raise OSError(errno.EIO, f"cannot decode base64 read of '{resolved}'") from exc
+        data, marker, status = payload.rpartition(_READ_STATUS_MARKER.encode("ascii"))
+        self._check_read_status(resolved, bool(marker), status.decode("ascii", errors="replace"), result.stderr)
+        if len(data) > _MAX_READ_FILE_SIZE:
+            raise self._read_too_large(resolved)
         # Strict decode: a UnicodeDecodeError must reach the tool layer and the
         # read-before-write gate instead of becoming a lossy "Error: ..." string.
         return data.decode("utf-8")
@@ -273,12 +322,22 @@ class BoxliteBox(Sandbox):
     def _read_text_via_cat(self, resolved: str) -> str:
         """Read when the image has no base64 command."""
         try:
-            result = self._exec("cat", "--", resolved)
+            result = self._exec_read(_bounded_read_script(resolved, _MAX_READ_FILE_SIZE, encode=False), resolved)
+        except TimeoutError:
+            raise
         except Exception as exc:
             raise self._read_failure(resolved, str(exc)) from exc
         if result.exit_code not in (0, None):
             raise self._read_failure(resolved, (result.stderr or "").strip())
-        text = result.stdout or ""
+        text, marker, status = (result.stdout or "").rpartition(_READ_STATUS_MARKER)
+        self._check_read_status(resolved, bool(marker), status, result.stderr)
+        # Check the size before the replacement character: a cut through a
+        # multibyte character at the cap would otherwise read as non-UTF-8.
+        # Each U+FFFD encodes to at least as many bytes as it replaced, so an
+        # oversized file is never missed. shortcut: a non-UTF-8 file just under
+        # the cap can report as oversized; both outcomes refuse the read.
+        if len(text.encode("utf-8")) > _MAX_READ_FILE_SIZE:
+            raise self._read_too_large(resolved)
         if "\N{REPLACEMENT CHARACTER}" in text:
             # SimpleBox.exec already decoded stdout with errors="replace", so a
             # replacement character means the original bytes were not UTF-8.
@@ -286,6 +345,33 @@ class BoxliteBox(Sandbox):
             # rejected; upgrade when the image guarantees a byte-faithful tool.
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "file is not valid UTF-8; base64 is unavailable in this image")
         return text
+
+    def _exec_read(self, script: str, path: str):
+        """Run a bounded read with a deadline that also bounds the loop bridge."""
+        try:
+            return self._sh(script, timeout=_READ_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise TimeoutError(errno.ETIMEDOUT, f"Timed out after {_READ_TIMEOUT_SECONDS:g} seconds reading the file", path) from exc
+
+    def _check_read_status(self, resolved: str, found: bool, status: str, stderr: str | None) -> None:
+        status = status.rstrip("\n")
+        if not found:
+            raise OSError(errno.EIO, f"incomplete read of '{resolved}'", resolved)
+        _raise_for_file_type(status, resolved)
+        if status == _TOO_LARGE_STATUS:
+            raise self._read_too_large(resolved)
+        if status != "0":
+            raise self._read_failure(resolved, (stderr or "").strip())
+
+    @staticmethod
+    def _read_too_large(path: str) -> OSError:
+        # Raise instead of returning an error string: only a raised error makes
+        # the read-before-write gate block writes to this file.
+        return OSError(
+            errno.EFBIG,
+            f"File is larger than {_MAX_READ_FILE_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",
+            path,
+        )
 
     def _read_failure(self, resolved: str, detail: str) -> Exception:
         """Classify a failed read so the write gate can allow creation but not overwrite."""
@@ -349,21 +435,20 @@ class BoxliteBox(Sandbox):
             raise PermissionError(f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}': '{path}'")
 
         # Limit the remote read itself, including a one-byte overflow probe.
-        # sh lacks pipefail: encode head's status with the payload so base64
-        # success cannot hide a missing file or a partial read failure.
-        script = f"{{ head -c {limit + 1} {shlex.quote(normalized)}; printf '\\n__DF_READ_STATUS__:%s\\n' \"$?\"; }} | base64"
-        r = self._sh(script)
+        r = self._exec_read(_bounded_read_script(normalized, limit, encode=True), path)
         if r.exit_code not in (0, None):
             raise OSError(f"cannot read '{path}' from box: {(r.stderr or '').strip()}")
         try:
-            decoded = base64.b64decode("".join((r.stdout or "").split()), validate=True)
+            decoded = base64.b64decode((r.stdout or "").translate(_B64_WHITESPACE), validate=True)
         except Exception as e:
             raise OSError(f"failed to decode '{path}' from box: {e}") from e
-        data, marker, status = decoded.rpartition(b"\n__DF_READ_STATUS__:")
+        data, marker, status = decoded.rpartition(_READ_STATUS_MARKER.encode("ascii"))
+        if marker:
+            _raise_for_file_type(status.decode("ascii", errors="replace").rstrip("\n"), path)
+        if len(data) > limit or status == f"{_TOO_LARGE_STATUS}\n".encode("ascii"):
+            raise OSError(errno.EFBIG, f"File exceeds maximum download size of {limit} bytes", path)
         if not marker or status != b"0\n":
             raise OSError(f"cannot read '{path}' from box: {(r.stderr or '').strip() or 'incomplete read'}")
-        if len(data) > limit:
-            raise OSError(errno.EFBIG, f"File exceeds maximum download size of {limit} bytes", path)
         return data
 
     def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
