@@ -1410,6 +1410,20 @@ def _wrap_discovered_server_tools(
             connection_scope=connection_scope,
         )
 
+    # Task status/cancel controls are hidden by configuration and never bound
+    # to the model, so apply its name-length limit only after that step.
+    model_tools: list[BaseTool] = []
+    for tool in current_server_tools:
+        if len(tool.name) > 64:
+            logger.warning(
+                "Dropping MCP tool from server '%s' with invalid name %r: model-facing tool names must contain at most 64 characters, including any server prefix.",
+                server_name,
+                tool.name,
+            )
+            continue
+        model_tools.append(tool)
+    current_server_tools = model_tools
+
     # Grouped results are directly usable by the cache/adapters that consume
     # them, so sync invocation is patched inside each server's group.
     for tool in current_server_tools:
