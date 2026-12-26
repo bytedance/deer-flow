@@ -44,17 +44,28 @@ const WEEKDAY_INDEX: Record<string, number> = {
   Sat: 6,
 };
 
+// A history page shares one zone. Reuse the formatter, never its date parts.
+let lastZoneFormat:
+  | { zone: string; formatter: Intl.DateTimeFormat }
+  | undefined;
+
 function zonedParts(date: Date, timeZone: string): ZonedParts {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "numeric",
-    minute: "numeric",
-    weekday: "short",
-  }).formatToParts(date);
+  if (lastZoneFormat?.zone !== timeZone) {
+    lastZoneFormat = {
+      zone: timeZone,
+      formatter: new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        hourCycle: "h23",
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        weekday: "short",
+      }),
+    };
+  }
+  const parts = lastZoneFormat.formatter.formatToParts(date);
   const get = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((part) => part.type === type)?.value ?? "";
   return {
