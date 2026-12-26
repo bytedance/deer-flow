@@ -1437,12 +1437,16 @@ class LocalSandbox(Sandbox):
             # bash runs it, while a document's bytes must survive the write.
             translate_paths = _content_path_translation_applies(path, content, append=append, resolved_path=resolved_path)
             resolved_content = self._resolve_paths_in_content(content) if translate_paths else content
-            if append or sys.platform not in {"darwin", "linux"}:
-                # Other hosts retain their existing write/ACL semantics.
-                with open(resolved_path, "a" if append else "w", encoding="utf-8", newline="") as f:
+            if append:
+                with open(resolved_path, "a", encoding="utf-8", newline="") as f:
                     f.write(resolved_content)
-            else:
+            elif sys.platform in {"darwin", "linux"}:
                 _publish_file_revision(resolved_path, resolved_content)
+            else:
+                # Keep in-place writes and ACLs, but encode before opening truncates the file.
+                data = resolved_content.encode("utf-8")
+                with open(resolved_path, "wb") as f:
+                    f.write(data)
             # Track this path so read_file knows to reverse-resolve on read.
             # Only agent-written files get reverse-resolved; user uploads and
             # external tool output are left untouched.
