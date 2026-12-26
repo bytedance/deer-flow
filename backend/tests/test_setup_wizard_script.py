@@ -41,7 +41,7 @@ def _run_wizard(checkout: Path, *args: str, answers: str | None = None) -> subpr
                 import sys
 
                 sys.stdin.isatty = sys.stdout.isatty = lambda: True
-                getpass.getpass = lambda prompt: "wizard-gemini-key"
+                getpass.getpass = lambda prompt: "wizard-test-key"
                 runpy.run_path(sys.argv.pop(1), run_name="__main__")
             """),
         ]
@@ -85,19 +85,38 @@ def test_no_arguments_still_enters_the_wizard(wizard_checkout: Path):
     assert "Non-interactive environment detected" in result.stdout
 
 
+def _run_provider_setup(wizard_checkout, provider_name, model_input):
+    shutil.copytree(REPO_ROOT / "scripts" / "wizard", wizard_checkout / "scripts" / "wizard")
+    shutil.copyfile(REPO_ROOT / "config.example.yaml", wizard_checkout / "config.example.yaml")
+    provider_number = next(i for i, provider in enumerate(LLM_PROVIDERS, 1) if provider.name == provider_name)
+    # Accept the remaining defaults, even if the old model menu needs a retry.
+    answers = f"{provider_number}\n{model_input}\n" + "\n" * 6
+    result = _run_wizard(wizard_checkout, answers=answers)
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+@pytest.mark.parametrize("model_input,expected", [("", "spark-x2.6"), ("2", "spark-x2.6-4b")])
+def test_sparkmaas_writes_chat_config(wizard_checkout, model_input, expected):
+    _run_provider_setup(wizard_checkout, "sparkmaas", model_input)
+    model = yaml.safe_load((wizard_checkout / "config.yaml").read_text(encoding="utf-8"))["models"][0]
+    assert model["model"] == expected
+    assert model["use"] == "langchain_openai:ChatOpenAI"
+    assert model["base_url"] == "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+    assert model["api_key"] == "$SPARKMAAS_API_KEY"
+    assert dotenv_values(wizard_checkout / ".env")["SPARKMAAS_API_KEY"] == "wizard-test-key"
+    assert model["supports_thinking"] is True
+    assert model["when_thinking_enabled"]["extra_body"]["thinking"]["type"] == "enabled"
+    assert model["when_thinking_disabled"]["extra_body"]["thinking"]["type"] == "disabled"
+
+
 def _native_gemini_client(wizard_checkout, monkeypatch, model_input=""):
     from langchain_google_genai import ChatGoogleGenerativeAI
 
     from deerflow.config.app_config import AppConfig
     from deerflow.models.factory import create_chat_model
 
-    shutil.copytree(REPO_ROOT / "scripts" / "wizard", wizard_checkout / "scripts" / "wizard")
-    shutil.copyfile(REPO_ROOT / "config.example.yaml", wizard_checkout / "config.example.yaml")
-    provider_number = next(i for i, provider in enumerate(LLM_PROVIDERS, 1) if provider.name == "google")
-    # Accept the remaining defaults, even if the old model menu needs a retry.
-    answers = f"{provider_number}\n{model_input}\n" + "\n" * 6
-    result = _run_wizard(wizard_checkout, answers=answers)
-    assert result.returncode == 0, result.stderr
+    result = _run_provider_setup(wizard_checkout, "google", model_input)
 
     config_path = wizard_checkout / "config.yaml"
     model = yaml.safe_load(config_path.read_text(encoding="utf-8"))["models"][0]
@@ -108,7 +127,7 @@ def _native_gemini_client(wizard_checkout, monkeypatch, model_input=""):
     assert "gemini-2.0-flash" not in result.stdout
 
     key = dotenv_values(wizard_checkout / ".env")["GEMINI_API_KEY"]
-    assert key == "wizard-gemini-key"
+    assert key == "wizard-test-key"
     extensions_path = wizard_checkout / "extensions_config.json"
     extensions_path.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
