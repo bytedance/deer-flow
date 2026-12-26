@@ -55,6 +55,7 @@ import {
   getCoordinationTaskByThread,
   invalidateWorkerThreadQueries,
   resumeCoordinationTask,
+  submitCoordinationInput,
   useCoordinationTaskByThread,
   useThreadCoordinationTasks,
   workerPauseKey,
@@ -356,6 +357,11 @@ export default function ChatPage() {
 
   const hasThreadMessages = thread.messages.length > 0;
   const workerExecution = workerTask?.execution;
+  const workerRunId = workerExecution?.run_id;
+  // The task can acknowledge an input before its next run is admitted.
+  useEffect(() => {
+    if (workerRunId) invalidateWorkerThreadQueries(queryClient, threadId);
+  }, [queryClient, threadId, workerRunId, workerExecution?.status]);
   const pendingWorkerInput = workerExecution?.pending_input;
   const workerDrafts = useWorkerDrafts();
   const canReply = canCreateRuns && !hasPendingApproval;
@@ -450,18 +456,25 @@ export default function ChatPage() {
   // Submission fence. The cleanup runs when `threadId` changes (conversation
   // switch on a persisted page — sidebar navigation keeps this component
   // mounted), when the new-chat project scope changes (the sidebar "New
-  // chat" link can drop `?project=` without a pathname change), or on
-  // unmount. handleSubmit awaits the project pre-create before sending, and
-  // a navigation during that await must not let the stale continuation
-  // start a run for the abandoned conversation: its onStart would rewrite
-  // the newly selected conversation's URL and its completion would clear
-  // the new composer.
+  // chat" link can drop `?project=` without a pathname change), when the
+  // worker task changes, or on unmount. A stale project pre-create must
+  // not start a run in the abandoned conversation, and a late worker
+  // receipt must not rewrite the new URL or clear the new composer.
   const submissionEpochRef = useRef(0);
+  const workerFollowUp = useRef<{
+    content: string;
+    requestId: string;
+    onSent?: () => void;
+    pending: boolean;
+  } | null>(null);
+  const [workerFollowUpBusy, setWorkerFollowUpBusy] = useState(false);
   useEffect(() => {
+    setWorkerFollowUpBusy(false);
     return () => {
       submissionEpochRef.current += 1;
+      workerFollowUp.current = null;
     };
-  }, [threadId, projectParam]);
+  }, [threadId, projectParam, workerTask?.task.id]);
 
   const [workerReplyBusy, setWorkerReplyBusy] = useState(false);
   const workerReplyAttempts = useRef(
@@ -522,12 +535,6 @@ export default function ChatPage() {
 
   const handleSubmit = useCallback(
     async (message: PromptInputMessage, options?: InputBoxSubmitOptions) => {
-      if (
-        isManagedWorkerThread &&
-        (!canCreateRuns || workerTask?.waiting_for_input)
-      ) {
-        throw new Error("Worker follow-up is unavailable");
-      }
       const onSent = () => {
         const url = new URL(window.location.href);
         url.searchParams.delete("message");
@@ -537,15 +544,56 @@ export default function ChatPage() {
           "",
           `${url.pathname}${url.search}${url.hash}`,
         );
-        if (isManagedWorkerThread) refreshWorkerTasks();
         options?.onSent?.();
       };
 
       const submissionEpoch = submissionEpochRef.current;
       setModelChoiceSummary("");
-      const choice = isManagedWorkerThread
-        ? null
-        : await prepareModelControl(message.text);
+      if (isManagedWorkerThread) {
+        const previous = workerFollowUp.current;
+        if (
+          !canCreateRuns ||
+          !workerTask ||
+          workerTask.waiting_for_input ||
+          previous?.pending
+        ) {
+          throw new Error("Worker follow-up is unavailable");
+        }
+        // A lost response can still mean the task queued this exact input.
+        const attempt = {
+          content: message.text,
+          requestId:
+            previous?.content === message.text ? previous.requestId : uuid(),
+          onSent: options?.onSent,
+          pending: true,
+        };
+        workerFollowUp.current = attempt;
+        setWorkerFollowUpBusy(true);
+        try {
+          await submitCoordinationInput(workerTask.task.id, {
+            content: attempt.content,
+            requestId: attempt.requestId,
+          });
+        } catch (error) {
+          if (workerFollowUp.current === attempt)
+            toast.error(t.coordinationTasks.actionFailed);
+          throw error;
+        } finally {
+          attempt.pending = false;
+          if (workerFollowUp.current === attempt) setWorkerFollowUpBusy(false);
+          refreshWorkerTasks();
+          invalidateWorkerThreadQueries(queryClient, threadId);
+        }
+        if (submissionEpochRef.current !== submissionEpoch) {
+          // Retire only the old draft. PromptInput now belongs to another chat.
+          options?.onSent?.();
+          throw new Error("thread-submission-stale");
+        }
+        workerFollowUp.current = null;
+        onSent();
+        return;
+      }
+      const choice = await prepareModelControl(message.text);
       const modelInput = modelTaskInput(message.text, choice);
       if (submissionEpochRef.current !== submissionEpoch)
         throw new Error("thread-submission-stale");
@@ -616,16 +664,15 @@ export default function ChatPage() {
             } as const);
         setModelChoiceSummary(`${scopeLabel[choice.scope!]} · ${label}`);
       } else setModelChoiceSummary("");
-      const scopedOptions =
-        !isManagedWorkerThread && currentKnowledgeScopeSnapshot
-          ? {
-              ...options,
-              additionalKwargs: {
-                ...options?.additionalKwargs,
-                [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot,
-              },
-            }
-          : options;
+      const scopedOptions = currentKnowledgeScopeSnapshot
+        ? {
+            ...options,
+            additionalKwargs: {
+              ...options?.additionalKwargs,
+              [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot,
+            },
+          }
+        : options;
       if (
         choice?.scope === "turn" &&
         !modelInput.text &&
@@ -679,6 +726,7 @@ export default function ChatPage() {
       canCreateRuns,
       currentKnowledgeScopeSnapshot,
       isManagedWorkerThread,
+      queryClient,
       refreshWorkerTasks,
       sendMessage,
       threadId,
@@ -690,9 +738,22 @@ export default function ChatPage() {
       projectParam,
       setThreadId,
       setIsNewThread,
-      workerTask?.waiting_for_input,
+      t.coordinationTasks.actionFailed,
+      workerTask,
     ],
   );
+
+  function queueWorkerInput(text: string) {
+    const previous = workerFollowUp.current;
+    // A lost receipt can be followed by a stream rejoin. Run Inputs uses
+    // a different idempotency key, so retry the original task input.
+    if (previous?.content === text) {
+      return handleSubmit({ text, files: [] }, { onSent: previous.onSent });
+    }
+    workerFollowUp.current = null;
+    return sendInput(text, "queue", []);
+  }
+
   async function handleSubmitHumanInput(
     request: HumanInputRequest,
     response: HumanInputResponse,
@@ -1184,6 +1245,7 @@ export default function ChatPage() {
                           }
                           inputLocked={
                             hasPendingApproval ||
+                            workerFollowUpBusy ||
                             workerAuthorizationRequired ||
                             workerTask?.waiting_for_input
                           }
@@ -1214,7 +1276,9 @@ export default function ChatPage() {
                             canSendInput &&
                             canCreateRuns &&
                             !workerTask?.waiting_for_input
-                              ? sendInput
+                              ? isManagedWorkerThread
+                                ? queueWorkerInput
+                                : sendInput
                               : undefined
                           }
                           onStop={handleStop}
