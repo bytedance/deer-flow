@@ -4697,6 +4697,106 @@ async def test_pending_pause_wakeup_rechecks_worker_before_start(worker_gateway,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["before_reconcile", "before_dispatch", "after_delivery"])
+async def test_pause_wakeup_survives_rejected_resume(worker_gateway, waiting_background_worker, monkeypatch, timing):
+    import asyncio
+    import json
+
+    from app.gateway import services
+
+    client, _, state, _, owner = worker_gateway
+    parent, waiting = waiting_background_worker
+    workers = state.coordination_workers
+    task_id, paused_id = waiting["task"]["id"], waiting["execution"]["id"]
+    url = f"/api/coordination/tasks/{task_id}"
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(parent.task), 5)
+    delivered = []
+
+    async def observe_update(prompt, _runtime):
+        delivered.append(json.loads(prompt.split("\n", 1)[1])["event"])
+
+    state.present_worker_report = observe_update
+    if timing == "after_delivery":
+        await workers.recover_wakeups()
+        update, _ = await state.run_manager.list_by_thread(parent.thread_id, user_id=owner)
+        await asyncio.wait_for(asyncio.shield(update.task), 5)
+        assert delivered == ["waiting_for_input"]
+
+    pending = await workers.repo.wakeup_page("")
+    assert len(pending) == (0 if timing == "after_delivery" else 1)
+    # Keep the attempt selected by the real scan, then dispatch it after the reply is frozen.
+    if timing == "before_dispatch":
+        with monkeypatch.context() as patch:
+            dispatch = AsyncMock()
+            patch.setattr(workers, "_dispatch_wakeup", dispatch)
+            await workers.recover_wakeups()
+            dispatch.assert_awaited_once()
+
+    start_run = services.start_run
+
+    async def rotate_before_admission(body, thread_id, request, **kwargs):
+        if body.command is not None:
+            if timing == "before_dispatch":
+                await workers._dispatch_wakeup(*dispatch.await_args.args)
+            else:
+                await workers.recover_wakeups()
+            (await client.put(f"{url}/authorization")).raise_for_status()
+            workers._recovery_wakeup.clear()
+        return await start_run(body, thread_id, request, **kwargs)
+
+    monkeypatch.setattr(services, "start_run", rotate_before_admission)
+    reply = {"request_id": "answer", "value": "yes", "expected_execution_id": paused_id}
+    response = await client.post(f"{url}/resume", json=reply)
+    assert response.status_code == 409
+    assert "Task run authorization is no longer current" in response.text
+    assert (await workers.repo.view(owner, task_id))["execution"]["id"] == paused_id
+    assert await workers.repo.wakeup_page("") == pending
+    assert workers._recovery_wakeup.is_set()
+    await workers.recover_wakeups()
+    update, _ = await state.run_manager.list_by_thread(parent.thread_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(update.task), 5)
+    await workers.recover_wakeups()
+    assert delivered == ["waiting_for_input"]
+    assert await workers.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["approve", "clarify twice"], indirect=True)
+async def test_pause_wakeup_retires_when_reply_can_no_longer_roll_back(worker_gateway, waiting_background_worker):
+    import asyncio
+
+    _, _, state, _, owner = worker_gateway
+    parent, waiting = waiting_background_worker
+    workers = state.coordination_workers
+    task_id = waiting["task"]["id"]
+    clarification = waiting["execution"]["status"] == "waiting_for_clarification"
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(parent.task), 5)
+
+    pending = await workers.repo.wakeup_page("")
+    assert len(pending) == 1
+    event_key = f"{waiting['execution']['id']}:waiting_for_input"
+    attempt = await workers.repo.reconcile_wakeup(owner, task_id, event_key)
+    assert attempt == 0
+    turn = await workers.repo.resume(owner, task_id, key="answer", value="yes", clarification=clarification)
+    await workers.recover_wakeups()
+    assert await workers.repo.wakeup_page("") == ([] if clarification else pending)
+    if not clarification:
+        # An older dispatch can also report a permanent failure during admission.
+        await workers.repo.suppress_wakeup(owner, task_id, event_key, attempt)
+        assert await workers.repo.wakeup_page("") == pending
+
+    runs, grant_id = await workers.authority(owner, task_id)
+    run_id = await workers._admit(runs, owner, task_id, turn, grant_id)
+    assert (await workers.repo.view(owner, task_id))["execution"]["run_id"] == run_id
+    await workers.recover_wakeups()
+    assert await workers.repo.wakeup_page("") == []
+    assert [run.run_id for run in await state.run_manager.list_by_thread(parent.thread_id, user_id=owner)] == [parent.run_id]
+    await runs.wait(thread_id=waiting["assignment"]["thread_id"], run_id=run_id, timeout=5)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["start_coordination_wakeup", "get_state"])
 async def test_worker_wakeup_retries_after_live_grant_rotation(worker_gateway, waiting_background_worker, monkeypatch, operation):
     import asyncio
