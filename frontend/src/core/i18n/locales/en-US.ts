@@ -2357,7 +2357,7 @@ export const enUS: Translations = {
       "No token usage yet. Usage appears only after a successful model response when the provider returns usage_metadata.",
     unavailableShort: "No usage returned",
     collecting: "Collecting tokens",
-    note: "Header totals use persisted thread usage, plus visible in-flight usage while a run is still streaming. Per-turn and debug usage come from currently visible messages only. Totals may differ from provider billing pages.",
+    note: "The header includes reported subagent usage. Totals refresh periodically while streaming and may lag behind task cards. Per-turn and debug usage come from visible messages only. Totals may differ from provider billing pages.",
     presets: {
       off: "Off",
       summary: "Summary",

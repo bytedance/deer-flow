@@ -262,6 +262,11 @@ from `ToolProgressMiddleware`: `warn` for ACTIVE → WARNED, `block` for a
 transition to BLOCKED, `recover` for WARNED → ACTIVE after a useful result,
 and `reset` when a later agent invocation (for example, goal continuation)
 deliberately clears a prior WARNED/BLOCKED phase.
+Repeated identical hints from the same tool share one queue slot, including
+when a model call is retried. Different tools keep independent hints even
+when the model sees their shared text only once.
+On recovery, the middleware discards that tool's outstanding hints for the
+current run, including hints a failed or empty model call would otherwise retry.
 The bounded `changes` object contains the tool name, source and destination
 phases, consecutive-problem count, normalized result status, error
 classification and recovery advice, effective count threshold (null when no
