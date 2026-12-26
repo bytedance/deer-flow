@@ -465,6 +465,105 @@ async def test_content_hash_and_body_preserve_embedded_null(evidence):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skills_root", ["/mnt/skills", "/mnt/custom/skills"])
+async def test_observed_skills_survive_restart_and_event_truncation(evidence, skills_root):
+    from types import SimpleNamespace
+
+    from deerflow_extension_api import EvidenceLimits
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.skills_config import SkillsConfig
+    from deerflow.extensions.completed_run_evidence import HostCompletedRunEvidenceReader
+
+    sf, events, runs, reader = evidence
+    await put_run(runs, owner_worker_id="worker")
+    journal = RunJournal("r", "t-r", events, user_id="alice")
+    config = AppConfig(sandbox=SandboxConfig(use="test"), skills=SkillsConfig(container_path=skills_root))
+    read = ToolErrorHandlingMiddleware(app_config=config)
+    budget = ToolOutputBudgetMiddleware.from_app_config(config)
+
+    def load(path, content):
+        request = SimpleNamespace(tool_call={"name": "read_file", "id": "read", "args": {"path": path}}, runtime=SimpleNamespace(context={"__run_journal": journal}))
+        return budget.wrap_tool_call(request, lambda inner: read.wrap_tool_call(inner, lambda _: ToolMessage(content=content, tool_call_id="read")))
+
+    try:
+        load(f"{skills_root}/public/example/SKILL.md", "# Public")
+        load(f"{skills_root}/custom/a/custom/nested/SKILL.md", "# Nested file")
+        load(f"{skills_root}/custom/missing/SKILL.md", "Error: file missing")
+        load(f"{skills_root}/custom/report/SKILL.md", "---\nname: misleading-name\n---\n# Private instructions")
+        load(f"{skills_root}/custom/report/SKILL.md", "# Repeated read")
+        load(f"{skills_root}/custom/analysis/SKILL.md", "# Analyze")
+        journal.record_middleware("test", name="test", hook="test", action="test", changes={"payload": "a" * 5000})
+        pending = await reader.get_snapshot(thread_id="t-r", run_id="r")
+        assert pending.skill_observations == ()
+        receipt = await journal.finish_evidence()
+        load(f"{skills_root}/custom/late/SKILL.md", "# Late")
+        assert (await journal.finish_evidence()) == receipt
+    finally:
+        await journal.close()
+
+    assert not await runs.seal_evidence("r", owner_worker_id="other", receipt=receipt)
+    assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=receipt)
+    assert "evidence_skill_observations" not in await runs.get("r", user_id="alice")
+    await sf.kw["bind"].dispose()
+    restarted = HostCompletedRunEvidenceReader(RunRepository(sf), DbRunEventStore(sf), plugin_id="test", owner_ids={"alice"})
+    snap = await restarted.get_snapshot(thread_id="t-r", run_id="r")
+    assert snap.seal_state == "sealed"
+    assert snap.skill_observations == ("report", "analysis")
+    assert snap == await reader.get_snapshot(thread_id="t-r", run_id="r")
+    page = await restarted.read_events(snapshot_ref=snap.snapshot_ref, limits=EvidenceLimits(max_bytes=1024))
+    assert page.items[0].truncated
+    assert "Private instructions" not in json.dumps(asdict(snap))
+
+
+@pytest.mark.asyncio
+async def test_skill_observations_are_owner_bound_and_revoked_on_deletion(evidence):
+    from deerflow_extension_api.host_capabilities import HostCapabilityError
+
+    sf, events, runs, reader = evidence
+    await put_run(runs, owner_worker_id="worker")
+    await put_event(events, content="Referenced /mnt/skills/custom/unloaded/SKILL.md")
+    for owner in ("bob", "alice"):
+        journal = RunJournal("r", "t-r", events, user_id=owner)
+        try:
+            for index in range(70):
+                journal.record_skill_usage({"category": "custom", "path": f"/workspace/custom/item-{index}/SKILL.md", "content": "body"}, skills_root="/workspace")
+            receipt = await journal.finish_evidence()
+        finally:
+            await journal.close()
+        assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=receipt) == (owner == "alice")
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    assert snap.skill_observations == tuple(f"item-{i}" for i in range(64))
+    await events.delete_by_run("t-r", "r", user_id="alice")
+    with pytest.raises(HostCapabilityError, match="NOT_FOUND"):
+        await reader.read_events(snapshot_ref=snap.snapshot_ref)
+    assert (await reader.get_snapshot(thread_id="t-r", run_id="r")).skill_observations == ()
+    async with sf() as session:
+        assert (await session.get(RunRow, "r")).evidence_skill_observations is None
+
+
+@pytest.mark.asyncio
+async def test_only_recorded_custom_loads_count_without_a_final_message(evidence):
+    _, events, runs, reader = evidence
+    await put_run(runs, status="waiting_for_input", owner_worker_id="worker")
+    await put_event(events, content={"additional_kwargs": {"skill_usages": [{"name": "unloaded"}]}})
+    journal = RunJournal("r", "t-r", events, user_id="alice")
+    try:
+        for category, name in [("public", "shared"), ("custom", "not_valid"), ("custom", "x" * 65), ("custom", "translate")]:
+            journal.record_skill_usage({"category": category, "path": f"/mnt/skills/{category}/{name}/SKILL.md", "content": "body", "activation": "slash"})
+        receipt = await journal.finish_evidence()
+        assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=receipt)
+    finally:
+        await journal.close()
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    assert snap.skill_observations == ("translate",)
+
+
+@pytest.mark.asyncio
 async def test_seal_requires_drain_and_current_owner(evidence, run_lease_clock):
     sf, events, runs, reader = evidence
     await put_run(runs, owner_worker_id="worker", lease_expires_at=(run_lease_clock.current + timedelta(minutes=5)).isoformat())
@@ -1160,6 +1259,33 @@ async def test_lifecycle_transition_invalidates_pending_snapshot(evidence):
     assert terminal.evidence_revision != pending.evidence_revision
     with pytest.raises(HostCapabilityError, match="EVIDENCE_EXPIRED"):
         await reader.read_events(snapshot_ref=pending.snapshot_ref)
+
+
+def test_skill_observation_upgrade_preserves_existing_runs_and_downgrades(tmp_path):
+    from alembic import command
+    from sqlalchemy import create_engine, inspect, text
+
+    from deerflow.persistence.bootstrap import _get_alembic_config
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'observations.db'}")
+    previous = "0070_group_shared_agents"
+    current = "0071_skill_observations"
+    try:
+        config = _get_alembic_config(engine)
+        config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path / 'observations.db'}")
+        with engine.begin() as conn:
+            Base.metadata.create_all(conn)
+            conn.execute(RunRow.__table__.insert().values(run_id="old", thread_id="thread", user_id="alice", status="success"))
+        command.stamp(config, previous)
+        # A fresh database already has the column. A normal upgrade adds it.
+        command.upgrade(config, current)
+        command.downgrade(config, previous)
+        assert "evidence_skill_observations" not in {c["name"] for c in inspect(engine).get_columns("runs")}
+        command.upgrade(config, current)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT run_id, evidence_skill_observations FROM runs")).one() == ("old", None)
+    finally:
+        engine.dispose()
 
 
 def test_migration_upgrades_real_sqlite_and_preserves_legacy_partial(tmp_path):

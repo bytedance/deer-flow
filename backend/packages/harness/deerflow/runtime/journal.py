@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import posixpath
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, cast
@@ -40,6 +42,7 @@ from langgraph.types import Command, StateSnapshot
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.skill_usage import MAX_SKILL_SNAPSHOT_CHARS, SKILL_USAGES_KEY
+from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.runtime.events.catalog import (
     LLM_AI_RESPONSE_EVENT,
     LLM_ERROR_EVENT,
@@ -438,6 +441,7 @@ class RunJournal(BaseCallbackHandler):
         # display snapshots separate from tool/secret authorization state.
         self._skill_usage_lock = threading.Lock()
         self._skill_usages: dict[str, dict[str, Any]] = {}
+        self._observed_custom_skills: dict[str, None] = {}
 
         # Convenience fields
         # Latest root graph output. The worker publishes the authoritative
@@ -927,7 +931,7 @@ class RunJournal(BaseCallbackHandler):
 
     # -- Internal methods --
 
-    def record_skill_usage(self, usage: Mapping[str, Any]) -> None:
+    def record_skill_usage(self, usage: Mapping[str, Any], *, skills_root: str = DEFAULT_SKILLS_CONTAINER_PATH) -> None:
         """Capture first-load display evidence from a successful lead producer.
 
         Tool wrappers run after ``on_tool_end`` serialized the raw response;
@@ -937,7 +941,7 @@ class RunJournal(BaseCallbackHandler):
         No event-store or other loop-bound work happens on this producer path.
         """
         with self._skill_usage_lock:
-            if self._closed:
+            if self._closed or not self._accepting_evidence:
                 return
             path = usage.get("path")
             content = usage.get("content")
@@ -950,6 +954,14 @@ class RunJournal(BaseCallbackHandler):
                 snapshot["content"] = content[:MAX_SKILL_SNAPSHOT_CHARS]
                 snapshot["partial"] = True
             self._skill_usages[path] = snapshot
+
+            # A mount can itself contain "custom". Only a direct directory
+            # under its custom subtree identifies a target. Ignore YAML names.
+            if usage.get("category") == "custom":
+                relative = posixpath.relpath(path, skills_root)
+                match = re.fullmatch(r"custom/([a-z0-9]+(?:-[a-z0-9]+)*)/SKILL\.md", relative)
+                if match and len(match[1]) <= 64:
+                    self._observed_custom_skills[match[1]] = None
 
     @staticmethod
     def _message_identity(message: BaseMessage) -> str | None:
@@ -1960,6 +1972,11 @@ class RunJournal(BaseCallbackHandler):
                 receipt = await self._store.evidence_receipt(self.thread_id, self.run_id)
                 if self._abandoned:
                     raise RuntimeError(f"RunJournal for run {self.run_id} was force-closed during evidence bounds capture")
+                if receipt is not None and isinstance(self._evidence_owner_id, str):
+                    with self._skill_usage_lock:
+                        names = tuple(self._observed_custom_skills)
+                    if names:
+                        return replace(receipt, skill_observations=names, skill_owner_id=self._evidence_owner_id)
                 return receipt
             return None
 
@@ -1969,6 +1986,7 @@ class RunJournal(BaseCallbackHandler):
         self._accepting_evidence = False
         with self._skill_usage_lock:
             self._skill_usages.clear()
+            self._observed_custom_skills.clear()
         self._store = None
         self._progress_reporter = None
         self._buffer.clear()

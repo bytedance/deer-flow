@@ -529,6 +529,7 @@ class DbRunEventStore(RunEventStore):
                 producer_state="revoked",
                 evidence_retention_revision=RunRow.evidence_retention_revision + 1,
                 evidence_seal_state="partial",
+                evidence_skill_observations=None,
                 change_seq=change_seq,
             )
         )
