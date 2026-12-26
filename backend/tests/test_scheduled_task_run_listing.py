@@ -171,15 +171,41 @@ def test_a_long_lead_in_list_is_capped_with_an_ellipsis():
 def test_a_code_fence_line_is_not_the_summary():
     from deerflow.persistence.scheduled_task_runs.sql import run_summary
 
-    # The language tag only names the format. The reply starts on the next line.
+    # The label only names the format. The reply starts on the next line.
     assert run_summary("```markdown\n# Weekly report\n\nAll 5 checks passed.\n```") == "Weekly report"
-    assert run_summary('```json\n{"status": "ok", "open_items": 2}\n```') == '{"status": "ok", "open_items": 2}'
-    assert run_summary("~~~text\nDisk usage is 71%.\n~~~") == "Disk usage is 71%."
-    assert run_summary("> ```text\n> Disk usage is 71%.\n> ```") == "Disk usage is 71%."
+    assert run_summary('```json\n{"status": "ok", "open_items": 2}\n```', include_code=True) == '{"status": "ok", "open_items": 2}'
+    assert run_summary("~~~text\nDisk usage is 71%.\n~~~", include_code=True) == "Disk usage is 71%."
+    assert run_summary("> ```text\n> Disk usage is 71%.\n> ```", include_code=True) == "Disk usage is 71%."
     # Pretty-printed JSON: the opening bracket alone says nothing, so the lines after it follow.
-    assert run_summary('```json\n{\n  "status": "ok",\n  "open_items": 2\n}\n```') == '{ "status": "ok", "open_items": 2 }'
-    assert run_summary('```json\n[\n  {\n    "name": "docs"\n  }\n]\n```') == '[ { "name": "docs" } ]'
+    assert run_summary('```json\n{\n  "status": "ok",\n  "open_items": 2\n}\n```', include_code=True) == '{ "status": "ok", "open_items": 2 }'
+    assert run_summary('```json\n[\n  {\n    "name": "docs"\n  }\n]\n```', include_code=True) == '[ { "name": "docs" } ]'
     # An empty block has nothing to show.
-    assert run_summary("```json\n```") is None
+    assert run_summary("```json\n```", include_code=True) is None
     # Three backticks around text on one line are inline code, not a fence.
     assert run_summary("```Done.```") == "Done."
+
+
+def test_a_json_summary_is_the_first_value_with_its_text_unchanged():
+    from deerflow.persistence.scheduled_task_runs.sql import run_summary
+
+    report = '{\n  "__typename": "Report",\n  "include": "**/*.ts",\n  "note": "} and \\" stay"\n}'
+    summary = '{ "__typename": "Report", "include": "**/*.ts", "note": "} and \\" stay" }'
+    appendix = '\n\n## Appendix\n\n```json\n{\n  "status": "error"\n}\n```'
+    assert run_summary(f"```json\n{report}\n```{appendix}", include_code=True) == summary
+    assert run_summary(report + appendix, include_code=True) == summary
+    # The same holds for JSON on one line and for other code.
+    assert run_summary('```json\n{"__typename": "Report", "include": "**/*.ts"}\n```', include_code=True) == '{"__typename": "Report", "include": "**/*.ts"}'
+    assert run_summary("```python\ndef __init__(self):\n    pass\n```", include_code=True) == "def __init__(self):"
+    # The stored reply can be cut off before the closing bracket.
+    assert run_summary('```json\n{\n  "items": [\n    "docs"', include_code=True) == '{ "items": [ "docs"'
+    assert run_summary('```json\n{\n  "items": [\n    "docs"\n```\nDone.', include_code=True) == '{ "items": [ "docs"'
+
+
+@pytest.mark.asyncio
+async def test_the_run_history_shows_a_json_reply(repos):
+    sf, tasks, runs = repos
+    await create_task(tasks)
+    async with sf() as session:
+        session.add_all([occurrence("done", seq=1, run_id="run-done", thread_id="thread-done"), durable_run("run-done", thread_id="thread-done", last_ai_message='```json\n{\n  "status": "ok"\n}\n```')])
+        await session.commit()
+    assert [row["summary"] for row in await runs.list_by_task("task-1")] == ['{ "status": "ok" }']

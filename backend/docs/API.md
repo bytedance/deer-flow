@@ -2114,7 +2114,9 @@ waiting and no trial was added.
 `max_runs`; null for trials and runs that never launched), `total_tokens` of the
 launched run (null if none), and `summary` (first line of the agent's final
 reply as plain text; when that line ends with a colon, the list items that
-follow it are appended, joined with `；` for CJK text and `; ` otherwise; at
+follow it are appended, joined with `；` for CJK text and `; ` otherwise; when
+the reply opens with a code block whose label is not `markdown` or `md`, the
+first line of the code unchanged; pretty-printed JSON is put on one line; at
 most 160 characters).
 
 **Errors (breaking change).** Every error these routes raise for a well-typed

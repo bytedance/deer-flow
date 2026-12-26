@@ -777,6 +777,42 @@ async def test_delivery_sends_skeleton_when_summary_is_missing():
     assert "Result:" not in text
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{\n  "status": "ok",\n  "password": "hunter2secret"\n}',
+        '```json\n{"status": "ok", "password": "hunter2secret"}\n```',
+        "```env\nDB_PASSWORD=hunter2secret\n```",
+    ],
+    ids=["pretty-json", "fenced-json", "fenced-env"],
+)
+@pytest.mark.asyncio
+async def test_delivery_leaves_code_out_of_the_notice(reply):
+    repo = FakeDeliveryRepo([_delivery_row()])
+    channel = FakeChannel()
+    worker = _make_worker(repo, channel, resolve_run_summary=lambda *_: reply)
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    # The redaction does not know these keys yet (issue #9606), so the notice has no result line.
+    assert repo.sent == ["delivery-1"]
+    text = channel.sent[0][1]
+    assert "Finished a run." in text
+    assert "hunter2secret" not in text
+    assert "Result:" not in text
+
+
+@pytest.mark.asyncio
+async def test_delivery_shows_the_first_line_of_a_markdown_block():
+    repo = FakeDeliveryRepo([_delivery_row()])
+    channel = FakeChannel()
+    worker = _make_worker(repo, channel, resolve_run_summary=lambda *_: "```markdown\n# Weekly report\n\nAll 5 checks passed.\n```")
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    assert "Result: Weekly report" in channel.sent[0][1].splitlines()
+
+
 @pytest.mark.asyncio
 async def test_legacy_row_for_unsupported_provider_fails_terminally_without_send():
     # Rows queued before only push-capable providers got rows: they can never
