@@ -22,6 +22,7 @@ from deerflow.config.subagents_config import (
     clamp_total_subagents_per_run,
 )
 from deerflow.subagents.executor import MAX_CONCURRENT_SUBAGENTS
+from deerflow.utils.messages import SUBAGENT_LIMIT_MESSAGE_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +233,7 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
         messages = [without_response_chain_id(message) for message in request.messages]
         # Input that arrived in the meantime is what the model should act on.
         if isinstance(request.state["messages"][-1], AIMessage):
-            messages.append(HumanMessage(content=_WRAP_UP_PROMPT, name="subagent_limit_notice", additional_kwargs={"hide_from_ui": True}))
+            messages.append(HumanMessage(content=_WRAP_UP_PROMPT, name=SUBAGENT_LIMIT_MESSAGE_NAME, additional_kwargs={"hide_from_ui": True}))
         return request.override(messages=messages)
 
     def _handle_response(self, state: AgentState, runtime: Runtime) -> dict | None:
