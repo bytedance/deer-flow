@@ -2244,6 +2244,8 @@ async def run_agent(
     except Exception as exc:
         from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
 
+        if isinstance(exc, _GoalValuesPublishError) and isinstance(exc.__cause__, Exception):
+            exc = exc.__cause__
         if isinstance(exc, CheckpointOwnershipLostError):
             await run_manager._mark_ownership_lost(
                 record,
@@ -2289,25 +2291,28 @@ async def run_agent(
             )
             error_msg = _recursion_capped_message(config.get("recursion_limit"), delivery_content)
             if not record.abort_event.is_set():
-                await _prepare_goal_continuation_input(
-                    bridge=bridge,
-                    accessor=accessor,
-                    checkpointer=checkpointer,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    model_name=record.model_name,
-                    app_config=ctx.app_config,
-                    abort_event=record.abort_event,
-                    user_id=resolve_runtime_user_id(runtime),
-                    deerflow_trace_id=deerflow_trace_id,
-                    task_store=task_store,
-                    extensions=extensions,
-                    run_stop_reason=_RECURSION_CAPPED_STOP_REASON,
-                    interaction_policy=resolve_run_interaction_policy(config),
-                    expected_goal=scheduled_goal,
-                    verdict_callback=capture_goal_verdict,
-                    participation_callback=mark_goal_participation,
-                )
+                try:
+                    await _prepare_goal_continuation_input(
+                        bridge=bridge,
+                        accessor=accessor,
+                        checkpointer=checkpointer,
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        model_name=record.model_name,
+                        app_config=ctx.app_config,
+                        abort_event=record.abort_event,
+                        user_id=resolve_runtime_user_id(runtime),
+                        deerflow_trace_id=deerflow_trace_id,
+                        task_store=task_store,
+                        extensions=extensions,
+                        run_stop_reason=_RECURSION_CAPPED_STOP_REASON,
+                        interaction_policy=resolve_run_interaction_policy(config),
+                        expected_goal=scheduled_goal,
+                        verdict_callback=capture_goal_verdict,
+                        participation_callback=mark_goal_participation,
+                    )
+                except _GoalValuesPublishError:
+                    logger.warning("Could not publish the goal verdict for capped run %s", run_id, exc_info=True)
                 record.goal_verdict = final_goal_verdict
             # The receipt was built before the continuation call could record a
             # verdict; normalize its enforcement now so a capped goal run does
@@ -2898,6 +2903,10 @@ async def run_agent(
 _GOAL_RUN_ERROR_STOP_REASONS = frozenset({_RECURSION_CAPPED_STOP_REASON})
 
 
+class _GoalValuesPublishError(RuntimeError):
+    """A committed goal evaluation could not be published to the run stream."""
+
+
 @dataclass(frozen=True)
 class _GoalCompletionCandidate:
     goal: GoalState
@@ -3254,14 +3263,18 @@ async def _persist_goal_evaluation(
                 expected_checkpoint_id=expected_checkpoint_id,
             )
             published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=thread_id, fallback_values=values)
-        if published_values is not None:
-            await bridge.publish(run_id, "values", serialize(published_values, mode="values"))
-        return updated_goal
     except GoalWriteConflict:
         return None
     except Exception:
         logger.warning("Could not persist goal evaluation for thread %s", thread_id, exc_info=True)
         return None
+
+    if published_values is not None:
+        try:
+            await bridge.publish(run_id, "values", serialize(published_values, mode="values"))
+        except Exception as exc:
+            raise _GoalValuesPublishError from exc
+    return updated_goal
 
 
 async def _reread_goal_and_checkpoint(checkpointer: Any, thread_id: str) -> tuple[GoalState | None, Any]:
@@ -3433,6 +3446,8 @@ async def _prepare_goal_continuation_input(
 
         if abort_event is not None and abort_event.is_set():
             return None
+    except _GoalValuesPublishError:
+        raise
     except Exception:
         logger.warning("Could not prepare goal evaluation for thread %s after run %s", thread_id, run_id, exc_info=True)
         return None
