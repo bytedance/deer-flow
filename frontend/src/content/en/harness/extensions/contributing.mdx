@@ -13,6 +13,8 @@ Open an [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?t
 
 Use the [contribution guidelines](https://github.com/bytedance/deer-flow/blob/main/CONTRIBUTING.md#propose-a-new-extension) to agree on scope with the community. If a reusable hook is missing, discuss and implement that hook separately upstream. Keep the new extension's behavior, browser assets and tests in its independent repository.
 
+For new registration hooks, follow the [API evolution and compatibility rules](/docs/harness/extensions/reference#evolving-the-registration-api): prefer reusing an existing capability or introducing a small opt-in protocol with typed lookup rather than expanding `ExtensionRegistry`. Explain required versus optional behavior, rejection semantics and the version floor in the proposal. Keep the `@extension(api=...)` marker (if used) and package metadata aligned with the oldest API version that supports the required behavior, rather than raising the minimum merely to use an optional capability.
+
 ## Choose where to host the code
 
 - **DeerFlow organization.** Select **Yes, I would like a repository under deer-flow** in the proposal. Confirm the package name, GitHub logins, license and attribution. After reviewing the request, a community maintainer adds `extension:provision-approved` to trigger a draft provisioning PR in [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops). The `extension` label alone is only a classification; the draft PR still needs maintainer review and merge. Start from a Python template or agree on a source repository, full commit SHA and subdirectory for import. Accept the GitHub invitation and review the initialization PR and integration checks. The community can help maintain CI and release workflows.
@@ -34,6 +36,8 @@ uv run --project backend --no-sync python scripts/check_extension.py /absolute/p
 ```
 
 Install the built wheel in a separate test deployment, restart the Gateway and verify the task from the proposal. For a UI extension, exercise the packaged [browser assets](/docs/harness/extensions/plugins). Keep offline tests in `tests/` and run database or live-service cases in separate isolated jobs.
+
+Separate installation wiring tests from provider conformance and real-host verification. Cover missing and rejected capabilities with an independent registry or `TestRegistry`, and test optional API imports on the oldest declared supported version. When registration depends on host-specific rules (such as reserved document suffixes), use a real host as well. Record the exact tested host version or commit and Extension API version; use the latest upstream development version for early detection of regressions without mistaking it for a stable release.
 
 ## Publish to PyPI
 

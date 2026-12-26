@@ -22,6 +22,14 @@
     "provisioner": {
       "type": "object",
       "properties": {
+        "sandboxReadinessProbe": {
+          "type": "object",
+          "properties": {
+            "initialDelaySeconds": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+            "periodSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+          },
+          "additionalProperties": false
+        },
         "sandboxResources": {
           "type": "object",
           "properties": {

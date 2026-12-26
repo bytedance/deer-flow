@@ -784,12 +784,7 @@ export const enUS: Translations = {
     reasoningEffortMaxDescription: "The provider's deepest reasoning budget",
     surpriseMe: "Surprise",
     surpriseMePrompt: "Surprise me",
-    followupLoading: "Generating follow-up questions...",
-    followupConfirmTitle: "Send suggestion?",
-    followupConfirmDescription:
-      "You already have text in the input. Choose how to send it.",
-    followupConfirmAppend: "Append & send",
-    followupConfirmReplace: "Replace & send",
+    acceptSuggestion: "Accept",
     suggestionPlaceholderRequired:
       "Replace the suggestion placeholder before sending.",
     goalCommandDescription: "Set, show, or clear an active goal",
@@ -2054,6 +2049,7 @@ export const enUS: Translations = {
     reconnect: "Reconnect",
     addConnection: "Add connection",
     reconnectForNotifications: "Reconnect for notifications",
+    linkPrivateChat: "Link private chat",
     unlinkMyAccount: "Unlink my account",
     accountUnlinked: "Account unlinked",
     channelAdministration: "Channel administration",
@@ -2176,6 +2172,10 @@ export const enUS: Translations = {
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "To enable DingTalk notifications, get the /connect command in Settings → Channels and send it privately to the bot.",
+      dingtalkRestricted:
+        "The administrator limits who this DingTalk bot can message, and your linked account isn't on the list. Ask to be added, or link another private chat.",
       supported:
         "Scheduled task updates: supported; manage in Notification settings",
       supportedAfterConnect:
@@ -2357,7 +2357,7 @@ export const enUS: Translations = {
       "No token usage yet. Usage appears only after a successful model response when the provider returns usage_metadata.",
     unavailableShort: "No usage returned",
     collecting: "Collecting tokens",
-    note: "Header totals use persisted thread usage, plus visible in-flight usage while a run is still streaming. Per-turn and debug usage come from currently visible messages only. Totals may differ from provider billing pages.",
+    note: "The header includes reported subagent usage. Totals refresh periodically while streaming and may lag behind task cards. Per-turn and debug usage come from visible messages only. Totals may differ from provider billing pages.",
     presets: {
       off: "Off",
       summary: "Summary",
@@ -3083,6 +3083,7 @@ export const enUS: Translations = {
           wecom: "WeCom",
           wechat: "WeChat",
           qq: "QQ",
+          dingtalk: "DingTalk (private chat only)",
         },
         toggleLabel: (provider: string) =>
           `${provider} scheduled task notifications`,

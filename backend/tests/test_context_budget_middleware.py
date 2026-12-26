@@ -6,11 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 from deerflow_extension_api import ContentKind, provenance_kwargs
+from langchain.agents.middleware.types import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+from deerflow.agents.middlewares.context_window import trim_messages_for_overflow
+from deerflow.subagents.final_turn import FINAL_TURN_NOTICE, FinalTurnMiddleware
 
 
 def _tool_pair(size: int = 4000) -> list:
@@ -927,3 +930,57 @@ def test_trim_messages_for_overflow_numeric_and_heuristic_boundaries() -> None:
     trimmed_reduced, budget_reduced = res_reduced
     assert 4_868 + count_tokens_approximately(trimmed_reduced) < 4_868 + msg_tokens
     assert budget_reduced < 4_868 + msg_tokens
+
+
+def _final_turn_request(messages: list, message_budget: int) -> list:
+    """Return what reaches the model on a subagent's last turn."""
+    final_turn = FinalTurnMiddleware(max_turns=2)
+    final_turn.before_model({}, None)
+    final_turn.before_model({}, None)
+    budget = ContextBudgetMiddleware(message_budget + 1024, output_reserve_tokens=1024)
+    delivered: list = []
+    request = ModelRequest(model=None, messages=messages)
+    final_turn.wrap_model_call(request, lambda inner: budget.wrap_model_call(inner, lambda final: delivered.extend(final.messages)))
+    return delivered
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        pytest.param([HumanMessage(content="s" * 200, name="durable_context_data", additional_kwargs={"hide_from_ui": True})], id="request-compacted"),
+        pytest.param([], id="no-human-message"),
+        pytest.param([HumanMessage(content="research every item")], id="request-present"),
+    ],
+)
+def test_final_turn_notice_does_not_displace_the_last_tool_result(opening: list) -> None:
+    evidence = [*opening, *_tool_pair(size=400)]
+    tokens = count_tokens_approximately(evidence)
+
+    # Without room for the notice, the evidence is sent on its own.
+    assert _final_turn_request(evidence, tokens + 20) == evidence
+
+    roomy = _final_turn_request(evidence, tokens + 200)
+    assert roomy[:-1] == evidence
+    assert roomy[-1].content == FINAL_TURN_NOTICE
+
+
+def test_final_turn_notice_is_kept_when_dropping_older_history_makes_room() -> None:
+    old = [HumanMessage(content="old question " + "y" * 800), AIMessage(content="old answer " + "z" * 800)]
+    current = [HumanMessage(content="research every item"), *_tool_pair(size=400)]
+
+    delivered = _final_turn_request([*old, *current], count_tokens_approximately(current) + 150)
+
+    assert delivered[:-1] == current
+    assert delivered[-1].content == FINAL_TURN_NOTICE
+
+
+@pytest.mark.parametrize("detail", ["maximum context length is 150 tokens", "prompt is too long"])
+def test_overflow_retry_drops_the_final_turn_notice_before_the_evidence(detail: str) -> None:
+    evidence = [HumanMessage(content="research every item"), *_tool_pair(size=400)]
+    rejected = _final_turn_request(evidence, 10_000)
+
+    trimmed, target = trim_messages_for_overflow(rejected, exc=RuntimeError(detail), detail=detail, current_tokens=count_tokens_approximately(rejected))
+
+    assert trimmed == evidence
+    # The retry applies the target as its budget and must reach the same request.
+    assert _final_turn_request(evidence, target) == evidence

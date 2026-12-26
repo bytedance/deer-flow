@@ -345,6 +345,68 @@ test.describe("Chat workspace", () => {
     mockLangGraphAPI(page);
   });
 
+  for (const agent of [false, true]) {
+    test(`inline suggestion stays out of the draft and never submits on acceptance (${agent ? "agent" : "regular"})`, async ({
+      page,
+    }) => {
+      if (agent)
+        mockLangGraphAPI(page, {
+          agents: [
+            { name: "test-agent", description: "Test", system_prompt: "Test" },
+          ],
+        });
+      let runs = 0;
+      let requests = 0;
+      const suggestion = "Compare two examples";
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/runs/stream")
+        )
+          runs++;
+      });
+      await page.route("**/api/suggestions/config", (route) =>
+        route.fulfill({
+          json: { enabled: true },
+        }),
+      );
+      await page.route("**/api/threads/*/suggestions", (route) => {
+        requests++;
+        const body = route.request().postDataJSON();
+        expect(body).not.toHaveProperty("mode");
+        expect(body).not.toHaveProperty("n");
+        return route.fulfill({ json: { suggestions: [suggestion] } });
+      });
+      await page.goto(
+        agent
+          ? "/workspace/agents/test-agent/chats/new"
+          : "/workspace/chats/new",
+      );
+      const input = page.getByRole("textbox", {
+        name: /how can i assist you/i,
+      });
+      await input.fill("Hello");
+      await sendComposerMessage(page, input);
+      await expect(input).toHaveAttribute("placeholder", suggestion);
+      await expect(input).toHaveValue("");
+      expect(runs).toBe(1);
+      if (agent)
+        await page.getByRole("button", { name: "Accept", exact: true }).click();
+      else await input.press("Tab");
+      await expect(input).toHaveValue(suggestion);
+      expect(await textareaSelection(input)).toEqual([
+        suggestion.length,
+        suggestion.length,
+      ]);
+      expect(runs).toBe(1);
+      expect(requests).toBe(1);
+      await input.pressSequentially(" please");
+      expect((await sendComposerMessage(page, input)).content).toEqual([
+        { type: "text", text: suggestion + " please" },
+      ]);
+      expect(runs).toBe(2);
+    });
+  }
   test("new chat page loads with input box", async ({ page }) => {
     await page.goto("/workspace/chats/new");
 
