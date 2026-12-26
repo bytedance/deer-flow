@@ -67,6 +67,7 @@ _RUN_DRAIN_TIMEOUT_SECONDS = 5.0
 # unattended recovery hanging, and per-record failures keep manual recovery.
 _EXTENSION_RESTORE_READY_TIMEOUT_SECONDS = 60.0
 _PERIODIC_RECOVERED_THREAD_RETRY_SECONDS = 0.1
+_PERIODIC_RECOVERED_THREAD_MAX_RETRY_SECONDS = 30.0
 
 
 async def _agent_runs_host_after_install(app, installed: asyncio.Event):
@@ -869,8 +870,13 @@ async def _project_periodic_recovered_thread_statuses(
     run_manager: RunManager,
     thread_store: ThreadMetaStore,
     pending: dict[tuple[str, str | None], set[str]],
-) -> None:
-    """Project pending periodic recoveries under the durable thread gate."""
+) -> bool:
+    """Project pending periodic recoveries under the durable thread gate.
+
+    Entries that could not be projected stay in ``pending``. Returns whether a
+    store call failed, so the caller can back off instead of polling an outage.
+    """
+    store_failed = False
     for (thread_id, user_id), recovered_run_ids in list(pending.items()):
         resolved = False
         try:
@@ -879,7 +885,7 @@ async def _project_periodic_recovered_thread_statuses(
                 kind=ThreadOperationKind.checkpoint_write,
                 user_id=user_id,
             ):
-                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1, raise_on_store_error=True)
                 if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
                     resolved = True
                 else:
@@ -891,8 +897,9 @@ async def _project_periodic_recovered_thread_statuses(
                         resolved = True
         except ConflictError:
             try:
-                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1, raise_on_store_error=True)
             except Exception:
+                store_failed = True
                 logger.warning(
                     "Failed to recheck latest run after periodic thread projection conflict for %s",
                     thread_id,
@@ -907,19 +914,22 @@ async def _project_periodic_recovered_thread_statuses(
                         thread_id,
                     )
         except Exception:
+            # The sweep reports a reclaimed run only once. Dropping the entry
+            # here would leave the thread "running" for good.
+            store_failed = True
             logger.warning(
-                "Failed to mark thread %s as error during periodic run reconciliation",
+                "Failed to mark thread %s as error during periodic run reconciliation; will retry",
                 thread_id,
                 exc_info=True,
             )
-            resolved = True
 
         if resolved:
             pending.pop((thread_id, user_id), None)
+    return store_failed
 
 
 class _PeriodicRecoveredThreadProjector:
-    """Retain periodic recovery projections until the durable gate is available."""
+    """Retain periodic recovery projections until the durable gate and the store are available."""
 
     def __init__(
         self,
@@ -949,15 +959,17 @@ class _PeriodicRecoveredThreadProjector:
         self._ensure_retry_task()
 
     async def _retry_pending(self) -> None:
+        delay = self._retry_delay
         try:
             while not self._closed and self._pending:
-                await asyncio.sleep(self._retry_delay)
+                await asyncio.sleep(delay)
                 async with self._lock:
-                    await _project_periodic_recovered_thread_statuses(
+                    store_failed = await _project_periodic_recovered_thread_statuses(
                         self._run_manager,
                         self._thread_store,
                         self._pending,
                     )
+                delay = min(delay * 2, _PERIODIC_RECOVERED_THREAD_MAX_RETRY_SECONDS) if store_failed else self._retry_delay
         finally:
             self._retry_task = None
 

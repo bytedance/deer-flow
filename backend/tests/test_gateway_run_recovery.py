@@ -71,7 +71,7 @@ class _FakeRunManager:
         self.reconcile_calls.append({"error": error, "before": before, "stop_reason": stop_reason})
         return self.recovered_runs
 
-    async def list_by_thread(self, thread_id: str, *, user_id=None, limit: int = 100):
+    async def list_by_thread(self, thread_id: str, *, user_id=None, limit: int = 100, raise_on_store_error: bool = False):
         self.list_by_thread_calls.append({"thread_id": thread_id, "user_id": user_id, "limit": limit})
         return self.latest_by_thread.get(thread_id, self.recovered_runs[:limit])
 
@@ -496,6 +496,154 @@ async def test_periodic_recovery_retries_after_temporary_reservation_conflict():
     finally:
         release.set()
         await asyncio.gather(holder, return_exceptions=True)
+        await projector.close()
+
+
+async def _recover_orphan_with_projector(thread_store: _FakeThreadStore, **projector_kwargs):
+    """Reclaim one orphan and return the pieces needed to project it."""
+    store = MemoryRunStore()
+    thread_store.records["thread-1"] = {"status": "running", "user_id": "alice"}
+    expired = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    await store.put(
+        "periodic-orphan",
+        thread_id="thread-1",
+        user_id="alice",
+        status="running",
+        owner_worker_id="dead-worker",
+        lease_expires_at=expired,
+        created_at=expired,
+    )
+    manager = RunManager(
+        store=store,
+        worker_id="live-worker",
+        run_ownership_config=RunOwnershipConfig(
+            heartbeat_enabled=True,
+            lease_seconds=30,
+            grace_seconds=10,
+        ),
+    )
+    recovered_runs = await manager.reconcile_orphaned_inflight_runs(
+        error=runtime_module.STARTUP_ORPHAN_RECOVERY_ERROR,
+        stop_reason=runtime_module.ORPHAN_RECOVERY_STOP_REASON,
+    )
+    projector = gateway_deps._PeriodicRecoveredThreadProjector(manager, thread_store, **projector_kwargs)
+    return store, manager, recovered_runs, projector
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failing_call", ["list_by_thread", "get", "update_status"])
+async def test_periodic_recovery_retries_after_transient_store_failure(monkeypatch, failing_call):
+    """The sweep reports an orphan once, so a store error must not drop its projection."""
+    thread_store = _FakeThreadStore()
+    store, _, recovered_runs, projector = await _recover_orphan_with_projector(thread_store, retry_delay=0)
+    target = store if failing_call == "list_by_thread" else thread_store
+    original = getattr(target, failing_call)
+    calls = 0
+
+    async def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("database is locked")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(target, failing_call, fail_once)
+    try:
+        await projector.project(recovered_runs)
+        assert thread_store.records["thread-1"]["status"] == "running"
+
+        await asyncio.wait_for(thread_store.status_updated.wait(), timeout=5)
+
+        assert thread_store.status_updates == [("thread-1", "error", "alice")]
+    finally:
+        await projector.close()
+
+
+@pytest.mark.anyio
+async def test_periodic_recovery_retries_when_conflict_recheck_cannot_read_store(monkeypatch):
+    """A failed read during contention is not proof that the recovered run is gone."""
+    thread_store = _FakeThreadStore()
+    store, manager, recovered_runs, projector = await _recover_orphan_with_projector(thread_store, retry_delay=0)
+    original = store.list_by_thread
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    try:
+        async with manager.reserve_thread_operation("thread-1", kind=ThreadOperationKind.artifact_write, user_id="alice"):
+            monkeypatch.setattr(store, "list_by_thread", fail)
+            await projector.project(recovered_runs)
+            monkeypatch.setattr(store, "list_by_thread", original)
+        await asyncio.wait_for(thread_store.status_updated.wait(), timeout=5)
+
+        assert thread_store.status_updates == [("thread-1", "error", "alice")]
+    finally:
+        await projector.close()
+
+
+@pytest.mark.anyio
+async def test_periodic_recovery_store_retry_yields_to_newer_run(monkeypatch):
+    """A run that finished during the outage keeps its own thread status."""
+    thread_store = _FakeThreadStore()
+    store, _, recovered_runs, projector = await _recover_orphan_with_projector(thread_store, retry_delay=0)
+    attempts = 0
+
+    async def fail(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(thread_store, "update_status", fail)
+    try:
+        await projector.project(recovered_runs)
+        assert attempts == 1
+        await store.put(
+            "newer-success",
+            thread_id="thread-1",
+            user_id="alice",
+            status="success",
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        retry_task = projector._retry_task
+        assert retry_task is not None
+        await asyncio.wait_for(asyncio.shield(retry_task), timeout=5)
+
+        assert attempts == 1
+        assert thread_store.records["thread-1"]["status"] == "running"
+    finally:
+        await projector.close()
+
+
+@pytest.mark.anyio
+async def test_periodic_recovery_backs_off_while_store_is_unavailable(monkeypatch):
+    """An outage is retried with a growing, capped delay rather than polled."""
+    thread_store = _FakeThreadStore()
+    _, _, recovered_runs, projector = await _recover_orphan_with_projector(thread_store, retry_delay=0.01)
+    monkeypatch.setattr(gateway_deps, "_PERIODIC_RECOVERED_THREAD_MAX_RETRY_SECONDS", 0.04)
+    original_update = thread_store.update_status
+    real_sleep = asyncio.sleep
+    delays: list[float] = []
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("database is unavailable")
+
+    async def record_sleep(delay, *args, **kwargs):
+        # The run manager yields with sleep(0) in the same task.
+        if delay > 0 and asyncio.current_task() is projector._retry_task:
+            delays.append(delay)
+            if len(delays) == 5:
+                monkeypatch.setattr(thread_store, "update_status", original_update)
+        await real_sleep(0)
+
+    monkeypatch.setattr(thread_store, "update_status", fail)
+    monkeypatch.setattr(gateway_deps.asyncio, "sleep", record_sleep)
+    try:
+        await projector.project(recovered_runs)
+        await asyncio.wait_for(thread_store.status_updated.wait(), timeout=5)
+
+        assert delays == [0.01, 0.02, 0.04, 0.04, 0.04]
+        assert thread_store.status_updates == [("thread-1", "error", "alice")]
+    finally:
         await projector.close()
 
 
