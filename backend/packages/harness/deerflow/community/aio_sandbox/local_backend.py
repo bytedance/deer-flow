@@ -2159,6 +2159,12 @@ class LocalContainerBackend(SandboxBackend):
         Containers without a usable port mapping are still included with an
         empty sandbox URL and ``requires_replacement=True`` so startup
         reconciliation can remove them only after ownership fencing.
+
+        Returns an empty list only after an enumeration that succeeded and
+        found no matching sandbox. Raises ``RuntimeError`` when the runtime
+        cannot be enumerated, and when restricted mode cannot verify a
+        sandbox's persisted network policy; callers never mistake either
+        failure for an empty fleet.
         """
         # Step 1: enumerate container names via docker ps
         try:
@@ -2179,18 +2185,11 @@ class LocalContainerBackend(SandboxBackend):
             )
             if result.returncode != 0:
                 stderr = (result.stderr or "").strip()
-                logger.warning(
-                    "Failed to list running containers with %s ps (returncode=%s, stderr=%s)",
-                    self._runtime,
-                    result.returncode,
-                    stderr or "<empty>",
-                )
-                return []
+                raise RuntimeError(f"Failed to list running containers with {self._runtime} ps (returncode={result.returncode}, stderr={stderr or '<empty>'})")
             if not result.stdout.strip():
                 return []
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
-            logger.warning(f"Failed to list running containers: {e}")
-            return []
+            raise RuntimeError(f"Failed to list running containers: {e}") from e
 
         # Filter to names matching our exact prefix (docker filter is substring-based)
         container_names = [name.strip() for name in result.stdout.strip().splitlines() if name.strip().startswith(self._container_prefix + "-")]
@@ -2204,8 +2203,7 @@ class LocalContainerBackend(SandboxBackend):
         try:
             inspections = self._batch_inspect(container_names, strict=True)
         except RuntimeError as e:
-            logger.warning("Failed to inspect running sandbox resources: %s", e)
-            return []
+            raise RuntimeError(f"Failed to inspect running sandbox resources: {e}") from e
 
         persisted_modes: dict[str, str | None] = {}
         for container_name in container_names:
@@ -2221,15 +2219,15 @@ class LocalContainerBackend(SandboxBackend):
                 try:
                     inspections.update(self._batch_inspect(proxy_names, strict=True))
                 except RuntimeError as e:
-                    logger.warning("Failed to inspect running sandbox proxy resources: %s", e)
-                    return []
+                    raise RuntimeError(f"Failed to inspect running sandbox proxy resources: {e}") from e
 
         infos: list[SandboxInfo] = []
         sandbox_host = _normalize_sandbox_host_for_url(os.environ.get("DEER_FLOW_SANDBOX_HOST", "localhost"))
         for container_name in container_names:
             data = inspections.get(container_name)
             if data is None:
-                # Container disappeared between ps and inspect, or inspect failed
+                # The container disappeared between ps and inspect. A strict
+                # inspect that failed raised above; this is a confirmed absence.
                 continue
             sandbox_id = container_name[len(self._container_prefix) + 1 :]
             persisted_mode = persisted_modes.get(container_name)
@@ -2248,8 +2246,10 @@ class LocalContainerBackend(SandboxBackend):
                 try:
                     resource_status = self._restricted_resources_status(sandbox_id, inspections=inspections)
                 except RuntimeError as e:
-                    logger.warning("Could not verify persisted network policy for sandbox %s during reconciliation: %s", sandbox_id, e)
-                    continue
+                    # A probe failure proves nothing about the sandbox, so the
+                    # enumeration cannot be reported as complete. Omitting it
+                    # would let reconciliation drain its grace timer.
+                    raise RuntimeError(f"Failed to verify persisted network policy for sandbox {sandbox_id} during enumeration: {e}") from e
                 if resource_status != "compatible":
                     requires_replacement = True
                     host_port = None
@@ -2549,18 +2549,46 @@ class LocalContainerBackend(SandboxBackend):
             elif "not found" not in stderr.lower():
                 logger.warning("Failed to remove sandbox network %s: %s", identifier, stderr)
 
+    def _run_proxy_policy_command(self, sandbox_id: str, proxy_name: str, subcommand: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+        """Run one proxy control command, returning None when the call raises.
+
+        Timeouts, launch failures and invalid arguments degrade to None so the
+        policy helpers keep the same failure contract as a non-zero exit code.
+        """
+        try:
+            return subprocess.run(
+                ["docker", "exec", proxy_name, "python", _NETWORK_PROXY_CONTAINER_SCRIPT, subcommand, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            # TimeoutExpired embeds the full command line in its message,
+            # including the request id, so only its class is logged. OSError
+            # and ValueError messages describe the failure without the argv.
+            # ValueError covers a client-supplied request id with a NUL byte,
+            # which subprocess.run rejects before starting docker.
+            if isinstance(exc, subprocess.TimeoutExpired):
+                detail = type(exc).__name__
+            else:
+                detail = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "Sandbox network proxy command %s failed for %s: %s",
+                subcommand,
+                sandbox_id,
+                detail,
+            )
+            return None
+
     def consume_network_policy_events(self, sandbox_id: str) -> list[dict[str, object]]:
         if self._network_mode != "allowlist" or self._network_config.get("approval", "prompt") != "prompt":
             return []
         proxy_name, _ = self._resource_names(sandbox_id)
-        result = subprocess.run(
-            ["docker", "exec", proxy_name, "python", _NETWORK_PROXY_CONTAINER_SCRIPT, "pending"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
+        result = self._run_proxy_policy_command(sandbox_id, proxy_name, "pending")
+        if result is None:
+            return []
         if result.returncode != 0:
             logger.warning("Failed to read sandbox network policy events for %s: %s", sandbox_id, result.stderr.strip())
             return []
@@ -2576,14 +2604,9 @@ class LocalContainerBackend(SandboxBackend):
         if self._network_mode != "allowlist" or self._network_config.get("approval", "prompt") != "prompt":
             return True
         proxy_name, _ = self._resource_names(sandbox_id)
-        result = subprocess.run(
-            ["docker", "exec", proxy_name, "python", _NETWORK_PROXY_CONTAINER_SCRIPT, "deny-pending"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
+        result = self._run_proxy_policy_command(sandbox_id, proxy_name, "deny-pending")
+        if result is None:
+            return False
         if result.returncode != 0:
             logger.warning("Failed to deny pending sandbox network policy events for %s: %s", sandbox_id, result.stderr.strip())
             return False
@@ -2594,25 +2617,9 @@ class LocalContainerBackend(SandboxBackend):
             return False
         proxy_name, _ = self._resource_names(sandbox_id)
         ttl = int(self._network_config.get("temporary_grant_ttl", 300))
-        result = subprocess.run(
-            [
-                "docker",
-                "exec",
-                proxy_name,
-                "python",
-                _NETWORK_PROXY_CONTAINER_SCRIPT,
-                "decide",
-                request_id,
-                decision,
-                "--ttl",
-                str(ttl),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
+        result = self._run_proxy_policy_command(sandbox_id, proxy_name, "decide", request_id, decision, "--ttl", str(ttl))
+        if result is None:
+            return False
         return result.returncode == 0
 
     def _inspect_container_entries(self, container_names: list[str], *, timeout: float = 15, runtime_identity: bool = True, by_id: bool = False) -> dict[str, dict]:

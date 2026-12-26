@@ -19,6 +19,7 @@ class PendingRecovery:
 
     evidence: SandboxFailureEvidence
     retry_after: float = 0.0
+    ownership_lost: bool = False
 
 
 @dataclass

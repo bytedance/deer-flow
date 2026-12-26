@@ -186,3 +186,8 @@ class UserRepository(ABC):
             User if found, None otherwise
         """
         raise NotImplementedError
+
+    @abstractmethod
+    async def replace_groups(self, user_id: str, provider: str, groups: frozenset[str]) -> None:
+        """Make ``groups`` of ``provider`` the user's only group memberships."""
+        raise NotImplementedError

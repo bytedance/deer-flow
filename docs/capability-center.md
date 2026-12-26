@@ -28,9 +28,33 @@ deferred to a separate proposal and PR.
 | Agent selection | Agent config `mcp_plugins` and existing `skills` |
 | Integration-specific UI | `frontend/src/components/workspace/capabilities/plugin-adapters.tsx` |
 
-There is no second credential database, background plugin daemon, executable
-package loader, or remote marketplace dependency. The operator Python extension
-loader is separate from this user-facing directory.
+The directory adds no credential database, background plugin daemon or executable
+package loader. Operators install Python extensions separately.
+
+By default, the **Extensions** tab reads public PyPI extension descriptions from the
+[Registry catalog](https://deer-flow.github.io/deer-flow-registry/catalog.json).
+The browser sends no credentials or referrer. The catalog supplies display metadata
+and guide links. When translations are missing or invalid, the directory uses
+the listing’s name, summary and HTTPS documentation link if all three are valid.
+The Gateway supplies installed extension details, status and runtime modules.
+A matching namespace alone cannot confirm package identity, so the detail page
+labels the matching Registry listing separately. Searching by the listing’s PyPI
+package name or localized title also finds the installed extension under its
+Gateway identity.
+When the registry is unreachable, local examples and Gateway results remain
+available. See the [independent repositories](../examples/README.md#published-extensions)
+for package-specific setup and tests.
+
+Set `NEXT_PUBLIC_EXTENSION_REGISTRY_URL` before starting the frontend dev server
+or building the production frontend. For Docker production images, pass it as
+a build argument and rebuild the image. Changing the running container environment
+does not change the browser bundle.
+
+- Leave it unset to use the public Registry.
+- Set it to a same-origin path such as `/mirror/catalog.json` or a browser-accessible
+  HTTPS URL serving the same schema. Cross-origin mirrors must allow CORS.
+- Set it to an empty string (`NEXT_PUBLIC_EXTENSION_REGISTRY_URL=""`) to skip
+  catalog requests entirely and show only local examples and Gateway results.
 
 ## Bundled business integrations
 
@@ -167,7 +191,15 @@ For `computer_use`, `installed` reports only whether the pinned local driver is
 installed (or `remote.base_url` is configured for `remote_cua`), `auth_status`
 is `configured` when all registration and readiness prerequisites pass and
 `required` otherwise, and `health` stays `unknown` without loading the native
-driver library during listing.
+driver library during listing. Its item also carries a `computer_use` object
+(`null` on every other adapter's items): `backend`, `ready`, the ordered
+`blockers` as stable `code` plus operator `message`, `pinned_driver_version`,
+`host_install_available` with `host_install_refusal`, and `permissions`.
+`host_install_available` applies the same guards as the install endpoint, not
+the agent's `computer_install` gate, so `allow_agent_install` does not affect
+it. Listing never probes native permissions, so `permissions` values stay
+`null`, meaning not checked. The panel localizes blockers and refusals by
+code and falls back to the server message for an unknown code.
 
 ## Compatibility and execution
 

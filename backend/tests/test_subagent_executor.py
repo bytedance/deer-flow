@@ -594,6 +594,7 @@ class TestAgentConstruction:
             "agent_name": "test-agent",
             "available_skills": set(),
             "user_id": "default",
+            "max_turns": base_config.max_turns,
             "authorization_provider": provider,
         }
         assert captured["agent"]["model"] is model
@@ -1978,39 +1979,28 @@ class TestAsyncExecutionPath:
         assert result.error is None
 
     @pytest.mark.anyio
-    async def test_aexecute_exposes_collected_usage_before_subagent_finishes(self, classes, base_config, mock_agent, msg, monkeypatch):
-        """Polling callers can read a cumulative token snapshot while running."""
-        from deerflow.subagents import executor as executor_module
+    async def test_aexecute_exposes_collected_usage_before_subagent_finishes(self, classes, base_config, mock_agent, msg):
+        """Progress carries measured tokens. Final delivery also counts unmetered calls."""
+        from langchain_core.outputs import ChatGeneration, LLMResult
+
+        from deerflow.tools.builtins.task_tool import _report_usage_records
 
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
-        collectors = []
         yielded = asyncio.Event()
         release = asyncio.Event()
+        usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+        journal = RunJournal(run_id="parent-run", thread_id="parent-thread", event_store=MagicMock())
 
-        class Collector:
-            def __init__(self, caller):
-                self.records = []
-                collectors.append(self)
-
-            def snapshot_records(self):
-                return list(self.records)
-
-        async def streaming_agent(*args, **kwargs):
-            collectors[0].records = [
-                {
-                    "source_run_id": "subagent-llm-1",
-                    "caller": "subagent:test-agent",
-                    "input_tokens": 100,
-                    "output_tokens": 20,
-                    "total_tokens": 120,
-                }
-            ]
-            yielded.set()
+        async def streaming_agent(state, config, **kwargs):
+            collector = config["callbacks"][0]
+            for run_id, tokens in [("measured", usage), ("unmetered", None)]:
+                message = classes["AIMessage"](content="Working", usage_metadata=tokens, response_metadata={"model_name": "worker"})
+                collector.on_llm_end(LLMResult(generations=[[ChatGeneration(message=message)]]), run_id=run_id)
             yield {"messages": [msg.human("Task"), msg.ai("Working", "m1")]}
+            yielded.set()
             await release.wait()
 
-        monkeypatch.setattr(executor_module, "SubagentTokenCollector", Collector)
         mock_agent.astream = streaming_agent
         executor = _make_executor(classes, base_config)
         result_holder = SubagentResult(
@@ -2021,21 +2011,21 @@ class TestAsyncExecutionPath:
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             running = asyncio.create_task(executor._aexecute("Task", result_holder=result_holder))
-            await yielded.wait()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            assert result_holder.status == SubagentStatus.RUNNING
-            assert result_holder.token_usage_records == [
-                {
-                    "source_run_id": "subagent-llm-1",
-                    "caller": "subagent:test-agent",
-                    "input_tokens": 100,
-                    "output_tokens": 20,
-                    "total_tokens": 120,
-                }
-            ]
-            release.set()
-            await running
+            try:
+                await asyncio.wait_for(yielded.wait(), timeout=5)
+                assert result_holder.status == SubagentStatus.RUNNING
+                _report_usage_records(journal, result_holder)
+                assert journal.get_completion_data()["token_usage_by_model"] == {"worker": usage}
+            finally:
+                release.set()
+                await running
+
+        _report_usage_records(journal, result_holder, final=True)
+        _report_usage_records(journal, result_holder, final=True)
+        completion = journal.get_completion_data()
+        assert completion["llm_call_count"] == 2
+        assert completion["subagent_tokens"] == 120
+        assert completion["token_usage_by_model"] == {"worker": {**usage, "missing_usage_calls": 1}}
 
     @pytest.mark.anyio
     async def test_aexecute_collects_ai_messages(self, classes, base_config, mock_agent, msg):
@@ -5627,6 +5617,7 @@ class TestSubagentGuardrailAttribution:
         loop_detection_recorder=None,
         tool_promotion_recorder=None,
         tool_progress_recorder=None,
+        guardrail_recorder=None,
         name="general-purpose",
         parent_model="test-model",
     ):
@@ -5658,6 +5649,7 @@ class TestSubagentGuardrailAttribution:
             run_id=run_id,
             loop_detection_recorder=loop_detection_recorder,
             tool_promotion_recorder=tool_promotion_recorder,
+            guardrail_recorder=guardrail_recorder,
             **recorder_kwargs,
         )
 
@@ -5776,6 +5768,31 @@ class TestSubagentGuardrailAttribution:
         assert context.get("__run_tool_progress_recorder") is recorder
         assert "__run_journal" not in context
         assert context.get("agent_id") == "general-purpose"
+
+    @pytest.mark.anyio
+    async def test_aexecute_propagates_narrow_guardrail_recorder(
+        self,
+        classes,
+        executor_module,
+        monkeypatch,
+    ):
+        """Guardrail audit crosses the child-loop boundary without the raw journal."""
+        recorder = object()
+        executor = self._make_executor(
+            classes,
+            run_id="run-42",
+            guardrail_recorder=recorder,
+        )
+        fake_agent = _FakeStreamAgent()
+        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
+        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
+
+        await executor._aexecute("do something")
+
+        context = fake_agent.captured_context
+        assert context is not None
+        assert context.get("__run_guardrail_recorder") is recorder
+        assert "__run_journal" not in context
 
     @pytest.mark.anyio
     async def test_aexecute_propagates_channel_user_id_to_subagent_context(
@@ -6051,6 +6068,7 @@ class TestInterruptedTokenUsage:
             assert _summarize_usage(result.token_usage_records) == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
             journal = RunJournal(run_id="parent-run", thread_id="parent-thread", event_store=MagicMock())
             _report_usage_records(journal, result)
+            assert journal.get_completion_data()["llm_call_count"] == 1
             if outcome == "cancelled":
                 executor_module.request_cancel_background_task(execution_id)
             elif outcome == "completed":
@@ -6071,9 +6089,11 @@ class TestInterruptedTokenUsage:
             # The final delivery must add only the unseen response, once.
             _report_usage_records(journal, result, final=True)
             _report_usage_records(journal, result, final=True)
-            assert journal.get_completion_data()["total_tokens"] == 45
-            assert journal.get_completion_data()["subagent_tokens"] == 45
-            assert journal.get_completion_data()["token_usage_by_model"]["usage-test-model"] == expected_usage
+            completion = journal.get_completion_data()
+            assert completion["llm_call_count"] == 2
+            assert completion["total_tokens"] == 45
+            assert completion["subagent_tokens"] == 45
+            assert completion["token_usage_by_model"]["usage-test-model"] == expected_usage
         finally:
             if "release" in gate:
                 gate["loop"].call_soon_threadsafe(gate["release"].set)

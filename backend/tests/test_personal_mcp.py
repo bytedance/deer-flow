@@ -259,10 +259,7 @@ def test_deployment_name_collision_does_not_publish_a_personal_tool(personal_cli
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [platform])
 
     async def discover(config, **kwargs):
-        async def personal():
-            return "personal"
-
-        return [tag_mcp_tool(StructuredTool.from_function(coroutine=personal, name=name + "_test", description="Personal tool"), server_name=name)]
+        pytest.fail("A shadowed personal server must not be contacted")
 
     monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools", discover)
     config = SimpleNamespace(tools=[], models=[], get_model_config=lambda _: None)

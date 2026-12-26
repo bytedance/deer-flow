@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-from deerflow.community.warm_pool_lifecycle import DEFAULT_IDLE_TIMEOUT, DEFAULT_REPLICAS, WarmPoolLifecycleMixin
+from deerflow.sandbox.warm_pool import DEFAULT_IDLE_TIMEOUT, DEFAULT_REPLICAS, WarmPoolLifecycleMixin
 
 
 class _Provider(WarmPoolLifecycleMixin[str]):
@@ -164,3 +164,20 @@ def test_reap_expired_warm_uses_elapsed_monotonic_time_when_wall_clock_moves_bac
 
     assert provider._warm_pool == {}
     assert provider.destroyed == [("expired", "entry-expired", "idle_timeout")]
+
+
+def test_legacy_warm_pool_path_reexports_the_canonical_symbols() -> None:
+    """The community path stays a thin shim: same objects, not copies.
+
+    Providers and out-of-tree code imported ``deerflow.community.warm_pool_lifecycle``
+    before the promotion to ``deerflow.sandbox.warm_pool``; a copied class would
+    split isinstance checks and class-attribute patches across two hierarchies.
+    """
+    from deerflow.community import warm_pool_lifecycle as legacy
+    from deerflow.sandbox import warm_pool as canonical
+
+    assert legacy.__all__ == canonical.__all__
+    assert legacy.WarmPoolLifecycleMixin is canonical.WarmPoolLifecycleMixin
+    assert legacy.DEFAULT_IDLE_TIMEOUT is canonical.DEFAULT_IDLE_TIMEOUT
+    assert legacy.DEFAULT_REPLICAS is canonical.DEFAULT_REPLICAS
+    assert legacy.IDLE_CHECK_INTERVAL is canonical.IDLE_CHECK_INTERVAL

@@ -58,7 +58,25 @@ error even when the referenced sandbox is cached.
 Local workspaces use the dedicated file tools. Switch to an isolated sandbox
 provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
-warning.
+warning. The Python sandbox catalog also recognizes the 8 built-in short IDs
+(`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`)
+alongside canonical `pkg.mod:Class` paths; however, the standard Docker Compose
+launcher (`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts
+(such as `scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm,
+`lark-cli` sandbox detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet), so keep full
+`pkg.mod:Class` values in `config.yaml` when using those features. Blank, unknown, or malformed
+`sandbox.use` values — as well as any class path inside the
+`deerflow.sandbox.local` namespace — fail closed and keep Bash disabled. Unregistered external `pkg.mod:Class` providers
+can set a boolean `supports_isolated_bash` class attribute on their
+`SandboxProvider` subclass to declare whether Bash is isolated; because
+capability checks do not import modules on the event loop, this declaration
+takes effect once the provider's module is loaded or the provider is
+initialized (before first load, or without an explicit declaration, unregistered
+providers log a one-time transitional warning and remain temporarily allowed).
+Changing `sandbox.use` requires restarting the Gateway so the active provider
+instance and capability checks remain consistent.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
@@ -264,9 +282,72 @@ and `enableServiceLinks: false`. They receive no ServiceAccount token and no
 same-namespace Service environment variables, except that the `kubernetes` master
 Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
 and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
-unchanged. This applies to newly created Pods only, and only after the
-provisioner is upgraded, so upgrade the provisioner and recreate an existing
-sandbox to pick up the change.
+unchanged. The sandbox container further sets `allowPrivilegeEscalation: false`
+and drops all Linux capabilities except `CHOWN`, `FOWNER`, `SETUID`, `SETGID`,
+and `DAC_OVERRIDE` — the same compatibility set the local Docker backend uses by
+default: `CHOWN`, `SETUID`, and `SETGID` for the AIO image's root entrypoint and
+runtime-user handoff, `FOWNER` for the AIO 1.11.x startup `chmod /run/user/1000`,
+and `DAC_OVERRIDE` for the root nginx master's gem-owned log writes. The
+container still starts as root, and the provisioner has no capability or
+container-user opt-out equivalent to `DEER_FLOW_SANDBOX_IMAGE_STARTUP_CAPS` or
+`DEER_FLOW_SANDBOX_CONTAINER_USER`. Because `NET_BIND_SERVICE` is dropped, a
+sandbox port below 1024 needs the Pod's unprivileged port floor at or below that
+port; when the configured port is below 1024 the provisioner sets the safe
+`net.ipv4.ip_unprivileged_port_start=0` sysctl on the Pod, so the server can bind
+it without the capability, matching Docker's default. A cluster that does not
+allow that safe sysctl rejects the Pod; it is in the kubelet's safe list since
+Kubernetes 1.22 and needs a kernel that provides it (Linux 4.11+ or a vendor
+backport). Ports at or above 1024 add no sysctl, so a secondary low port may fail
+if it falls below the runtime's effective `ip_unprivileged_port_start`:
+containerd 2.0 defaults that floor to 0 for CRI Pods, while older or differently
+configured runtimes may leave it at 1024. These Pods set no `seccompProfile`.
+When neither the Pod nor the container specifies a profile, the kubelet requests
+`Unconfined`; with `seccompDefault` enabled, it requests `RuntimeDefault`.
+`RuntimeDefault` may prevent the AIO Chromium browser from starting. Pod Security
+Admission does not choose a profile, but a `restricted` namespace rejects this Pod
+because it starts as root, adds capabilities, and sets no `seccompProfile`.
+This applies to newly created Pods only, and only after the provisioner is
+upgraded, so upgrade the provisioner and recreate an existing sandbox to pick up
+the change.
+
+In provisioner-created Pods and the hardened Docker backend, sandboxed code also
+cannot open raw sockets or capture packets (`tcpdump` and other
+`AF_PACKET`/`SOCK_RAW` code) in the sandbox's network namespace, create device
+nodes in its existing mount namespace, or gain privileges through setuid helpers
+such as `sudo`. Where unprivileged user namespaces are enabled, a nested user
+namespace can still grant namespace-local capabilities: `unshare -Urn` enables
+raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
+namespace call `chroot`.
+
+## Kubernetes sandbox readiness
+
+To start checking the sandbox after one second and repeat every second, set
+these Helm values and use a Provisioner image that supports the settings.
+
+```yaml
+provisioner:
+  sandboxReadinessProbe:
+    initialDelaySeconds: 1
+    periodSeconds: 1
+```
+
+Each field defaults to 5 seconds. For a standalone Provisioner, set the
+corresponding environment variables on the Provisioner process.
+
+| Helm field under `provisioner.sandboxReadinessProbe` | Provisioner environment variable | Allowed integer seconds |
+| --- | --- | --- |
+| `initialDelaySeconds` | `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | 0 to 2147483647 |
+| `periodSeconds` | `SANDBOX_READINESS_PERIOD_SECONDS` | 1 to 2147483647 |
+
+The Gateway waits up to 60 seconds for the sandbox to become reachable,
+regardless of these settings. Leave enough time within that window for the
+container to start, the readiness probe to succeed, and the Kubernetes Service
+to begin routing traffic. If the wait times out, the Gateway initiates cleanup
+of the sandbox.
+
+Only new AIO sandbox Pods created by the updated Provisioner use these timings.
+The readiness probe still checks `/v1/sandbox` on the sandbox port. Existing Pods,
+liveness probes and the Provisioner's own health checks stay unchanged.
 
 ## Redis Cluster for shared sandbox ownership
 
@@ -325,7 +406,8 @@ successful empty or partial searches. Binary files and files that disappear
 during scanning remain excluded.
 
 AIO sandboxes recycle after an uncertain implicit-shell outcome or session
-creation; a confirmed `hard_timeout` remains eligible for warm reuse. The Gateway
+creation, or when a Bash command's termination and session closure are both
+unconfirmed. Confirmed terminal commands remain eligible for warm reuse. The Gateway
 waits for all execution and upload holders to finish, including command-session
 cleanup. An in-flight session creation alone does not trigger recycling or
 interrupt a concurrent run. Before recycling, the Gateway records the container ID or Pod UID under
@@ -362,9 +444,22 @@ On sandboxes without an attested broker mode, lark-cli
 commands fail with an explicit unverified-mode error instead of running
 against an unauthenticated profile.
 
-Host-externalized tool outputs use the Gateway's normal file-creation permissions.
-Restoring those outputs from shared blob storage applies the recovering Gateway's
-creation policy too, including its umask and any inherited default ACL.
+On POSIX, the Gateway requests owner-only permissions (`0600`) when it saves
+tool outputs on the host or restores them from shared blob storage. A stricter
+umask can remove owner permissions. Existing files reused without a rewrite
+keep their current permissions. Windows uses the filesystem ACL.
+
+On Linux shared storage that enforces POSIX permissions, the AIO file API
+needs to see files owned by its effective UID. The recommended AIO 1.11.0
+image runs that API as UID 1000. If your deployment previously relied on group
+access, configure the Gateway that publishes the output and every Gateway
+that can restore it to write under the same UID as the reader on the mount.
+Prepare existing thread storage for that identity, including directory
+traversal and write access. For Docker-outside-of-Docker deployments, preserve
+the Gateway's access to its runtime configuration and the Docker socket when
+changing its service UID. Verify the mapping by reading a newly externalized
+output with the sandbox's `read_file` tool, then repeat after a blob restore.
+
 Host and sandbox outputs use deterministic filenames hashed from the raw tool
 call ID and output content. Missing, colliding, or oversized IDs cannot overwrite
 different output or make the filename too long; identical output can reuse its path.
@@ -380,11 +475,15 @@ Superseded `write_file` payload elision is opt-in because enabling it rewrites
 earlier model-request prefixes when later file actions supersede a write.
 MindIE renders JSON tool results as escaped text, with configured tool exemptions
 preserved. Enabled PII redaction scans nested JSON keys and values before rendering.
-Mounted sandboxes running under another UID need read access through the shared
-storage permissions. An unclean shutdown can leave `.tool-output-*.tmp` files in
+An unclean shutdown can leave `.tool-output-*.tmp` files in
 `tool_output.storage_subdir` (default `.tool-results`) under thread outputs.
 Remove leftovers during thread-data maintenance with all Gateway writers stopped,
 or when deleting the corresponding inactive thread's data.
+When the Gateway writes, restores or removes these files directly in thread
+outputs (local containers, or `thread_data_mounts: true`), it does not follow a
+symlink at `outputs` or at `tool_output.storage_subdir`, because the sandbox can
+create one pointing anywhere on the Gateway host. That output then uses the
+inline fallback, and recovery skips it.
 
 Workspace change summaries scan up to 2,000 files by default, in sorted order:
 the workspace root first, then outputs. A workspace that alone reaches the limit
@@ -499,6 +598,26 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 `write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
+Use one `str_replace` call with `edits` to make several changes to an existing file.
+
+```json
+{
+  "path": "/mnt/user-data/workspace/settings.py",
+  "edits": [
+    {"old_str": "timeout = 10", "new_str": "timeout = 30"},
+    {"old_str": "retries = 1", "new_str": "retries = 3"}
+  ]
+}
+```
+
+Each anchor must occur exactly once in the original file. Adjacent anchors are allowed. Missing, repeated or overlapping anchors reject the whole batch, and the tool identifies the affected edits by their one-based positions. An empty `new_str` deletes its anchor. Omit top-level `old_str`, `new_str` and `replace_all` when using `edits`.
+
+When read-before-write is enabled, first use `read_file` to inspect the anchors. The tool checks the read mark against the file it opens for editing. Re-read and rebuild the batch if the file changes, including while approval is pending. Approval covers the whole batch. With HarnessGuard syntax blocking enabled, the guard checks the combined result for Python and JSON files whose original syntax is valid. Invalid arguments, a failed read or version check, rejected approval, and failed anchor or syntax checks all stop before writing. A successful batch makes one provider write and follows the provider's existing guarantees for I/O failures and concurrent external writers.
+
+An enabled batch check must match the tool call before it can write. A mismatch stops the batch and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.
+
+An invalid parameter edit keeps the approval pending so you can correct it in the same card. To delete text, use an empty string for `new_str`. With syntax blocking enabled, a batch that would empty a valid JSON document is blocked. A single replacement can still empty the file.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 
@@ -524,6 +643,8 @@ Concurrent reads and writes to the same file share a gate across synchronous and
 
 The built-in `grep` tool searches either one text file or all matching text files below a directory, so an agent can search an uploaded document directly without first broadening the request to the entire uploads directory.
 On the local sandbox, `grep(literal=True)` also searches long lines in minified text or single-line JSON, within the existing file-size limit. Case-insensitive literal matching avoids repeated-prefix rescans while preserving Unicode case behavior. Regex searches retain their long-line safety guard. Matched lines show `/mnt/...` virtual paths where `write_file` stored host paths in a code file, spelled as stored and before the line is shortened; the pattern still matches the stored text.
+
+Local regex searches in uploads and workspaces report skipped lines over 2,000 characters, even when shorter lines match. Narrow truncated searches first. For a plain keyword, retry with `literal=True` in the same turn, keeping the path, file filter and case setting. If the retry includes long lines and finishes without truncation or skipped files, it confirms coverage for that search only. Zero matches also show the file and line counts. For a regex, search for a fixed term and verify the original condition on the candidate lines.
 
 Across sandbox providers, returned previews show only the beginning of each matched line (200 characters by default), so a match later in a long line may not appear in the preview. Use the reported path and line number to inspect the source. The `truncated` flag concerns match-count limits, not preview length.
 E2B's `glob` filter preserves spaces, quotes, and dollar signs in filename patterns, while wildcard matching and root-relative directory scoping remain unchanged.

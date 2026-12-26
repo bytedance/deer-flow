@@ -64,11 +64,17 @@ async function readThreadAPIError(
 
 export async function fetchThreadTokenUsage(
   threadId: string,
+  {
+    includeActive,
+    signal,
+  }: { includeActive?: boolean; signal?: AbortSignal } = {},
 ): Promise<ThreadTokenUsageResponse | null> {
+  const query = includeActive ? "?include_active=true" : "";
   const response = await fetchWithAuth(
-    `${getBackendBaseURL()}/api/threads/${encodeURIComponent(threadId)}/token-usage`,
+    `${getBackendBaseURL()}/api/threads/${encodeURIComponent(threadId)}/token-usage${query}`,
     {
       method: "GET",
+      signal,
     },
   );
 

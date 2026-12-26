@@ -105,6 +105,8 @@ def test_apply_prompt_template_includes_relative_path_guidance(monkeypatch):
 
     assert "Treat `/mnt/user-data/workspace` as your default current working directory" in prompt
     assert "`hello.txt`, `../uploads/data.csv`, and `../outputs/report.md`" in prompt
+    assert "PowerPoint (.pptx)" in prompt
+    assert "PPT, Excel" not in prompt
 
 
 def test_apply_prompt_template_uses_non_interactive_clarification_guidance(monkeypatch):

@@ -151,6 +151,32 @@ test("adds current in-flight message usage to backend header totals", () => {
   });
 });
 
+test("uses the entire active snapshot even for zero or corrected totals", () => {
+  const messages = [
+    {
+      id: "pending",
+      type: "ai",
+      content: "",
+      usage_metadata: { input_tokens: 30, output_tokens: 7, total_tokens: 37 },
+    },
+  ] as Message[];
+  const backendUsage = { inputTokens: 80, outputTokens: 20, totalTokens: 100 };
+  for (const activeUsage of [
+    { inputTokens: 120, outputTokens: 40, totalTokens: 160 },
+    { inputTokens: 110, outputTokens: 50, totalTokens: 160 },
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  ]) {
+    expect(
+      selectHeaderTokenUsage({
+        activeUsage,
+        backendUsage,
+        messages,
+        pendingMessages: messages,
+      }),
+    ).toEqual(activeUsage);
+  }
+});
+
 test("falls back to visible messages when backend usage is unavailable or zero", () => {
   const messages = [
     {

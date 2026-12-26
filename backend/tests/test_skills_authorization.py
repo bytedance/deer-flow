@@ -1098,6 +1098,7 @@ def test_client_skill_surface_uses_one_effective_user(monkeypatch):
     from langchain_core.runnables import RunnableConfig
 
     from deerflow.client import DeerFlowClient
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     app_config = _make_app_config()
     _enable_authz(app_config)
@@ -1149,8 +1150,6 @@ def test_client_skill_surface_uses_one_effective_user(monkeypatch):
     monkeypatch.setattr("deerflow.client.apply_prompt_template", lambda **kw: "")
     monkeypatch.setattr("deerflow.client.get_thread_state_schema", lambda *a, **kw: object())
     monkeypatch.setattr("deerflow.client.normalize_middleware_state_schemas", lambda schemas, mode, freq: [])
-    # No user_id in configurable: the effective id must come from here.
-    monkeypatch.setattr("deerflow.client.get_effective_user_id", lambda: "user-123")
 
     client = DeerFlowClient.__new__(DeerFlowClient)
     client._app_config = app_config
@@ -1162,7 +1161,11 @@ def test_client_skill_surface_uses_one_effective_user(monkeypatch):
     client._agent_cache = None
     client._checkpointer = object()
 
-    client._ensure_agent(RunnableConfig(configurable={"user_role": "user"}))
+    token = set_current_user(SimpleNamespace(id="user-123"))
+    try:
+        client._ensure_agent(RunnableConfig(configurable={"user_role": "user"}))
+    finally:
+        reset_current_user(token)
 
     # The filter, the candidate pre-load, and the catalog all used the
     # context-scoped effective user, never the global bucket.
@@ -1296,6 +1299,8 @@ def test_skill_read_stamp_gates_on_activate_decision():
     """A completed SKILL.md read only records a skill_context entry when the
     action-scoped skill:activate decision allows it; a denied read gets the
     denial marker instead (no durable context, tool policy, or secrets)."""
+    from deerflow_extension_api import ContentKind, read_provenance
+
     from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
@@ -1307,11 +1312,19 @@ def test_skill_read_stamp_gates_on_activate_decision():
     stamped = middleware._stamp_skill_read_metadata(message, request, tool_name="read_file")
     assert SKILL_CONTEXT_ENTRY_KEY not in stamped.additional_kwargs
     assert stamped.additional_kwargs.get(SKILL_CONTEXT_DENIED_KEY) is True
+    denied_provenance = read_provenance(stamped)
+    assert denied_provenance is not None
+    assert denied_provenance.content_kind == ContentKind.SKILL_BODY
+    assert denied_provenance.producer_kind == "skill_read"
 
     request_ok, message_ok = _read_call_and_message("/mnt/skills/public/other-skill/SKILL.md")
     stamped_ok = middleware._stamp_skill_read_metadata(message_ok, request_ok, tool_name="read_file")
     assert SKILL_CONTEXT_DENIED_KEY not in stamped_ok.additional_kwargs
     assert SKILL_CONTEXT_ENTRY_KEY in stamped_ok.additional_kwargs
+    allowed_provenance = read_provenance(stamped_ok)
+    assert allowed_provenance is not None
+    assert allowed_provenance.content_kind == ContentKind.SKILL_BODY
+    assert allowed_provenance.producer_kind == "skill_read"
 
 
 def test_extract_skills_skips_denied_reads_without_warning(caplog):
@@ -1559,6 +1572,8 @@ def test_async_stamp_path_uses_aauthorize():
 def test_async_stamp_path_denies_via_aauthorize():
     import asyncio
 
+    from deerflow_extension_api import ContentKind, read_provenance
+
     from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
@@ -1575,6 +1590,10 @@ def test_async_stamp_path_denies_via_aauthorize():
     assert provider.async_calls == ["demo-skill"]
     assert SKILL_CONTEXT_ENTRY_KEY not in stamped.additional_kwargs
     assert stamped.additional_kwargs.get(SKILL_CONTEXT_DENIED_KEY) is True
+    provenance = read_provenance(stamped)
+    assert provenance is not None
+    assert provenance.content_kind == ContentKind.SKILL_BODY
+    assert provenance.producer_kind == "skill_read"
 
 
 def test_describe_async_uses_aauthorize():

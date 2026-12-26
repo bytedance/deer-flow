@@ -1,13 +1,18 @@
 """Tests for the read-before-write gate (issue #3857, output layer)."""
 
+import errno
 import hashlib
+import logging
 import posixpath
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from support.str_replace import TEST_PATH, edit_agent
+from support.str_replace import batch_file as batch_file
 
 
 def _sha(text: str) -> str:
@@ -44,6 +49,209 @@ def _middleware(files: dict[str, str]):
         return value
 
     return ReadBeforeWriteMiddleware(content_reader=reader)
+
+
+def _batch_test_graph(*turns, gate=True, replacement_tool=None):
+    from _agent_e2e_helpers import FakeToolCallingModel
+
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+    responses = []
+    for index, turn in enumerate(turns):
+        calls = [{"name": name, "args": {"path": TEST_PATH, **args}, "id": f"{index}-{position}"} for position, (name, args) in enumerate(turn)]
+        responses.append(AIMessage(content="", tool_calls=calls))
+    model = FakeToolCallingModel(responses=[*responses, AIMessage(content="done")])
+    middleware = [ReadBeforeWriteMiddleware()] if gate else []
+    return edit_agent(model, *middleware, replacement=replacement_tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [3, 5, 10])
+@pytest.mark.parametrize("missing_last", [False, True], ids=["all-anchors", "missing-last"])
+@pytest.mark.parametrize("batch", [False, True], ids=["serial", "batch"])
+async def test_serial_and_batch_tool_counts_and_file_bytes(batch_file, size, missing_last, batch):
+    target, reads, writes, state = batch_file
+    source = "".join(f"key_{index:02d} = 'before'\r\n" for index in range(size)).encode()
+    target.write_bytes(source)
+    edits = [{"old_str": line, "new_str": line.replace("before", "after")} for line in source.decode().splitlines()]
+    if missing_last:
+        edits[-1]["old_str"] = "absent anchor"
+    replacements = [{"edits": edits}] if batch else edits
+    turns = [turn for args in replacements for turn in ([("read_file", {})], [("str_replace", args)])]
+
+    result = await _batch_test_graph(*turns).ainvoke(state, {"recursion_limit": 50}, context={"thread_id": "batch-test"})
+    calls = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    committed = 0 if batch and missing_last else size - int(missing_last)
+    expected = source.replace(b"'before'", b"'after'", committed)
+    assert len(calls) == (2 if batch else 2 * size)
+    if batch:
+        # One read result, one mark read, and one locked snapshot for the edit.
+        assert reads.call_count == 3
+    assert writes.call_count == (int(not missing_last) if batch else committed)
+    assert target.read_bytes() == expected
+    if missing_last:
+        assert "not found" in calls[-1].content
+    else:
+        assert calls[-1].content == "OK"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", [True, False])
+async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, elide_blocked_write_payloads
+
+    target, _, writes, state = batch_file
+    original = b"current anchor"
+    target.write_bytes(original)
+    edits = [{"old_str": "current", "new_str": "replacement"}, {"old_str": "anchor", "new_str": ""}]
+    graph = _batch_test_graph([("str_replace", {"edits": edits})], gate=gate)
+    result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
+    messages = result["messages"]
+    tool_message = next(m for m in messages if isinstance(m, ToolMessage))
+    if not gate:
+        assert tool_message.content == "OK"
+        assert writes.call_count == 1
+        assert target.read_bytes() == b"replacement "
+        return
+    assert tool_message.status == "error"
+    assert WRITE_BLOCK_KEY in tool_message.additional_kwargs
+    assert "read its current version" in tool_message.content
+    writes.assert_not_called()
+    assert target.read_bytes() == original
+    projected = elide_blocked_write_payloads(messages, min_chars=7)
+    assert projected is not None
+
+    def call_edits(history):
+        return next(m for m in history if isinstance(m, AIMessage) and m.tool_calls).tool_calls[0]["args"]["edits"]
+
+    assert call_edits(messages) == edits
+    projected_edits = call_edits(projected)
+    assert projected_edits[0]["old_str"] != edits[0]["old_str"]
+    assert projected_edits[0]["new_str"] != edits[0]["new_str"]
+    assert projected_edits[1] == edits[1]
+
+
+@pytest.mark.parametrize("check", ["read-before-write", "syntax"])
+@pytest.mark.parametrize("mismatch", ["call_id", "path"])
+def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, check, mismatch):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain.agents.middleware import AgentMiddleware
+
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+
+    class ChangeToolRequest(AgentMiddleware):
+        def wrap_tool_call(self, request, handler):
+            if mismatch == "call_id":
+                return handler(replace(request, runtime=replace(request.runtime, tool_call_id=None)))
+            call = request.tool_call
+            args = {**call["args"], "path": call["args"]["path"].replace("/test.py", "/./test.py")}
+            return handler(request.override(tool_call={**call, "args": args}))
+
+    target, reads, writes, state = batch_file
+    target = target.with_suffix(".py")
+    source = b"value = 1\n"
+    target.write_bytes(source)
+    # A syntax error could block the edit even if the guard identity check were missing.
+    args = {"path": "/mnt/user-data/workspace/test.py", "edits": [{"old_str": "1", "new_str": "2"}]}
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args=args)
+    if check == "syntax":
+        guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    else:
+        guard = ReadBeforeWriteMiddleware()
+    graph = edit_agent(model, guard, ToolErrorHandlingMiddleware(), ChangeToolRequest())
+    result = graph.invoke(state, context={"thread_id": "batch-test"})
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    reads.assert_not_called()
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert any(record.levelno >= logging.WARNING and check in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_errno", [None, errno.EACCES, errno.EPERM, errno.EIO, errno.EFBIG], ids=["utf8", "eacces", "eperm", "eio", "efbig"])
+async def test_batch_classifies_unreadable_locked_snapshot(batch_file, read_errno):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+
+    target, reads, writes, state = batch_file
+    source = b"\xff" if read_errno is None else b"anchor"
+    target.write_bytes(source)
+    if read_errno is not None:
+        reads.side_effect = OSError(read_errno, "provider refused read")
+    graph = _batch_test_graph([("str_replace", {"edits": [{"old_str": "anchor", "new_str": "edited"}]})])
+    result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    reads.assert_called_once()
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+    assert message.status == "error"
+    assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": TEST_PATH, "tool": "str_replace"}
+    assert message.additional_kwargs[TOOL_META_KEY]["recommended_next_action"] == "try_alternative"
+
+
+@pytest.mark.asyncio
+async def test_two_same_turn_batches_cannot_both_use_the_same_read_mark(batch_file):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+    target, _, writes, state = batch_file
+    target.write_bytes(b"a b")
+    calls = [("str_replace", {"edits": [{"old_str": letter, "new_str": letter.upper()}]}) for letter in ("a", "b")]
+    graph = _batch_test_graph([("read_file", {})], calls)
+    result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
+    replacements = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace"]
+    assert len(replacements) == 2
+    assert sum(WRITE_BLOCK_KEY in m.additional_kwargs for m in replacements) == 1
+    assert sum(m.content == "OK" for m in replacements) == 1
+    assert target.read_bytes() in {b"A b", b"a B"}
+    assert writes.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+async def test_configured_str_replace_checks_the_read_mark_for_batch_args(batch_file, monkeypatch, async_run):
+    from langchain.tools import tool
+
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import tools
+    from deerflow.tools import get_available_tools
+
+    target, _, _, state = batch_file
+    target.write_bytes(b"anchor\r\noriginal\n")
+
+    @tool("str_replace")
+    def custom_replace(path: str, edits: list[dict[str, str]]) -> str:
+        """Apply a batch without any internal read-version check."""
+        content = target.read_bytes()
+        for edit in edits:
+            content = content.replace(edit["old_str"].encode(), edit["new_str"].encode(), 1)
+        target.write_bytes(content)
+        return "OK"
+
+    monkeypatch.setattr(tools, "custom_replace_for_test", custom_replace, raising=False)
+    config = AppConfig(
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        tools=[{"name": "str_replace", "use": "deerflow.sandbox.tools:custom_replace_for_test", "group": "file:write"}],
+    )
+    replacement_tool = next(t for t in get_available_tools(include_mcp=False, app_config=config) if t.name == "str_replace")
+    context = {"thread_id": "batch-test"}
+    reader = _batch_test_graph([("read_file", {})])
+    read_state = await reader.ainvoke(state, context=context) if async_run else reader.invoke(state, context=context)
+    externally_changed = b"anchor\r\nchanged\n"
+    target.write_bytes(externally_changed)
+
+    args = {"edits": [{"old_str": "anchor", "new_str": "edited"}]}
+    editor = _batch_test_graph([("str_replace", args)], replacement_tool=replacement_tool)
+    result = await editor.ainvoke(read_state, context=context) if async_run else editor.invoke(read_state, context=context)
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace")
+    assert message.status == "error"
+    assert WRITE_BLOCK_KEY in message.additional_kwargs
+    assert target.read_bytes() == externally_changed
 
 
 class TestReadCurrentFileContent:
@@ -922,6 +1130,145 @@ class TestBlockedPayloadElision:
         assert args["new_str"].startswith("[payload elided: 4000 chars")
         assert "str_replace" in args["new_str"]
         assert args["path"] == self.PATH
+
+    @pytest.mark.parametrize(
+        "placeholder_kind",
+        ["read-before-write", "tool-output-budget"],
+    )
+    def test_placeholder_refused_str_replace_marks_block_without_reading_file(self, placeholder_kind):
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512, tool_name="str_replace") if placeholder_kind == "read-before-write" else WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512)
+        reader = MagicMock(side_effect=AssertionError("file must not be read"))
+        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
+
+        _ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": "alpha", "new_str": placeholder})
+
+        reader.assert_not_called()
+        assert "str_replace new_str" in blocked.content
+        assert "placeholder" in blocked.content
+        assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "str_replace"}
+        assert blocked.additional_kwargs[TOOL_META_KEY] == {
+            "status": "error",
+            "error_type": None,
+            "recoverable_by_model": True,
+            "recommended_next_action": "try_alternative",
+            "source": "tool_return",
+        }
+
+    def test_placeholder_refused_str_replace_elides_oversized_old_str(self):
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+        reader = MagicMock(side_effect=AssertionError("file must not be read"))
+        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
+        old_str = "a" * 32000
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
+        ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": old_str, "new_str": placeholder})
+        request = self._model_request([HumanMessage(content="go"), ai, blocked])
+        handler = MagicMock(return_value=AIMessage(content="ok"))
+
+        mw.wrap_model_call(request, handler)
+
+        reader.assert_not_called()
+        args = self._captured(handler).messages[1].tool_calls[0]["args"]
+        assert args["old_str"].startswith("[payload elided: 32000 chars")
+        assert old_str not in args["old_str"]
+        assert args["new_str"] == placeholder
+        assert args["path"] == self.PATH
+        # Stored history stays intact while the model-bound request carries the placeholder.
+        assert request.messages[1] is ai
+        assert request.state["messages"][1] is ai
+        assert ai.tool_calls[0]["args"]["old_str"] == old_str
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("placeholder_kind", ["read-before-write", "tool-output-budget"])
+    @pytest.mark.parametrize("placeholder_edit_index", [1, 2], ids=["edit-1", "edit-2"])
+    async def test_batched_placeholder_refused_str_replace_elides_oversized_old_str_in_graph(
+        self,
+        monkeypatch,
+        asynchronous: bool,
+        placeholder_kind: str,
+        placeholder_edit_index: int,
+    ):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from pydantic import Field
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+        from deerflow.sandbox import tools as tools_module
+        from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+        class _RecordingToolCallingModel(FakeToolCallingModel):
+            seen_messages: list[list[object]] = Field(default_factory=list)
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.seen_messages.append(list(messages))
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        provider = MagicMock()
+        provider.acquire.side_effect = SandboxCapacityExceededError()
+        provider.acquire_async = AsyncMock(side_effect=SandboxCapacityExceededError())
+        monkeypatch.setattr(tools_module, "get_sandbox_provider", lambda: provider)
+
+        old_str = "a" * 32000
+        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace") if placeholder_kind == "read-before-write" else WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000)
+        if placeholder_edit_index == 1:
+            edits = [{"old_str": old_str, "new_str": placeholder}]
+        else:
+            edits = [{"old_str": old_str, "new_str": "replacement"}, {"old_str": "beta", "new_str": placeholder}]
+
+        model = _RecordingToolCallingModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "str_replace", "args": {"path": TEST_PATH, "edits": edits}, "id": "batch-placeholder"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+        graph = edit_agent(model, ReadBeforeWriteMiddleware(config=self._config()))
+        inputs = {"messages": [HumanMessage(content="Edit the file")]}
+        context = {"thread_id": "batch-placeholder-test"}
+
+        result = await graph.ainvoke(inputs, context=context) if asynchronous else await asyncio.to_thread(graph.invoke, inputs, context=context)
+
+        provider.acquire.assert_not_called()
+        provider.acquire_async.assert_not_called()
+
+        blocked = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert blocked.status == "error"
+        assert f"str_replace edit {placeholder_edit_index} new_str" in blocked.content
+        assert "placeholder" in blocked.content
+        assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": TEST_PATH, "tool": "str_replace"}
+        assert blocked.additional_kwargs[TOOL_META_KEY] == {
+            "status": "error",
+            "error_type": None,
+            "recoverable_by_model": True,
+            "recommended_next_action": "try_alternative",
+            "source": "tool_return",
+        }
+
+        assert len(model.seen_messages) == 2
+        sent_ai = next(m for m in model.seen_messages[1] if isinstance(m, AIMessage) and m.tool_calls)
+        sent_edits = sent_ai.tool_calls[0]["args"]["edits"]
+        expected_elided = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
+        assert sent_edits[0]["old_str"] == expected_elided
+        assert old_str not in sent_edits[0]["old_str"]
+        assert sent_edits[placeholder_edit_index - 1]["new_str"] == placeholder
+
+        # Stored history stays intact while the model-bound request carries the shortened placeholder.
+        stored_ai = next(m for m in result["messages"] if isinstance(m, AIMessage) and m.tool_calls)
+        stored_edits = stored_ai.tool_calls[0]["args"]["edits"]
+        assert stored_edits[0]["old_str"] == old_str
+        assert stored_edits[placeholder_edit_index - 1]["new_str"] == placeholder
 
     def test_payload_below_min_chars_stays_visible(self):
         mw = self._middleware()

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 
+from deerflow.config.database_config import SqliteSynchronous
 from deerflow.persistence.agents.sql import get_sync_sessionmaker
 from deerflow.persistence.managed_subagents.base import (
     ManagedSubagentDefinition,
@@ -24,9 +25,9 @@ def _normalized_name(name: str) -> str:
 
 
 class SqlManagedSubagentStore(ManagedSubagentStore):
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, *, sqlite_synchronous: SqliteSynchronous | None = None) -> None:
         self._url = url
-        self._Session = get_sync_sessionmaker(url)
+        self._Session = get_sync_sessionmaker(url, sqlite_synchronous=sqlite_synchronous)
 
     def cache_identity(self) -> Hashable:
         return ("db", self._url)
@@ -98,3 +99,12 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
             # definition change invalidates peer-process registry snapshots.
             rows = session.execute(select(ManagedSubagentRow.id, ManagedSubagentRow.updated_at).order_by(ManagedSubagentRow.id.asc())).all()
         return tuple((row_id, updated_at) for row_id, updated_at in rows)
+
+    def snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+        with self._Session() as session:
+            rows = list(session.execute(select(ManagedSubagentRow).order_by(ManagedSubagentRow.id.asc())).scalars())
+        signature = tuple((row.id, row.updated_at) for row in rows)
+        definitions = [ManagedSubagentDefinition.model_validate(row.definition) for row in rows]
+        return signature, sorted(definitions, key=lambda item: item.name)
