@@ -75,7 +75,16 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
-   command/file/URL tools). Tokenization preserves Unicode words
+   command/file/URL tools). Successful `grep` calls must also use the same
+   file scope. The built-in sandbox matches `*.py` and `**/*.py` at any
+   depth, so they count together. In patterns with a slash, redundant `.`
+   segments and repeated separators are ignored, and consecutive `**`
+   segments count as one. The root-only `./*.py` and a different extension
+   such as `*.yaml` each count separately.
+   Changing only `max_results` keeps the same search scope. Repeated errors
+   such as an invalid regex still count across filters.
+
+   Tokenization preserves Unicode words
    (including accented Latin, Cyrillic, and Korean) and splits Han/Kana
    runs into character bigrams (with single-character fallback). In CJK text
    single letters and digits also count, so `F 股价` and `T 股价` remain distinct.
