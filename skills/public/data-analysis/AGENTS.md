@@ -68,9 +68,10 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   as finite `9999-12-31`/`0001-01-01` keys, so fetchall() can merge them. The
   caller query is materialized once and a type-aware SQL probe checks nested
   MAP keys and values, lists, named structs and unions before the exported rows
-  are fetched; unnamed ROW/tuple fields are rejected because they cannot be
-  materialized for the probe. Ordinary finite date/timestamp keys keep
-  exporting. Commands such as COPY or CREATE still use the execute() path.
+  are fetched. Multi-statement SQL validates its final SELECT the same way;
+  unnamed ROW/tuple fields inside a checked column are rejected, while
+  unrelated ROW columns keep exporting. Ordinary finite date/timestamp keys
+  keep exporting. Commands such as COPY or CREATE still use the execute() path.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.

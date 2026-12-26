@@ -546,14 +546,37 @@ def action_query(
                     f"CREATE OR REPLACE TEMP VIEW {_quote_identifier(original_name)} "
                     f"AS SELECT * FROM main.{_quote_identifier(table_name)}"
                 )
-        if _is_single_select(sql):
-            relation = con.sql(sql)
+        statements = (
+            list(_duckdb_extract_statements(sql))
+            if _duckdb_extract_statements is not None
+            and _DuckDBStatementType is not None
+            else None
+        )
+        query = sql
+        is_select = False
+        if statements is not None:
+            if len(statements) > 1:
+                # Run every leading statement once, then validate and fetch the
+                # final statement through the single-SELECT path below.
+                for statement in statements[:-1]:
+                    prefix_result = con.execute(statement.query)
+                    complete = getattr(con, "complete", None)
+                    if callable(complete):
+                        complete()
+                    elif prefix_result.description is not None:
+                        prefix_result.fetchall()
+            if statements:
+                final_statement = statements[-1]
+                query = final_statement.query
+                is_select = final_statement.type == _DuckDBStatementType.SELECT
+        if is_select:
+            relation = con.sql(query)
             columns = [desc[0] for desc in relation.description]
             column_types = [desc[1] for desc in relation.description]
         else:
             # Commands such as COPY and CREATE return no relation from con.sql();
             # execute them through the cursor path once, without retrying.
-            result = con.execute(sql)
+            result = con.execute(query)
             columns = [desc[0] for desc in result.description]
             column_types = [desc[1] for desc in result.description]
             rows = result.fetchall()
@@ -770,14 +793,6 @@ def _infinite_map_key_type(column_type: object) -> str | None:
     return None
 
 
-def _is_single_select(sql: str) -> bool:
-    """Whether ``sql`` is one SELECT statement that con.sql() can bind lazily."""
-    if _duckdb_extract_statements is None or _DuckDBStatementType is None:
-        return False
-    statements = _duckdb_extract_statements(sql)
-    return len(statements) == 1 and statements[0].type == _DuckDBStatementType.SELECT
-
-
 def _quote_sql_string(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
@@ -876,6 +891,140 @@ def _has_unnamed_fields(column_type: object) -> bool:
     return any(_has_unnamed_fields(child) for _, child in children)
 
 
+def _has_unnamed_rows(column_type: object) -> bool:
+    """Whether a type contains an unnamed ROW (STRUCT or TUPLE)."""
+    type_id = getattr(column_type, "id", None)
+    children = _type_children(column_type)
+    if type_id == "tuple" or (
+        type_id == "struct" and any(not name for name, _ in children)
+    ):
+        return True
+    return any(_has_unnamed_rows(child) for _, child in children)
+
+
+def _unnamed_field_prefix(children: Sequence[tuple[str, object]]) -> str:
+    """Pick synthetic STRUCT field names that do not shadow named siblings."""
+    names = {name for name, _ in children if name}
+    prefix = "f"
+    while any(f"{prefix}{index}" in names for index in range(len(children))):
+        prefix += "_"
+    return prefix
+
+
+def _materializable_type_sql(column_type: object) -> str:
+    """Describe a type that DuckDB can store in a temporary table."""
+    type_id = getattr(column_type, "id", None)
+    children = _type_children(column_type)
+    if type_id in ("struct", "tuple") and _has_unnamed_rows(column_type):
+        prefix = _unnamed_field_prefix(children)
+        fields = ", ".join(
+            f"{_quote_identifier(name or f'{prefix}{index}')} "
+            f"{_materializable_type_sql(child_type)}"
+            for index, (name, child_type) in enumerate(children)
+        )
+        return f"STRUCT({fields})"
+    if type_id in ("list", "array") and children and _has_unnamed_rows(column_type):
+        return f"{_materializable_type_sql(children[0][1])}[]"
+    if type_id == "map" and len(children) >= 2 and _has_unnamed_rows(column_type):
+        return (
+            f"MAP({_materializable_type_sql(children[0][1])}, "
+            f"{_materializable_type_sql(children[1][1])})"
+        )
+    if type_id == "union" and _has_unnamed_rows(column_type):
+        members = ", ".join(
+            f"{_quote_identifier(name)} {_materializable_type_sql(child_type)}"
+            for name, child_type in children
+            if name
+        )
+        return f"UNION({members})"
+    return str(column_type)
+
+
+_NON_SCALAR_MAP_KEY_TYPES = frozenset(
+    {"struct", "tuple", "list", "array", "map", "union"}
+)
+
+
+def _restore_unnamed_structs(value: object, column_type: object) -> object:
+    """Turn the synthetic named STRUCT values back into fetched ROW values."""
+    if value is None:
+        return None
+    type_id = getattr(column_type, "id", None)
+    children = _type_children(column_type)
+    if type_id in ("struct", "tuple"):
+        if type_id == "tuple" or any(not name for name, _ in children):
+            if not isinstance(value, dict):
+                return value
+            prefix = _unnamed_field_prefix(children)
+            return tuple(
+                _restore_unnamed_structs(
+                    value.get(name or f"{prefix}{index}"), child_type
+                )
+                for index, (name, child_type) in enumerate(children)
+            )
+        if _has_unnamed_rows(column_type) and isinstance(value, dict):
+            return {
+                name: _restore_unnamed_structs(value.get(name), child_type)
+                for name, child_type in children
+            }
+        return value
+    if type_id in ("list", "array") and children and _has_unnamed_rows(column_type):
+        if not isinstance(value, (list, tuple)):
+            return value
+        return [_restore_unnamed_structs(item, children[0][1]) for item in value]
+    if type_id == "map" and len(children) >= 2 and _has_unnamed_rows(column_type):
+        if not isinstance(value, dict):
+            return value
+        key_type, value_type = children[0][1], children[1][1]
+        if (
+            set(value) == {"key", "value"}
+            and isinstance(value["key"], list)
+            and isinstance(value["value"], list)
+            and getattr(key_type, "id", None) in _NON_SCALAR_MAP_KEY_TYPES
+        ):
+            return {
+                "key": [
+                    _restore_unnamed_structs(item, key_type) for item in value["key"]
+                ],
+                "value": [
+                    _restore_unnamed_structs(item, value_type)
+                    for item in value["value"]
+                ],
+            }
+        restored: dict[object, object] = {}
+        for key, item in value.items():
+            try:
+                restored_key = _restore_unnamed_structs(key, key_type)
+                restored[restored_key] = _restore_unnamed_structs(item, value_type)
+            except TypeError:
+                return value
+        return restored
+    if (
+        type_id == "union"
+        and _has_unnamed_rows(column_type)
+        and isinstance(value, dict)
+    ):
+        for name, child_type in children:
+            if not name or not _has_unnamed_rows(child_type):
+                continue
+            child_id = getattr(child_type, "id", None)
+            if child_id not in ("struct", "tuple"):
+                continue
+            child_children = _type_children(child_type)
+            if child_id == "tuple" or any(not field for field, _ in child_children):
+                prefix = _unnamed_field_prefix(child_children)
+                keys = {
+                    field or f"{prefix}{index}"
+                    for index, (field, _) in enumerate(child_children)
+                }
+            else:
+                keys = {field for field, _ in child_children}
+            if set(value) == keys:
+                return _restore_unnamed_structs(value, child_type)
+        return value
+    return value
+
+
 def _fetch_rows_with_infinite_map_check(
     con: duckdb.DuckDBPyConnection,
     relation: object,
@@ -893,12 +1042,12 @@ def _fetch_rows_with_infinite_map_check(
     if not risky:
         return relation.fetchall()
 
-    if any(_has_unnamed_fields(column_type) for column_type in column_types):
+    if any(_has_unnamed_fields(column_type) for _, _, column_type, _ in risky):
         raise ValueError(
             "JSON export cannot verify MAP keys losslessly: an unnamed ROW "
-            "field cannot be materialized for the typed probe. "
-            "Use map_entries(<column>) in SQL to export key-value pairs as a "
-            "list, or CAST the keys to VARCHAR."
+            "field in a column being checked cannot be inspected by the typed "
+            "probe. Use map_entries(<column>) in SQL to export key-value pairs "
+            "as a list, or CAST the keys to VARCHAR."
         )
 
     probe = _InfiniteMapKeyProbeSQL()
@@ -915,11 +1064,33 @@ def _fetch_rows_with_infinite_map_check(
         probe_predicates.append(f"coalesce({predicate}, false)")
 
     table = _quote_identifier(f"__map_key_check_{uuid.uuid4().hex}")
+    unnamed_row_positions = {
+        position
+        for position, column_type in enumerate(column_types, start=1)
+        if _has_unnamed_rows(column_type)
+    }
+    if unnamed_row_positions:
+        # Store unnamed ROW columns as named STRUCTs in the temp table (DuckDB
+        # 1.5 cannot materialize them) and convert the fetched cells back.
+        projections = ", ".join(
+            (
+                f"CAST(#{position} AS {_materializable_type_sql(column_type)})"
+                if position in unnamed_row_positions
+                else f"#{position}"
+            )
+            + f" AS c{position}"
+            for position, column_type in enumerate(column_types, start=1)
+        )
+        source_sql = (
+            f"SELECT {projections} FROM ({relation.sql_query()}) AS __map_source"
+        )
+    else:
+        source_sql = relation.sql_query()
     # Materialize the bound relation once so the typed probe and the exported
     # rows read the same result: a volatile query (nextval(), etc.) must not run
     # once for the probe and again for the export. DuckDB 2.x already backs
     # con.sql() with a materialized source; sql_query() points at that source.
-    con.execute(f"CREATE TEMP TABLE {table} AS {relation.sql_query()}")
+    con.execute(f"CREATE TEMP TABLE {table} AS {source_sql}")
     try:
         flags_query = ", ".join(
             f"coalesce(bool_or({predicate}), false)" for predicate in probe_predicates
@@ -935,7 +1106,18 @@ def _fetch_rows_with_infinite_map_check(
                     f"Use {hint} in SQL to export key-value pairs as a list, "
                     "or CAST the keys to VARCHAR."
                 )
-        return con.execute(f"SELECT * FROM {table}").fetchall()
+        rows = con.execute(f"SELECT * FROM {table}").fetchall()
+        if unnamed_row_positions:
+            rows = [
+                tuple(
+                    _restore_unnamed_structs(value, column_types[index])
+                    if index + 1 in unnamed_row_positions
+                    else value
+                    for index, value in enumerate(row)
+                )
+                for row in rows
+            ]
+        return rows
     finally:
         con.execute(f"DROP TABLE IF EXISTS {table}")
 
