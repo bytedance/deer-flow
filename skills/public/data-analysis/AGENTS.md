@@ -65,9 +65,12 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   suggests `map_entries(<column>)` or a CAST of the keys.
 - **JSON export rejects infinite DATE and TIMESTAMP MAP keys.** DuckDB maps
   `infinity` and `-infinity` dates/timestamps to the same Python boundary values
-  as finite `9999-12-31`/`0001-01-01` keys, so fetchall() can merge them. A
-  type-aware probe over a cursor's `to_json` output finds those keys before the
-  main result is fetched; ordinary finite date/timestamp keys keep exporting.
+  as finite `9999-12-31`/`0001-01-01` keys, so fetchall() can merge them. The
+  caller query is materialized once and a type-aware SQL probe checks nested
+  MAP keys and values, lists, named structs and unions before the exported rows
+  are fetched; unnamed ROW/tuple fields are rejected because they cannot be
+  materialized for the probe. Ordinary finite date/timestamp keys keep
+  exporting. Commands such as COPY or CREATE still use the execute() path.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.

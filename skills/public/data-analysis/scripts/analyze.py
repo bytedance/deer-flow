@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 try:
     import duckdb
+
+    # Capture these before callers (and tests) can substitute the module name.
+    _duckdb_extract_statements = getattr(duckdb, "extract_statements", None)
+    _DuckDBStatementType = getattr(duckdb, "StatementType", None)
 except ImportError:
     raise SystemExit(
         "Missing duckdb. Prepare this Python environment with: python -m pip install duckdb openpyxl"
@@ -528,6 +532,8 @@ def action_query(
     input_files: Sequence[str] = (),
 ) -> str:
     """Execute a SQL query and return/export results."""
+    relation = None
+    rows = None
     try:
         # A previous unfinished result would make con.sql fail while binding a
         # relation; clear it on this connection before running the query.
@@ -540,28 +546,36 @@ def action_query(
                     f"CREATE OR REPLACE TEMP VIEW {_quote_identifier(original_name)} "
                     f"AS SELECT * FROM main.{_quote_identifier(table_name)}"
                 )
-        relation = con.sql(sql)
-        columns = [desc[0] for desc in relation.description]
-        column_types = [desc[1] for desc in relation.description]
+        if _is_single_select(sql):
+            relation = con.sql(sql)
+            columns = [desc[0] for desc in relation.description]
+            column_types = [desc[1] for desc in relation.description]
+        else:
+            # Commands such as COPY and CREATE return no relation from con.sql();
+            # execute them through the cursor path once, without retrying.
+            result = con.execute(sql)
+            columns = [desc[0] for desc in result.description]
+            column_types = [desc[1] for desc in result.description]
+            rows = result.fetchall()
     except Exception as e:
         _raise_sql_query_error(e, con, table_map)
 
-    if (
-        output_file
-        and os.path.splitext(output_file)[1].lower() == ".json"
-        and len(set(columns)) == len(columns)
-    ):
+    if relation is not None:
         try:
-            _reject_infinite_map_keys(relation, columns, column_types)
+            if (
+                output_file
+                and os.path.splitext(output_file)[1].lower() == ".json"
+                and len(set(columns)) == len(columns)
+            ):
+                rows = _fetch_rows_with_infinite_map_check(
+                    con, relation, columns, column_types
+                )
+            else:
+                rows = relation.fetchall()
         except ValueError:
             raise
         except Exception as e:
             _raise_sql_query_error(e, con, table_map)
-
-    try:
-        rows = relation.fetchall()
-    except Exception as e:
-        _raise_sql_query_error(e, con, table_map)
 
     # Format output
     if output_file:
@@ -706,12 +720,22 @@ def _json_default(value: object) -> object:
     return str(value)
 
 
+_NESTED_TYPE_IDS = ("map", "list", "array", "struct", "tuple", "union")
+
+
+def _type_children(column_type: object) -> list[tuple[str, object]]:
+    try:
+        return list(column_type.children)
+    except Exception:
+        return []
+
+
 def _lossy_map_key_type(column_type: object) -> str | None:
     """Return a MAP key type, at any depth, whose entries fetchall() can merge."""
     type_id = getattr(column_type, "id", None)
-    if type_id not in ("map", "list", "array", "struct", "union"):
+    if type_id not in _NESTED_TYPE_IDS:
         return None
-    children = list(column_type.children)
+    children = _type_children(column_type)
     # UNION keys that DuckDB keeps apart (1.50 and 1.5) become one equal Python
     # key, and so do TIMESTAMP_NS keys within a microsecond.
     # Python also compares TIMETZ keys like 12:00+01 and 11:00+00 as equal.
@@ -732,9 +756,9 @@ _INFINITE_MAP_KEY_TYPES = frozenset(
 def _infinite_map_key_type(column_type: object) -> str | None:
     """Return a non-lossy MAP key type whose infinity collides with a boundary."""
     type_id = getattr(column_type, "id", None)
-    if type_id not in ("map", "list", "array", "struct", "union"):
+    if type_id not in _NESTED_TYPE_IDS:
         return None
-    children = list(column_type.children)
+    children = _type_children(column_type)
     if type_id == "map":
         key_type = children[0][1]
         if getattr(key_type, "id", None) in _INFINITE_MAP_KEY_TYPES:
@@ -746,68 +770,163 @@ def _infinite_map_key_type(column_type: object) -> str | None:
     return None
 
 
-def _json_has_infinite_map_key(value: object, column_type: object) -> bool:
-    """Walk decoded JSON alongside its DuckDB type to spot infinite MAP keys."""
+def _is_single_select(sql: str) -> bool:
+    """Whether ``sql`` is one SELECT statement that con.sql() can bind lazily."""
+    if _duckdb_extract_statements is None or _DuckDBStatementType is None:
+        return False
+    statements = _duckdb_extract_statements(sql)
+    return len(statements) == 1 and statements[0].type == _DuckDBStatementType.SELECT
+
+
+def _quote_sql_string(value: object) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+class _InfiniteMapKeyProbeSQL:
+    """Build a typed DuckDB predicate for infinite DATE/TIMESTAMP MAP keys."""
+
+    def __init__(self) -> None:
+        self._next_variable = 0
+
+    def _variable(self, prefix: str) -> str:
+        self._next_variable += 1
+        return f"{prefix}_{self._next_variable}"
+
+    def predicate(self, expression: str, column_type: object) -> str | None:
+        type_id = getattr(column_type, "id", None)
+        children = _type_children(column_type)
+        if type_id == "map":
+            key_type, value_type = children[0][1], children[1][1]
+            parts: list[str] = []
+            if getattr(key_type, "id", None) in _INFINITE_MAP_KEY_TYPES:
+                key = self._variable("__key")
+                parts.append(
+                    f"coalesce(list_count(list_filter(map_keys({expression}), "
+                    f"lambda {key}: coalesce(isinf({key}), false))), 0) > 0"
+                )
+            else:
+                key = self._variable("__key")
+                key_predicate = self.predicate(key, key_type)
+                if key_predicate:
+                    parts.append(
+                        f"coalesce(list_count(list_filter(map_keys({expression}), "
+                        f"lambda {key}: coalesce({key_predicate}, false))), 0) > 0"
+                    )
+            value = self._variable("__value")
+            value_predicate = self.predicate(value, value_type)
+            if value_predicate:
+                parts.append(
+                    f"coalesce(list_count(list_filter(map_values({expression}), "
+                    f"lambda {value}: coalesce({value_predicate}, false))), 0) > 0"
+                )
+            if not parts:
+                return None
+            return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        if type_id in ("list", "array"):
+            child_type = children[0][1]
+            item = self._variable("__item")
+            item_predicate = self.predicate(item, child_type)
+            if not item_predicate:
+                return None
+            return (
+                f"coalesce(list_count(list_filter({expression}, "
+                f"lambda {item}: coalesce({item_predicate}, false))), 0) > 0"
+            )
+        if type_id in ("struct", "tuple"):
+            parts = []
+            for index, (name, field_type) in enumerate(children, start=1):
+                if name:
+                    field_expression = (
+                        f"struct_extract({expression}, {_quote_sql_string(name)})"
+                    )
+                else:
+                    field_expression = f"struct_extract({expression}, {index})"
+                field_predicate = self.predicate(field_expression, field_type)
+                if field_predicate:
+                    parts.append(f"coalesce({field_predicate}, false)")
+            if not parts:
+                return None
+            return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        if type_id == "union":
+            parts = []
+            for name, member_type in children:
+                if not name:
+                    continue
+                member_expression = (
+                    f"union_extract({expression}, {_quote_sql_string(name)})"
+                )
+                member_predicate = self.predicate(member_expression, member_type)
+                if member_predicate:
+                    parts.append(
+                        f"(CASE WHEN union_tag({expression}) = {_quote_sql_string(name)} "
+                        f"THEN coalesce({member_predicate}, false) ELSE false END)"
+                    )
+            if not parts:
+                return None
+            return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        return None
+
+
+def _has_unnamed_fields(column_type: object) -> bool:
+    """Whether a type contains a ROW/tuple whose fields have no names."""
     type_id = getattr(column_type, "id", None)
-    if type_id == "map":
-        if not isinstance(value, dict):
-            return False
-        children = list(column_type.children)
-        if (
-            getattr(children[0][1], "id", None) in _INFINITE_MAP_KEY_TYPES
-            and ("infinity" in value or "-infinity" in value)
-        ):
-            return True
-        return any(
-            _json_has_infinite_map_key(item, children[1][1])
-            for item in value.values()
-        )
-    if type_id in ("list", "array"):
-        if not isinstance(value, list):
-            return False
-        child_type = list(column_type.children)[0][1]
-        return any(_json_has_infinite_map_key(item, child_type) for item in value)
-    if type_id == "struct":
-        if not isinstance(value, dict):
-            return False
-        return any(
-            field_name in value
-            and _json_has_infinite_map_key(value[field_name], field_type)
-            for field_name, field_type in column_type.children
-        )
-    if type_id == "union":
-        return any(
-            _json_has_infinite_map_key(value, child_type)
-            for _, child_type in column_type.children
-        )
-    return False
+    children = _type_children(column_type)
+    if type_id in ("struct", "tuple") and any(not name for name, _ in children):
+        return True
+    return any(_has_unnamed_fields(child) for _, child in children)
 
 
-def _reject_infinite_map_keys(
+def _fetch_rows_with_infinite_map_check(
+    con: duckdb.DuckDBPyConnection,
     relation: object,
     columns: list[str],
     column_types: Sequence[object],
-) -> None:
-    """Reject JSON exports whose DATE/TIMESTAMP MAP keys contain infinities."""
-    risky = []
-    for col, column_type in zip(columns, column_types):
+) -> list[tuple]:
+    """Fetch a query once, rejecting JSON exports with infinite MAP keys."""
+    risky: list[tuple[int, str, object, str]] = []
+    for position, (col, column_type) in enumerate(zip(columns, column_types), start=1):
         if _lossy_map_key_type(column_type) is not None:
             continue
         key_type = _infinite_map_key_type(column_type)
         if key_type:
-            risky.append((col, column_type, key_type))
+            risky.append((position, col, column_type, key_type))
     if not risky:
-        return
-    expressions = ", ".join(
-        f"to_json({_quote_identifier(col)}) AS {_quote_identifier(f'__map_key_check_{index}')}"
-        for index, (col, _, _) in enumerate(risky)
-    )
-    rows = relation.project(expressions).fetchall()
-    for row in rows:
-        for (col, column_type, key_type), cell in zip(risky, row):
-            if isinstance(cell, str) and _json_has_infinite_map_key(
-                json.loads(cell), column_type
-            ):
+        return relation.fetchall()
+
+    if any(_has_unnamed_fields(column_type) for column_type in column_types):
+        raise ValueError(
+            "JSON export cannot verify MAP keys losslessly: an unnamed ROW "
+            "field cannot be materialized for the typed probe. "
+            "Use map_entries(<column>) in SQL to export key-value pairs as a "
+            "list, or CAST the keys to VARCHAR."
+        )
+
+    probe = _InfiniteMapKeyProbeSQL()
+    probe_predicates: list[str] = []
+    for position, col, column_type, _key_type in risky:
+        predicate = probe.predicate(f"#{position}", column_type)
+        if predicate is None:
+            raise ValueError(
+                "JSON export cannot verify MAP keys losslessly: "
+                f"column {col!r} has an unsupported nested MAP shape. "
+                f"Use map_entries({_quote_identifier(col)}) in SQL to export "
+                "key-value pairs as a list, or CAST the keys to VARCHAR."
+            )
+        probe_predicates.append(f"coalesce({predicate}, false)")
+
+    table = _quote_identifier(f"__map_key_check_{uuid.uuid4().hex}")
+    # Materialize the bound relation once so the typed probe and the exported
+    # rows read the same result: a volatile query (nextval(), etc.) must not run
+    # once for the probe and again for the export. DuckDB 2.x already backs
+    # con.sql() with a materialized source; sql_query() points at that source.
+    con.execute(f"CREATE TEMP TABLE {table} AS {relation.sql_query()}")
+    try:
+        flags_query = ", ".join(
+            f"coalesce(bool_or({predicate}), false)" for predicate in probe_predicates
+        )
+        flags = con.execute(f"SELECT {flags_query} FROM {table}").fetchone()
+        for (_position, col, _column_type, key_type), flagged in zip(risky, flags):
+            if flagged:
                 hint = f"map_entries({_quote_identifier(col)})"
                 raise ValueError(
                     "JSON export cannot preserve infinite MAP keys: "
@@ -816,6 +935,9 @@ def _reject_infinite_map_keys(
                     f"Use {hint} in SQL to export key-value pairs as a list, "
                     "or CAST the keys to VARCHAR."
                 )
+        return con.execute(f"SELECT * FROM {table}").fetchall()
+    finally:
+        con.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def _json_key(key: object, column: str) -> str:
