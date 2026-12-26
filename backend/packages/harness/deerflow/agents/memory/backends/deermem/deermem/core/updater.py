@@ -485,6 +485,24 @@ def _fact_content_key(content: Any) -> str | None:
     return stripped.casefold()
 
 
+def _surviving_replacement_keys(facts: list[dict[str, Any]], direct: set[str], pairs: list[tuple[str, str]]) -> set[str]:
+    """Resolve chains from their ends, leaving circular dependencies unproven."""
+    remaining = [(fact.get("id"), _fact_content_key(fact.get("content"))) for fact in facts if fact.get("id") not in direct]
+    pending = pairs
+    while True:
+        # A missing replacement cannot remove its original. That original can
+        # now support an earlier correction in the chain.
+        available = {key for _, key in remaining}
+        pending = [(target, key) for target, key in pending if key in available]
+        targets = {target for target, _ in pending}
+        stable = {key for fact_id, key in remaining if fact_id not in targets and key is not None}
+        resolved = {target for target, key in pending if key in stable}
+        if not resolved:
+            return stable
+        remaining = [(fact_id, key) for fact_id, key in remaining if fact_id not in resolved]
+        pending = [(target, key) for target, key in pending if target not in resolved]
+
+
 _FACT_CJK_RANGE = "\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f"
 _FACT_TOKEN_RE = re.compile(rf"[a-zA-Z0-9_]+|[{_FACT_CJK_RANGE}]+(?:\s+[{_FACT_CJK_RANGE}]+)*")
 _FACT_SIMILARITY_TOKEN_BUDGET = 128
@@ -2495,6 +2513,7 @@ class MemoryUpdater:
         # cannot delete user memory, and a failed paired replacement cannot
         # degrade into a delete-only update.
         fact_ids_to_remove: set[str] = set()
+        paired_removals: list[tuple[str, str]] = []
         for removal in update_data.get("factsToRemove", []):
             if not isinstance(removal, dict):
                 reject_by_scope_gate("removals", "missing")
@@ -2516,7 +2535,17 @@ class MemoryUpdater:
                 if replacement_key is None or not any(fact.get("id") != fact_id and _fact_content_key(fact.get("content")) == replacement_key for fact in current_memory.get("facts", [])):
                     reject_by_scope_gate("removals", "replacement")
                     continue
-            fact_ids_to_remove.add(fact_id)
+                paired_removals.append((fact_id, replacement_key))
+            else:
+                fact_ids_to_remove.add(fact_id)
+
+        if paired_removals:
+            survivors = _surviving_replacement_keys(current_memory.get("facts", []), fact_ids_to_remove, paired_removals)
+            for fact_id, replacement_key in paired_removals:
+                if replacement_key not in survivors:
+                    reject_by_scope_gate("removals", "replacement")
+                    continue
+                fact_ids_to_remove.add(fact_id)
 
         if fact_ids_to_remove:
             # Count only targets that actually existed: a scope-valid removal of

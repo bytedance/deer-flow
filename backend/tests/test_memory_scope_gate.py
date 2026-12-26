@@ -228,6 +228,57 @@ def test_paired_removal_is_skipped_when_replacement_fails_confidence_gate() -> N
     assert metrics["scope_gate_rejections"]["removals"]["replacement"] == 1
 
 
+def test_paired_removal_requires_replacement_to_survive_same_batch() -> None:
+    updater = _updater(fact_confidence_threshold=0.7)
+    current = _memory([_stored_fact("old", "User prefers Vim"), _stored_fact("other", "User prefers Helix")])
+    paired = {"id": "old", "scope": "user", "reason": "Changed editor", "replacementFactIndex": 0}
+    direct = {"id": "other", "scope": "user", "reason": "Retracted preference"}
+    for removals in ([paired, direct], [direct, paired]):
+        metrics = {}
+        update = {"newFacts": [_fact("User prefers Helix")], "factsToRemove": removals}
+        result = updater._apply_updates(copy.deepcopy(current), update, metrics=metrics)
+        assert [fact["id"] for fact in result["facts"]] == ["old"]
+        assert metrics["scope_gate_rejections"]["removals"]["replacement"] == 1
+
+
+def test_paired_removal_ignores_rejected_removals_and_rejects_cycles() -> None:
+    updater = _updater(fact_confidence_threshold=0.7)
+    current = _memory([_stored_fact("old", "User prefers Vim"), _stored_fact("other", "User prefers Helix")])
+    paired = {"id": "old", "scope": "user", "reason": "Changed editor", "replacementFactIndex": 0}
+    reverse = {"id": "other", "scope": "user", "reason": "Conflicting change", "replacementFactIndex": 1}
+    facts = [_fact("User prefers Helix"), _fact("User prefers Vim")]
+    for scope, expected in (("user", {"old", "other"}), ("thread", {"other"})):
+        update = {"newFacts": facts, "factsToRemove": [paired, {**reverse, "scope": scope}]}
+        result = updater._apply_updates(copy.deepcopy(current), update)
+        assert {fact["id"] for fact in result["facts"]} == expected
+
+
+def test_same_batch_self_replacement_does_not_block_another_correction() -> None:
+    current = _memory([_stored_fact("old", "User prefers Vim"), _stored_fact("other", "User prefers Helix")])
+    removals = [
+        {"id": "old", "scope": "user", "reason": "Changed editor", "replacementFactIndex": 0},
+        {"id": "other", "scope": "user", "reason": "Redundant correction", "replacementFactIndex": 0},
+    ]
+    metrics = {}
+    result = _updater()._apply_updates(current, {"newFacts": [_fact("User prefers Helix")], "factsToRemove": removals}, metrics=metrics)
+    assert [fact["id"] for fact in result["facts"]] == ["other"]
+    assert metrics["scope_gate_rejections"]["removals"]["replacement"] == 1
+
+
+def test_same_batch_retraction_leaves_the_middle_replacement_available() -> None:
+    updater = _updater(fact_confidence_threshold=0.7)
+    current = _memory([_stored_fact(name, name) for name in ("Vim", "Helix", "Emacs")])
+    removals = [
+        {"id": "Vim", "scope": "user", "reason": "Moved to Helix", "replacementFactIndex": 0},
+        {"id": "Helix", "scope": "user", "reason": "Moved to Emacs", "replacementFactIndex": 1},
+        {"id": "Emacs", "scope": "user", "reason": "Retracted"},
+    ]
+    for order in (removals, removals[::-1]):
+        update = {"newFacts": [_fact("Helix"), _fact("Emacs")], "factsToRemove": order}
+        result = updater._apply_updates(copy.deepcopy(current), update)
+        assert [fact["id"] for fact in result["facts"]] == ["Helix"]
+
+
 def test_paired_removal_is_atomic_when_replacement_is_persisted() -> None:
     updater = _updater(fact_confidence_threshold=0.7, max_facts=100)
     current = _memory([_stored_fact("fact_editor", "User prefers Vim")])

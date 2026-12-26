@@ -58,3 +58,21 @@ Each output directory receives a `run.json` marker bound to the manifest hash, b
 Rows contain synthetic canary verdicts, rendered-prompt hashes, non-secret model metadata, and usage only. `report` validates every row against the current protocol and recomputes metrics. It refuses to overwrite an existing report, preserving the original evidence.
 
 Failed memory updates (including provider, response-parsing, and storage failures) abort the run with a nonzero exit rather than sealing an ordinary result. Completed rows remain reusable; rerunning retries the failed case. Reports reject incomplete runs and unsuccessful rows instead of counting them as successful rejections. Row schema v2 includes summary-aware verdicts; older rows are never reused or graded. Source-revision changes still require a new output directory.
+
+## Optional synthetic batch corrections
+
+Use the same grader with a separate fixture to check a chain of replacements
+and a normal correction. The weekly review fixture deliberately injects
+conflicting extraction output. Tuesday must survive and both Monday and
+Wednesday must disappear. The travel control checks ordinary replacement.
+These are offline updater checks. They do not estimate model error frequency
+or whether the assistant should interrupt someone.
+
+```sh
+suite=scripts.benchmark.deermem_scope_isolation
+fixture=scripts/benchmark/deermem_scope_isolation/batch-corrections.json
+out=$(mktemp -d)
+python -m "$suite" validate --manifest "$fixture"
+python -m "$suite" run-offline --manifest "$fixture" --output-dir "$out"
+python -m "$suite" report --manifest "$fixture" --output-dir "$out"
+```
