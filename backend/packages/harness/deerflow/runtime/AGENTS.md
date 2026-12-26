@@ -35,23 +35,21 @@ make test-blocking-io
 
 ## Checkpoints
 
-- The channel mode stays fixed for the life of the process. A `full` reader rejects a `delta` checkpoint.
-- Use `CheckpointStateAccessor` with the thread's effective schema. Preserve mode, parentage and pending writes.
-- If snapshot capture fails, use the first values frame as the replay baseline.
-  Use later message IDs to decide the LLM error fallback.
-- Delta resume and rollback rewrite the current head. Reject missing tuples and pending sends before writing.
-- Redis history purge includes the previous default namespace during a v1 to v2 upgrade.
-  Custom namespaces require operator migration.
-- **Graph writes follow the active run lease.** `RunOwnedSaver` checks each write.
-  PostgreSQL writes lock the run row in the same transaction as the checkpoint.
-  Keep the source saver lock while this transaction uses a single connection.
-  Check lease expiry with `clock_timestamp()` after the run row lock.
-  The run row and checkpoint tables must use the same PostgreSQL URL and schema.
-- **Finish run writes before terminal commit.** Keep the run row active through
-  duration writes. Rollback may write after `interrupted` only for the matching
-  rollback request and live lease. Goal cleanup and interrupted titles use a new
-  `checkpoint_write` reservation after terminal commit. Fence those writes with
-  the reservation's run identity.
+- Freeze channel mode per process. Full readers reject delta state.
+- Use `CheckpointStateAccessor` with the effective thread schema. Preserve mode, parentage and pending writes.
+- If snapshots fail, the first values frame sets the replay baseline. Only later message IDs guide LLM error fallback.
+- Delta resume and rollback rewrite the head. Reject missing tuples or pending sends first.
+- Redis history purges cover v1 and v2 defaults. Operators migrate custom namespaces.
+- `RunOwnedSaver` checks each write. Use one PostgreSQL URL and schema.
+  Lock the run row in the checkpoint transaction before checking lease expiry
+  via `clock_timestamp()`. Hold the source saver lock on single connections.
+- Keep runs active through duration writes. Rollback after `interrupted` needs a matching request and live lease.
+  Fence post-commit goal cleanup and interrupted titles by the new `checkpoint_write` reservation's run identity.
+- Only top-level Gateway `task` writers in the app's SQLite file can close.
+  Register before writing. On clean stream exit, seal and drain calls and commits while registered.
+  Check acknowledged counts. Keep [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
+  and inventory digest. Block peers until rollback succeeds.
+  Clones share a writer. Scope delta keys by allowlist and keep the thread prefix.
 
 ## Admission and terminal commit
 

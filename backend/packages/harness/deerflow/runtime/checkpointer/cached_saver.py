@@ -8,7 +8,7 @@ Correctness argument (spec §3): a checkpoint's delta history is a pure
 function of its sealed ancestor chain — the LangGraph contract excludes the
 target's own pending writes, parent links are fixed at creation, and an
 ancestor's writes are sealed once its child exists. Entries keyed by
-(thread, ns, checkpoint_id, channel) are therefore immutable: no
+(thread, ns, checkpoint_id, channel) for one serializer policy are therefore immutable: no
 invalidation, and shared backends are coherent across processes.
 
 The wrapper never caches the "latest checkpoint" resolution; only histories
@@ -22,8 +22,12 @@ LRU/TTL bounds.
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterator, Sequence
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -61,20 +65,54 @@ def _channel_writes(tup: CheckpointTuple, channel: str) -> list[PendingWrite]:
     return [w for w in (tup.pending_writes or []) if w[1] == channel]
 
 
+def _allowlist_scope(serde: Any) -> str | None:
+    # JsonPlusSerializer normalizes class references and merges initial and
+    # derived grants. LangGraph exposes the result only on the codec (which
+    # EncryptedSerializer wraps). Never guess a derived policy if that changes.
+    grants = getattr(getattr(serde, "serde", serde), "_allowed_msgpack_modules", ...)
+    if grants is True:
+        # Earlier v2 keys had no suffix, even when a strict reader populated them.
+        return ":permissive"
+    if grants is None or grants is False:
+        return ":strict"
+    if not isinstance(grants, (set, frozenset)):
+        return None
+    policy = json.dumps(sorted(grants), separators=(",", ":"))
+    return ":" + hashlib.sha256(policy.encode()).hexdigest()[:24]
+
+
 class CachedHistorySaver(BaseCheckpointSaver):
     def __init__(self, inner: BaseCheckpointSaver, cache: Any, *, key_prefix: str) -> None:
-        # Instance attr shadows the base class JsonPlusSerializer default.
-        self.serde = inner.serde
-        self._inner = inner
-        self._cache = cache
         self._key_prefix = key_prefix
-        self._compose_hits = 0
-        self._full_walks = 0
+        self._bind(inner, cache, derived=False)
+        # Shallow clones must contribute to the owning saver's statistics.
+        self._counts = Counter(compose_hits=0, full_walks=0)
+
+    def _bind(self, inner: BaseCheckpointSaver, cache: Any, *, derived: bool) -> None:
+        self._inner = inner
+        self.serde = inner.serde
+        self._scope = _allowlist_scope(inner.serde)
+        if self._scope is None and not derived:
+            # Preserve the original cache for custom, non-deriving savers.
+            self._scope = ""
+        # Serialized backends must decode a hit with the same policy as a miss.
+        with_serde = getattr(cache, "with_serde", None)
+        self._cache = cache if with_serde is None else with_serde(inner.serde)
 
     @property
     def source_saver(self) -> BaseCheckpointSaver:
         """Return the saver that owns the authoritative checkpoint rows."""
         return self._inner
+
+    def with_allowlist(self, extra_allowlist: Collection[tuple[str, ...]]) -> BaseCheckpointSaver:
+        # BaseCheckpointSaver only replaces the outer serializer. Reads and
+        # writes here run on the inner saver, which must use the derived one.
+        inner = self._inner.with_allowlist(extra_allowlist)
+        if inner is self._inner:
+            return self
+        clone = copy.copy(self)
+        clone._bind(inner, self._cache, derived=True)
+        return clone
 
     def __getattr__(self, name: str) -> Any:
         # Safety net for saver-specific extras (e.g. AsyncSqliteSaver.setup).
@@ -91,15 +129,15 @@ class CachedHistorySaver(BaseCheckpointSaver):
 
     def _key(self, tup: CheckpointTuple, channel: str) -> str:
         thread_id, ns, checkpoint_id = _checkpoint_ref(tup)
-        return make_history_key(self._key_prefix, thread_id, ns, checkpoint_id, channel)
+        # Keep the thread prefix intact for invalidation across all policies.
+        return make_history_key(self._key_prefix, thread_id, ns, checkpoint_id, channel) + (self._scope or "")
 
     # ------------------------------------------------------------------
     # Stats
     # ------------------------------------------------------------------
 
     def stats(self) -> dict[str, int]:
-        backend = self._cache.stats().as_dict()
-        return {**backend, "compose_hits": self._compose_hits, "full_walks": self._full_walks}
+        return {**self._cache.stats().as_dict(), **self._counts}
 
     # ------------------------------------------------------------------
     # Delta history: the only overridden behavior
@@ -108,7 +146,7 @@ class CachedHistorySaver(BaseCheckpointSaver):
     async def aget_delta_channel_history(self, *, config: RunnableConfig, channels: Sequence[str]) -> dict[str, Any]:
         if not channels:
             return {}
-        if not getattr(self._cache, "enabled", True):
+        if self._scope is None or not getattr(self._cache, "enabled", True):
             # Disabled cache: pass straight through; composing over all-miss
             # entries is strictly more work than the raw saver's walk.
             return await self._walk_inner(config, channels)
@@ -162,7 +200,7 @@ class CachedHistorySaver(BaseCheckpointSaver):
         channel_values = parent.checkpoint.get("channel_values") or {}
         writes = _channel_writes(parent, channel)
         if channel in channel_values:
-            self._compose_hits += 1
+            self._counts["compose_hits"] += 1
             return {"writes": writes, "seed": channel_values[channel]}
 
         key = self._key(parent, channel)
@@ -177,26 +215,26 @@ class CachedHistorySaver(BaseCheckpointSaver):
                 # fetching every ancestor tuple individually. Ancestors below
                 # stay cold; resolving them later recurses up to the nearest
                 # warm level, so the frontier still follows the run.
-                self._full_walks += 1
+                self._counts["full_walks"] += 1
                 walked = await self._inner.aget_delta_channel_history(config=parent.config, channels=[channel])
                 parent_history = walked.get(channel) or {"writes": []}
             if parent_history is not None:
                 await self._cache.aset_many({key: parent_history})
 
-        self._compose_hits += 1
+        self._counts["compose_hits"] += 1
         entry: dict[str, Any] = {"writes": list(parent_history["writes"]) + writes}
         if "seed" in parent_history:
             entry["seed"] = parent_history["seed"]
         return entry
 
     async def _walk_inner(self, config: RunnableConfig, channels: Sequence[str]) -> dict[str, Any]:
-        self._full_walks += 1
+        self._counts["full_walks"] += 1
         return dict(await self._inner.aget_delta_channel_history(config=config, channels=channels))
 
     def get_delta_channel_history(self, *, config: RunnableConfig, channels: Sequence[str]) -> dict[str, Any]:
         if not channels:
             return {}
-        if not getattr(self._cache, "enabled", True):
+        if self._scope is None or not getattr(self._cache, "enabled", True):
             return self._walk_inner_sync(config, channels)
         get_many = getattr(self._cache, "get_many", None)
         set_many = getattr(self._cache, "set_many", None)
@@ -238,7 +276,7 @@ class CachedHistorySaver(BaseCheckpointSaver):
         channel_values = parent.checkpoint.get("channel_values") or {}
         writes = _channel_writes(parent, channel)
         if channel in channel_values:
-            self._compose_hits += 1
+            self._counts["compose_hits"] += 1
             return {"writes": writes, "seed": channel_values[channel]}
 
         key = self._key(parent, channel)
@@ -248,19 +286,19 @@ class CachedHistorySaver(BaseCheckpointSaver):
                 parent_history = self._resolve_sync(parent, channel, depth - 1)
             else:
                 # See _aresolve: one inner fast-path walk, no per-tuple crawl.
-                self._full_walks += 1
+                self._counts["full_walks"] += 1
                 parent_history = self._inner.get_delta_channel_history(config=parent.config, channels=[channel]).get(channel) or {"writes": []}
             if parent_history is not None:
                 self._cache.set_many({key: parent_history})
 
-        self._compose_hits += 1
+        self._counts["compose_hits"] += 1
         entry: dict[str, Any] = {"writes": list(parent_history["writes"]) + writes}
         if "seed" in parent_history:
             entry["seed"] = parent_history["seed"]
         return entry
 
     def _walk_inner_sync(self, config: RunnableConfig, channels: Sequence[str]) -> dict[str, Any]:
-        self._full_walks += 1
+        self._counts["full_walks"] += 1
         return dict(self._inner.get_delta_channel_history(config=config, channels=channels))
 
     # ------------------------------------------------------------------

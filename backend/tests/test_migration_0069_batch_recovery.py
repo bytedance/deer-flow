@@ -14,7 +14,8 @@ from support.postgres import asyncpg_test_url
 from deerflow.persistence import bootstrap
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
-HEAD = "0070_group_shared_agents"
+HEAD = "0071_subagent_checkpoint_writers"
+GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISIONS = ("0067_batch_item_provider_backoff", UPSTREAM_HEAD)
@@ -58,7 +59,19 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
-        await asyncio.to_thread(command.downgrade, cfg, UPSTREAM_HEAD)
+            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("subagent_checkpoint_writers"))
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [GROUP_SHARED_AGENTS_REVISION]
+            tables = await conn.run_sync(lambda sync: set(sa.inspect(sync).get_table_names()))
+            assert "subagent_checkpoint_writers" not in tables
+            assert {"user_groups", "agent_shares"} <= tables
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [RECOVERY_REVISION]
+            assert not {"user_groups", "agent_shares"} & await conn.run_sync(lambda sync: set(sa.inspect(sync).get_table_names()))
+            assert "recovery_policy" in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("subagent_batches")})
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [UPSTREAM_HEAD]
             await assert_upstream_shape(conn)
@@ -152,6 +165,10 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
         for target in (UPSTREAM_HEAD, "0052_batch_continuation"):
             with pytest.raises(RuntimeError, match="conservative batches remain active"):
                 await asyncio.to_thread(command.downgrade, cfg, target)
+            async with engine.connect() as conn:
+                # PostgreSQL rolls back all steps. SQLite commits each completed revision.
+                expected_revision = HEAD if backend == "postgres" else RECOVERY_REVISION
+                assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == expected_revision
             await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         async with engine.begin() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()

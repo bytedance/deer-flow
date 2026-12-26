@@ -73,6 +73,7 @@ from deerflow.utils.messages import message_content_to_text
 
 if TYPE_CHECKING:
     from deerflow.models.reasoning import ResolvedReasoning
+    from deerflow.runtime.checkpointer.subagent_writer import CheckpointWriter
 
     # Imported lazily at runtime inside _build_initial_state: importing
     # tool_search eagerly would run tools/builtins/__init__ -> task_tool ->
@@ -1026,6 +1027,7 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        from_task_tool: bool = False,
         *,
         guardrail_recorder: Any | None = None,
     ):
@@ -1047,6 +1049,7 @@ class SubagentExecutor:
             thread_id: Thread ID for sandbox operations.
             thread_incarnation: Server-captured parent lifecycle. Explicit None
                 preserves legacy scope; omission stays absent so MCP fails closed.
+            from_task_tool: Top-level native task dispatch eligible for checkpoint closure.
             trace_id: Trace ID from parent for distributed tracing.
             user_id: User ID captured from the parent tool's runtime context.
                 When None, the tracing layer falls back to DEFAULT_USER_ID.
@@ -1117,6 +1120,7 @@ class SubagentExecutor:
         self.agent_mcp_authority = agent_mcp_authority
         self.thread_id = thread_id
         self.thread_incarnation = thread_incarnation
+        self._from_task_tool = from_task_tool
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
         self.user_id = user_id
@@ -1875,7 +1879,14 @@ class SubagentExecutor:
                 capacity = self.execution_capacity or get_subagent_execution_capacity()
                 slot = capacity.slot(wait=False) if self.input_gate is not None and not self.input_gate.can_queue else capacity.slot()
                 async with (
-                    subagent_checkpoint_scope(execution_id=result.task_id, run_id=self.run_id, tool_call_id=result.external_task_id, agent_name=self.config.name),
+                    subagent_checkpoint_scope(
+                        execution_id=result.task_id,
+                        run_id=self.run_id,
+                        tool_call_id=result.external_task_id,
+                        agent_name=self.config.name,
+                        thread_id=self.thread_id,
+                        thread_incarnation=self.thread_incarnation if self._from_task_tool and isinstance(self.thread_incarnation, str) else None,
+                    ) as writer,
                     slot,
                 ):
                     if timeout is not None:
@@ -1906,7 +1917,9 @@ class SubagentExecutor:
                             return result
                         result.status = SubagentStatus.RUNNING
                         result.started_at = _utcnow()
-                    return await self._aexecute_admitted(task, result)
+                    if writer is None:
+                        return await self._aexecute_admitted(task, result)
+                    return await self._aexecute_admitted(task, result, checkpoint_writer=writer)
             except SubagentCheckpointError as exc:
                 result.try_set_terminal(SubagentStatus.FAILED, error=str(exc), admission_failure=True)
                 return result
@@ -1930,7 +1943,7 @@ class SubagentExecutor:
                     self.input_gate.close()
                 result.execution_done_event.set()
 
-    async def _aexecute_admitted(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
+    async def _aexecute_admitted(self, task: str, result_holder: SubagentResult | None = None, *, checkpoint_writer: "CheckpointWriter | None" = None) -> SubagentResult:
         """Execute a task asynchronously.
 
         Args:
@@ -2166,9 +2179,11 @@ class SubagentExecutor:
                 return result
 
             cancelled_during_stream = False
+            exhausted = interrupted = False
             stream = agent.astream(state, config=run_config, context=context, stream_mode="values")  # type: ignore[arg-type]
             try:
                 async for chunk in stream:
+                    interrupted |= "__interrupt__" in chunk
                     # A yielded values chunk is already executed state.  Retain it
                     # before observing cooperative cancellation so terminal receipt
                     # harvesting includes a tool result that completed while the
@@ -2200,6 +2215,8 @@ class SubagentExecutor:
                     processed_message_count = capture_new_step_messages(messages, ai_messages, seen_message_ids, processed_message_count)
                     if len(ai_messages) > previous_count:
                         logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} captured {len(ai_messages) - previous_count} step message(s); total #{len(ai_messages)}")
+                else:
+                    exhausted = True
             finally:
                 active_error = sys.exception()
                 cancel_requested = cancelled_during_stream or result.cancel_event.is_set()
@@ -2237,6 +2254,10 @@ class SubagentExecutor:
                     )
                 else:
                     cancel_requested = cancel_requested or result.cancel_event.is_set()
+                    # A recovered recursion limit may publish COMPLETED and a
+                    # cleanly exhausted provider fallback may publish FAILED.
+                    if checkpoint_writer is not None and exhausted and not interrupted and not cancel_requested:
+                        checkpoint_writer.producer_finished()
                 finally:
                     slow_close_warning.cancel()
 

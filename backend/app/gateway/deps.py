@@ -1151,7 +1151,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # startup failure. Its own shutdown fences and drains isolated tasks.
         from deerflow.subagents.checkpoints import subagent_checkpoint_runtime
 
-        await stack.enter_async_context(subagent_checkpoint_runtime(config, app.state.checkpointer))
+        await stack.enter_async_context(subagent_checkpoint_runtime(config, app.state.checkpointer, allow_closure=True))
         app.state.store = await stack.enter_async_context(make_store(config))
 
         # Record the checkpointer/Store backend and the provisioner endpoint
