@@ -35,9 +35,10 @@ graph LR
 ```
 
 Registry cache invalidation uses the configured agent store's opaque signature.
-The file backend derives it from agent config mtimes; the database backend uses
-a deterministic digest of the stored owner, name, config, and soul, so an update
-still invalidates the registry when two writes share the same timestamp.
+Both backends derive it from a deterministic digest of the stored owner, name,
+config, and soul (the file backend hashes `config.yaml` and `SOUL.md`
+contents), so an update invalidates the registry even when two writes share the
+same timestamp or the rewrite preserves the file's mtime.
 
 Each agent binding lists the **events it cares about** under `triggers:`. Events absent from `triggers:` are not delivered to that agent — the dispatcher never loads the agent for them. `DEFAULT_TRIGGERS` only supplies **field-level defaults** (e.g. `require_mention: true`) for events a binding did declare; it is no longer an enablement list.
 
