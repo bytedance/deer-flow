@@ -681,6 +681,73 @@ Pods. To keep writes on one database at a time:
 ./scripts/deploy.sh down
 ```
 
+### Runtime-installed extensions
+
+The production Compose file and the Helm chart set `DEER_FLOW_EXTENSIONS_DIR`
+to a persistent directory of its own: the `gateway-extensions` volume at
+`/var/lib/deer-flow/extensions` in Compose, and `deer-flow/extensions` on the
+home volume (mounted at `/var/lib/deer-flow/extensions`) in the chart. With
+that variable set, `deerflow extensions install` writes only there. It leaves
+the image's virtualenv, `pyproject.toml`, `uv.lock` and `config.yaml` alone, so
+the installed extension survives a container or Pod recreate and `config.yaml`
+can stay a read-only ConfigMap.
+
+Run the CLI inside the Gateway, as the user the Gateway runs as:
+
+```bash
+docker exec -w /app/backend deer-flow-gateway \
+  uv run --no-sync deerflow extensions install --yes "deerflow-extension-workspace-search==0.1.0"
+```
+
+Only PyPI requirements are accepted: a package name with optional version
+specifiers. Local directories, Git URLs and direct references are refused.
+`upgrade`, `enable`, `disable`, `config` and `remove` work the same way, and
+`config` takes the extension's private configuration as a JSON object:
+
+```bash
+docker exec -w /app/backend deer-flow-gateway \
+  uv run --no-sync deerflow extensions config workspace-search '{"enabled": true}'
+```
+
+Restart the Gateway afterwards (`docker restart deer-flow-gateway`). Extensions
+load once at startup, and nothing restarts the Gateway for you.
+`deerflow extensions list --json` shows what is installed; every overlay entry
+carries its `origin`, the exact `version`, an `artifact_sha256` content digest,
+the `installed_by` identity and the overlay `dependencies` it resolved.
+
+How the Gateway loads the directory:
+
+- `manifest.json` in that directory owns the plugin entries of overlay-installed
+  extensions: name, entry point, `enabled`, `required` and `config`. The
+  Gateway merges them after the `plugins:` list in `config.yaml`, and a
+  `config.yaml` entry wins when both configure the same name, entry point or
+  package. Disabling the configured entry also suppresses the matching overlay
+  entry, even when the overlay entry is required.
+- The installed packages are appended to `sys.path` after the image's own, so
+  the image's versions always win. The Gateway adds all overlay directories
+  before checking requirements, so extensions can depend on later entries.
+- An install is refused when the image already provides the distribution, when
+  `config.yaml` already configures it, or when the image or another installed
+  extension provides one of its dependencies in an incompatible version.
+  Upgrades and removals are refused if they would break another extension's
+  dependencies. Remove dependent extensions first or upgrade them to versions
+  that no longer need the shared package.
+- An upgrade is transactional: a failure leaves the previous version and the
+  previous manifest in place.
+- At startup the Gateway reports a diagnostic when an installed extension's
+  requirements are no longer met, for example after an image upgrade. The
+  Gateway skips incompatible optional extensions. For a required extension,
+  startup fails until you fix the incompatibility or disable the extension
+  with `deerflow extensions disable`.
+
+The Helm chart needs `persistence.home.enabled` (the default) for the
+directory to survive a Pod recreate. One Gateway replica only: an install must
+be followed by an explicit restart, and a second Pod sharing the directory
+could load a half-published upgrade. Dependencies need a wheel for the image
+platform, because the runtime image has no compiler. Overlay entries cannot
+declare `host_access` or `table_prefix`; those stay in `config.yaml`. Deleting
+that directory uninstalls every extension in it.
+
 ### Nightly images
 
 To run the upstream nightly images from GitHub Container Registry, configure

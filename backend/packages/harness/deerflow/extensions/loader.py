@@ -165,10 +165,29 @@ def load_extensions(specs: Sequence[ExtensionSpec]) -> tuple[LoadedExtensions, l
     the Gateway still starts. `required: true` flips that to fail-closed for
     extensions whose absence changes behaviour rather than just observability.
     """
-    # Validate attribution before importing any extension, even optional ones.
-    bind_host_access(specs)
+    from deerflow.extensions.overlay import overlay_plugin_specs
+
     registry = ExtensionRegistry()
     diagnostics: list[Diagnostic] = []
+    # Persistent runtime installs live outside the host environment; activate
+    # their overlay directories before resolving any entry point and append
+    # the manifest-owned plugin entries after the config.yaml entries. A
+    # config entry for the same use/package wins, so baked extensions keep
+    # their operator configuration.
+    overlay_specs, overlay_issues = overlay_plugin_specs(specs)
+    for issue in overlay_issues:
+        if issue.required:
+            diagnostics.append(Diagnostic.error("overlay", issue.message))
+            logger.error("Extension overlay: %s", issue.message)
+        else:
+            diagnostics.append(Diagnostic.warning("overlay", issue.message))
+            logger.warning("Extension overlay: %s", issue.message)
+    required_overlay_issue = next((issue for issue in overlay_issues if issue.required), None)
+    if required_overlay_issue is not None:
+        raise ExtensionLoadError(f"required extension failed to load: {required_overlay_issue.message}")
+    specs = [*specs, *overlay_specs]
+    # Validate attribution before importing any extension, even optional ones.
+    bind_host_access(specs)
     loaded_sources: list[str] = []
     documentation: list[tuple[str, dict]] = []
 

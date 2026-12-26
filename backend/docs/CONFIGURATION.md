@@ -2770,6 +2770,7 @@ models:
 - `DEER_FLOW_PROJECT_ROOT` - Project root for relative runtime paths
 - `DEER_FLOW_CONFIG_PATH` - Custom config file path
 - `DEER_FLOW_EXTENSIONS_CONFIG_PATH` - Custom extensions config file path
+- `DEER_FLOW_EXTENSIONS_DIR` - Persistent directory for runtime-installed extensions. When set, `deerflow extensions install` writes there instead of the checkout's dependency files and `config.yaml`. See [Runtime-installed extensions](../../docs/guide/deployment.md#runtime-installed-extensions)
 - `DEER_FLOW_HOME` - Runtime state directory (defaults to `.deer-flow` under the project root)
 - `DEER_FLOW_CREDENTIALS_KEY` - At-rest encryption key(s) for stored credentials; comma-separate to rotate. See [Credentials encryption key](#credentials-encryption-key-deer_flow_credentials_key)
 - `DEER_FLOW_SKILLS_PATH` - Skills directory when `skills.path` is omitted
