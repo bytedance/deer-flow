@@ -18,7 +18,7 @@ import hashlib
 import logging
 import shutil
 import tempfile
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -191,14 +191,16 @@ class FileAgentStore(AgentStore):
         shutil.rmtree(agent_dir)
         return "deleted"
 
-    def _scan(self) -> list[tuple[str, str, bytes, bytes]]:
-        """Return ``(user_id, name, digest, config_bytes)`` per readable agent, sorted.
+    def _scan(self) -> Iterator[tuple[str, str, bytes, bytes]]:
+        """Yield ``(user_id, name, digest, config_bytes)`` per readable agent, sorted.
 
         The digest and the bytes to parse come from the same read, so a caller
         that needs both a token and the parsed agents cannot mix two states.
+        Streaming one agent at a time lets ``signature()`` drop each config as
+        soon as it is hashed, instead of holding every agent's YAML for the
+        whole scan.
         """
-        entries: list[tuple[str, str, bytes, bytes]] = []
-        for user_id, name in self._discover():
+        for user_id, name in sorted(self._discover()):
             agent_dir = resolve_agent_dir(name, user_id=user_id)
             digest = hashlib.sha256()
             try:
@@ -222,9 +224,7 @@ class FileAgentStore(AgentStore):
             else:
                 digest.update(b"\x01")
                 digest.update(soul_bytes)
-            entries.append((user_id, name, digest.digest(), config_bytes))
-        entries.sort(key=lambda entry: (entry[0], entry[1]))
-        return entries
+            yield user_id, name, digest.digest(), config_bytes
 
     def signature(self) -> Hashable:
         # The GitHub registry uses this token to decide whether cached agent
@@ -244,17 +244,17 @@ class FileAgentStore(AgentStore):
         error therefore cannot cache one agent's binding under a token that
         does not describe it (or under the empty token left by a skipped scan).
         """
-        entries = self._scan()
-        signature = tuple((user_id, name, digest) for user_id, name, digest, _ in entries)
+        signature: list[tuple[str, str, bytes]] = []
         agents: list[tuple[str, AgentConfig]] = []
-        for user_id, name, _digest, config_bytes in entries:
+        for user_id, name, digest, config_bytes in self._scan():
+            signature.append((user_id, name, digest))
             try:
                 validate_agent_name(name)
                 data = yaml.safe_load(config_bytes.decode("utf-8")) or {}
                 agents.append((user_id, parse_agent_config(data, name)))
             except Exception as e:  # noqa: BLE001 — one bad agent must not hide the rest
                 logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
-        return signature, agents
+        return tuple(signature), agents
 
     # -- internals --
 
