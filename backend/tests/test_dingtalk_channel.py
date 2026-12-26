@@ -1307,6 +1307,18 @@ class TestAdaptMarkdownForDingtalk:
         assert "───────────" in result
         assert "Done." in result
 
+    def test_crlf_fenced_code_block_to_blockquote(self):
+        text = "Before\r\n```python\r\nprint('x')\r\n```\r\nAfter"
+        assert _adapt_markdown_for_dingtalk(text) == "Before\n> **python**\n> print('x')\n\nAfter"
+
+    def test_crlf_table_in_fenced_code_remains_literal(self):
+        text = "```text\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n```"
+        assert _adapt_markdown_for_dingtalk(text) == "> **text**\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n"
+
+    def test_crlf_horizontal_rule_to_unicode(self):
+        text = "Above\r\n---\r\nBelow"
+        assert _adapt_markdown_for_dingtalk(text) == "Above\n───────────\nBelow"
+
 
 class TestConvertMarkdownTable:
     @pytest.mark.parametrize("separator", ["|---|---|", "|---|---|---|---|", "|---||---|"])
