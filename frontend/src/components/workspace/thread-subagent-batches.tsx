@@ -45,6 +45,7 @@ import {
   isActiveSubagentBatch,
   subagentBatchProgress,
   subagentBatchResultsUrl,
+  summarizeBatchChecks,
   type SubagentBatch,
   type SubagentBatchItemDetail,
   type SubagentBatchItem,
@@ -310,9 +311,15 @@ function BatchItems({
       </div>
     );
   }
+  const items = query.data?.pages.flat() ?? [];
   return (
     <div className="border-border mt-3 max-h-72 space-y-2 overflow-y-auto border-t pt-3">
-      {(query.data?.pages.flat() ?? []).map((item) => (
+      {items.some((item) => item.acceptance_criteria?.length) && (
+        <p className="text-muted-foreground text-xs">
+          {t.subagentBatches.checksHint}
+        </p>
+      )}
+      {items.map((item) => (
         <BatchItemRow
           threadId={threadId}
           batchId={batch.id}
@@ -361,6 +368,7 @@ function BatchItemRow({
   onRetry: () => void;
 }) {
   const { t } = useI18n();
+  const checks = summarizeBatchChecks(item);
   const [detailOpen, setDetailOpen] = useState(false);
   const detail = useSubagentBatchItemDetail(threadId, batchId, item.position, {
     enabled: detailOpen,
@@ -379,11 +387,32 @@ function BatchItemRow({
             : item.status}
         </Badge>
       </div>
-      {item.result_preview && (
-        <p className="mt-1 line-clamp-3 whitespace-pre-wrap">
-          {item.result_preview}
-        </p>
-      )}
+      <dl className="mt-1 grid gap-x-2 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+        {item.result_preview && (
+          <>
+            <dt className="text-muted-foreground">
+              {t.subagentBatches.subagentReport}
+            </dt>
+            <dd className="line-clamp-3 break-words whitespace-pre-wrap">
+              {item.result_preview}
+            </dd>
+          </>
+        )}
+        <dt className="text-muted-foreground">
+          {t.subagentBatches.acceptanceChecks}
+        </dt>
+        <dd>
+          {checks === "none"
+            ? t.subagentBatches.noChecks
+            : checks === "unavailable"
+              ? t.subagentBatches.checksUnavailable
+              : t.subagentBatches.checkCounts(
+                  checks.passed,
+                  checks.failed,
+                  checks.unverified,
+                )}
+        </dd>
+      </dl>
       {item.status === "outcome_unknown" ? (
         <p className="text-muted-foreground mt-1 break-words">
           {t.subagentBatches.outcomeUnknownHint}
