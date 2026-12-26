@@ -365,6 +365,29 @@ def test_json_export_rejects_infinite_map_keys_before_writing(
     assert output.read_bytes() == original if existing else not output.exists()
 
 
+def test_json_export_infinite_map_probe_uses_same_materialized_result(
+    analysis, tmp_path
+):
+    output = tmp_path / "result.json"
+    sql = """
+        WITH n AS MATERIALIZED (SELECT nextval('review_seq') AS run),
+        maps AS MATERIALIZED (
+            SELECT run, CASE WHEN run = 1
+                THEN MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])
+                ELSE MAP([DATE '2026-01-01'], [42])
+            END AS m FROM n
+        )
+        SELECT run, cardinality(m) AS entries, m FROM maps
+    """
+    with duckdb.connect() as con:
+        con.execute("CREATE SEQUENCE review_seq START 1")
+        with pytest.raises(ValueError, match="infinite MAP keys"):
+            analysis["action_query"](con, sql, {}, str(output))
+        assert con.execute("SELECT currval('review_seq')").fetchone()[0] == 1
+
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
 def test_json_export_rejects_distinct_keys_with_the_same_json_text(
     analysis, tmp_path, pair

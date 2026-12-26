@@ -529,6 +529,9 @@ def action_query(
 ) -> str:
     """Execute a SQL query and return/export results."""
     try:
+        # A previous unfinished result would make con.sql fail while binding a
+        # relation; clear it on this connection before running the query.
+        con.execute("SELECT 1").fetchall()
         # Let DuckDB resolve identifiers without rewriting SQL literals, column
         # names, comments, or CTEs. Temporary views also work on read-only caches.
         for original_name, table_name in table_map.items():
@@ -537,9 +540,9 @@ def action_query(
                     f"CREATE OR REPLACE TEMP VIEW {_quote_identifier(original_name)} "
                     f"AS SELECT * FROM main.{_quote_identifier(table_name)}"
                 )
-        result = con.execute(sql)
-        columns = [desc[0] for desc in result.description]
-        column_types = [desc[1] for desc in result.description]
+        relation = con.sql(sql)
+        columns = [desc[0] for desc in relation.description]
+        column_types = [desc[1] for desc in relation.description]
     except Exception as e:
         _raise_sql_query_error(e, con, table_map)
 
@@ -549,14 +552,14 @@ def action_query(
         and len(set(columns)) == len(columns)
     ):
         try:
-            _reject_infinite_map_keys(con, table_map, sql, columns, column_types)
+            _reject_infinite_map_keys(relation, columns, column_types)
         except ValueError:
             raise
         except Exception as e:
             _raise_sql_query_error(e, con, table_map)
 
     try:
-        rows = result.fetchall()
+        rows = relation.fetchall()
     except Exception as e:
         _raise_sql_query_error(e, con, table_map)
 
@@ -781,9 +784,7 @@ def _json_has_infinite_map_key(value: object, column_type: object) -> bool:
 
 
 def _reject_infinite_map_keys(
-    con: duckdb.DuckDBPyConnection,
-    table_map: dict[str, str],
-    sql: str,
+    relation: object,
     columns: list[str],
     column_types: Sequence[object],
 ) -> None:
@@ -801,17 +802,7 @@ def _reject_infinite_map_keys(
         f"to_json({_quote_identifier(col)}) AS {_quote_identifier(f'__map_key_check_{index}')}"
         for index, (col, _, _) in enumerate(risky)
     )
-    probe = con.cursor()
-    try:
-        for original_name, table_name in table_map.items():
-            if original_name != table_name:
-                probe.execute(
-                    f"CREATE OR REPLACE TEMP VIEW {_quote_identifier(original_name)} "
-                    f"AS SELECT * FROM main.{_quote_identifier(table_name)}"
-                )
-        rows = probe.sql(sql).project(expressions).fetchall()
-    finally:
-        probe.close()
+    rows = relation.project(expressions).fetchall()
     for row in rows:
         for (col, column_type, key_type), cell in zip(risky, row):
             if isinstance(cell, str) and _json_has_infinite_map_key(
