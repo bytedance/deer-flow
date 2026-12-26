@@ -33,6 +33,7 @@ Current MVP capabilities:
 - Sending `assistant_id: null` in a scheduled-task PATCH resets the task to `lead_agent`; omitting `assistant_id` preserves the current agent, including when that custom agent has since been deleted
 - Duplicate an existing task into the create form as an editable draft without copying its run history
 - Support `once`, `cron`, and `interval` schedules
+- A timezone database update leaves the pending run at its saved UTC time. For a cron rule with a single numeric hour and minute, if the saved time no longer matches the rule and the new time is less than 12 hours later, the scheduler treats them as one occurrence. For example, a pending daily report that moves from 08:30 UTC to 09:30 UTC runs at 08:30 that day and at 09:30 the next day.
 - Editing or duplicating an interval task preserves its saved cadence until the interval is explicitly changed, including sub-minute intervals allowed by the operator's scheduler configuration
 - Run background scheduled executions as non-interactive DeerFlow runs (`ask_clarification` is not exposed there)
 - Persist a due execution as `queued` when its reused thread or the global execution budget is busy, then launch it when capacity is available; queued occurrences survive Gateway restarts and fail after `scheduler.queue_timeout_seconds`
