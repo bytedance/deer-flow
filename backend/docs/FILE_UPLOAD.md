@@ -186,6 +186,8 @@ To work with these files:
 `query` / `extensions`；末页没有 `next_cursor`。可在续页时调整每页数量和
 `include_outline`，大纲只针对当前页提取。结果按修改时间倒序、同时间按原始文件名
 排序；`total_count` 是完整过滤结果数，`omitted_summary` 只统计当前页之后剩余的文件。
+本轮上传和历史查询的省略文件类型摘要最多显示 256 个字符。超出时保留完整的类型条目，
+末尾的 `N other` 表示其余文件的总数。例如 `2 .csv, 15 other` 共计 17 个文件。
 
 例如 250 个匹配附件可按 100 → 100 → 50 枚举。每页都排除本轮上传、staging、
 符号链接以及现有规则识别的转换 companion。规范化后的过滤条件、用户、线程、
