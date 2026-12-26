@@ -59,6 +59,7 @@ class _MockManager:
         self._supports_delete = supports_delete
         self.supports_agent_scoped_management = supports_agent_scoped_management
         self.calls = []
+        self.unsupported_calls = []
 
     def search(self, query, top_k=5, *, user_id=None, agent_name=None, category=None):
         self.calls.append(("search", query, top_k, user_id, agent_name, category))
@@ -114,9 +115,9 @@ class _MockManager:
         if not self._supports_delete:
             self.delete_fact = self._unsupported("delete_fact")
 
-    @staticmethod
-    def _unsupported(name):
+    def _unsupported(self, name):
         def _raise(*args, **kwargs):
+            self.unsupported_calls.append(name)
             raise NotImplementedError(f"{name} not supported by _MockManager")
 
         return _raise
@@ -323,27 +324,44 @@ class TestMemoryAddTool:
             assert "does not support agent-scoped memory writes" in result["error"]
             assert mgr.calls == []
 
+        import httpx
+
+        from deerflow.agents.memory.backends.honcho.client import HonchoClient
+        from deerflow.agents.memory.backends.honcho.config import HonchoConfig
         from deerflow.agents.memory.backends.honcho.honcho_manager import HonchoMemoryManager
 
-        honcho = HonchoMemoryManager(backend_config={"base_url": "http://localhost:8000"})
-        http_calls = []
-        honcho._client = SimpleNamespace(working_representation=lambda *a, **kw: http_calls.append((a, kw)))
-        monkeypatch.setattr("deerflow.agents.memory.tools.get_memory_manager", lambda: honcho)
-        monkeypatch.setattr("deerflow.agents.memory.tools.resolve_runtime_user_id", lambda runtime: "test-user")
-        result = json.loads(memory_add_tool.func(runtime, "fact"))
-        assert "does not support agent-scoped memory writes" in result["error"]
-        assert http_calls == []
+        http_requests: list[httpx.Request] = []
+
+        def _record_request(request: httpx.Request) -> httpx.Response:
+            http_requests.append(request)
+            return httpx.Response(200, json={"representation": ""})
+
+        honcho_cfg = HonchoConfig.from_backend_config({"base_url": "http://honcho.test"})
+        honcho_client = HonchoClient(honcho_cfg, transport=httpx.MockTransport(_record_request))
+        honcho = HonchoMemoryManager(backend_config={"base_url": "http://honcho.test"})
+        honcho._client.close()
+        honcho._client = honcho_client
+        try:
+            monkeypatch.setattr("deerflow.agents.memory.tools.get_memory_manager", lambda: honcho)
+            monkeypatch.setattr("deerflow.agents.memory.tools.resolve_runtime_user_id", lambda runtime: "test-user")
+            result = json.loads(memory_add_tool.func(runtime, "fact"))
+            assert "does not support agent-scoped memory writes" in result["error"]
+            assert http_requests == []
+        finally:
+            honcho_client.close()
 
     def test_skips_duplicate_precheck_only_on_get_memory_not_implemented(self, monkeypatch):
         """Missing get_memory skips fast-path dedup, while other errors still abort."""
         mgr = _install_manager(monkeypatch, _MockManager(supports_get=False, created_fact={"id": "fact_ok"}))
         result = json.loads(memory_add_tool.func(SimpleNamespace(context={}), "new fact"))
         assert result == {"fact_id": "fact_ok", "status": "added"}
+        assert mgr.unsupported_calls == ["get_memory"]
         assert any(c[0] == "create_fact" for c in mgr.calls)
 
         failing = _install_manager(monkeypatch, _MockManager(raise_on_get=RuntimeError("read boom")))
         result = json.loads(memory_add_tool.func(SimpleNamespace(context={}), "new fact"))
         assert result == {"error": "read boom"}
+        assert ("get_memory", "test-user", None) in failing.calls
         assert not any(c[0] == "create_fact" for c in failing.calls)
 
 
