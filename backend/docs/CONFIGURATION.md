@@ -1133,11 +1133,15 @@ power loss there.
 ### SQLite schema migrations
 
 Gateway startup and `alembic upgrade head` can check an up-to-date database
-while another connection holds the write lock. When the schema needs to change,
-Alembic acquires the write lock and reads the version again so it sees any
-migration that finished while it waited. It commits all revisions in the command
-together. Other writers must wait until it commits or rolls back. `alembic stamp`
-also takes the write lock, even when stamping the current revision.
+while another connection holds the write lock. `alembic current` can also read
+the version, and `alembic ensure_version` only requests the write lock if the
+version table is missing.
+
+When the schema needs to change, Alembic acquires the write lock and checks
+the version table again so it sees any migration that finished while it waited.
+It commits all revisions in the command together. Other writers must wait until
+it commits or rolls back. `alembic stamp` also takes the write lock, even when
+stamping the current revision.
 
 ### Agent Storage
 

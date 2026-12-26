@@ -19,6 +19,7 @@ import logging
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from deerflow.persistence.base import Base
@@ -83,14 +84,23 @@ def do_run_migrations(connection):
     destination = migration.opts.get("destination_rev")
     # Upgrade and downgrade have a string target. Stamp takes a tuple
     # and may purge the version table even when already at the target.
-    if is_sqlite and isinstance(destination, str):
-        target = context.get_revision_argument()
-        targets = (target,) if isinstance(target, str) else target
+    if is_sqlite and (destination is None or isinstance(destination, str)):
         with context.begin_transaction():
             # sqlite3's legacy mode does not emit BEGIN for SELECT or DDL.
             # Let Alembic validate a no-op in the same read snapshot.
             connection.exec_driver_sql("BEGIN")
-            if targets and migration.get_current_heads() == targets:
+            if destination is None:
+                # Commands without a target can still create the version table
+                # (ensure_version) unless they explicitly forbid writes (current).
+                read_only = migration.opts.get("dont_mutate", False) or inspect(connection).has_table(
+                    migration.version_table,
+                    schema=migration.version_table_schema,
+                )
+            else:
+                target = context.get_revision_argument()
+                targets = (target,) if isinstance(target, str) else target
+                read_only = bool(targets) and migration.get_current_heads() == targets
+            if read_only:
                 context.run_migrations()
                 return
 
@@ -98,7 +108,7 @@ def do_run_migrations(connection):
         if is_sqlite:
             # Release the probe snapshot before waiting for the writer. Alembic
             # reads the version again under the lock before planning any DDL.
-            connection.exec_driver_sql("BEGIN IMMEDIATE" if destination is not None else "BEGIN")
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
         context.run_migrations()
 
 

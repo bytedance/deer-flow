@@ -656,6 +656,7 @@ async def test_versioned_branch_is_noop_at_head(tmp_path: Path) -> None:
             await writer.exec_driver_sql("BEGIN IMMEDIATE")
             cfg = _get_alembic_config(engine)
             await asyncio.to_thread(command.current, cfg)
+            await asyncio.to_thread(command.show, cfg, "current")
             await asyncio.to_thread(command.upgrade, cfg, "head")
             await asyncio.to_thread(command.upgrade, cfg, "heads")
             await bootstrap_schema(engine, backend="sqlite")
