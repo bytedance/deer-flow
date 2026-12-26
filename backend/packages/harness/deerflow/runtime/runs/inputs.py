@@ -7,6 +7,7 @@ worker may acknowledge graph input; HTTP acceptance never writes a checkpoint.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -58,6 +59,7 @@ class RunInputs:
         context: dict | None = None,
         source: Literal["user", "extension"] = "user",
         attachment_stage: dict | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> dict:
         if attachment_stage and mode != "queue":
             raise InputConflict("Attachments require queue mode")
@@ -68,6 +70,8 @@ class RunInputs:
         context = copy.deepcopy(context or {}) if mode == "queue" else {}
 
         def change(state, row):
+            if before_commit is not None:
+                before_commit()
             old = next((x for x in state["items"] if x["id"] == request_id), None)
             if old is not None:
                 if (old["text"], old["mode"], old.get("context", {}), old.get("source", "user")) != (text, mode, context, source):

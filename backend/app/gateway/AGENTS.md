@@ -1,8 +1,7 @@
 # Gateway API (`app/gateway/`)
 
-The FastAPI app serves the API and agent runtime on port 8001. It owns
-auth, CSRF, run admission and thread lifecycle. See [route rules](routers/AGENTS.md),
-the `/docs` schema and [API.md](../../docs/API.md).
+FastAPI (8001) hosts the agent runtime, auth, CSRF, run admission and thread
+lifecycle. See [router rules](routers/AGENTS.md), `/docs` and [API.md](../../docs/API.md).
 
 ## Verify
 
@@ -87,13 +86,13 @@ Read the matching contract before you change an area:
 
 ## Lifecycle
 
+- Use `RunManager.attach_task()` to track late workers. Only shutdown closes memory.
 - **Probe file-backed managed subagent storage once during startup, off the
   event loop.** Probe failures warn operators before their first create request;
   atomic create stays fail-closed rather than falling back to an overwrite.
-- **Shutdown order matters.** `lifespan` drains runs and extensions first, then
-  closes MCP, then shuts the sandbox provider down off the event loop. Cleanup code
-  keeps running after cancellation, allocates nothing new, and logs failures
-  instead of raising.
+- **Shutdown order matters.** Drain runs and extensions, close MCP, then stop
+  the sandbox provider off-loop. Cleanup survives cancellation, allocates
+  nothing new and logs failures instead of raising.
 - **Persistent writes in routers** go through
   `app.gateway.persistent_writes.run_drained_write` so that a client disconnect
   cannot leave a half-written file.

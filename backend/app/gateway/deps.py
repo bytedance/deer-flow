@@ -30,6 +30,7 @@ from fastapi import FastAPI, HTTPException, Request
 from langgraph.types import Checkpointer
 
 from app.gateway.auth.errors import AuthErrorCode
+from app.gateway.lifecycle import GatewayLifecycle
 from deerflow.community.browser_automation.session import browser_multi_worker_error
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.channel_leader_lease_config import CHANNEL_LEADER_LEASE_FIELD, ChannelLeaderLeaseConfig, ChannelLeaderLeaseConfigError, channel_leader_lease_from_app_config
@@ -1376,7 +1377,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             recovery_terminal_publisher=app.state.recovery_terminal_publisher,
             on_orphans_recovered=terminalize_recovered_runs,
         )
-
+        memory_config = getattr(startup_config, "memory", None)
+        app.state.lifecycle = GatewayLifecycle(
+            app.state.run_manager,
+            memory_enabled=getattr(memory_config, "enabled", False),
+            memory_timeout=getattr(memory_config, "shutdown_flush_timeout_seconds", 30.0),
+        )
         # Startup recovery: mark inflight runs whose lease has expired as error.
         # In single-worker mode (SQLite / backend=memory), no run has a lease, so
         # all inflight rows are reclaimed (unchanged behaviour). In multi-worker
@@ -1477,6 +1483,14 @@ def _require(attr: str, label: str) -> Callable[[Request], T]:
 
     dep.__name__ = dep.__qualname__ = f"get_{attr}"
     return dep
+
+
+def get_gateway_lifecycle(request: Request) -> GatewayLifecycle:
+    app = request if isinstance(request, FastAPI) else request.app
+    lifecycle = getattr(app.state, "lifecycle", None)
+    if lifecycle is None:
+        raise HTTPException(status_code=503, detail="Gateway lifecycle not available")
+    return lifecycle
 
 
 get_stream_bridge: Callable[[Request], StreamBridge] = _require("stream_bridge", "Stream bridge")

@@ -832,6 +832,38 @@ via `config.configurable.thread_id` to keep conversation history.
 
 Base URL: `/api`
 
+### Gateway drain
+
+Drain is **one-way and local to a single Gateway process**. Address each worker
+directly, not through a load balancer. Only an administrator session (normal
+CSRF checks apply) or authenticated internal caller can use these routes;
+personal access tokens cannot. Internal calls to `POST /api/lifecycle/*` with
+`X-DeerFlow-Internal-Token` still pass through `CSRFMiddleware`: send a matching
+`csrf_token` cookie and `X-CSRF-Token` header, as `ChannelManager._csrf_headers()`
+does. Restart the worker to accept runs again.
+
+1. `POST /api/lifecycle/drain` stops new admissions without cancelling existing
+   work. Repeating it returns the current snapshot without resetting failures.
+2. `GET /api/lifecycle/drain` returns the same uncached snapshot: admission
+   state (`open`, `draining` or `closed`), start time, in-flight count (including
+   admissions still being persisted), active run IDs and memory counters.
+3. `POST /api/lifecycle/wait-drained` accepts e.g. `{"timeout": 20, "flush_memory": true}`.
+   The optional timeout in seconds covers both phases; omission permits an
+   unbounded run wait and uses the configured memory flush budget. Set
+   `flush_memory` to false to wait for runs only. Waiting before drain returns
+   409. Otherwise inspect `outcome`: `drained` (200), `runs_timed_out` or
+   `memory_flush_timed_out` (504, retryable), or `memory_flush_failed` (503,
+   retained for this drain). Timeouts never force cancellation. The online
+   memory flush leaves the backend open until process shutdown.
+
+While draining, `GET /health` stays live and `GET /health/ready` reports 503
+without probing dependencies. Run creation (including resume and idempotent
+replay), steer, queue, input retry and manual scheduled triggers
+(`POST /api/scheduled-tasks/{id}/trigger`) return 503 with `detail.code` set to
+`gateway_draining` and `Retry-After: 5`. Retry on an accepting instance. Reads,
+joining or streaming existing runs, cancellation, deleting queued inputs and
+answering pending tool approvals remain available.
+
 ### Custom Agent portability
 
 `GET /api/agents/{name}/export` downloads a version-1 JSON package for a
