@@ -1670,6 +1670,10 @@ loop_detection:
 # an identity redacted before compaction renders the same token afterwards.
 pii_redaction:
   enabled: false
+  # When redaction is enabled, Coordinator file handoff is off by default.
+  # Set this to true only if opted-in Workers may receive the unredacted
+  # file (UTF-8 or base64) in model input and checkpoints.
+  # allow_raw_artifact_handoff: false
   # redact_email: true
   # redact_api_key: true
   # redact_credit_card: true

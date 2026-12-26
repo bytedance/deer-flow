@@ -49,8 +49,9 @@ Content-Type: application/json
 ```
 
 The optional `run` object accepts a positive integer `recursion_limit` and
-boolean `thinking_enabled` and `is_plan_mode` flags. Omit any field to use the
-normal run default. Each admission caps the requested recursion limit at the
+boolean `thinking_enabled` and `is_plan_mode` flags. Coordinators also support
+[file handoff](#read-a-prerequisite-file). Omit any field to use the normal
+run default. Each admission caps the requested recursion limit at the
 Gateway's current `max_recursion_limit`. The task view shows the requested
 settings in `task.run_settings`, or `null` when the task uses defaults.
 Settings are saved at creation and apply to every turn, including follow-ups,
@@ -152,11 +153,11 @@ task revision and execution state from one database snapshot.
 The task can still change after the read. If cancellation returns HTTP 409,
 fetch the task again before deciding whether to retry.
 
-A completed task links to the producing run's messages. For presented output
-files, the Gateway stores the captured bytes with their SHA-256 hashes and
-producing execution. The owner's task artifact URL continues to serve those
-bytes after the source file changes. Capture uses the existing archive budgets
-of 50 files, 50 MiB per file and 100 MiB per execution. The execution reports
+A completed task links to the producing run's messages. `present_files`
+records output paths. After the run finishes, the Gateway reads those paths
+and archives the bytes with their SHA-256 hashes and producing execution.
+The owner's task artifact URL serves that snapshot. Capture is limited to
+50 files, 50 MiB per file and 100 MiB per execution. The execution reports
 `delivery_failed` if a presented file cannot be captured.
 
 Use `GET /api/coordination/tasks/{task_id}/artifacts` to list the task's
@@ -241,3 +242,93 @@ children determine the root outcome. After restart, the
 Gateway continues from the saved decision or retries a planner interrupted
 before it committed. A replay reuses the original input message IDs. Later
 input stays in the same Task's inbox.
+
+### Read a prerequisite file
+
+Suppose one Worker prepares a quote and another totals it. Each has a separate
+workspace. Passing a path such as `/mnt/user-data/outputs/items.csv` in a reply
+does not give the second Worker the first Worker's file.
+
+The task owner opts in when creating the root task. The receiving Worker's
+model can see the unredacted file, which can also appear in tool messages
+and checkpoints. Enable this only for files you intend to share.
+
+If `pii_redaction.enabled` is true, the deployment operator must also set
+`pii_redaction.allow_raw_artifact_handoff: true` in `config.yaml`. Otherwise
+the planner accepts only text dependencies, even with the owner's opt-in.
+This exception allows the exact archived bytes in both UTF-8 and base64.
+The planner still receives redacted user text.
+
+```http
+POST /api/coordination/tasks
+Content-Type: application/json
+
+{
+  "request_id": "quote-27",
+  "coordinator": true,
+  "objective": "Have one Worker present one items.csv with amounts 100 and 200. Have a second Worker read that delivery and total the amounts.",
+  "run": {"allow_artifact_handoff": true}
+}
+```
+
+The flag gives the planner a choice. If it supplies `artifact_from` in
+`submit_task_decision`, the key must appear in that Worker's `depends_on`.
+An unrelated key triggers the planner's one retry before submission.
+For example, the planner can submit this plan.
+
+```json
+{
+  "tasks": [
+    {"key": "quote", "objective": "Write items.csv with amounts 100 and 200 and present only that file."},
+    {"key": "total", "objective": "Read the delivered file and total its amounts.", "depends_on": ["quote"], "artifact_from": "quote"}
+  ]
+}
+```
+
+Without both the flag and the selected dependency, Workers continue to receive
+prerequisite replies as text only. With a selection, the successful source
+execution must have presented exactly one file of at most 8 KiB (8,192 bytes).
+If it presented no files, several files or a larger file, the receiving task
+fails before its Run starts. Check its `execution.error`.
+
+The receiving Worker reads the same archived version the owner can download.
+If the quote changes from 100 + 200 to 100 + 800 after `present_files` but
+before capture, both see a total of 900. If the change happens after capture,
+both see 300.
+
+When preparing the receiving Worker, the Gateway pins that snapshot.
+The Worker calls `read_prerequisite_artifact` without arguments. It receives
+untrusted data encoded as UTF-8 text or base64. The tool checks the current
+plan and grant, reads the stored bytes by ID and checks their size and
+SHA-256. Replacing the working file or restarting the Gateway leaves the
+selected version unchanged. A new input to the root invalidates reads
+under the earlier plan. Revoking a grant stops subsequent reads. It
+cannot recall data already returned.
+
+The Gateway checks the deployment policy when building the receiving Worker
+and again on every read, including after a restart. A blocked handoff stops
+that Worker before its model runs. If the operator withdraws permission during
+a run or the policy becomes unreadable, the tool returns an error and leaves
+`last_read_execution_id` unchanged. Existing messages and checkpoints can
+still contain bytes returned earlier.
+
+Tool authorization and output limits still apply. If the encoded response
+exceeds the configured limit, the tool fails without returning a partial
+file or recording a successful read. A subsequent turn keeps the same
+file and the previous read ID until it reads the file again.
+
+Inspect `execution.artifact_handoff` on the receiving child in
+`GET /api/coordination/tasks/{task_id}`. It identifies the source task,
+execution, artifact, original path, size and SHA-256. Download that version
+at `GET /api/coordination/tasks/{source_task_id}/artifacts/{artifact_id}`.
+
+| Evidence | Meaning |
+| --- | --- |
+| No `artifact_handoff` | The execution has no bound file. |
+| `last_read_execution_id` is `null` | The file is bound. The host has no record of a successful read. |
+| It matches `execution.id` | The host read and checked the snapshot for this execution. |
+| It names another execution | A previous turn read the snapshot. |
+
+The read record cannot establish how the model used the file. A task can
+succeed without reading it or report an incorrect total after a successful
+read. Check the reported amount against the archived CSV independently.

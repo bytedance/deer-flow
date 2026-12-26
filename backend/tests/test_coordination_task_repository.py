@@ -562,6 +562,8 @@ async def test_coordinator_decision_is_atomic_idempotent_and_fenced(database, ch
         return
     with pytest.raises(TaskConflict, match="dependencies"):
         await workers.submit_task_decision(*args, [first, {**second, "depends_on": ["missing"]}])
+    with pytest.raises(TaskConflict):
+        await workers.submit_task_decision(*args, [first, {**second, "artifact_from": "research"}])
     assert (await workers.view("alice", task_id))["children"] == []
     await workers.set_grant("alice", task_id, None)
     with pytest.raises(PermissionError):
@@ -580,6 +582,178 @@ async def test_coordinator_decision_is_atomic_idempotent_and_fenced(database, ch
     with pytest.raises(TaskConflict, match="no longer current"):
         await workers.submit_task_decision(*args, [first, second])
     assert await workers.prepare("alice", decision["research"]) is None
+
+
+async def _stage_artifact_handoff(repo, *, files=1, content=b"\xff\x00immutable", wrong_digest=False, enabled=True, selected=True):
+    from hashlib import sha256
+
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    runs = RunRepository(repo._sessions)
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+
+    async def start(turn, run_id):
+        assignment, execution, _ = turn
+        await runs.create_thread_operation_atomic(
+            run_id,
+            thread_id=assignment["thread_id"],
+            user_id="alice",
+            owner_worker_id="gateway",
+            lease_expires_at=None,
+            idempotency_key=RUN_KEY_PREFIX + execution["id"],
+            metadata={RUN_GRANT_METADATA: grant["id"]},
+        )
+        await runs.update_status(run_id, "running")
+        return execution["id"]
+
+    root, turn = await workers.create_and_prepare("alice", "lead_agent", request_id="plan", objective="Review", initial_grant=grant, coordinator=True, run_settings={"allow_artifact_handoff": enabled})
+    plan_id = await start(turn, "planner")
+    plan_args = ("alice", root["id"], plan_id, "planner", grant["id"])
+    source = {"key": "data", "assistant_id": "lead_agent", "objective": "Produce", "depends_on": []}
+    consumer = {"key": "answer", "assistant_id": "lead_agent", "objective": "Analyze", "depends_on": ["data"], "artifact_from": "data"}
+    with pytest.raises(TaskConflict):
+        await workers.submit_task_decision(*plan_args, [source, {**consumer, "depends_on": []}])
+    if not selected:
+        consumer.pop("artifact_from")
+    ids = await workers.submit_task_decision(*plan_args, [source, consumer])
+    await runs.update_status("planner", "success")
+    delivery = await start(await workers.prepare("alice", ids["data"]), "producer")
+    await runs.update_status("producer", "success")
+    digest = sha256(b"wrong" if wrong_digest else content).hexdigest()
+    await workers.settle("alice", ids["data"], delivery, "producer", "success", [(f"/mnt/user-data/outputs/data-{index}", digest, content) for index in range(files)])
+    return SimpleNamespace(workers=workers, runs=runs, start=start, grant=grant, root=root["id"], child=ids["answer"], delivery=delivery, source=ids["data"], content=content, digest=digest)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "selected"), [(False, False), (True, False), (True, True)])
+async def test_new_coordinator_input_blocks_only_selected_artifact_handoffs(repo, enabled, selected):
+    plan = await _stage_artifact_handoff(repo, enabled=enabled, selected=selected)
+    await plan.workers.append_input("alice", plan.root, request_id="change", content="One more thing")
+    turn = await plan.workers.prepare("alice", plan.child)
+    if selected:
+        assert turn is None
+        assert (await plan.workers.view("alice", plan.child))["execution"]["status"] == "admission_failed"
+        return
+    assert turn is not None
+    assignment, frozen, *_ = await plan.workers.admission("alice", plan.child, turn[1]["id"])
+    assert "artifact_handoff" not in assignment
+    assert frozen == {"messages": [{"role": "user", "content": "Analyze"}], "collect_result": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("files", "size"), [(0, 0), (2, 1), (1, 8193)], ids=["missing", "multiple", "oversize"])
+async def test_artifact_handoff_requires_one_small_file(repo, files, size):
+    plan = await _stage_artifact_handoff(repo, files=files, content=b"x" * size)
+    assert await plan.workers.prepare("alice", plan.child) is None
+    view = await plan.workers.view("alice", plan.child)
+    assert view["task"]["status"] == "failed"
+    assert view["execution"]["error"] and view["execution"]["run_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["missing", "wrong-id", "extra-field", "wrong-project"])
+async def test_artifact_handoff_rejects_lost_or_substituted_binding(repo, cause):
+    from deerflow.persistence.coordination.model import CoordinationExecutionRow, CoordinationTaskRow
+
+    plan = await _stage_artifact_handoff(repo)
+    _, execution, _ = await plan.workers.prepare("alice", plan.child)
+    async with repo._sessions.begin() as session:
+        row = await session.get(CoordinationExecutionRow, execution["id"])
+        if cause == "wrong-project":
+            (await session.get(CoordinationTaskRow, plan.source)).project_id = "another-project"
+        elif cause == "missing":
+            row.decision = None
+        else:
+            field = "artifact_id" if cause == "wrong-id" else "content"
+            row.decision = {"artifact_handoff": {**row.decision["artifact_handoff"], field: "substituted"}}
+    if cause == "extra-field":
+        assert "artifact_handoff" not in (await plan.workers.view("alice", plan.child))["execution"]
+    with pytest.raises(TaskConflict):
+        await plan.workers.admission("alice", plan.child, execution["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["digest", "stale-plan", "cancel", "revoked", "wrong-project", "wrong-run-key"])
+async def test_artifact_handoff_rechecks_the_live_plan_on_read(repo, cause):
+    from deerflow.persistence.coordination.model import CoordinationTaskRow
+    from deerflow.persistence.run.model import RunRow
+
+    plan = await _stage_artifact_handoff(repo, wrong_digest=cause == "digest")
+    workers = plan.workers
+    execution_id = await plan.start(await workers.prepare("alice", plan.child), "reader")
+    if cause == "stale-plan":
+        await workers.append_input("alice", plan.root, request_id="change", content="Make a new plan")
+    elif cause == "cancel":
+        await workers.request_cancel("alice", plan.root, expected_revision=(await workers.get("alice", plan.root))["revision"])
+    elif cause == "revoked":
+        await workers.set_grant("alice", plan.root, None)
+    elif cause == "wrong-project":
+        async with repo._sessions.begin() as session:
+            (await session.get(CoordinationTaskRow, plan.source)).project_id = "another-project"
+    elif cause == "wrong-run-key":
+        async with repo._sessions.begin() as session:
+            (await session.get(RunRow, "reader")).idempotency_key = "unrelated"
+    with pytest.raises((PermissionError, TaskConflict)):
+        await workers.read_prerequisite_artifact("alice", plan.child, execution_id, "reader", plan.grant["id"])
+    assert (await workers.view("alice", plan.child))["execution"]["artifact_handoff"]["last_read_execution_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_artifact_handoff_follows_checkpoint_and_clarification_turns(repo):
+    plan = await _stage_artifact_handoff(repo)
+    workers, child, runs, grant = plan.workers, plan.child, plan.runs, plan.grant
+    first = await workers.prepare("alice", child)
+    assert first == await workers.prepare("alice", child)
+    (artifact,) = await workers.list_artifacts("alice", plan.source, limit=1, offset=0)
+    ref = {"source_task_id": plan.source, "source_execution_id": plan.delivery, "artifact_id": artifact["id"], "source_path": artifact["source_path"], "sha256": plan.digest, "size": len(plan.content), "last_read_execution_id": None}
+
+    async def handoff():
+        return (await workers.view("alice", child))["execution"]["artifact_handoff"]
+
+    assert await handoff() == ref
+    _, graph_input, *_ = await workers.admission("alice", child, first[1]["id"])
+    assert graph_input == {"messages": [{"role": "user", "content": "Analyze"}], "collect_result": True}
+    original = await plan.start(first, "reader")
+    read = workers.read_prerequisite_artifact
+    assert await read("alice", child, original, "reader", grant["id"]) == plan.content
+    ref["last_read_execution_id"] = original
+    assert await workers.recover_checkpoint("alice", child, original, "reader", "checkpoint")
+    await runs.update_status("reader", "interrupted")
+    second = await workers.prepare("alice", child)
+    assert await handoff() == ref
+    resumed = await plan.start(second, "resumed")
+    await workers.settle("alice", child, resumed, "resumed", "waiting_for_clarification", [])
+    await runs.update_status("resumed", "success")
+    third = await workers.resume("alice", child, key="reply", value="Check again", clarification=True, expected_execution_id=resumed)
+    assert await handoff() == ref
+    current = await plan.start(third, "answer")
+
+    args = ("alice", child, current, "answer", grant["id"])
+    with pytest.raises(TaskNotFound):
+        await read("bob", *args[1:])
+    for invalid in [(original, "reader", grant["id"]), (current, "producer", grant["id"]), (current, "answer", "stale")]:
+        with pytest.raises((PermissionError, TaskConflict)):
+            await read("alice", child, *invalid)
+    assert await read(*args) == plan.content
+    assert await read(*args) == plan.content
+    assert await handoff() == {**ref, "last_read_execution_id": current}
+    await workers.set_grant("alice", plan.root, {**grant, "id": "rotated"})
+    with pytest.raises(PermissionError):
+        await read(*args)
+    with pytest.raises(PermissionError):
+        await read(*args[:-1], "rotated")
+    await workers.settle("alice", child, current, "answer", "waiting_for_input", [], pause_kind="clarification")
+    await runs.update_status("answer", "success")
+    await workers.append_clarification("alice", child, request_id="reply-again", content="Continue", execution_id=current)
+    followup = await workers.prepare("alice", child)
+    assert (await workers.view("alice", child))["execution"]["pause_kind"] is None
+    assert await handoff() == {**ref, "last_read_execution_id": current}
+    grant["id"] = "rotated"
+    final = await plan.start(followup, "continued")
+    assert await read("alice", child, final, "continued", "rotated") == plan.content
+    assert await handoff() == {**ref, "last_read_execution_id": final}
 
 
 @pytest.mark.asyncio
