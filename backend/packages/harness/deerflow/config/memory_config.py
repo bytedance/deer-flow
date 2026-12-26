@@ -203,8 +203,8 @@ _memory_config: MemoryConfig = MemoryConfig()
 def get_memory_config() -> MemoryConfig:
     """Get the current memory configuration.
 
-    ``_memory_config`` is only refreshed as a side effect of ``get_app_config()``
-    reloading (via ``_apply_singleton_configs`` -> ``load_memory_config_from_dict``).
+    YAML reload refreshes ``_memory_config`` through ``_apply_singleton_configs``
+    and ``load_memory_config_from_dict``.
     A reader that reaches memory config without going through ``get_app_config()``
     first -- e.g. the agent factory deciding whether to bind the memory tools --
     would otherwise see a stale ``memory.mode`` after a ``config.yaml`` edit, even
@@ -218,11 +218,13 @@ def get_memory_config() -> MemoryConfig:
     break callers that expect module-level defaults (e.g. unit tests).
     """
     # Lazy import: app_config imports this module, so a top-level import cycles.
-    from .app_config import _app_config, get_app_config
+    from .app_config import _app_config, _get_process_config
 
     if _app_config is not None:
         try:
-            get_app_config()
+            # Judge settings come from YAML. Reading the managed catalog here
+            # would retry a failed decrypt on every lookup during its cooldown.
+            _get_process_config(include_managed_models=False)
         except Exception:
             # If the config file is transiently broken (invalid YAML, schema
             # violation, missing env var, etc.), keep the last-good singleton

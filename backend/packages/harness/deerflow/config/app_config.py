@@ -837,12 +837,15 @@ def get_app_config(*, use_runtime_override: bool = True) -> AppConfig:
     Credential grant checks set `use_runtime_override=False` so revocation is
     read from the operator configuration even while a run keeps its snapshot.
     """
-    global _app_config, _app_config_path, _app_config_mtime, _app_config_signature
-
     runtime_override = _current_app_config.get() if use_runtime_override else None
     if runtime_override is not None:
         return runtime_override
 
+    return _get_process_config(include_managed_models=True)
+
+
+def _get_process_config(*, include_managed_models: bool) -> AppConfig:
+    """Refresh YAML singletons independently of the optional managed catalog."""
     with _app_config_lock:
         if _app_config is not None and _app_config_is_custom:
             return _app_config
@@ -866,6 +869,9 @@ def get_app_config(*, use_runtime_override: bool = True) -> AppConfig:
                 logger.info("Extensions config changed, reloading AppConfig")
             _load_and_cache_app_config(str(resolved_path), extensions_source=current_extensions_source)
         config = _app_config
+    if not include_managed_models:
+        return config
+
     from deerflow.config.managed_models import merge_managed_models
 
     return merge_managed_models(config)

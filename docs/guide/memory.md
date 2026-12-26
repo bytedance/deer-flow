@@ -60,6 +60,39 @@ rebuilding over the original; retry after the filesystem issue is resolved.
 Hand-edited DeerMem summaries and fact Markdown files may have a leading UTF-8
 BOM; reads accept it, while writes remain BOM-free UTF-8.
 
+DeerMem extracts with the default host model — the first entry in `models` —
+unless `memory.backend_config.model` supplies its own client. That key takes a
+provider mapping with its own `model` field, not a catalog name; setting it to a
+scalar value such as `deepseek-chat` fails validation:
+
+```yaml
+memory:
+  backend_config:
+    model:
+      provider: openai
+      model: deepseek-chat
+      base_url: https://api.deepseek.com/v1
+      api_key: $DEEPSEEK_API_KEY
+```
+
+If the Gateway starts without a usable host model, add one in Settings >
+Models or repair the broken entry. The next memory operation can resume
+extraction. DeerMem checks the current process catalog before building and
+installing the client, even when a running conversation holds an older snapshot.
+
+A failed build, including the first attempt at startup, starts a 60-second
+cooldown for that model set. A different set can be tried immediately. Switching
+back to the failed set preserves its deadline. An unreadable catalog also
+triggers a 60-second wait before memory retries the read. An empty catalog
+does not start a cooldown.
+
+An explicit `memory.backend_config.host_llm: null` disables host injection.
+If you add a dedicated `memory.backend_config.model` while extraction has no
+client, extraction stays off until you restart the Gateway to load that model.
+Once installed, a client stays in use until restart, including after edits or
+credential rotation. Without a client, extraction writes nothing and logs
+`no LLM is configured`.
+
 Gateway shutdown drains memory updates before closing the backend, even when
 shutdown is cancelled. Before flushing, the Gateway cancels active runs and
 waits up to five seconds for run tasks to finish. Later updates are best-effort.
