@@ -289,6 +289,8 @@ models:
     output_version: responses/v1
 ```
 
+DeerFlow sends function tools with `strict: false` on this endpoint unless a tool sets `strict` itself, which is what `/v1/chat/completions` assumes. The Responses API would otherwise apply strict mode, in which a model can write a tool call's arguments without end.
+
 For OpenAI-compatible gateways (for example Novita or OpenRouter), keep using `langchain_openai:ChatOpenAI` and set `base_url`:
 
 > **Note:** for `langchain_openai:ChatOpenAI` the endpoint override key is `base_url` (not `api_base`). If you write `api_base` it is automatically normalized to `base_url`, and unrecognized keys are logged with a warning at model-build time. Some other model classes (e.g. `PatchedChatDeepSeek`) do use `api_base` — match the key to the class you configured.

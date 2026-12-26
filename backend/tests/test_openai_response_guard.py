@@ -257,6 +257,30 @@ async def test_str_replace_omits_only_root_oneof_on_openai_wire(use, responses, 
     assert convert_to_openai_tool(str_replace_tool) == original
 
 
+@pytest.mark.parametrize("responses", [False, True], ids=["chat", "responses"])
+def test_function_tool_is_strict_only_if_the_caller_asks(responses):
+    asked = {"type": "function", "function": {**_WRITE_FILE["function"], "name": "strict_write_file", "strict": True}}
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["tools"])
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_responses_stream(cut=False) if responses else _tool_stream("full"))
+
+    with httpx.Client(transport=httpx.MockTransport(handle), trust_env=False) as http_client:
+        model = GuardedChatOpenAI(model="test-model", api_key="sk-test", base_url="https://provider.invalid/v1", max_retries=0, streaming=True, use_responses_api=responses, http_client=http_client)
+        model.bind_tools([_WRITE_FILE, asked]).invoke("Raise the prices in billing.py")
+        flat = {"type": "function", **_WRITE_FILE["function"]}
+        model.invoke("Raise the prices in billing.py", tools=[flat])
+
+    [unset, asked_on_wire], [flat_on_wire] = sent
+    assert flat_on_wire == ({**flat, "strict": False} if responses else flat)
+    if responses:
+        assert (unset["strict"], asked_on_wire["strict"]) == (False, True)
+    else:
+        assert "strict" not in unset["function"] and asked_on_wire["function"]["strict"] is True
+    assert "strict" not in _WRITE_FILE["function"]
+
+
 def _invoke_responses(body: bytes, *, use_async: bool = False):
     transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body))
     http_client = httpx.Client(transport=transport, trust_env=False)

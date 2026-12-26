@@ -101,11 +101,25 @@ def _openai_tool_schema(tool: Any) -> Any:
     return declaration if function is tool else {**tool, "function": declaration}
 
 
+def _with_explicit_strict(tool: Any) -> Any:
+    """State ``strict: false`` on a Responses function tool whose caller chose nothing.
+
+    Responses reads a missing ``strict`` as "strict if the schema allows it", Chat
+    Completions reads it as false. In strict mode a model can write blanks into the
+    arguments without end, and the stream timeout does not see that.
+    """
+    if not isinstance(tool, dict) or tool.get("type") != "function" or "strict" in tool:
+        return tool
+    return {**tool, "strict": False}
+
+
 class GuardedChatOpenAI(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, ChatOpenAI):
     """ChatOpenAI with typed handling for empty choices and truncated tool-call streams."""
 
     def _get_request_payload(self, input_: LanguageModelInput, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         if tools := payload.get("tools"):
-            payload["tools"] = [_openai_tool_schema(tool) for tool in tools]
+            tools = [_openai_tool_schema(tool) for tool in tools]
+            # Only a Responses payload has ``input``.
+            payload["tools"] = [_with_explicit_strict(tool) for tool in tools] if "input" in payload else tools
         return payload
