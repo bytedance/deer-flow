@@ -1,13 +1,14 @@
 import type { Message } from "@langchain/langgraph-sdk";
-import { expect, rs, test } from "@rstest/core";
+import { expect, onTestFinished, rs, test } from "@rstest/core";
 import {
   focusManager,
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { TokenUsageIndicator } from "@/components/workspace/token-usage-indicator";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { selectHeaderTokenUsage } from "@/core/messages/usage";
@@ -15,11 +16,16 @@ import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import { useSubagentBatches } from "@/core/subagent-batches/hooks";
 import {
   STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS,
+  invalidateStoppedThreadCaches,
+  stopThreadAndInvalidateCaches,
   useActiveThreadTokenUsage,
   useThreadStream,
   useThreadTokenUsage,
 } from "@/core/threads/hooks";
-import { threadTokenUsageToTokenUsage } from "@/core/threads/token-usage";
+import {
+  threadTokenUsageQueryKey,
+  threadTokenUsageToTokenUsage,
+} from "@/core/threads/token-usage";
 import type { AgentThreadState, GoalState } from "@/core/threads/types";
 
 type StreamOptions = {
@@ -142,72 +148,16 @@ test("slow header and settled reads advance while batch counts keep changing", a
   }
 });
 
-test("disabled run tracking preserves visible usage while a tracked zero replaces it", async () => {
-  const client = new QueryClient();
-  const messages = [
-    {
-      type: "ai",
-      content: "Previous reply",
-      usage_metadata: { input_tokens: 57, output_tokens: 11, total_tokens: 68 },
-    },
-  ] as Message[];
-  let tracked = true;
-  let total = 0;
-  rs.useFakeTimers({
-    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
-  });
-  rs.stubGlobal("fetch", async () =>
-    Response.json({
-      thread_id: "A",
-      active_usage_tracked: tracked,
-      total_tokens: total,
-      total_input_tokens: total,
-      total_output_tokens: 0,
-    }),
-  );
-  const { result, unmount } = renderHook(
-    () =>
-      selectHeaderTokenUsage({
-        activeUsage: useActiveThreadTokenUsage("A", true),
-        backendUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-        messages,
-      })?.totalTokens,
-    {
-      wrapper: ({ children }) =>
-        createElement(QueryClientProvider, { client }, children),
-    },
-  );
-  try {
-    const tick = async (ms: number) => {
-      await act(async () => {
-        await rs.advanceTimersByTimeAsync(ms);
-      });
-    };
-    await tick(10);
-    expect(result.current).toBe(0);
-    tracked = false;
-    await tick(5000);
-    expect(result.current).toBe(68);
-    // A thread can still have usage recorded before tracking was disabled.
-    total = 42;
-    await tick(5000);
-    expect(result.current).toBe(68);
-    tracked = true;
-    await tick(5000);
-    expect(result.current).toBe(42);
-  } finally {
-    unmount();
-    client.clear();
-    rs.unstubAllGlobals();
-    rs.useRealTimers();
-  }
-});
-
 function mockUsageRequests() {
   const requests: {
     active: boolean;
     signal: AbortSignal;
-    reply: (total: number | null, status?: number) => void;
+    reply: (
+      total: number | null,
+      status?: number,
+      tracked?: boolean,
+      owner?: string,
+    ) => void;
   }[] = [];
   rs.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
@@ -220,11 +170,12 @@ function mockUsageRequests() {
         requests.push({
           active: url.endsWith("?include_active=true"),
           signal: signal!,
-          reply: (total, status = 200) =>
+          reply: (total, status = 200, tracked, owner = threadId) =>
             resolve(
               Response.json(
                 {
-                  thread_id: threadId,
+                  thread_id: owner,
+                  active_usage_tracked: tracked,
                   total_tokens: total,
                   total_input_tokens: total,
                   total_output_tokens: 0,
@@ -243,50 +194,378 @@ function mockUsageRequests() {
   return { requests, tick };
 }
 
-test("stream end refreshes a pending first settled read without cached usage", async () => {
+function mountUsage(show = true) {
   const client = new QueryClient();
   const { requests, tick } = mockUsageRequests();
-  const { result, rerender, unmount } = renderHook(
-    (live: boolean) => {
-      const settled = useThreadTokenUsage("A");
-      const active = useActiveThreadTokenUsage("A", live);
-      return active?.totalTokens ?? settled.data?.total_tokens;
-    },
-    {
-      initialProps: true,
-      wrapper: ({ children }) =>
-        createElement(QueryClientProvider, { client }, children),
-    },
+  const queryKey = threadTokenUsageQueryKey("A");
+  const reads = () => requests.filter((r) => !r.active);
+  const latest = () => reads().at(-1)!;
+  const message = (total: number) =>
+    ({
+      type: "ai",
+      content: "Reply",
+      usage_metadata: {
+        input_tokens: total,
+        output_tokens: 0,
+        total_tokens: total,
+      },
+    }) as Message;
+  const messages = [message(68)];
+  let pending = 11;
+  let refetch: ReturnType<typeof useThreadTokenUsage>["refetch"];
+  function Header({ live, visible }: { live: boolean; visible: boolean }) {
+    const settled = useThreadTokenUsage("A");
+    refetch = settled.refetch;
+    return (
+      <TokenUsageIndicator
+        enabled
+        threadId="A"
+        isStreamActive={live}
+        messages={messages}
+        pendingMessages={live ? [message(pending)] : []}
+        backendUsage={threadTokenUsageToTokenUsage(settled.data)}
+        preferences={{ headerTotal: visible, inlineMode: "off" }}
+        onPreferencesChange={() => undefined}
+      />
+    );
+  }
+  const header = (live: boolean, visible = true) => (
+    <Header live={live} visible={visible} />
   );
-  try {
-    const first = requests.find((request) => !request.active)!;
-    requests.find((request) => request.active)!.reply(33);
-    await tick();
-    expect(result.current).toBe(33);
-
-    rerender(false);
-    await tick(STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS - 1);
-    expect(requests).toHaveLength(2);
-    expect(first.signal.aborted).toBe(false);
-
-    // With no cached data, a plain refetch would reuse the old promise.
-    await tick();
-    expect(requests).toHaveLength(3);
-    expect(first.signal.aborted).toBe(true);
-    expect(requests[2]!.active).toBe(false);
-    requests[2]!.reply(48);
-    await tick();
-    expect(result.current).toBe(48);
-    first.reply(17);
-    await tick();
-    expect(result.current).toBe(48);
-  } finally {
+  const { getByRole, rerender, unmount } = render(header(true, show), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>
+        <I18nContext.Provider
+          value={{ locale: "en-US", setLocale: () => undefined, t: enUS }}
+        >
+          {children}
+        </I18nContext.Provider>
+      </QueryClientProvider>
+    ),
+  });
+  const update = (live: boolean, visible = true) =>
+    rerender(header(live, visible));
+  onTestFinished(() => {
     unmount();
     client.clear();
     rs.unstubAllGlobals();
     rs.useRealTimers();
-  }
+  });
+  const delay = STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS;
+  return {
+    client,
+    queryKey,
+    requests,
+    reads,
+    latest,
+    tick,
+    update,
+    unmount,
+    delay,
+    setPending: (value: number) => {
+      pending = value;
+      update(true);
+    },
+    first: latest(),
+    refetch: () => refetch(),
+    active: () => requests.filter((r) => r.active).at(-1)!,
+    check: (total: number | string) =>
+      expect(getByRole("button").textContent).toBe("Tokens" + total),
+    stop: () => stopThreadAndInvalidateCaches(client, () => undefined, "A"),
+    notify: () => invalidateStoppedThreadCaches(client, "A"),
+    finish: async () => {
+      const before = latest();
+      update(false);
+      await tick(delay);
+      expect(latest()).not.toBe(before);
+      return latest();
+    },
+  };
+}
+
+test("disabled run tracking preserves visible usage while a tracked zero replaces it", async () => {
+  const view = mountUsage();
+  view.first.reply(0);
+  view.active().reply(0, 200, true);
+  await view.tick();
+  view.check(0);
+  await view.tick(5000);
+  view.active().reply(0, 200, false);
+  await view.tick();
+  view.check(68);
+  await view.tick(5000);
+  view.active().reply(42, 200, false);
+  await view.tick();
+  view.check(68);
+  view.notify();
+  view.latest().reply(42);
+  await view.tick();
+  view.check(53);
+  await view.tick(5000);
+  view.active().reply(42, 200, true);
+  await view.tick();
+  view.check(42);
+  await view.tick(5000);
+  view.notify();
+  view.latest().reply(100);
+  view.setPending(13);
+  view.active().reply(null, 503);
+  await view.tick();
+  view.check(113);
 });
+
+test.each(["before", "after", "throughout"])(
+  "settles a polled stream when the header is hidden %s stream completion",
+  async (when) => {
+    const polled = when !== "throughout";
+    const view = mountUsage(polled);
+    view.first.reply(100);
+    if (polled) view.active().reply(160);
+    await view.tick();
+    view.check(polled ? 160 : "Off");
+    if (when === "before") {
+      view.update(true, false);
+      await view.tick(5000);
+      expect(view.requests).toHaveLength(2);
+    }
+    view.update(false, when === "after");
+    await view.tick(500);
+    if (when === "after") {
+      view.update(false, false);
+      view.update(false);
+    }
+    await view.tick(view.delay - 500);
+    expect(view.requests).toHaveLength(polled ? 3 : 1);
+    if (polled) view.latest().reply(144);
+    await view.tick();
+    view.update(false);
+    view.check(polled ? 144 : 100);
+  },
+);
+
+test.each(["tracked", "untracked", "poll error"])(
+  "settled zero after %s",
+  async (mode) => {
+    const tracked = mode !== "untracked";
+    const view = mountUsage();
+    view.first.reply(100);
+    view.active().reply(160, 200, tracked);
+    await view.tick();
+    view.check(tracked ? 160 : 111);
+    if (mode === "poll error") {
+      await view.tick(5000);
+      view.active().reply(null, 503);
+      await view.tick();
+      view.check(111);
+    }
+    const final = await view.finish();
+    final.reply(0);
+    await view.tick();
+    view.check(tracked ? 0 : 68);
+  },
+);
+
+test.each(["stop first", "stream end first", "no polling"])(
+  "Stop and stream end share one final usage read (%s)",
+  async (order) => {
+    const view = mountUsage(order !== "no polling");
+    view.first.reply(100);
+    await view.tick();
+    if (order === "stream end first") view.update(false);
+    await view.stop();
+    if (order !== "stream end first")
+      view.update(false, order !== "no polling");
+    view.latest().reply(100);
+    await view.tick(view.delay);
+    expect(view.reads()).toHaveLength(3);
+    expect(view.latest().signal.aborted).toBe(false);
+    view.latest().reply(144);
+    await view.tick();
+    view.update(false);
+    view.check(144);
+  },
+);
+
+test("stream end refreshes a pending first settled read without cached usage", async () => {
+  const view = mountUsage();
+  view.active().reply(33);
+  await view.tick();
+  view.check(33);
+  view.notify();
+  view.update(false);
+  await view.tick(view.delay - 1);
+  expect(view.requests).toHaveLength(2);
+  await view.tick();
+  expect(view.reads()).toHaveLength(2);
+  expect(view.first.signal.aborted).toBe(false);
+  view.latest().reply(48);
+  await view.tick();
+  view.check(48);
+  expect(view.first.signal.aborted).toBe(true);
+  view.first.reply(17);
+  await view.tick();
+  view.check(48);
+});
+
+test.each(["cold", "before", "after"])(
+  "a failed final refresh preserves a successful ordinary read (%s)",
+  async (order) => {
+    const view = mountUsage();
+    if (order !== "cold") view.first.reply(100);
+    view.active().reply(160);
+    await view.tick();
+    view.check(160);
+    view.notify();
+    const first = view.latest();
+    if (order === "before") first.reply(144);
+    const delayed = await view.finish();
+    delayed.reply(null, 503);
+    await view.tick();
+    expect(first.signal.aborted).toBe(false);
+    if (order !== "before") first.reply(order === "cold" ? 58 : 144);
+    await view.tick();
+    view.check(order === "cold" ? 58 : 144);
+  },
+);
+
+test.each(["early", "late", "stop", "newer"])(
+  "another completion signal preserves the latest successful read (%s)",
+  async (order) => {
+    const view = mountUsage();
+    view.first.reply(100);
+    await view.tick();
+    const pending = await view.finish();
+    if (order === "early") {
+      pending.reply(144);
+      await view.tick();
+      view.check(144);
+    }
+    if (order === "stop") await view.stop();
+    else view.notify();
+    expect(view.latest()).not.toBe(pending);
+    view.latest().reply(91, order === "newer" ? 200 : 503);
+    await view.tick();
+    if (order !== "early") pending.reply(144);
+    await view.tick();
+    if (order === "stop") {
+      await view.tick(view.delay);
+      view.latest().reply(null, 503);
+      await view.tick();
+    }
+    view.check(order === "newer" ? 91 : 144);
+  },
+);
+
+test.each(["current", "foreign", "detached", "unavailable", "replaced"])(
+  "a final read respects the current query (%s)",
+  async (state) => {
+    const view = mountUsage();
+    const next = await view.finish();
+    view.first.reply(144);
+    await view.tick();
+    view.check(144);
+    if (state === "detached") view.unmount();
+    if (state === "replaced") {
+      view.client.removeQueries({ queryKey: view.queryKey });
+      view.client.setQueryData(view.queryKey, { total_tokens: 88 });
+    }
+    next.reply(
+      171,
+      state === "unavailable" ? 403 : 200,
+      undefined,
+      state === "foreign" ? "B" : "A",
+    );
+    await view.tick();
+    if (state === "unavailable")
+      expect(view.client.getQueryData(view.queryKey)).toBeNull();
+    else
+      expect(view.client.getQueryData(view.queryKey)).toMatchObject({
+        total_tokens:
+          state === "replaced" ? 88 : state === "current" ? 171 : 144,
+      });
+    if (state === "detached" || state === "replaced")
+      expect(next.signal.aborted).toBe(true);
+  },
+);
+
+test.each(["before", "during", "after"])(
+  "delayed replies across consecutive turns (%s)",
+  async (order) => {
+    const view = mountUsage();
+    const first = await view.finish();
+    if (order === "before") {
+      first.reply(171);
+      await view.tick();
+      view.check(171);
+    }
+    view.update(true);
+    const second = await view.finish();
+    if (order === "during") {
+      first.reply(171);
+      await view.tick();
+      view.check(171);
+    }
+    second.reply(219);
+    await view.tick();
+    view.check(219);
+    if (order === "after") first.reply(171);
+    await view.tick();
+    view.check(219);
+  },
+);
+
+test.each([
+  [true, 200],
+  [true, 503],
+  [false, 200],
+  [false, 503],
+] as const)(
+  "a newer ordinary read wins only on success (replies first: %s, status: %s)",
+  async (first, status) => {
+    const view = mountUsage();
+    const correction = await view.finish();
+    view.first.reply(144);
+    await view.tick();
+    view.check(144);
+    void view.client.invalidateQueries({ queryKey: view.queryKey });
+    const newer = view.latest();
+    if (first) {
+      newer.reply(192, status);
+      await view.tick();
+      view.check(status === 200 ? 192 : 144);
+    }
+    correction.reply(171);
+    await view.tick();
+    if (!first) {
+      view.check(171);
+      expect(newer.signal.aborted).toBe(false);
+      newer.reply(192, status);
+      await view.tick();
+    }
+    view.check(status === 200 ? 192 : 171);
+  },
+);
+
+test.each(["early", "late", "newer"])(
+  "opening the context ring preserves a successful settlement (%s)",
+  async (order) => {
+    const view = mountUsage();
+    view.first.reply(100);
+    await view.tick();
+    const final = await view.finish();
+    if (order === "early") {
+      final.reply(144);
+      await view.tick();
+    }
+    void view.refetch();
+    expect(view.latest()).not.toBe(final);
+    view.latest().reply(192, order === "newer" ? 200 : 503);
+    await view.tick();
+    if (order !== "early") final.reply(144);
+    await view.tick();
+    view.check(order === "newer" ? 192 : 144);
+  },
+);
 
 test("active usage follows visibility and ignores late responses after switching or restarting", async () => {
   const client = new QueryClient();

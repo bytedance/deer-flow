@@ -119,7 +119,7 @@ Use `/compact` in the Web UI composer to summarize older context for the current
 
 Manual compaction also returns HTTP 409 when execution is pending or the checkpoint is unavailable, so it cannot confirm the thread is idle.
 
-While a reply is streaming and the header total is enabled, the visible chat checks the Gateway every five seconds for thread usage, including sub-agent usage already reported to the parent run. A sub-agent card can update before that usage reaches the thread total. The header returns to settled usage when streaming ends.
+While a reply is streaming and the header total is enabled, the visible chat checks the Gateway every five seconds for thread usage, including sub-agent usage already reported to the parent run. A sub-agent card can update before that usage reaches the thread total. When streaming ends or you stop the reply, the header and its menu return to settled usage. A follow-up read checks for a late update. If it fails, an earlier successful read can still supply the total. A tracked total can decrease, including to zero.
 
 If `run_events.track_token_usage` is off, the Gateway marks active snapshots with `active_usage_tracked: false`. The header keeps using settled usage plus visible in-flight usage, or visible messages alone when no settled usage is available.
 

@@ -58,10 +58,10 @@ export function TokenUsageIndicator({
   className,
 }: TokenUsageIndicatorProps) {
   const { t } = useI18n();
-  const activeUsage = useActiveThreadTokenUsage(
-    enabled && preferences.headerTotal ? threadId : undefined,
-    isStreamActive,
-  );
+  const activeUsage = useActiveThreadTokenUsage(threadId, isStreamActive, {
+    enabled: enabled && preferences.headerTotal,
+    settled: backendUsage,
+  });
 
   const usage = useMemo(
     () =>
