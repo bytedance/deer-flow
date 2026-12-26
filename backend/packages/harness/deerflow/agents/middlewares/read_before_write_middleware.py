@@ -251,6 +251,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             try:
                 with sandbox_authorization_scope(request.runtime):
                     with self._lock_for(request, path):
+                        if (blocked := self._check_str_replace_placeholder(request, path)) is not None:
+                            return normalize_tool_result(blocked)
                         if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
                             with self._batch_version_check(request, path):
                                 return handler(request)
@@ -292,6 +294,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     lock = self._lock_for(request, path)
                     await _acquire_gate_lock(lock)
                     try:
+                        if (blocked := self._check_str_replace_placeholder(request, path)) is not None:
+                            return normalize_tool_result(blocked)
                         if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
                             with self._batch_version_check(request, path):
                                 return await handler(request)
@@ -372,18 +376,42 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         finally:
             _BATCH_VERSION_CHECK.reset(token)
 
+    @staticmethod
+    def _str_replace_placeholder_error(args: dict[str, Any]) -> str | None:
+        if "edits" in args:
+            edits = args.get("edits")
+            if not isinstance(edits, list):
+                return None
+            for index, edit in enumerate(edits, 1):
+                if not isinstance(edit, dict):
+                    continue
+                new_str = edit.get("new_str")
+                if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument=f"str_replace edit {index} new_str")) is not None:
+                    return error
+            return None
+        new_str = args.get("new_str")
+        if isinstance(new_str, str):
+            return elision_placeholder_error(new_str, argument="str_replace new_str")
+        return None
+
+    def _check_str_replace_placeholder(self, request: ToolCallRequest, path: str) -> ToolMessage | None:
+        tool_call = request.tool_call
+        if tool_call.get("name") != "str_replace":
+            return None
+        args = tool_call.get("args")
+        if not isinstance(args, dict):
+            return None
+        if (error := self._str_replace_placeholder_error(args)) is None:
+            return None
+        # Stamp WRITE_BLOCK_KEY via _blocked_result so oversized arguments (e.g. old_str or
+        # edits[*].old_str) on this refused call are still elided from later model requests.
+        return self._blocked_result(tool_call, path, error)
+
     def _check_write_gate(self, request: ToolCallRequest) -> ToolMessage | None:
         tool_call = request.tool_call
         path = self._requested_path(request)
         if path is None:
             return None
-        tool_name = str(tool_call.get("name", "write"))
-        if tool_name == "str_replace":
-            new_str = tool_call["args"].get("new_str")
-            if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument="str_replace new_str")) is not None:
-                # Stamp WRITE_BLOCK_KEY via _blocked_result so oversized arguments (e.g. old_str)
-                # on this refused call are still elided from later model requests.
-                return self._blocked_result(tool_call, path, error)
         try:
             current = self._content_reader(request.runtime, path)
         except FileNotFoundError:
