@@ -155,6 +155,7 @@ ensure_env_files() {
 # `environment:` entries (defaulting to nginx and to empty) outrank the same keys
 # loaded through env_file and would replace the operator's values. An empty
 # PROVISIONER_API_KEY makes the provisioner reject every /api/* request.
+# BIND_HOST and PORT pick the published nginx address, as they do for `make up`.
 #
 # Compose parses .env itself: a stub project rendered with --env-file reports
 # each value, so `export KEY=value`, `KEY = value`, quotes and inline comments
@@ -172,7 +173,7 @@ load_proxy_env_from_dotenv() {
         return
     fi
 
-    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY; do
+    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY BIND_HOST PORT; do
         # A dotenv entry spells out its key, so a file that never names the key
         # cannot set it, and the common case needs no Compose call.
         if [ -z "${!var+x}" ] && grep -qF -- "$var" "$env_file"; then
@@ -371,6 +372,16 @@ init() {
     echo -e "${YELLOW}Next step: make docker-start${NC}"
 }
 
+# The URL nginx answers on: the published BIND_HOST, or localhost when nginx
+# listens on loopback or on every interface. Call after load_proxy_env_from_dotenv.
+app_url() {
+    local host="${BIND_HOST:-127.0.0.1}"
+    case "$host" in
+        127.0.0.1|0.0.0.0|localhost) host=localhost ;;
+    esac
+    printf 'http://%s:%s' "$host" "${PORT:-2026}"
+}
+
 # Start Docker development environment
 start() {
     local sandbox_mode
@@ -476,8 +487,8 @@ start() {
     echo "  DeerFlow Docker is starting!"
     echo "=========================================="
     echo ""
-    echo "  🌐 Application: http://localhost:2026"
-    echo "  📡 API Gateway: http://localhost:2026/api/*"
+    echo "  🌐 Application: $(app_url)"
+    echo "  📡 API Gateway: $(app_url)/api/*"
     echo "  🤖 Runtime:     Gateway embedded"
     echo "  API:            /api/langgraph/* → Gateway"
     echo ""
@@ -607,11 +618,12 @@ restart() {
     echo "========================================"
     echo ""
     echo -e "${BLUE}Restarting containers...${NC}"
+    load_proxy_env_from_dotenv
     cd "$DOCKER_DIR" && $COMPOSE_CMD restart
     echo ""
     echo -e "${GREEN}✓ Docker services restarted${NC}"
     echo ""
-    echo "  🌐 Application: http://localhost:2026"
+    echo "  🌐 Application: $(app_url)"
     echo "  📋 View logs: make docker-logs"
     echo ""
 }
