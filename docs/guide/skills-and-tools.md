@@ -321,6 +321,8 @@ File reads accept raw repository-relative paths and preserve spaces, Unicode,
 Directory listings ask for the repository's own default branch, so a repository that
 uses neither `main` nor `master` reports its current tree instead of a stale branch.
 They indicate when GitHub or the local output limit truncates the listing.
+The tree view quotes names containing nonprintable characters or backslashes
+and escapes them so each entry stays on one line. Use the original path for file reads.
 The `issues` command excludes pull requests and follows additional pages to fill
 its requested issue limit; the `prs` command remains available for pull requests.
 
@@ -751,7 +753,12 @@ Then make sure DeerFlow is running (default at `http://localhost:2026`) and use 
 DEERFLOW_URL=http://localhost:2026            # Unified proxy base URL
 DEERFLOW_GATEWAY_URL=http://localhost:2026    # Gateway API
 DEERFLOW_LANGGRAPH_URL=http://localhost:2026/api/langgraph  # LangGraph API
+DEERFLOW_TOKEN=dfp_...                        # Personal access token, needed when authentication is on
+export DEERFLOW_TOKEN
 ```
+
+Export these variables before starting Claude Code or running the skill's scripts; a plain
+shell assignment is not passed on to them.
 
 See [`skills/public/claude-to-deerflow/SKILL.md`](../../skills/public/claude-to-deerflow/SKILL.md) for the full API reference.
 

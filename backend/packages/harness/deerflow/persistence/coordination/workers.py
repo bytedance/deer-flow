@@ -904,19 +904,24 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             return True
 
     async def accept_chat(self, owner, task_id, *, key, content, question_execution, allow_reopen=False, reopen_grant=None):
-        """Accept a chat once, either as an explicit reply or as an ordered inbox entry."""
+        """Accept a chat once, returning ``(turn, sequence, reused)``.
+
+        ``reused`` is True only when ``key`` had already been accepted for the
+        same input or response before this transaction.
+        """
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             if receipt := await self._matching_input(session, task_id, key, content):
-                return None, receipt["sequence"]
+                return None, receipt["sequence"], True
             previous = await session.scalar(self._latest(task_id)) if question_execution else None
             if previous is not None and previous.id != question_execution:
                 previous = None
+            resumed = await session.scalar(select(Execution.id).filter_by(task_id=task_id, resume_key=key)) is not None
             turn = await self._response_turn(session, task, previous, key=key, payload=self._response_payload(content, clarification=True), required_status=WAITING_FOR_CLARIFICATION)
             if turn is not None:
-                return turn, None
+                return turn, None, resumed
             receipt = await self._append_input_locked(session, task, key, content, allow_reopen=allow_reopen, reopen_grant=reopen_grant)
-            return None, receipt["sequence"]
+            return None, receipt["sequence"], False
 
     async def recover_checkpoint(self, owner, task_id, execution_id, run_id, checkpoint_id):
         """Freeze a single successor for a known stopped run and pinned checkpoint."""
