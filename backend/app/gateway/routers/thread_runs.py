@@ -72,6 +72,7 @@ from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
     RUN_FAILED_FALLBACK_MESSAGE,
     STEP_LIMIT_FALLBACK_MESSAGE,
+    _refresh_store_backed_run,
     build_thread_checkpoint_state_accessor,
     format_step_limit_fallback_message,
     read_wait_run_result,
@@ -218,36 +219,6 @@ def _scope_http_run_idempotency_key(request: Request, thread_id: str, key: str |
         return "internal-run:" + hashlib.sha256(f"{owner_id}\0{key}".encode()).hexdigest()
     digest = hashlib.sha256(f"{owner_id}\0{thread_id}\0{key}".encode()).hexdigest()
     return f"http-run:{digest}"
-
-
-async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
-    if not getattr(record, "store_only", False):
-        return record
-    store = getattr(run_mgr, "_store", None)
-    get = getattr(store, "get", None)
-    if get is None:
-        return record
-    try:
-        row = get(record.run_id)
-        if hasattr(row, "__await__"):
-            row = await row
-    except Exception:
-        logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
-        return record
-    if not isinstance(row, dict):
-        return record
-    raw_status = row.get("status")
-    if raw_status:
-        try:
-            record.status = RunStatus(raw_status)
-        except ValueError:
-            pass
-    if "error" in row:
-        record.error = row.get("error")
-    if "stop_reason" in row:
-        record.stop_reason = row.get("stop_reason")
-    return record
 
 
 def _is_duration_only_checkpoint(checkpoint_tuple: Any, history_index: dict[tuple[str, str], Any], versions=None, parent_versions=None) -> bool:

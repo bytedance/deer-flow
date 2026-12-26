@@ -27,12 +27,12 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import Hashable
-from typing import Any, Literal
+from collections.abc import Hashable, Iterable, Sequence
+from typing import Any, Literal, NamedTuple
 
 from pydantic import ValidationError
 
-from deerflow.config.agents_config import AgentConfig
+from deerflow.config.agents_config import AgentConfig, AgentDefinition
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,30 @@ class AgentExistsError(Exception):
     """Raised by :meth:`AgentStore.create` when ``(user_id, name)`` already exists."""
 
 
+class AgentShareConflictError(Exception):
+    """Raised by :meth:`AgentStore.set_shares` when a group already gets another owner's agent of that name."""
+
+
+class AgentSharingUnsupportedError(Exception):
+    """Raised by the share methods of a backend that cannot share agents."""
+
+
+class AgentShare(NamedTuple):
+    """One group an agent is shared with, as asserted by one OIDC provider."""
+
+    provider: str
+    group: str
+
+
 class AgentStore(abc.ABC):
+    """Agent definitions by ``(user_id, name)``.
+
+    Every method except :meth:`shared_owner`, :meth:`get_shared` and
+    :meth:`list_shared` sees only the agents ``user_id`` owns, so a write can
+    never reach a shared agent through a member. The loaders in
+    ``config/agents_config.py`` add the shared agents to the read path.
+    """
+
     @abc.abstractmethod
     def get(self, name: str, *, user_id: str | None = None) -> AgentConfig:
         """Return the agent's config.
@@ -102,9 +125,17 @@ class AgentStore(abc.ABC):
     def get_soul(self, name: str, *, user_id: str | None = None) -> str | None:
         """Return the agent's ``SOUL.md`` content, or ``None`` if unset/empty."""
 
+    def get_definition(self, name: str, *, user_id: str | None = None) -> AgentDefinition:
+        """Return config and SOUL together; the db backend reads both from one row. Raises like :meth:`get`."""
+        return AgentDefinition(self.get(name, user_id=user_id), self.get_soul(name, user_id=user_id))
+
     @abc.abstractmethod
     def list(self, *, user_id: str | None = None) -> list[AgentConfig]:
         """Return every custom agent owned by ``user_id``, sorted by name."""
+
+    def list_definitions(self, *, user_id: str | None = None) -> Sequence[AgentDefinition]:
+        """Return :meth:`list` with each agent's SOUL."""
+        return [AgentDefinition(config, self.get_soul(config.name, user_id=user_id)) for config in self.list(user_id=user_id)]
 
     @abc.abstractmethod
     def list_all(self) -> list[tuple[str, AgentConfig]]:
@@ -126,13 +157,15 @@ class AgentStore(abc.ABC):
         """
 
     @abc.abstractmethod
-    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
+    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         """Write an agent's config and/or soul (upsert).
 
         ``config`` / ``soul`` are each independently optional: ``None`` means
         "leave that part unchanged" — the agents router updates config only when
         a config field changed, and soul only when one was supplied. Creates the
         record if it does not exist (the ``setup_agent`` / first-write path).
+        With ``must_exist`` it raises :class:`FileNotFoundError` instead, so an
+        edit can never leave ``user_id`` with an agent they did not create.
         """
 
     @abc.abstractmethod
@@ -148,3 +181,37 @@ class AgentStore(abc.ABC):
         backends (mtime triples for ``file``; a deterministic digest of stored
         agent contents for ``db``).
         """
+
+    def shared_owner(self, name: str, *, user_id: str | None = None) -> str | None:
+        """Return the owner of the agent ``name`` that a group share gives ``user_id``.
+
+        ``None`` when nothing is shared under that name, and when ``user_id``
+        owns an agent of that name: the own agent wins.
+        """
+        return None
+
+    def get_shared(self, name: str, *, user_id: str | None = None) -> AgentDefinition | None:
+        """Return the agent :meth:`shared_owner` resolves for ``user_id``.
+
+        It comes from the row the membership and share query selected, so a
+        concurrent unshare and edit can never surface a revision that was not shared.
+        """
+        return None
+
+    def list_shared(self, *, user_id: str | None = None) -> Sequence[AgentDefinition]:
+        """Return the agents :meth:`shared_owner` resolves for ``user_id``, sorted by name."""
+        return []
+
+    def get_shares(self, name: str, *, user_id: str | None = None) -> list[AgentShare]:
+        """Return the groups the agent is shared with. Raises :class:`FileNotFoundError`."""
+        raise AgentSharingUnsupportedError
+
+    def set_shares(self, name: str, shares: Iterable[AgentShare], *, user_id: str | None = None) -> None:
+        """Replace the groups the agent is shared with.
+
+        Raises :class:`FileNotFoundError` for an unknown agent and
+        :class:`AgentShareConflictError` when one of the groups already gets an
+        agent of this name from another owner. A share whose owner is no longer
+        an enabled admin has no effect and is replaced instead.
+        """
+        raise AgentSharingUnsupportedError

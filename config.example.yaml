@@ -1592,12 +1592,10 @@ tool_artifacts:
 # ============================================================================
 # Suggestions Configuration
 # ============================================================================
-# Configure whether the agent automatically generates follow-up question
-# suggestions at the end of each response.
-
+# Show one editable next-message suggestion in the empty composer when a
+# successful reply has a clear next step.
 suggestions:
   enabled: true
-  max_suggestions: 3
 
 
 # ============================================================================
@@ -4018,6 +4016,7 @@ authorization:
 #         # allowed_email_domains:          # Restrict to specific email domains
 #         #   - example.com
 #         admin_emails: []                 # Auto-grant admin role to these emails
+#         # groups_claim: groups          # Claim that lists the user's groups, read at every login; lets admins share agents with groups
 #
 #         # Security features (enabled by default):
 #         pkce_enabled: true               # PKCE (S256) for authorization code flow

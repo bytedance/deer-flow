@@ -45,6 +45,12 @@ class OIDCProviderConfig(BaseModel):
         description="Users with these email addresses are automatically granted the admin role on first login",
     )
 
+    groups_claim: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Name of the claim that lists the user's groups (e.g. 'groups'). Read at every SSO login; unset stores no groups.",
+    )
+
     # ── PKCE / nonce ──────────────────────────────────────────────────
     pkce_enabled: bool = Field(default=True, description="Enable PKCE (S256) for the authorization code flow")
     nonce_enabled: bool = Field(default=True, description="Include and validate the nonce claim in ID tokens")

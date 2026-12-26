@@ -54,7 +54,7 @@ recursion_limit = max_turns × (每轮节点数) + (每次调用一次性节点�
 
 每轮节点数等于中间件链上实现了 `before_model` / `after_model` 的钩子数再加 2（模型节点和工具节点）；一次性节点数等于 `before_agent` / `after_agent` 钩子数。因此配置 150 轮就真的能得到 150 轮，不会因为中间件多而提前耗尽。
 
-轮次用尽时执行器捕获 `GraphRecursionError`，保留最后一段助手文本作为部分结果并标记 `turn_capped`。
+到最后一轮时，运行时会提示子 Agent 不要再调用工具、直接写报告，这样前面查到的内容仍能交给 Lead Agent，结果标记为 `turn_capped`。只配置 1 轮的子 Agent 不会收到这条提示。如果模型仍然调用工具，执行器会捕获 `GraphRecursionError`，退回到使用最后一条消息里的文本。
 
 执行超时从容量控制器分配槽位时开始计算，包含最终结果的处理时间。排队等待由 `queue_timeout_seconds` 单独约束。执行超时后，即使子 Agent 已准备发布成功结果，也会报告 `timed_out`。轮次和超时是两条独立的轴：调大 `max_turns` 时通常要同步调大 `timeout_seconds`，否则失败只是从轮次换成了超时。
 

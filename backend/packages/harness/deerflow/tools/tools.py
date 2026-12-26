@@ -318,17 +318,23 @@ def get_available_tools(
                 owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
                 personal_owner = owner if isinstance(personal_mcp_user_id, _AutoSentinel) else personal_mcp_user_id
 
+                def resolve_selection(deployment: ExtensionsConfig):
+                    try:
+                        return resolve_mcp_selection(personal_owner, deployment, mcp_plugins), True
+                    except Exception as exc:
+                        logger.warning("Could not load personal MCP config (%s)", type(exc).__name__)
+                        return resolve_mcp_selection(None, deployment, mcp_plugins), False
+
+                def retry_selection(deployment: ExtensionsConfig):
+                    return None if mcp_plugins is None else resolve_selection(deployment)[0].deployment_names
+
                 shared_tools = []
                 if extensions_config.get_discoverable_mcp_servers():
-                    extensions_config, shared_tools = get_deployment_catalog(extensions_config)
+                    extensions_config, shared_tools = get_deployment_catalog(extensions_config, retry_selection=retry_selection if mcp_discovery_status is not None else None)
                 personal_tools = []
                 personal_status: McpDiscoveryStatus = {}
-                try:
-                    selection = resolve_mcp_selection(personal_owner, extensions_config, mcp_plugins)
-                except Exception as exc:
-                    logger.warning("Could not load personal MCP config (%s)", type(exc).__name__)
-                    selection = resolve_mcp_selection(None, extensions_config, mcp_plugins)
-                else:
+                selection, personal_loaded = resolve_selection(extensions_config)
+                if personal_loaded:
                     try:
                         personal_tools, _ = get_user_mcp_tools(personal_owner, selection=selection, discovery_status=personal_status)
                     except Exception as exc:
