@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections import UserDict
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 
@@ -369,24 +370,29 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
 
 @pytest.mark.no_auto_user
 @pytest.mark.parametrize(
-    ("flag", "parent", "worker", "override", "expected"),
+    ("source", "flag", "parent", "worker", "override", "expected"),
     [
-        (None, [], {"mcp_plugins": ["desk"]}, {"max_turns": 5}, False),
-        (False, ["desk"], {"mcp_plugins": []}, {}, True),
-        (True, [], {}, {}, False),
-        (True, ["desk"], {"mcp_plugins": None}, {}, True),
-        (True, ["desk"], {"mcp_plugins": ["desk"]}, {"mcp_plugins": []}, False),
-        (True, [], {"mcp_plugins": ["desk"]}, {"max_turns": 5}, True),
-        (True, ["desk"], {"mcp_plugins": ["unknown"]}, {}, False),
-        (True, [], {"mcp_plugins": ["desk"], "tools": ["inspect_run_status"]}, {}, False),
-        (True, [], {"mcp_plugins": ["desk"], "tools": ["inspect_run_status", "work_search"], "disallowed_tools": ["work_search"]}, {}, False),
-        (True, [], {"mcp_plugins": ["desk"]}, {"mcp_plugins": None}, True),
-        (False, [], None, {"mcp_plugins": ["desk"]}, False),
-        (True, [], None, {"mcp_plugins": ["desk"]}, True),
+        ("custom", None, [], {"mcp_plugins": ["desk"]}, {"max_turns": 5}, False),
+        ("custom", False, ["desk"], {"mcp_plugins": []}, {}, True),
+        ("custom", True, [], {}, {}, False),
+        ("custom", True, ["desk"], {"mcp_plugins": None}, {}, True),
+        ("custom", True, ["desk"], {"mcp_plugins": ["desk"]}, {"mcp_plugins": []}, False),
+        ("custom", True, [], {"mcp_plugins": ["desk"]}, {"max_turns": 5}, True),
+        ("custom", True, ["desk"], {"mcp_plugins": ["unknown"]}, {}, False),
+        ("custom", True, [], {"mcp_plugins": ["desk"], "tools": ["inspect_run_status"]}, {}, False),
+        ("custom", True, [], {"mcp_plugins": ["desk"], "tools": ["inspect_run_status", "work_search"], "disallowed_tools": ["work_search"]}, {}, False),
+        ("custom", True, [], {"mcp_plugins": ["desk"]}, {"mcp_plugins": None}, True),
+        ("builtin", False, [], None, {"mcp_plugins": ["desk"]}, False),
+        ("builtin", True, [], None, {"mcp_plugins": ["desk"]}, True),
+        ("registered", True, [], None, {"mcp_plugins": ["desk"]}, True),
+        ("registered", False, [], None, {"mcp_plugins": ["desk"]}, False),
+        ("custom", True, [], {"mcp_plugins": ["other"]}, {"mcp_plugins": ["desk"]}, True),
+        ("custom", True, [], {"mcp_plugins": ["desk"]}, {"mcp_plugins": []}, False),
+        ("managed", True, ["desk"], None, {"mcp_plugins": []}, True),
     ],
-    ids=["default", "disabled", "omitted", "inherit", "empty", "selected", "unknown", "allowlist", "deny", "null-override", "off-to-on", "on-to-off"],
+    ids=["default", "disabled", "omitted", "inherit", "empty", "selected", "unknown", "allowlist", "deny", "null-override", "off-to-on", "on-to-off", "registered-on", "registered-off", "replace", "clear", "managed"],
 )
-def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config, owner_catalog, real_subagents, agent_mcp_transport, flag, parent, worker, override, expected):
+def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config, owner_catalog, real_subagents, agent_mcp_transport, source, flag, parent, worker, override, expected):
     from importlib import import_module
 
     import yaml
@@ -396,7 +402,18 @@ def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config,
     from deerflow.config.app_config import reset_app_config, set_app_config
 
     app = standalone_mcp_config
-    name = "worker" if worker is not None else "general-purpose"
+    name = "worker" if source in {"custom", "managed"} else "general-purpose"
+    if source == "registered":
+        from deerflow.config.tool_config import ToolConfig
+
+        app.tools.append(ToolConfig(name="task", group="delegation", use="deerflow.tools.builtins.task_tool:task_tool"))
+    if source == "managed":
+        from deerflow.config.paths import get_paths
+        from deerflow.persistence.managed_subagents import ManagedSubagentDefinition
+
+        path = get_paths().managed_subagent_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(ManagedSubagentDefinition(name=name, description="Search", system_prompt="Search tickets").model_dump_json().encode())
     settings = {"agents": {name: override}}
     if worker is not None:
         settings["custom_agents"] = {name: {"description": "Search", "system_prompt": "Search tickets", **worker}}
@@ -409,9 +426,10 @@ def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config,
     (directory / "SOUL.md").write_text("Delegate.", encoding="utf-8", newline="\n")
     credential = "Bearer research-client-alice"
     server = {"type": "http", "url": "https://mcp.example", "capability": {"id": "desk"}, "headers": {"Authorization": "Bearer discovery-secret"}, "user_auth": {"users": {"alice": credential}}}
-    owner_catalog("alice", "alice", work=server)
+    owner_catalog("alice", "alice", work=server, archive={**server, "capability": {"id": "other"}})
     catalogs = {"lead": [], "child": []}
     outcomes = []
+    standalone = source in {"builtin", "registered"}
     replacement = app.model_copy(deep=True)
     replacement.subagents.independent_mcp_enabled = not flag
 
@@ -423,7 +441,7 @@ def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config,
             return self
 
         def _generate(self, messages, *args, **kwargs):
-            if self.role == "lead" and worker is None and not outcomes:
+            if self.role == "lead" and standalone and not outcomes:
                 # A standalone graph may have no runtime app_config. Replace
                 # the process default while its first model call is in flight.
                 set_app_config(replacement)
@@ -437,7 +455,7 @@ def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config,
     monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: Model(role="child", responses=child.responses))
     monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
     context = {"agent_name": "demo", "subagent_enabled": True, "thread_id": "direct", "user_id": "alice"}
-    if worker is not None:
+    if not standalone:
         context["app_config"] = app
     config = {"configurable": {"thread_id": "direct"}, "context": context}
     set_app_config(app)
@@ -453,6 +471,449 @@ def test_direct_task_mcp_selection(tmp_path, monkeypatch, standalone_mcp_config,
         assert agent_mcp_transport.calls == ([("search", credential)] if expected else [])
     finally:
         reset_app_config()
+
+
+@pytest.fixture
+def direct_mcp_task(monkeypatch, standalone_mcp_config, real_subagents, owner_catalog):
+    from importlib import import_module
+
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.config.app_config import reset_app_config, set_app_config
+
+    owner_catalog("alice", "alice", work={"type": "http", "url": "https://mcp.example", "capability": {"id": "desk"}, "headers": {"Authorization": "Bearer discovery-secret"}})
+    catalogs, outcomes = [], []
+
+    class Child(FakeToolCallingModel):
+        def bind_tools(self, tools, **kwargs):
+            catalogs.append({tool.name for tool in tools})
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            outcomes.extend((msg.name, msg.status) for msg in messages if isinstance(msg, ToolMessage))
+            return super()._generate(messages, *args, **kwargs)
+
+    child = build_single_tool_call_model(tool_name="work_search", tool_args={})
+    lead = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"})
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: Child(responses=child.responses))
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: lead)
+    monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+    set_app_config(standalone_mcp_config)
+    try:
+        yield lead, catalogs, outcomes
+    finally:
+        reset_app_config()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "parent", "selection", "nested", "context_selection", "carrier", "expected"),
+    [
+        pytest.param(True, ["desk"], [], False, None, dict, False, id="empty"),
+        pytest.param(True, [], ["desk"], False, None, dict, True, id="selected"),
+        pytest.param(False, ["desk"], [], False, None, dict, True, id="disabled"),
+        pytest.param(True, ["desk"], [], True, None, dict, True, id="nested"),
+        pytest.param(True, ["desk"], ["desk"], False, [], dict, False, id="context-empty"),
+        pytest.param(True, [], [], False, ["desk"], dict, True, id="context-selected"),
+        pytest.param(True, ["desk"], ["desk"], False, [], UserDict, False, id="mapping-empty"),
+        pytest.param(True, [], [], False, ["desk"], UserDict, True, id="mapping-selected"),
+        pytest.param(True, ["desk"], [], True, None, UserDict, True, id="mapping-nested"),
+    ],
+)
+async def test_sdk_task_uses_process_config(standalone_mcp_config, direct_mcp_task, agent_mcp_transport, enabled, parent, selection, nested, context_selection, carrier, expected):
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+
+    lead, catalogs, outcomes = direct_mcp_task
+    standalone_mcp_config.subagents = SubagentsAppConfig(independent_mcp_enabled=enabled, agents={"general-purpose": {"mcp_plugins": selection}})
+    config = {"configurable": {"thread_id": "sdk"}, "metadata": {"model_name": "safe-model", "mcp_plugins": parent}}
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True))
+    context = {"thread_id": "sdk", "user_id": "alice", "is_subagent": nested}
+    if context_selection is not None:
+        snapshot = standalone_mcp_config.model_copy(deep=True)
+        snapshot.subagents.agents["general-purpose"].mcp_plugins = context_selection
+        context["app_config"] = snapshot
+    result = await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context=carrier(context))
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == "completed"
+    assert agent_mcp_transport.calls == ([("search", "Bearer discovery-secret")] if expected else [])
+    assert catalogs and all(("work_search" in names) == expected for names in catalogs), catalogs
+    assert outcomes == [("work_search", "success" if expected else "error")]
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["recover", "excluded", "empty"])
+async def test_direct_task_retries_only_missing_selected_servers(monkeypatch, standalone_mcp_config, direct_mcp_task, owner_catalog, discovery_session, scenario):
+    from langchain_core.messages import ToolMessage
+    from langchain_mcp_adapters import sessions
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+
+    lead, catalogs, outcomes = direct_mcp_task
+    work = {"type": "sse", "url": "https://work.example", "tool_name_prefix": True, "capability": {"id": "desk"}}
+    steady = {**work, "url": "https://steady.example", "capability": {"id": "stable"}}
+    owner_catalog("alice", "alice", work=work, steady=steady)
+    selection = ["stable"] if scenario == "excluded" else ["stable", "desk"]
+    standalone_mcp_config.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": selection}})
+    config = {"configurable": {"thread_id": "sdk"}, "metadata": {"model_name": "safe-model", "mcp_plugins": []}}
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True))
+    connect = sessions.sse_client
+    failures = []
+    if scenario == "empty":
+        discovery_session.empty_urls.add(work["url"])
+
+    def transient(url, *args, **kwargs):
+        if scenario != "empty" and url == work["url"] and not failures:
+            failures.append(url)
+            raise OSError("offline")
+        return connect(url, *args, **kwargs)
+
+    monkeypatch.setattr(sessions, "sse_client", transient)
+    for turn in range(3):
+        catalogs.clear()
+        discovery_session.sse_calls.clear()
+        result = await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context={"thread_id": "sdk", "user_id": "alice"})
+        (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+        assert receipt["subagent_status"] == "completed"
+        available = scenario == "recover" and turn > 0
+        assert len(failures) == int(scenario != "empty")
+        assert discovery_session.listed.count(steady["url"]) == 1
+        assert discovery_session.listed.count(work["url"]) == int(scenario == "empty" or available)
+        assert catalogs and all("steady_search" in names and ("work_search" in names) == available for names in catalogs)
+        assert len(outcomes) == turn + 1 and outcomes[-1] == ("work_search", "success" if available else "error")
+        assert discovery_session.sse_calls == ([("search", work["url"])] if available else [])
+
+
+@pytest.mark.no_auto_user
+def test_sync_sdk_task_resolves_configured_worker_before_preflight(standalone_mcp_config, direct_mcp_task, agent_mcp_transport):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
+
+    _, _, outcomes = direct_mcp_task
+    standalone_mcp_config.subagents = SubagentsAppConfig(
+        independent_mcp_enabled=True,
+        custom_agents={"tickets": {"description": "Tickets", "system_prompt": "Look up tickets.", "mcp_plugins": ["desk"]}},
+    )
+    criteria = [f"item {n}".ljust(MAX_CRITERION_CHARS, ".") for n in range(MAX_ACCEPTANCE_CRITERIA)]
+    lead = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "tickets", "acceptance_criteria": criteria})
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True))
+    config = {"configurable": {"thread_id": "sdk"}, "metadata": {"model_name": "safe-model", "mcp_plugins": []}}
+    result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config, context={"thread_id": "sdk", "user_id": "alice"})
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == "completed"
+    assert receipt["subagent_acceptance_verdict"]["unchecked"] == criteria
+    assert outcomes == [("work_search", "success")]
+    assert agent_mcp_transport.calls == [("search", "Bearer discovery-secret")]
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mapping", "approval", "caller"),
+    [
+        (False, True, {"user_id": "alice"}),
+        (True, True, {"user_id": "alice"}),
+        (True, False, {"user_id": "alice"}),
+        (True, True, {"user_id": None}),
+        (True, True, {}),
+    ],
+    ids=["False-True", "True-True", "True-False", "anonymous", "omitted"],
+)
+async def test_sdk_task_keeps_caller(standalone_mcp_config, direct_mcp_task, owner_catalog, agent_mcp_transport, mapping, approval, caller):
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+
+    lead, _, outcomes = direct_mcp_task
+    static, personal = "Bearer discovery-secret", "Bearer research-client-alice"
+    owner_catalog(
+        "alice",
+        "alice",
+        work={"type": "http", "url": "https://mcp.example", "capability": {"id": "desk"}, "headers": {"Authorization": static}, "user_auth": {"users": {"alice": personal}, "on_missing": "passthrough"}},
+    )
+    app = standalone_mcp_config
+    app.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": ["desk"]}})
+    middleware = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=app)] if approval else []
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), extra_middleware=middleware)
+    config = {"configurable": {"thread_id": "sdk"}, "metadata": {"model_name": "safe-model", "mcp_plugins": []}}
+    context = {"thread_id": "sdk", **caller}
+    await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context=UserDict(context) if mapping else context)
+    assert outcomes == [("work_search", "success")]
+    assert agent_mcp_transport.calls == [("search", personal if caller.get("user_id") else static)]
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_sdk_task_preflight_uses_explicit_config(tmp_path, monkeypatch, direct_mcp_task, agent_mcp_transport, missing):
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.config.app_config import reset_app_config
+
+    lead, catalogs, outcomes = direct_mcp_task
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True))
+    path = tmp_path / "explicit.yaml"
+    if not missing:
+        path.write_text("sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(path))
+    reset_app_config()
+    config = {"configurable": {"thread_id": "sdk"}, "metadata": {"model_name": "safe-model", "allowed_subagents": []}}
+    result = await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context={"thread_id": "sdk", "user_id": "alice"})
+    (message,) = [msg for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert message.additional_kwargs["subagent_status"] == "failed"
+    assert message.status == ("error" if missing else "success")
+    assert ("FileNotFoundError" in message.content) is missing
+    assert not catalogs and not outcomes and not agent_mcp_transport.calls
+
+
+@pytest.mark.parametrize(
+    ("enabled", "unattended", "policy"),
+    [(False, False, "ask"), (True, False, "ask"), (True, True, "ask"), (True, True, "review-task"), (True, True, "allow-child")],
+    ids=["default", "interactive", "unattended", "explicit", "allowed"],
+)
+def test_direct_task_approval(standalone_mcp_config, direct_mcp_task, agent_mcp_transport, enabled, unattended, policy):
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+
+    _, catalogs, outcomes = direct_mcp_task
+    standalone_mcp_config.subagents.independent_mcp_enabled = enabled
+    review_task = policy == "review-task"
+    allow_child = policy == "allow-child"
+    standalone_mcp_config.hitl_approval = HitlApprovalConfig(enabled=True, tools=["task"] if review_task else [], allow_tools=["work_search"] if allow_child else [])
+    context = {"subagent_enabled": True, "thread_id": "ask", "user_id": "alice", "non_interactive": unattended}
+    config = {"configurable": {"thread_id": "ask"}, "context": context}
+    graph = lead_agent_module.make_lead_agent(config)
+    result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+    assert not result.get("__interrupt__")
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == ("cancelled" if review_task else "completed")
+    assert bool(catalogs) is not review_task
+    assert all("work_search" in names for names in catalogs)
+    assert outcomes == ([] if review_task else [("work_search", "success" if allow_child else "error")])
+    assert agent_mcp_transport.calls == ([("search", "Bearer discovery-secret")] if allow_child else [])
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize(
+    ("source", "before", "after", "cancelled"),
+    [
+        ("lead", ["desk"], [], True),
+        ("lead", [], ["desk"], True),
+        ("lead", ["desk"], ["desk"], False),
+        ("same-graph", ["desk"], [], False),
+        ("lead", None, None, False),
+        ("lead", None, ["desk"], False),
+        ("lead", ["desk"], None, False),
+        ("parent", None, None, True),
+        ("sdk", ["desk"], [], True),
+        ("sdk", ["desk"], ["desk"], False),
+        ("reviewer", ["desk"], [], False),
+        ("context", ["desk"], [], True),
+        ("mapping", ["desk"], [], True),
+        ("process", ["desk"], [], True),
+        ("process", ["desk"], ["desk"], False),
+        ("lead", ["desk", "other", "desk"], ["other", "desk"], False),
+    ],
+    ids=["removed", "added", "unchanged", "in-flight", "inherited", "explicit", "inherit", "parent", "runtime", "runtime-same", "reviewer", "context", "mapping", "process", "process-same", "reordered"],
+)
+def test_direct_task_approval_resume(tmp_path, standalone_mcp_config, direct_mcp_task, agent_mcp_transport, source, before, after, cancelled):
+    import yaml
+    from langchain_core.messages import ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.config.app_config import set_app_config
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.subagents import SubagentRuntime
+
+    app = standalone_mcp_config
+    app.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": before}})
+    app.hitl_approval = HitlApprovalConfig(enabled=True, tools=["task"], allow_tools=["work_search"])
+    lead, catalogs, outcomes = direct_mcp_task
+    context = {"thread_id": "check", "user_id": "alice", "subagent_enabled": True}
+    if source == "mapping":
+        context = UserDict(context)
+    config = {"configurable": {"thread_id": "check"}, "context": context}
+    saver = InMemorySaver()
+
+    def assemble(current):
+        if source in {"sdk", "context", "mapping", "process", "reviewer"}:
+            # The SDK can supply policy and execution configuration separately.
+            policy_config = current if source == "reviewer" else app
+            runtime = None
+            if source in {"sdk", "reviewer"}:
+                runtime = SubagentRuntime.from_app_config(app if source == "reviewer" else current)
+            elif source in {"context", "mapping"}:
+                context["app_config"] = current
+            config["metadata"] = {"model_name": "safe-model", "mcp_plugins": []}
+            return create_deerflow_agent(
+                lead,
+                features=RuntimeFeatures(subagent=True),
+                subagent_runtime=runtime,
+                extra_middleware=[ToolApprovalMiddleware(app.hitl_approval, app_config=policy_config)],
+                checkpointer=saver,
+            )
+        directory = tmp_path / "users" / "alice" / "agents" / "demo"
+        directory.mkdir(parents=True, exist_ok=True)
+        parent = [] if source == "parent" and current is not app else ["desk"]
+        (directory / "config.yaml").write_text(yaml.safe_dump({"name": "demo", "mcp_plugins": parent}), encoding="utf-8", newline="\n")
+        (directory / "SOUL.md").write_text("Delegate.", encoding="utf-8", newline="\n")
+        context["agent_name"] = "demo"
+        graph = lead_agent_module.make_lead_agent(config)
+        graph.checkpointer = saver
+        return graph
+
+    graph = assemble(app)
+    paused = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+    (action,) = paused["__interrupt__"][0].value["actions"]
+    assert action["tool_name"] == "task"
+    assert not catalogs and not outcomes and not agent_mcp_transport.calls
+
+    replacement = app.model_copy(deep=True)
+    replacement.subagents.agents["general-purpose"].mcp_plugins = after
+    replacement.subagents.agents["bash"] = app.subagents.agents["general-purpose"].model_copy(update={"mcp_plugins": []})
+    if source not in {"context", "mapping", "sdk", "reviewer"}:
+        set_app_config(replacement)
+    if source != "same-graph":
+        graph = assemble(replacement)
+    response = {"responses": [{"tool_call_id": action["tool_call_id"], "request_id": action["request_id"], "option_id": "approve"}]}
+    result = graph.invoke(Command(resume=response), config=config, context=context)
+    assert not result.get("__interrupt__")
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == ("cancelled" if cancelled else "completed")
+    assert bool(catalogs) is not cancelled
+    assert outcomes == ([] if cancelled else [("work_search", "success")])
+    assert agent_mcp_transport.calls == ([] if cancelled else [("search", "Bearer discovery-secret")])
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("slots", "enabled"), [(1, True), (2, True), (2, False)])
+async def test_registered_nested_task_shares_sdk_capacity(monkeypatch, standalone_mcp_config, direct_mcp_task, real_subagents, agent_mcp_transport, slots, enabled):
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.subagents import SubagentRuntime
+
+    app = standalone_mcp_config
+    app.tools.append(ToolConfig(name="task", group="delegation", use="deerflow.tools.builtins.task_tool:task_tool"))
+    app.subagents = SubagentsAppConfig(
+        independent_mcp_enabled=enabled,
+        agents={"general-purpose": {"mcp_plugins": []}},
+        custom_agents={"outer": {"description": "Delegate", "system_prompt": "Delegate", "tools": ["task"], "disallowed_tools": []}},
+    )
+    runtime = SubagentRuntime(SubagentRuntimeConfig(max_running=slots, admission_policy="reject"), app_config=app)
+    lead, _, outcomes = direct_mcp_task
+    nested = []
+
+    class Outer(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            nested.extend(msg.additional_kwargs["subagent_status"] for msg in messages if isinstance(msg, ToolMessage) and msg.name == "task")
+            return super()._generate(messages, *args, **kwargs)
+
+    models = iter([Outer(responses=lead.responses), real_subagents.create_chat_model()])
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: next(models))
+    root = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "delegate", "subagent_type": "outer"})
+    graph = create_deerflow_agent(root, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime)
+    config = {"configurable": {"thread_id": "nested"}, "metadata": {"model_name": "safe-model", "mcp_plugins": ["desk"]}}
+    result = await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context={"thread_id": "nested", "user_id": "alice"})
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == "completed"
+    assert nested == ["failed" if slots == 1 else "completed"]
+    assert outcomes == ([] if slots == 1 else [("work_search", "success")])
+    assert len(agent_mcp_transport.calls) == int(slots == 2)
+    assert runtime.execution_capacity.snapshot().running == 0
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "approval", "expected"),
+    [
+        pytest.param("context", False, False, id="empty"),
+        pytest.param("context", False, True, id="selected"),
+        pytest.param("process", True, False, id="process"),
+        pytest.param("capacity", True, True, id="reviewed"),
+        pytest.param("bound", True, True, id="bound"),
+    ],
+)
+async def test_worker_tool_invokes_separate_sdk_graph(monkeypatch, standalone_mcp_config, direct_mcp_task, real_subagents, agent_mcp_transport, source, approval, expected):
+    """The tool's own SDK graph has a different configuration from its caller."""
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+    from langchain_core.tools import tool
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.config.app_config import set_app_config
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.subagents import SubagentRuntime
+
+    outer = standalone_mcp_config
+    inner = outer.model_copy(deep=True)
+    inner.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": ["desk"] if expected else []}})
+    outer.subagents = SubagentsAppConfig(
+        independent_mcp_enabled=True,
+        agents={"general-purpose": {"mcp_plugins": [] if expected else ["desk"]}},
+        custom_agents={"outer": {"description": "Delegate", "system_prompt": "Use lookup", "tools": ["lookup"]}},
+    )
+    outer.tools.append(ToolConfig(name="lookup", group="delegation", use=f"{__name__}:lookup"))
+    set_app_config(inner if source == "process" else outer)
+    lead, catalogs, outcomes = direct_mcp_task
+    runtime = SubagentRuntime(app_config=inner if source == "bound" else None) if source in ("capacity", "bound") else None
+    policy = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=outer)] if approval else []
+    sdk = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime, extra_middleware=policy)
+    statuses = []
+
+    @tool
+    async def lookup() -> str:
+        """Run a specialist in its own thread."""
+        context = {"thread_id": "inner", "user_id": "alice"}
+        if source != "process":
+            context["app_config"] = outer if source == "bound" else inner
+        config = {"configurable": {"thread_id": "inner"}, "metadata": {"model_name": "safe-model", "mcp_plugins": [] if expected else ["desk"]}}
+        answer = await sdk.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context=context)
+        statuses.extend(msg.additional_kwargs["subagent_status"] for msg in answer["messages"] if isinstance(msg, ToolMessage))
+        return "done"
+
+    monkeypatch.setattr(__name__ + ".lookup", lookup, raising=False)
+    models = iter([build_single_tool_call_model(tool_name="lookup", tool_args={}), real_subagents.create_chat_model()])
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: next(models))
+    root = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "delegate", "subagent_type": "outer"})
+    host = SubagentRuntime(SubagentRuntimeConfig(max_running=2, admission_policy="reject"), app_config=outer)
+    graph = create_deerflow_agent(root, features=RuntimeFeatures(subagent=True), subagent_runtime=host)
+    config = {"configurable": {"thread_id": "outer"}, "metadata": {"model_name": "safe-model", "mcp_plugins": []}}
+    result = await graph.ainvoke({"messages": [HumanMessage(content="delegate")]}, config, context={"thread_id": "outer", "user_id": "alice"})
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == "completed" and statuses == ["completed"]
+    assert outcomes == [("work_search", "success" if expected else "error")]
+    assert catalogs and all(("work_search" in names) == expected for names in catalogs)
+    assert agent_mcp_transport.calls == ([("search", "Bearer discovery-secret")] if expected else [])
+    assert host.execution_capacity.snapshot().running == 0
 
 
 @pytest.mark.no_auto_user

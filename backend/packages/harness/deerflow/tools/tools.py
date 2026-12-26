@@ -179,6 +179,7 @@ def get_available_tools(
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None | _AutoSentinel = AUTO,
     mcp_discovery_status: McpDiscoveryStatus | None = None,
+    retry_missing_mcp: bool = False,
     include_computer_tools: bool = False,
     personal_mcp_user_id: str | None | _AutoSentinel = AUTO,
 ) -> list[BaseTool]:
@@ -207,6 +208,8 @@ def get_available_tools(
             bootstrap and subagent assembly.
         mcp_user_id: Execution owner for personal and mapped stdio discovery.
             Omit to inherit the request user. Explicit None is anonymous.
+        retry_missing_mcp: Retry failed discovery for selected deployment
+            servers even when this assembly does not cache a graph.
         personal_mcp_user_id: Override only personal discovery for Batch workers.
         include_computer_tools: Assemble computer_* tools. Only the interactive
             lead assembly passes true; embedded, bootstrap, subagent and
@@ -268,14 +271,7 @@ def get_available_tools(
 
     # Add subagent tools only if enabled via runtime parameter
     if subagent_enabled:
-        if isinstance(config, AppConfig) and config.subagents.independent_mcp_enabled is True:
-            from deerflow.tools.builtins.task_tool import bind_task_tool
-
-            # Standalone graphs and embedded clients may invoke task without
-            # an app_config in context. Keep the snapshot used to build the lead.
-            builtin_tools.extend(bind_task_tool(app_config=config) if tool is task_tool else tool for tool in SUBAGENT_TOOLS)
-        else:
-            builtin_tools.extend(SUBAGENT_TOOLS)
+        builtin_tools.extend(SUBAGENT_TOOLS)
         if batch_enabled and is_subagent_batch_runtime_available():
             from deerflow.subagents.batch_runtime import get_subagent_batch_submitter
             from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
@@ -335,9 +331,10 @@ def get_available_tools(
                 def retry_selection(deployment: ExtensionsConfig):
                     return None if mcp_plugins is None else resolve_selection(deployment)[0].deployment_names
 
+                retry_missing = retry_missing_mcp or mcp_discovery_status is not None
                 shared_tools = []
                 if extensions_config.get_discoverable_mcp_servers():
-                    extensions_config, shared_tools = get_deployment_catalog(extensions_config, retry_selection=retry_selection if mcp_discovery_status is not None else None)
+                    extensions_config, shared_tools = get_deployment_catalog(extensions_config, retry_selection=retry_selection if retry_missing else None)
                 personal_tools = []
                 personal_status: McpDiscoveryStatus = {}
                 selection, personal_loaded = resolve_selection(extensions_config)
@@ -350,7 +347,7 @@ def get_available_tools(
                 # A second personal read can invalidate a deployment ID, even
                 # when the personal connection itself failed to load.
                 selected = personal_status.get("selected_deployment", selection.deployment_names)
-                deployment_tools, shared_complete = select_deployment_tools(shared_tools, extensions_config, selected, retry_missing=mcp_discovery_status is not None)
+                deployment_tools, shared_complete = select_deployment_tools(shared_tools, extensions_config, selected, retry_missing=retry_missing)
                 if extensions_config.get_discoverable_mcp_servers():
                     if owner and mcp_discovery_status is not None:
                         expected_user_servers = [
@@ -454,6 +451,12 @@ def get_available_tools(
     for t in itertools.chain(loaded_tools, builtin_tools, mcp_tools, acp_tools, plugin_tools):
         t = _ensure_sync_invocable_tool(t)
         if t.name not in seen_names:
+            # Config can register the native task ahead of the built-in. Pin
+            # the winning host tool across reloads, even when selection is off.
+            if t is task_tool and isinstance(config, AppConfig):
+                from deerflow.tools.builtins.task_tool import bind_task_tool
+
+                t = bind_task_tool(app_config=config)
             unique_tools.append(t)
             seen_names.add(t.name)
         else:

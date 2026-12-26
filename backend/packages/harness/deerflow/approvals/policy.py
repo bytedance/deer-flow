@@ -99,6 +99,10 @@ def is_routine_tool(descriptor: dict, tool: Any) -> bool:
     """Only concrete host implementations qualify; remote read-only hints do not."""
     if descriptor["source"].get("mcp_server") or descriptor["source"].get("namespace"):
         return False
+    if descriptor["name"] == "task":
+        from deerflow.tools.builtins.task_tool import is_host_task_tool
+
+        return is_host_task_tool(tool)
     implementation = descriptor["implementation"]
     trusted = {
         "deerflow.sandbox.tools:ls_tool",
@@ -106,7 +110,6 @@ def is_routine_tool(descriptor: dict, tool: Any) -> bool:
         "deerflow.sandbox.tools:grep_tool",
         "deerflow.sandbox.tools:read_file_tool",
         "deerflow.tools.builtins.clarification_tool:ask_clarification_tool",
-        "deerflow.tools.builtins.task_tool:task_tool",
         "deerflow.tools.builtins.view_image_tool:_view_image",
         "deerflow.tools.builtins.present_file_tool:present_file_tool",
     }

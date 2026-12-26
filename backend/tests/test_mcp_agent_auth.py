@@ -543,7 +543,11 @@ def test_gateway_admits_owner_and_assembles_the_verified_snapshot(agent_auth_env
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("delegation", "independent"), [("task", False), ("task", True), ("batch_task", False)])
+@pytest.mark.parametrize(
+    ("delegation", "independent"),
+    [("task", False), ("task", True), ("batch_task", False), ("batch_task", True)],
+    ids=["task", "task-independent", "batch_task", "batch_task-independent"],
+)
 @pytest.mark.parametrize("revoked", [False, True])
 async def test_delegation_inherits_parent_identity_including_durable_recovery(agent_auth_env, agent_mcp_transport, real_subagents, tmp_path, monkeypatch, delegation, independent, revoked):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
@@ -576,8 +580,10 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
     if independent:
         from deerflow.config.subagents_config import SubagentsAppConfig
 
-        env.config.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": [installation_id("tickets", {})]}})
-        metadata["mcp_plugins"] = []
+        tickets = [installation_id("tickets", {})]
+        selection = tickets if delegation == "task" else []
+        env.config.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": selection}})
+        metadata["mcp_plugins"] = [] if delegation == "task" else tickets
         context["app_config"] = env.config
     # A child with its own admin binding must still use its caller's identity.
     child_binding = env.config.mcp_agent_auth["research-tickets"].model_copy(deep=True)
