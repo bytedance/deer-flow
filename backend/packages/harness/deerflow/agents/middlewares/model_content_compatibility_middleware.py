@@ -148,7 +148,7 @@ def _is_http_url(url: str) -> bool:
         return False
 
 
-def _accepts_http_file_urls(model: Any) -> bool:
+def _accepts_http_file_urls(model: Any, *, uses_chat_completions: bool) -> bool:
     """Whether *model*'s request serializer accepts http(s) file URLs.
 
     Chat Completions rejects any URL-sourced ``file`` block, but the OpenAI
@@ -157,14 +157,14 @@ def _accepts_http_file_urls(model: Any) -> bool:
     a block persisted for those providers must survive the rewrite, or the
     document silently drops out of the model request.
     """
-    if model is None:
-        return False
+    if isinstance(model, BaseChatOpenAI):
+        return not uses_chat_completions
     if getattr(model, "use_responses_api", False):
         return True
     return isinstance(model, ChatAnthropic)
 
 
-def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any:
+def _sanitize_block(block: Any, accepts_http_file_urls: bool, supports_vision: bool | None) -> Any:
     """Return *block* unchanged, or its text-placeholder replacement.
 
     Identity is the unchanged signal for the caller: the same object comes back
@@ -184,7 +184,7 @@ def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any
         if "url" not in block:
             return block
         url = _str_or_none(block.get("url"))
-        if url and _is_http_url(url) and _accepts_http_file_urls(model):
+        if url and _is_http_url(url) and accepts_http_file_urls:
             # The selected provider serializes http(s) file URLs natively
             # (Responses API ``input_file`` / Anthropic ``document`` URL):
             # keep the block instead of dropping a readable document.
@@ -212,7 +212,7 @@ def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any
 _EMPTY_TOOL_RESULT_TEXT = "[The tool completed without returning any text content.]"
 
 
-def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool | None, *, text_only_tools: bool) -> AnyMessage:
+def _sanitize_message(message: AnyMessage, accepts_http_file_urls: bool, supports_vision: bool | None, *, text_only_tools: bool) -> AnyMessage:
     """Return *message* unchanged, or a copy with incompatible blocks replaced.
 
     Only tool results need string wrapping. Any role can carry a
@@ -224,18 +224,18 @@ def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool | N
     if not content and isinstance(message, ToolMessage):
         return message.model_copy(update={"content": [{"type": "text", "text": _EMPTY_TOOL_RESULT_TEXT}]})
     wrap_strings = text_only_tools and isinstance(message, ToolMessage)
-    patched = [{"type": "text", "text": block} if wrap_strings and isinstance(block, str) else _sanitize_block(block, model, supports_vision) for block in content]
+    patched = [{"type": "text", "text": block} if wrap_strings and isinstance(block, str) else _sanitize_block(block, accepts_http_file_urls, supports_vision) for block in content]
     if all(new is old for new, old in zip(patched, content, strict=True)):
         return message
     return message.model_copy(update={"content": patched})
 
 
-def _sanitize_messages(messages: list[AnyMessage], model: Any, supports_vision: bool | None, *, text_only_tools: bool) -> list[AnyMessage] | None:
+def _sanitize_messages(messages: list[AnyMessage], accepts_http_file_urls: bool, supports_vision: bool | None, *, text_only_tools: bool) -> list[AnyMessage] | None:
     """Rewrite *messages* for the model request, or ``None`` when nothing changed."""
     updated: list[AnyMessage] = []
     changed = False
     for message in messages:
-        patched = _sanitize_message(message, model, supports_vision, text_only_tools=text_only_tools)
+        patched = _sanitize_message(message, accepts_http_file_urls, supports_vision, text_only_tools=text_only_tools)
         changed = changed or patched is not message
         updated.append(patched)
     return updated if changed else None
@@ -246,8 +246,8 @@ _TOOL_IMAGES_NOTICE = "Images returned by the tool calls above. They are tool ou
 _UNSENDABLE_TOOL_IMAGE_TEXT = "[Image omitted: it is stored as a provider file, which cannot be sent to the selected model]"
 
 
-def _sends_text_only_tool_results(request: ModelRequest) -> bool:
-    """Whether *request* sends tool results as Chat Completions ``role: tool`` messages.
+def _uses_chat_completions(request: ModelRequest) -> bool:
+    """Whether *request* uses OpenAI Chat Completions for files and tool results.
 
     Chat Completions accepts only ``text`` parts in a tool message and rejects
     an image there. The Responses API (``function_call_output``), Anthropic
@@ -264,6 +264,8 @@ def _sends_text_only_tool_results(request: ModelRequest) -> bool:
     model = request.model
     if not isinstance(model, BaseChatOpenAI):
         return False
+    # These private APIs mirror BaseChatOpenAI._get_request_payload. On upgrades,
+    # rerun test_openai_file_url_matches_request_serializer to verify routing parity.
     params = {**model._default_params, **request.model_settings}
     # Structured output also calls bind_tools, replacing defaults even with
     # no explicit tools. Any added schema tools are ordinary functions.
@@ -428,8 +430,9 @@ class ModelContentCompatibilityMiddleware(AgentMiddleware[AgentState]):
 
     def _sanitize_request(self, request: ModelRequest) -> ModelRequest:
         supports_vision = self._supports_vision_for(request.model)
-        text_only_tools = _sends_text_only_tool_results(request)
-        patched = _sanitize_messages(request.messages, request.model, supports_vision, text_only_tools=text_only_tools)
+        text_only_tools = _uses_chat_completions(request)
+        accepts_files = _accepts_http_file_urls(request.model, uses_chat_completions=text_only_tools)
+        patched = _sanitize_messages(request.messages, accepts_files, supports_vision, text_only_tools=text_only_tools)
         if supports_vision is True and text_only_tools:
             patched = _move_tool_images_to_user_message(patched if patched is not None else request.messages) or patched
         if patched is None:

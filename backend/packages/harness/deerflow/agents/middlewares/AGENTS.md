@@ -55,10 +55,10 @@ make test-blocking-io
 - **State and UI keep the raw result.** The model-facing projection of a tool
   result (metadata envelope, shortening) is built per request. Receipt hashes and
   the UI read the stored value.
-- **Replay rewritten history on the Responses API.** When middleware changes
-  model-bound history, including budget trims and overflow retries, clear response
-  chain IDs on the request copy so OpenAI cannot resume the old history.
-  Checkpoints retain the original content and IDs.
+- **Responses API.** Gate file URLs on adapter routing (defaults, settings,
+  tools). When rewriting history, including trims and overflow retries, clear
+  response chain IDs on the request copy to force replay. Keep checkpoint
+  content and IDs intact.
 - **Persisted metadata is untrusted.** Checkpoints written by older versions and
   by direct integrations contain malformed values. Every history reader validates
   what it reads, and a bad value must not abort compaction or a model call.
