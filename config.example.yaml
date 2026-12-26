@@ -1896,6 +1896,15 @@ sandbox:
   #     container_path: /mnt/my-project     # Virtual path inside the sandbox
   #     read_only: true                     # Whether the mount is read-only (default: false)
 
+  # Linux-only Bubblewrap provider (no Docker/Kubernetes required):
+  # use: deerflow.sandbox.bwrap:BwrapSandboxProvider
+  # options:
+  #   share_network: false                  # isolate networking by default
+  #   cgroup:                               # optional; needs systemd-run + cgroup v2 delegation
+  #     memory_max: 2G
+  #     pids_max: 512
+  #     cpu_max: "200000 100000"            # quota/period, percentage, or "max"
+
   # Tool output truncation limits (characters).
   # bash uses middle-truncation (head + tail) since errors can appear anywhere in the output.
   # read_file and ls use head-truncation since their content is front-loaded.

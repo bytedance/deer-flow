@@ -4,9 +4,21 @@
 
 DeerFlow supports multiple sandbox execution modes:
 - **Local Workspace** (files through workspace tools and configured mounts)
+- **Bubblewrap** (Linux-only namespace isolation without Docker or Kubernetes)
 - **Docker Execution** (runs sandbox code in isolated Docker containers)
 - **Docker Execution with Kubernetes** (runs sandbox code in Kubernetes pods via provisioner service)
 - **Cloud Sandboxes** (serverless remote providers including [BytePlus veFaaS](../../backend/packages/harness/deerflow/community/vefaas_sandbox/README.md), E2B, OpenSandbox, boxd, and Tenki)
+
+The Linux-only `deerflow.sandbox.bwrap:BwrapSandboxProvider` runs shell commands
+inside bubblewrap namespaces while file tools continue to use DeerFlow's
+per-thread path mappings. It exposes `/mnt/user-data` read-write, mounts skills
+read-only, isolates networking by default (`share_network: true` opts out), and
+can apply cgroup v2 limits through `systemd-run --user --scope`. It fails closed
+on non-Linux hosts or when `bwrap`/`systemd-run` is unavailable; see the
+[configuration guide](../../backend/docs/CONFIGURATION.md#sandbox) for the
+configuration block. Each command has its own PID namespace and `/tmp` tmpfs;
+background processes do not survive, and cgroup-limited sandboxes serialize
+commands so the limits bound aggregate usage.
 
 When a provider returns a structured exit code, Bash tool status follows that
 code, including timeout failures. Providers that return plain text, including
