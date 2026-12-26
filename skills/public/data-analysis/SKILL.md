@@ -175,6 +175,11 @@ key-value pairs as a list, or CAST the keys to one plain type, such as
 `VARCHAR`. Two keys that would be written as the same JSON text also stop the
 export.
 
+Failed SQL queries, missing summary tables and unsupported output extensions
+report an error on stderr and exit with status 1 without overwriting results.
+The CLI checks the extension before creating directories. Correct the SQL,
+table name or extension before retrying. A valid query with no rows exits 0.
+
 ### Parameters
 
 | Parameter | Required | Description |

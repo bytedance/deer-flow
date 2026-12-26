@@ -70,6 +70,8 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   DuckDB's message differs between versions, and reading GBK or other legacy
   encodings needs its `encodings` extension, which breaks offline CSV analysis.
 - **At the CLI boundary a `ValueError` becomes a short stderr message and a
-  non-zero exit.** The connection closes in `finally`.
+  non-zero exit.** Preserve the original SQL error if an aborted transaction
+  prevents column lookup. Reject unsupported extensions before creating
+  directories. The cache context closes the connection on failure.
 
 Query exports must reject destinations that refer to an input file, including symbolic and hard links, while allowing separate result files to be overwritten.

@@ -92,8 +92,11 @@ When stdout uses a limited encoding, such as a Windows code page in a pipe,
 the CLI escapes only characters it cannot print (for example, `茶` as `\u8336`).
 Exported files keep the original Unicode text.
 
-If a SQL query fails, the CLI reports the error on stderr and exits with
-status 1. Any existing file at `--output-file` keeps its previous contents.
+If a SQL query fails, a summary table is missing or an export extension is
+unsupported, the CLI reports the error on stderr and exits with status 1.
+Any existing file at `--output-file` keeps its previous contents. The CLI
+rejects unsupported extensions before creating parent directories.
+A valid query that returns no rows still exits with status 0.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
