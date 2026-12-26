@@ -310,6 +310,17 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
             max_tracked_threads=config.max_tracked_threads,
         )
 
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {
+            "stagnation_threshold": self._stagnation_threshold,
+            "warn_escalation_count": self._warn_escalation,
+            "inject_assessment": self._inject_assessment,
+            "jaccard_threshold": self._jaccard_threshold,
+            "min_words": self._min_words,
+            "exempt_tools": sorted(self._exempt_tools),
+            "max_tracked_threads": self._max_tracked_threads,
+        }
+
     # ------------------------------------------------------------------
     # Runtime helpers
 
