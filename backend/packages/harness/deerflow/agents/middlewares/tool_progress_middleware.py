@@ -142,9 +142,9 @@ class ToolPhaseTransition:
     threshold: int | None
 
 
-@dataclass(slots=True, weakref_slot=True)
+@dataclass(eq=False, slots=True, weakref_slot=True)
 class _HintSource:
-    """One uninterrupted series of warnings for a tool in a run."""
+    """Identity distinguishes warning series for the same tool across recoveries."""
 
     tool_name: str
 
@@ -477,7 +477,8 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
                 queue = self._pending[key]
                 if len(queue) < _MAX_PENDING_PER_RUN:
                     source = self._hint_sources.setdefault((*key, tool_name), _HintSource(tool_name))
-                    queue.append((source, hint))
+                    if (source, hint) not in queue:
+                        queue.append((source, hint))
             elif new_state.consecutive_problems == 0:
                 self._discard_hints(key, tool_name)
             if transition is not None:
@@ -641,8 +642,9 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
             if not hints:
                 return
             queue = self._pending[key]
-            queue[:0] = hints
-            del queue[_MAX_PENDING_PER_RUN:]
+            # A hint may have been queued again while the model call was in flight.
+            # Keep retry order and remove duplicates before applying the cap.
+            queue[:] = list(dict.fromkeys(hints + queue))[:_MAX_PENDING_PER_RUN]
 
     def _clear_stale_pending(self, runtime: Runtime) -> None:
         thread_id, current_run = self._pending_key(runtime)

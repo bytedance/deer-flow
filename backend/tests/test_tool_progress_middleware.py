@@ -423,8 +423,6 @@ def test_recoverable_errors_stay_warned_indefinitely():
     ],
 )
 def test_recoverable_error_re_injects_hint_past_escalation(error_type, action, hint_text):
-    # After crossing threshold+escalation for a recoverable error, each additional
-    # problem call should still queue a hint.
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=1, inject_assessment=True)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
@@ -434,18 +432,19 @@ def test_recoverable_error_re_injects_hint_past_escalation(error_type, action, h
     def handler(_r):
         return error_msg
 
-    # Reach warned (call 2) and past escalation (call 3+)
-    for _ in range(4):
+    # A hint can be issued again once the previous one has been consumed.
+    for _ in range(2):
+        assert mw.wrap_tool_call(req, handler) is error_msg
+    first = _model_hints(mw, rt)
+    for _ in range(2):
         assert mw.wrap_tool_call(req, handler) is error_msg
 
     assert mw._phase_states["t1"]["web_search"].phase == "warned"
-    # All hints from call 2 onward should have been queued (capped at _MAX_PENDING_PER_RUN=3).
-    # Repeated warnings still occupy slots until injection deduplicates their text.
-    assert len(mw._pending[("t1", "r1")]) == 3
-    hints = _model_hints(mw, rt)
-    assert len(hints) == 1
-    assert all("PROGRESS HINT" in hint and hint_text in hint for hint in hints)
-    assert all("producer-only-" not in hint for hint in hints)
+    assert len(mw._pending[("t1", "r1")]) == 1
+    (hint,) = _model_hints(mw, rt)
+    assert first == [hint]
+    assert "PROGRESS HINT" in hint and hint_text in hint
+    assert "producer-only-" not in hint
 
 
 # ---------------------------------------------------------------------------
@@ -542,29 +541,45 @@ def test_recovery_only_discards_hints_for_its_own_run():
     assert len(_model_hints(mw, first)) == 1
 
 
-def test_recovery_while_warn_recorder_runs():
-    mw = _make_mw(stagnation_threshold=1)
+def test_recovery_while_warn_recorder_runs_keeps_other_tools_warning():
+    mw = _make_mw()
     rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
+    search = _make_tool_request(runtime=rt)
+    lookup = _make_tool_request("lookup", runtime=rt)
     started, release = threading.Event(), threading.Event()
 
-    def record(*, action, **kwargs):
-        if action == "warn":
+    def fail_search():
+        mw.wrap_tool_call(search, lambda _: _make_error_message())
+
+    def fail_lookup():
+        mw.wrap_tool_call(lookup, lambda _: _make_error_message(tool_name="lookup", error_type="not_found"))
+
+    def record(*, action, changes, **kwargs):
+        if action == "warn" and changes["tool_name"] == "web_search":
             started.set()
             release.wait(timeout=5)
 
     rt.context["__run_journal"] = SimpleNamespace(record_middleware=record)
+    for _ in range(2):
+        fail_search()
+        fail_lookup()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        warning = pool.submit(mw.wrap_tool_call, req, lambda _: _make_error_message())
+        warning = pool.submit(fail_search)
         try:
             assert started.wait(timeout=5)
-            pool.submit(mw.wrap_tool_call, req, lambda _: _make_tool_message()).result(timeout=5)
+            # Three identical search hints must not crowd out the lookup warning.
+            fail_search()
+            fail_search()
+            fail_lookup()
+            pool.submit(mw.wrap_tool_call, search, lambda _: _make_tool_message()).result(timeout=5)
             assert not warning.done()
         finally:
             release.set()
         warning.result(timeout=5)
 
-    assert _model_hints(mw, rt) == []
+    assert mw._phase_states["t1"]["lookup"].phase == "warned"
+    (hint,) = _model_hints(mw, rt)
+    assert "not found" in hint and "no results" not in hint
 
 
 # ---------------------------------------------------------------------------
@@ -1128,19 +1143,11 @@ def test_no_hint_when_inject_assessment_disabled():
     assert hints == []
 
 
-def test_inject_hints_deduplicates_identical_hints():
-    """L2: _inject_hints must deduplicate identical hint strings via dict.fromkeys.
-
-    If the same hint text appears multiple times in the queue (e.g. two successive
-    no_results errors produce identical hint strings), only one copy should be
-    injected into the model message.
-    """
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5, inject_assessment=True)
+def test_inject_hints_deduplicates_identical_text_from_different_tools():
+    mw = _make_mw(stagnation_threshold=1)
     rt = _make_runtime()
-
-    req = _make_tool_request(runtime=rt)
-    for _ in range(3):
-        mw.wrap_tool_call(req, lambda _: _make_error_message())
+    mw.wrap_tool_call(_make_tool_request(runtime=rt), lambda _: _make_error_message())
+    mw.wrap_tool_call(_make_tool_request("lookup", runtime=rt), lambda _: _make_error_message(tool_name="lookup"))
 
     (hint,) = _model_hints(mw, rt)
     assert hint.count("[PROGRESS HINT]") == 1
@@ -1526,6 +1533,11 @@ async def test_hint_survives_a_failed_model_call_only_until_recovery(asynchronou
                 # A new warning before the retry must not revive the old one.
                 mw.wrap_tool_call(req, lambda _: _make_tool_message())
                 mw.wrap_tool_call(req, lambda _: _make_non_recoverable_error_message())
+            else:
+                # A duplicate of a drained hint must not displace a distinct one on restore.
+                mw.wrap_tool_call(req, lambda _: _make_error_message())
+                mw.wrap_tool_call(req, lambda _: _make_error_message(error_type="rate_limited"))
+                mw.wrap_tool_call(other, lambda _: _make_error_message(tool_name="lookup", error_type="capacity"))
             if failure == "empty-response":
                 return AIMessage(content="", response_metadata={"finish_reason": "stop"})
             raise RuntimeError("503 Service Unavailable")
@@ -1548,9 +1560,10 @@ async def test_hint_survives_a_failed_model_call_only_until_recovery(asynchronou
     assert "no results" in first and "not found" in first
     if recover:
         assert "no results" not in retry
-        assert retry.index("not found") < retry.index("rate-limited")
     else:
-        assert retry == first
+        assert retry.startswith(first)
+        assert "capacity" not in retry
+    assert retry.index("not found") < retry.index("rate-limited")
     assert last == []
 
 
