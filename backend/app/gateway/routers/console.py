@@ -397,7 +397,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
                 )
                 if cost is not None:
                     cost_sum += cost
-            total_cost = round(cost_sum, 6) if cost_sum is not None else None
+            total_cost = cost_sum
 
     # Subagent batch items are not runs; their tokens and spend still count.
     # Each entry is one model's tokens of one item attempt, priced at that
@@ -409,7 +409,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
         total_tokens += item["total_tokens"]
         price = _lookup_pricing(pricing, item["model_name"])
         if total_cost is not None and price is not None:
-            total_cost = round(total_cost + _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"]), 6)
+            total_cost += _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"])
 
     try:
         # Filesystem scan; resolves the effective user internally (AuthMiddleware
@@ -427,7 +427,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
         total_threads=total_threads,
         total_agents=total_agents,
         total_tokens=total_tokens,
-        total_cost=total_cost,
+        total_cost=round(total_cost, 6) if total_cost is not None else None,
         currency=_pricing_currency(pricing),
     )
 
@@ -588,9 +588,9 @@ async def console_usage(
             total_cost = None
         elif run_cost is not None:
             if bucket.cost is not None:
-                bucket.cost = round(bucket.cost + run_cost, 6)
+                bucket.cost += run_cost
             if total_cost is not None:
-                total_cost = round(total_cost + run_cost, 6)
+                total_cost += run_cost
 
         usage_map = row.token_usage_by_model or {}
         if isinstance(usage_map, dict) and usage_map:
@@ -607,7 +607,7 @@ async def console_usage(
                     mark_missing_model(model, price)
                 if price is not None:
                     model_cost = _token_cost(_token_count(usage.get("input_tokens")), _token_count(usage.get("output_tokens")), price, _token_count(usage.get("cache_read_tokens")))
-                    entry.cost = round((entry.cost or 0.0) + model_cost, 6)
+                    entry.cost = (entry.cost or 0.0) + model_cost
         elif row.model_name and run_tokens > 0:
             # Legacy rows predating token_usage_by_model: fall back to the run's model.
             entry = by_model.setdefault(row.model_name, ConsoleUsageModelBreakdown())
@@ -615,7 +615,7 @@ async def console_usage(
             entry.input_tokens += row.total_input_tokens or 0
             entry.runs += 1
             if run_cost is not None:
-                entry.cost = round((entry.cost or 0.0) + run_cost, 6)
+                entry.cost = (entry.cost or 0.0) + run_cost
 
     # Subagent batch items run outside any run. Each entry is one model's
     # tokens of one item attempt, dated by when that attempt's usage was
@@ -649,12 +649,17 @@ async def console_usage(
         entry.cache_read_tokens += item["cache_read_tokens"]
         if price is not None:
             item_cost = _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"])
-            entry.cost = round((entry.cost or 0.0) + item_cost, 6)
+            entry.cost = (entry.cost or 0.0) + item_cost
             if bucket.cost is not None:
-                bucket.cost = round(bucket.cost + item_cost, 6)
+                bucket.cost += item_cost
             if total_cost is not None:
-                total_cost = round(total_cost + item_cost, 6)
+                total_cost += item_cost
     total_batch_items = len(window_items)
+
+    # Round only the final aggregates so sub-micro charges survive summation.
+    for bucket in day_buckets.values():
+        if bucket.cost is not None:
+            bucket.cost = round(bucket.cost, 6)
 
     # Missing usage stays unknown even if a later known bucket or legacy row
     # shares this model. Do not restore its quote by treating None as zero.
@@ -662,6 +667,8 @@ async def console_usage(
         price = _lookup_pricing(pricing, model)
         if model.lower() in missing_models or (price is not None and id(price) in missing_model_prices):
             entry.cost = None
+        elif entry.cost is not None:
+            entry.cost = round(entry.cost, 6)
 
     return ConsoleUsageResponse(
         days=list(day_buckets.values()),
@@ -669,6 +676,6 @@ async def console_usage(
         total_tokens=total_tokens,
         total_runs=total_runs,
         total_batch_items=total_batch_items,
-        total_cost=total_cost,
+        total_cost=round(total_cost, 6) if total_cost is not None else None,
         currency=_pricing_currency(pricing),
     )
