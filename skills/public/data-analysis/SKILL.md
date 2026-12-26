@@ -166,11 +166,11 @@ values as hex text, also inside lists, structs and maps. JSON object keys are
 text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
 text form, for example `{"2024-01-02": 1}`.
 
-A result column whose MAP keys have a UNION or TIMESTAMP_NS type, at any depth,
-stops the JSON export before the output file is opened. The DuckDB Python client
-can merge keys that DuckDB keeps apart, such as a DECIMAL key `1.50` and a DOUBLE
-key `1.5` in one UNION, or timestamps a nanosecond apart, and the merged entry
-would be lost without an error. Use `map_entries(<column>)` to export the
+JSON export stops before opening the output file if a MAP at any depth has
+UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys. The DuckDB Python
+client can silently merge distinct keys, such as a DECIMAL `1.50` and a DOUBLE
+`1.5` in one UNION, timestamps a nanosecond apart, or times with different
+offsets like `12:00+01` and `11:00+00`. Use `map_entries(<column>)` to export the
 key-value pairs as a list, or CAST the keys to one plain type, such as
 `VARCHAR`. Two keys that would be written as the same JSON text also stop the
 export.
@@ -326,7 +326,7 @@ The script automatically caches loaded data to avoid re-parsing files on every c
 
 - On first load, files are parsed into a private DuckDB generation under the system temporary directory (.data-analysis-cache/generations-v1/). Its writer closes before a complete generation and table map become visible together through an atomic manifest replacement
 - The cache key hashes the ordered input basenames and a separate SHA256 digest of each file. Renaming, reordering, or changing inputs creates a new cache; moving unchanged, identically named inputs to another directory preserves reuse. Older flat caches are ignored and rebuilt from source without deleting the old files
-- Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Earlier caches that may omit an input are rebuilt on demand.
+- Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Caches that may omit an input or contain CSV values inferred from directory names such as `year=2025` are rebuilt on demand.
 - Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
 

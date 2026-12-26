@@ -7,11 +7,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from sqlalchemy import and_, case, func, or_, select, text, update
+from sqlalchemy import String, and_, case, cast, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from deerflow.mcp.tasks import ATTENTION_TASK_STATUSES, POLLABLE_TASK_STATUSES, TERMINAL_TASK_STATUSES
+from deerflow.mcp.tasks import ATTENTION_TASK_STATUSES, ORDINARY_MCP_TASK_DRIVER, POLLABLE_TASK_STATUSES, TERMINAL_TASK_STATUSES
 from deerflow.mcp.tasks.models import TaskStatus
 from deerflow.persistence.mcp_tasks.model import McpTaskRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
@@ -100,6 +100,22 @@ def _is_remote_task_unique_conflict(exc: IntegrityError) -> bool:
         return True
     message = str(original)
     return "uq_mcp_tasks_user_server_remote" in message or "mcp_tasks.user_id, mcp_tasks.server_name, mcp_tasks.remote_task_id" in message
+
+
+def _matches_task_caller(session: AsyncSession, *, anonymous: bool):
+    """Scope ordinary tasks before pagination and under the cancellation lock.
+
+    Missing means a legacy named task. Only JSON booleans are valid flags.
+    Other drivers own their metadata and have always required a named caller.
+    """
+    ordinary = McpTaskRow.driver_name == ORDINARY_MCP_TASK_DRIVER
+    if session.get_bind().dialect.name == "sqlite":
+        flag = func.json_type(McpTaskRow.driver_data, "$.anonymous")
+    else:
+        flag = cast(McpTaskRow.driver_data["anonymous"], String)
+    if anonymous:
+        return and_(ordinary, flag == "true")
+    return or_(~ordinary, flag.is_(None), flag == "false")
 
 
 def _matches_current_thread_incarnation(
@@ -319,11 +335,13 @@ class McpTaskRepository:
         task_id: str,
         *,
         user_id: str,
+        anonymous: bool = False,
         thread_id: str,
         thread_incarnation: str | None,
     ) -> dict[str, Any] | None:
         async with self._sf() as session:
             stmt = select(McpTaskRow).where(
+                _matches_task_caller(session, anonymous=anonymous),
                 McpTaskRow.id == task_id,
                 McpTaskRow.user_id == user_id,
                 McpTaskRow.thread_id == thread_id,
@@ -342,6 +360,7 @@ class McpTaskRepository:
         thread_id: str,
         *,
         user_id: str,
+        anonymous: bool = False,
         thread_incarnation: str | None,
         limit: int = 50,
         active_only: bool = False,
@@ -363,7 +382,7 @@ class McpTaskRepository:
             stmt = stmt.where(McpTaskRow.status == TaskStatus(status).value)
         stmt = stmt.order_by(McpTaskRow.created_at.desc(), McpTaskRow.id.desc()).limit(limit)
         async with self._sf() as session:
-            result = await session.execute(stmt)
+            result = await session.execute(stmt.where(_matches_task_caller(session, anonymous=anonymous)))
             return [self._row_to_dict(row) for row in result.scalars()]
 
     async def claim_due_tasks(
@@ -599,6 +618,7 @@ class McpTaskRepository:
         task_id: str,
         *,
         user_id: str,
+        anonymous: bool = False,
         thread_id: str,
         thread_incarnation: str | None,
         requested_at: datetime,
@@ -616,6 +636,7 @@ class McpTaskRepository:
             stmt = (
                 select(McpTaskRow)
                 .where(
+                    _matches_task_caller(session, anonymous=anonymous),
                     McpTaskRow.id == task_id,
                     McpTaskRow.user_id == user_id,
                     McpTaskRow.thread_id == thread_id,

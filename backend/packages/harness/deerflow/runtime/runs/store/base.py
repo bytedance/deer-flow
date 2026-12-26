@@ -53,6 +53,30 @@ class StatusFinalization:
     cancel_action: str | None = None
 
 
+@dataclass(frozen=True)
+class RunRecovery:
+    """Identity and status to match when retrying a missing run's completion."""
+
+    thread_id: str
+    user_id: str | None
+    owner_worker_id: str | None
+    created_at: str
+    status: str
+    # A staged outcome has no confirmed timestamp yet.
+    updated_at: str | None
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, Any], updated_at: str | None) -> RunRecovery:
+        return cls(
+            thread_id=snapshot["thread_id"],
+            user_id=snapshot.get("user_id"),
+            owner_worker_id=snapshot.get("owner_worker_id"),
+            created_at=snapshot["created_at"],
+            status=snapshot["status"],
+            updated_at=updated_at,
+        )
+
+
 class RunIdempotencyConflict(RuntimeError):
     """A run with the requested process-wide idempotency key already exists."""
 
@@ -283,10 +307,13 @@ class RunStore(abc.ABC):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> bool | None:
         """Update a run status.
 
+        Commit the full ``pause_metadata`` snapshot with ``waiting_for_input``
+        so a reader can answer the approval as soon as it observes the pause.
         With ``owner_worker_id``, atomically require that owner and an unexpired
         lease. Return True only after this operation commits. False means no
         update; None from legacy stores is unconfirmed in heartbeat mode.
@@ -369,14 +396,21 @@ class RunStore(abc.ABC):
         first_human_message: str | None = None,
         error: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
     ) -> bool | None:
         """Persist final completion fields.
+
+        When this write first publishes a pause, commit ``pause_metadata``
+        with it, just as in ``update_status``.
 
         Implementations must not replace a different terminal status. Returns
         ``False`` when the row is missing or already has a conflicting terminal
         outcome. With ``require_terminal``, require the exact requested terminal
         status and owner atomically: metadata must not transition active rows or
         change error/goal_verdict. Unsupported strict calls must fail closed.
+
+        In both modes, filling in statistics for the same terminal status
+        preserves ``updated_at`` so retries cannot extend the run duration.
         """
         pass
 
@@ -499,10 +533,12 @@ class RunStore(abc.ABC):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> StatusFinalization:
         """Atomically finalize an active run unless cancellation won.
 
+        Include ``pause_metadata`` in the winning transition only.
         With an owner, atomically require a live owner lease and return an
         explicit commit acknowledgment. Rejection without cancel_action is final,
         not permission to retry a weaker write. Exceptions/cancellation are unknown.
@@ -516,6 +552,7 @@ class RunStore(abc.ABC):
             error=error,
             stop_reason=stop_reason,
             **({"goal_verdict": goal_verdict} if goal_verdict is not None else {}),
+            **({"pause_metadata": pause_metadata} if pause_metadata is not None else {}),
         )
         return StatusFinalization(finalized=updated is True)
 

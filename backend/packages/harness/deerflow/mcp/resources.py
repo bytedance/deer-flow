@@ -255,7 +255,7 @@ class McpResourceRun:
 
         source = resource.source
         for guard in source.guards:
-            request = guard.build_request(deepcopy(source.call), source.tool, runtime.context)
+            request = guard.build_request(deepcopy(source.call), source.tool, runtime.context, runtime=runtime)
             if not await guard.recheck_source(request, runtime.context, tool_name="read_mcp_resource", tool_call_id=runtime.tool_call_id):
                 raise ToolException("MCP resource source authorization was denied.")
 

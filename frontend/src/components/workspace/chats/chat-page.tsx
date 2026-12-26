@@ -99,6 +99,7 @@ import {
 } from "@/core/threads/hooks";
 import {
   selectContextUsage,
+  selectContextUsageBreakdown,
   threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
 import {
@@ -223,6 +224,9 @@ export default function ChatPage() {
   const branchThread = useBranchThread();
   const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
   const contextUsage = selectContextUsage(threadTokenUsage.data);
+  const contextUsageBreakdown = selectContextUsageBreakdown(
+    threadTokenUsage.data,
+  );
   const [mounted, setMounted] = useState(false);
   useSpecificChatMode();
 
@@ -333,6 +337,7 @@ export default function ChatPage() {
     restInterrupts: threadMetadata.data?.interrupts,
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
+    restInterruptsUpdatedAt: threadMetadata.dataUpdatedAt,
   });
 
   useMarkOpenSidebarResult(
@@ -547,7 +552,10 @@ export default function ChatPage() {
       const runModelContext: Record<string, unknown> = {};
       if (choice?.model_name) {
         if (choice.scope === "task") {
-          if (settings.context.mode !== "ultra") {
+          if (
+            (options?.resolvedSelection?.mode ?? settings.context.mode) !==
+            "ultra"
+          ) {
             toast.error(
               locale.startsWith("zh")
                 ? "当前未启用子任务，请先启用 Ultra 模式。"
@@ -904,7 +912,8 @@ export default function ChatPage() {
                 )}
                 {tokenUsageEnabled ? (
                   <TokenUsageIndicator
-                    threadId={isNewThread ? undefined : threadId}
+                    threadId={isNewThread || isMock ? undefined : threadId}
+                    isStreamActive={isStreamActive}
                     backendUsage={backendTokenUsage}
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}
@@ -1178,6 +1187,11 @@ export default function ChatPage() {
                             workerAuthorizationRequired ||
                             workerTask?.waiting_for_input
                           }
+                          contextUsageBreakdown={contextUsageBreakdown}
+                          contextUsageEnabled={tokenUsageEnabled}
+                          onContextUsageOpen={() => {
+                            void threadTokenUsage.refetch();
+                          }}
                           onContextChange={(context, options) => {
                             if (options?.automatic)
                               resolveThreadContext(threadId, context);

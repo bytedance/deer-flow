@@ -82,6 +82,11 @@ class LocalAuthProvider(AuthProvider):
         Returns:
             Created User instance
         """
+        # Fast path only: avoid spending bcrypt CPU when the email is already
+        # registered (the endpoint already reports EMAIL_ALREADY_EXISTS).
+        # The repository insert still enforces uniqueness for concurrent races.
+        if await self._repo.get_user_by_email(email) is not None:
+            raise ValueError(f"Email already registered: {email.strip().lower()}")
         password_hash = await hash_password_async(password) if password else None
         user = User(
             email=email,
@@ -111,6 +116,10 @@ class LocalAuthProvider(AuthProvider):
     async def get_user_by_oauth(self, provider: str, oauth_id: str) -> User | None:
         """Get user by OAuth provider and ID."""
         return await self._repo.get_user_by_oauth(provider, oauth_id)
+
+    async def replace_groups(self, user_id: str, provider: str, groups: frozenset[str]) -> None:
+        """Store the groups the provider asserted at this login."""
+        await self._repo.replace_groups(user_id, provider, groups)
 
     async def count_users(self) -> int:
         """Return total number of registered users."""

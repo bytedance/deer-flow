@@ -28,6 +28,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.errors import GraphRecursionError
 
 from deerflow.agents.middlewares.audit_context import (
+    GUARDRAIL_RECORDER_CONTEXT_KEY,
     LOOP_DETECTION_RECORDER_CONTEXT_KEY,
     TOOL_PROGRESS_RECORDER_CONTEXT_KEY,
     TOOL_PROMOTION_RECORDER_CONTEXT_KEY,
@@ -1025,6 +1026,8 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        *,
+        guardrail_recorder: Any | None = None,
     ):
         """Initialize the executor.
 
@@ -1081,6 +1084,8 @@ class SubagentExecutor:
                 promotion events. It follows the same isolated-loop boundary.
             tool_progress_recorder: Optional loop-safe recorder for tool-progress
                 phase transitions. It follows the same isolated-loop boundary.
+            guardrail_recorder: Optional loop-safe recorder for guardrail
+                decisions. It follows the same isolated-loop boundary.
             context_snapshot: Optional immutable parent history captured by the
                 ordinary task tool at dispatch. Rendered as background data,
                 never as child execution evidence or inherited system authority.
@@ -1148,6 +1153,7 @@ class SubagentExecutor:
         self.loop_detection_recorder = loop_detection_recorder
         self.tool_promotion_recorder = tool_promotion_recorder
         self.tool_progress_recorder = tool_progress_recorder
+        self.guardrail_recorder = guardrail_recorder
         self.approval_runtime = approval_runtime
 
         self._base_tools = _filter_tools(
@@ -1244,6 +1250,31 @@ class SubagentExecutor:
             attach_tracing=False,
         )
 
+        # Resolve the subagent model's fallback chain with the same principal and
+        # provider the tool authorization layer used. Building fallback models
+        # can read local credentials too, so keep it off the event loop. The
+        # import stays lazy so hosts that stub the models package for tests do
+        # not need this module just to build an agent.
+        model_fallbacks: tuple[object, ...] = ()
+        if model_config is not None and model_config.fallbacks:
+            from deerflow.models.fallbacks import resolve_model_fallbacks
+
+            model_fallbacks = await run_assembly(
+                resolve_model_fallbacks,
+                self.model_name,
+                app_config=app_config,
+                context=getattr(self, "_authz_context", None) or self._skill_authz_context(),
+                authorization_provider=getattr(self, "_authz_provider", None),
+                thinking_enabled=self.thinking_enabled,
+                reasoning_effort=self.reasoning_effort,
+            )
+            if model_fallbacks:
+                logger.info(
+                    "Subagent model '%s' has fallback chain: %s",
+                    self.model_name,
+                    ", ".join(fallback.name for fallback in model_fallbacks),
+                )
+
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
         # Reuse shared middleware composition with lead agent. ``agent_name``
@@ -1265,6 +1296,7 @@ class SubagentExecutor:
             "agent_name": self.config.name,
             "available_skills": self._available_skill_names,
             "user_id": self.user_id or DEFAULT_USER_ID,
+            "max_turns": self.config.max_turns,
         }
         if extensions is not None:
             middleware_kwargs["extensions"] = extensions
@@ -1282,6 +1314,8 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
+        if model_fallbacks:
+            middleware_kwargs["model_fallbacks"] = model_fallbacks
         # Standalone executors have no parent view; durable batch workers pass
         # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both
@@ -2112,6 +2146,8 @@ class SubagentExecutor:
                 context[TOOL_PROMOTION_RECORDER_CONTEXT_KEY] = self.tool_promotion_recorder
             if self.tool_progress_recorder is not None:
                 context[TOOL_PROGRESS_RECORDER_CONTEXT_KEY] = self.tool_progress_recorder
+            if self.guardrail_recorder is not None:
+                context[GUARDRAIL_RECORDER_CONTEXT_KEY] = self.guardrail_recorder
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} starting async execution with max_turns={self.config.max_turns}")
 
