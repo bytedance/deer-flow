@@ -17,7 +17,7 @@ def parse_skill_md(skill_path: Path) -> tuple[str, str, str]:
 
     end_idx = None
     for i, line in enumerate(lines[1:], start=1):
-        if line.strip() == "---":
+        if line.rstrip(" \t") == "---":
             end_idx = i
             break
 
