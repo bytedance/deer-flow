@@ -128,6 +128,45 @@ def test_failed_loader_leaves_no_database_for_retry(tmp_path, input_file):
     assert list(cache.rglob("*.duckdb")) == []
 
 
+def test_input_changed_during_load_is_not_published_under_old_hash(tmp_path):
+    """A save between hashing and import must not poison the old cache key."""
+    cache = tmp_path / "cache"
+    live = tmp_path / "live" / "sales.csv"
+    archive = tmp_path / "archive" / "sales.csv"
+    for path in (live, archive):
+        path.parent.mkdir()
+        path.write_text("amount\n100\n", encoding="utf-8")
+
+    scope = configure(cache, live)
+    loader = scope["load_files"]
+
+    def save_then_load(con, files):
+        # The cache key was already computed from amount=100; the import
+        # below reads the newer save, as in issue #9863.
+        live.write_text("amount\n900\n", encoding="utf-8")
+        return loader(con, files)
+
+    scope["load_files"] = save_then_load
+    seen = []
+    scope["action_inspect"] = lambda con, tables: seen.append(
+        con.execute('SELECT amount FROM "sales"').fetchall()
+    )
+    scope["main"]()
+    # This run may observe either version, but nothing may be published
+    # under the pre-save hash.
+    assert seen == [[(900,)]]
+    assert list(cache.rglob("*.json")) == []
+
+    # The untouched archive copy still matches the old hash and must not
+    # be served the live file's newer contents.
+    scope = configure(cache, archive)
+    scope["action_inspect"] = lambda con, tables: seen.append(
+        con.execute('SELECT amount FROM "sales"').fetchall()
+    )
+    scope["main"]()
+    assert seen[-1] == [(100,)]
+
+
 @pytest.mark.parametrize(
     "bad_name, bad_data, diagnostic",
     [

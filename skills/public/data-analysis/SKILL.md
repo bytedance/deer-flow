@@ -329,6 +329,7 @@ The script automatically caches loaded data to avoid re-parsing files on every c
 - Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Caches that may omit an input or contain CSV values inferred from directory names such as `year=2025` are rebuilt on demand.
 - Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
+- If an input file changes while it is being loaded, that run still completes from its private generation, but the result is not published as a cache entry; the next call rebuilds from the current contents
 
 Concurrent cold calls may build separate complete generations. Failed private
 builds are removed, while complete generations are retained so active readers
