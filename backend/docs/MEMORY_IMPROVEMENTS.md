@@ -144,18 +144,31 @@ these requests.
 Collect one DeerMem `extraction_callback` payload per line in `shadow.jsonl`
 with the pre-screen in `shadow` mode. Add `trivial_only` for the offline
 baseline, human labels (`stratum` or `labels`) and manual review annotations
-(`reviewed` and optionally `review_outcome`). Run the
-[evaluation](../scripts/eval_memory_prescreen.py) from `backend/` and publish
-the results.
+(`reviewed` and optionally `review_outcome`).
+
+Have the collector add a boolean `project_pool_active` field to each record.
+Report batches with an active project pool separately. They still require
+the shared extraction call even when the pre-screen returns `skip`.
+
+Compare the pre-screen and the offline heuristic only on batches where
+`enforce` could skip extraction. With signal classification in `off` or
+`shadow` mode, run the [evaluation](../scripts/eval_memory_prescreen.py)
+from `backend/` with the following filter and publish the results.
 
 ```sh
-uv run python scripts/eval_memory_prescreen.py --records shadow.jsonl --json report.json
+uv run python scripts/eval_memory_prescreen.py --records shadow.jsonl \
+  --label project_pool_active=false --json report.json
 ```
 
 The script computes `miss_rate` over skip verdicts from live provider calls
-with a known outcome. It excludes cache hits and local fallbacks. A miss
-means extraction accepted a mutation (`mutations_accepted > 0`) or a
-reviewer marked the skipped batch `worth_remembering`.
+with a known outcome. It excludes cache hits and local fallbacks. A skip
+counts as a miss if `mutations_accepted > 0` or `review_outcome` is
+`worth_remembering`.
+
+`mutations_accepted` counts fact changes only. Check for valuable updates
+to summaries such as `user.workContext`. If a skip would lose such an update,
+set `reviewed: true` and `review_outcome: worth_remembering` so the script
+counts the miss even when the counter is zero.
 
 - By default, both `miss_rate` and its one-sided 95% upper confidence bound
   must be at most 1%. Even with zero misses, the bound requires at least
@@ -169,6 +182,11 @@ reviewer marked the skipped batch `worth_remembering`.
   must save more calls than the offline heuristic on the same records.
   The heuristic skips only when `trivial_only` is true and `prescreen.signals`
   is empty. Partial coverage of scored skips yields `INSUFFICIENT`.
+- To estimate extraction tokens saved, sum `token_usage` totals only for
+  the records counted in `model.saved_calls` (eligible, scored network skips
+  with no miss). Report the number of these skips with missing usage separately.
+  The CLI's `model.tokens.total` covers all network verdicts, including
+  `extract` decisions.
 
 `skip_threshold` (0.2) and `hint_threshold` (0.5) are provisional and unmeasured.
 
