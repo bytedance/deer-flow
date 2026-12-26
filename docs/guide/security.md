@@ -25,6 +25,16 @@ message forms. Ordinary chat, attachments, and assistant/tool history replay
 remain supported. Session or PAT authentication does not grant system-prompt
 authority; trusted internal run producers retain that ability.
 
+Gateway run requests also reject a client-supplied human message whose `id`
+ends with `__user`, with HTTP 400. That suffix is reserved for the copy of a
+turn's first user message that dynamic context injection creates; a caller id
+with the same suffix would collide with the copy and silently drop one input.
+Manual thread-state updates keep accepting such ids, because they replace the
+whole message list instead of merging by id, and state read back from the
+Gateway already contains these server-made copies. Regenerate gives a replayed
+turn a fresh id when its stored id still ends with `__user` after the copy's
+suffix is removed, so threads saved before this rule keep working.
+
 This check prevents new role injection; it does not rewrite existing
 checkpoints. If an older version accepted an injected system message, use a
 fresh thread or have an operator review and clean the affected state. Restarting

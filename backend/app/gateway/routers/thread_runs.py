@@ -87,7 +87,7 @@ from app.gateway.tool_approvals import ApprovalResponseBody, answer_approval, li
 from app.gateway.utils import sanitize_log_param
 from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references, worker_mention_spans
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
-from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
+from deerflow.agents.middlewares.dynamic_context_middleware import INJECTED_USER_MESSAGE_ID_SUFFIX, strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
@@ -710,6 +710,12 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     # middleware treat the turn as already injected, silently dropping the date
     # and memory block the original turn had.
     message_id = strip_injected_user_message_id_suffix(_message_id(message))
+    if message_id and message_id.endswith(INJECTED_USER_MESSAGE_ID_SUFFIX):
+        # Ids stored before run input reserved the suffix, such as
+        # `human-1__user__user` or a bare `__user`, still carry it after one
+        # strip. The Gateway rejects those on submit, so give the replayed turn
+        # a fresh id instead, as edit-regenerate does.
+        message_id = str(uuid.uuid4())
     if message_id:
         clean_message["id"] = message_id
     name = _message_name(message)
