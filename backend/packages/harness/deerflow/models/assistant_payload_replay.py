@@ -83,22 +83,36 @@ def _next_unused_index_at_or_after(count: int, used_ai_indexes: set[int], start:
     return None
 
 
+def _sequence_or_empty(value: Any) -> Sequence[Any]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return value
+    return ()
+
+
 def _assistant_signature(payload_msg: dict[str, Any]) -> tuple[str, str] | None:
     return _signature(
         payload_msg.get("content"),
-        _tool_call_ids(payload_msg.get("tool_calls") or []),
+        _tool_call_ids(_sequence_or_empty(payload_msg.get("tool_calls"))),
     )
 
 
+def _ai_tool_calls(message: AIMessage) -> Sequence[Any]:
+    # Mirror langchain_openai._convert_message_to_dict precedence and order.
+    if message.tool_calls or message.invalid_tool_calls:
+        return [*message.tool_calls, *message.invalid_tool_calls]
+    return _sequence_or_empty((message.additional_kwargs or {}).get("tool_calls"))
+
+
 def _ai_signature(message: AIMessage) -> tuple[str, str] | None:
-    tool_calls = message.tool_calls or message.additional_kwargs.get("tool_calls") or []
-    return _signature(message.content, _tool_call_ids(tool_calls))
+    return _signature(message.content, _tool_call_ids(_ai_tool_calls(message)))
 
 
 def _signature(content: Any, tool_call_ids: tuple[str, ...]) -> tuple[str, str] | None:
     if content in (None, "") and not tool_call_ids:
         return None
-    return (_stable_repr(content), "|".join(tool_call_ids))
+    # OpenAI serialization converts empty string content to None when tool_calls are present.
+    normalized_content = "" if content is None else content
+    return (_stable_repr(normalized_content), "|".join(tool_call_ids))
 
 
 def _stable_repr(value: Any) -> str:

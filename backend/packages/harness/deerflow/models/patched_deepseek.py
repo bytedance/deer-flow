@@ -7,13 +7,13 @@ subsequent API calls, which causes errors with APIs that require reasoning_conte
 on all assistant messages when thinking mode is enabled.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
 import openai
 from langchain_core.language_models import LanguageModelInput
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_deepseek import ChatDeepSeek
 
@@ -60,6 +60,34 @@ def _thinking_enabled(*sources: Any) -> bool:
             if isinstance(nested, dict) and nested.get("type") == "enabled":
                 return True
     return False
+
+
+def _has_valid_raw_tool_calls(raw_tool_calls: Any) -> bool:
+    """Return whether raw additional_kwargs tool_calls can be safely serialized."""
+    if not isinstance(raw_tool_calls, Sequence) or isinstance(raw_tool_calls, (str, bytes)):
+        return False
+    return bool(raw_tool_calls) and all(isinstance(tool_call, Mapping) for tool_call in raw_tool_calls)
+
+
+def _has_assistant_tool_calls(message: AIMessage) -> bool:
+    """Return whether an AIMessage carries tool calls that pair with ToolMessages."""
+    if message.tool_calls or message.invalid_tool_calls:
+        return True
+    raw_tool_calls = (message.additional_kwargs or {}).get("tool_calls")
+    return _has_valid_raw_tool_calls(raw_tool_calls)
+
+
+def _is_plain_error_fallback_assistant(message: BaseMessage) -> bool:
+    """Return whether a message is a text-only error fallback AIMessage.
+
+    Fallback messages that still carry tool calls must stay in the request so
+    synthetic ToolMessages injected by DanglingToolCallMiddleware remain paired.
+    """
+    if not isinstance(message, AIMessage):
+        return False
+    if not (message.additional_kwargs or {}).get("deerflow_error_fallback"):
+        return False
+    return not _has_assistant_tool_calls(message)
 
 
 def _restore_deepseek_assistant_payload(
@@ -151,7 +179,7 @@ class PatchedChatDeepSeek(GuardedChatDeepSeek):
         additional_kwargs into assistant messages in the payload.
         """
         original_messages = self._convert_input(input_).to_messages()
-        request_messages = [message for message in original_messages if not (isinstance(message, AIMessage) and (message.additional_kwargs or {}).get("deerflow_error_fallback"))]
+        request_messages = [message for message in original_messages if not _is_plain_error_fallback_assistant(message)]
 
         # Call parent to get the base payload
         payload = super()._get_request_payload(request_messages, stop=stop, **kwargs)
