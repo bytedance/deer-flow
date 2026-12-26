@@ -101,7 +101,7 @@ from deerflow.runtime.secret_context import redact_config_secrets, redact_metada
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
 
@@ -181,6 +181,7 @@ THREAD_MESSAGE_PAGE_SCAN_BATCH = 201
 _artifact_archive_slots = asyncio.Semaphore(4)
 _MISSING_REGENERATE_BASE_DETAIL = "Could not find an addressable checkpoint before the target user message"
 _UNSAFE_REGENERATE_LINEAGE_DETAIL = "Could not safely resolve the checkpoint before the target user message"
+_CROSS_RUN_REPLAY_DETAIL = "Cannot replay a turn that spans multiple runs. Send a new message instead."
 THREAD_MESSAGE_LEGACY_SCAN_BATCH = 201
 MAX_EVENT_TYPE_FILTERS = 100
 _LEGACY_IDEMPOTENCY_REQUEST_KEY = "idempotency_request"
@@ -643,6 +644,27 @@ def _is_visible_ai_message(message: Any) -> bool:
     return _message_type(message) == "ai" and not _is_hidden_or_control_message(message)
 
 
+def _check_replay_turn(messages: list[Any], source_human: Any) -> None:
+    """A replay rewinds to the prompt but hides only one run in history."""
+    source_run_id = _message_additional_kwargs(source_human).get("run_id")
+    for message in reversed(messages):
+        if message is source_human:
+            return
+        if _message_type(message) != "human" or _message_name(message) == "summary" or _is_regenerate_human_message(message):
+            continue
+        # Check the whole tail, even if a stopped reply only reached the journal.
+        # Without ThreadDataMiddleware stamps, worker and batch wakeups still
+        # carry the external-input marker, unlike in-run goal continuations.
+        extra = _message_additional_kwargs(message)
+        control_run_id = extra.get("run_id")
+        if source_run_id and control_run_id:
+            if source_run_id == control_run_id:
+                continue
+        elif extra.get(UNTRUSTED_INPUT_KEY) is not True:
+            continue
+        raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
+
+
 def _checkpoint_messages(snapshot: Any) -> list[Any]:
     return checkpoint_messages(snapshot)
 
@@ -936,6 +958,12 @@ async def _find_target_run_id(
         if _event_message_id(row) == message_id:
             run_id = row.get("run_id")
             if isinstance(run_id, str) and run_id and run_id not in hidden_run_ids:
+                # A control input can be absent from the checkpoint. Check the
+                # latest journaled prompt, including confirmed card replies.
+                prompt = next((item for item in reversed(rows) if _is_regenerate_human_message(item.get("content"))), None)
+                human_id = strip_injected_user_message_id_suffix(_message_id(source_human))
+                if prompt and human_id and strip_injected_user_message_id_suffix(_event_message_id(prompt)) == human_id and prompt.get("run_id") != run_id:
+                    raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
                 return run_id
 
     source_run_id = _message_additional_kwargs(source_human).get("run_id")
@@ -1185,6 +1213,7 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
         raise HTTPException(status_code=409, detail="Could not find the user message for this assistant response")
     if target_run_id is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
+    _check_replay_turn(messages, previous_human)
     await _reject_multi_input_replay(target_run_id, request, user_id=await _run_scope_user_id(request, thread_id))
     previous_human_id = _message_id(previous_human)
     if not previous_human_id:
@@ -1252,6 +1281,7 @@ async def _prepare_edit_regenerate_payload(
 
     latest_human_index = _latest_editable_human_index(messages, human_message_id)
     source_human = messages[latest_human_index]
+    _check_replay_turn(messages, source_human)
     if extract_unanswered_human_input_request(messages[latest_human_index:]) is not None:
         raise HTTPException(status_code=409, detail="Only completed assistant text turns can be edited")
 

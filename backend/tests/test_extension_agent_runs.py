@@ -4245,6 +4245,58 @@ async def test_worker_wakeup_does_not_rejournal_the_parent_prompt(worker_gateway
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["regenerate", "edit-regenerate"])
+async def test_worker_wakeup_blocks_replay_until_the_next_user_turn(worker_gateway, completed_background_worker, edit):
+    import asyncio
+
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    from deerflow.persistence.feedback import FeedbackRepository
+
+    client, runs, state, _, owner = worker_gateway
+    parent, _, _ = completed_background_worker
+    state.feedback_repo = FeedbackRepository(state.coordination_workers.repo._sessions)
+    state.chat_model = FakeListChatModel(responses=["Report finished", "Next answer", "New answer"])
+    await state.coordination_workers.recover_wakeups()
+    update, _ = await state.run_manager.list_by_thread(parent, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(update.task), 10)
+    assert update.metadata["deerflow_origin"] == {"kind": "coordination_wakeup"}
+    url = f"/api/threads/{parent}"
+
+    async def prepare(human, ai):
+        if edit:
+            return await client.post(f"{url}/runs/edit-regenerate/prepare", json={"human_message_id": human["id"], "replacement_text": "Edited question"})
+        return await client.post(f"{url}/runs/regenerate/prepare", json={"message_id": ai["id"]})
+
+    original, answer, wakeup, report = (await runs.get_state(thread_id=parent))["values"]["messages"]
+    assert answer["content"] == "answer:wait"
+    assert wakeup["additional_kwargs"]["hide_from_ui"] is True
+    assert report["content"] == "Report finished"
+    rejected = await prepare(original, report)
+    assert rejected.status_code == 409, rejected.text
+
+    question = {"role": "user", "content": "Next question"}
+    finished = (await client.post(f"{url}/runs/wait", json={"input": {"messages": [question]}})).raise_for_status()
+    human, ai = finished.json()["messages"][-2:]
+    latest = (await state.run_manager.list_by_thread(parent, user_id=owner))[0]
+    prepared = (await prepare(human, ai)).raise_for_status().json()
+    assert prepared["metadata"]["regenerate_from_run_id"] == latest.run_id
+    expected = "Edited question" if edit else question["content"]
+    assert prepared["input"]["messages"][0]["content"] == [{"type": "text", "text": expected}]
+    payload = {key: prepared[key] for key in ("input", "checkpoint", "metadata")}
+    submitted = (await client.post(f"{url}/runs", json=payload)).raise_for_status()
+    replay = await state.run_manager.get(submitted.json()["run_id"], user_id=owner)
+    await asyncio.wait_for(asyncio.shield(replay.task), 10)
+    messages = (await runs.get_state(thread_id=parent))["values"]["messages"]
+    assert [m["id"] for m in messages[:-2]] == [m["id"] for m in (original, answer, wakeup, report)]
+    assert messages[-2]["content"] == [{"type": "text", "text": expected}]
+    assert messages[-1]["content"] == "New answer"
+    history = (await client.get(f"{url}/messages")).raise_for_status().json()
+    assert [row["run_id"] for row in history[-3:]] == [update.run_id, replay.run_id, replay.run_id]
+    assert [row["content"]["id"] for row in history] == [original["id"], answer["id"], report["id"], messages[-2]["id"], messages[-1]["id"]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parent_advanced", [False, True])
 async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, completed_background_worker, monkeypatch, parent_advanced):
     import asyncio
