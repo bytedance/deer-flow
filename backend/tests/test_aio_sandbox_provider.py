@@ -2189,6 +2189,7 @@ def cold_pod(failure_recovery_lifecycle, monkeypatch):
 
     from deerflow.community.aio_sandbox import aio_sandbox
     from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
     from deerflow.sandbox import tools
 
     provider, _, _, _ = failure_recovery_lifecycle
@@ -2233,7 +2234,13 @@ def cold_pod(failure_recovery_lifecycle, monkeypatch):
     monkeypatch.setattr(requests.Session, "get", probe)
     monkeypatch.setattr(requests, "post", lambda *a, **kw: pytest.fail("unexpected creation"))
     monkeypatch.setattr(requests, "delete", lambda *a, **kw: pytest.fail("unexpected deletion"))
-    return state
+
+    # Keep the real authorization scope independent of the operator's sandbox policy.
+    push_current_app_config(AppConfig(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider")))
+    try:
+        yield state
+    finally:
+        pop_current_app_config()
 
 
 def test_cold_discovery_cannot_use_a_wildcard_quarantine_to_delete_a_pod(cold_pod, monkeypatch):
