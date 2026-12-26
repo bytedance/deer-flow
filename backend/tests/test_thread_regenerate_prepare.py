@@ -938,6 +938,45 @@ async def test_branch_seed_exempts_inherited_hidden_tail_until_post_branch_wakeu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["inherited", "renamed", "appended", "replaced", "reused-id", "clean-then-woken"])
+async def test_checkpoint_backfill_only_exempts_the_inherited_wakeup_tail(case: str):
+    from app.gateway.routers import thread_runs
+    from app.gateway.services import ensure_checkpoint_history_seeded
+
+    saver = InMemorySaver()
+    events = MemoryRunEventStore()
+    request = _request(saver, events)
+    turn = [HumanMessage(id="h", content="question", additional_kwargs={"run_id": "original"}), AIMessage(id="a", content="answer")]
+    old = HumanMessage(id="old", content="stopped update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "old-run"})
+    new = HumanMessage(id="old" if case == "reused-id" else "new", content="new update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "new-run"})
+    inherited = turn if case == "clean-then-woken" else [*turn, old]
+    base = await _put_memory_checkpoint(saver, "thread-1", [], step=0)
+    seed = await _put_memory_checkpoint(saver, "thread-1", inherited, step=1, parent_config=base)
+    await ensure_checkpoint_history_seeded(request, thread_id="thread-1", assistant_id=None)
+    rows = await events.list_messages("thread-1", user_id=None)
+    assert [row["content"]["id"] for row in rows] == ["h", "a"]
+
+    if case == "renamed":
+        await _put_memory_checkpoint(saver, "thread-1", inherited, step=2, parent_config=seed, metadata={"source": "update"})
+    elif case != "inherited":
+        current = [*turn, new] if case in {"replaced", "reused-id"} else [*inherited, new]
+        await _put_memory_checkpoint(saver, "thread-1", current, step=2, parent_config=seed)
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("thread-1", "a", request)
+        assert exc.value.status_code == 409
+        assert exc.value.detail == thread_runs._CROSS_RUN_REPLAY_DETAIL
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_edit_regenerate_payload("thread-1", "h", "edited", request)
+        assert exc.value.status_code == 409
+        assert exc.value.detail == thread_runs._CROSS_RUN_REPLAY_DETAIL
+        return
+
+    prepared = await thread_runs._prepare_regenerate_payload("thread-1", "a", request)
+    assert prepared.target_run_id == "checkpoint-seed-thread-1-1"
+    assert prepared.checkpoint["checkpoint_id"] == base["configurable"]["checkpoint_id"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
     [

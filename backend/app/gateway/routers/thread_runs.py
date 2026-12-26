@@ -673,17 +673,14 @@ def _check_replay_turn(messages: list[Any], source_human: Any, *, seeded_until: 
         raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
 
 
-def _is_branch_checkpoint(snapshot: Any) -> bool:
-    metadata = getattr(snapshot, "metadata", None)
-    return isinstance(metadata, Mapping) and metadata.get("deerflow_branch") is True
-
-
-def _branch_prefix_matches(branch_messages: list[Any], current_messages: list[Any]) -> bool:
-    if len(branch_messages) > len(current_messages):
+def _seed_prefix_matches(seed_messages: list[Any], current_messages: list[Any]) -> bool:
+    if len(seed_messages) > len(current_messages):
         return False
-    for inherited, current in zip(branch_messages, current_messages, strict=False):
+    for inherited, current in zip(seed_messages, current_messages, strict=False):
         inherited_id = _message_id(inherited)
         if inherited_id != _message_id(current) or _message_type(inherited) != _message_type(current):
+            return False
+        if _message_type(inherited) == "human" and _message_additional_kwargs(inherited).get("run_id") != _message_additional_kwargs(current).get("run_id"):
             return False
         if inherited_id is None and _message_content(inherited) != _message_content(current):
             return False
@@ -696,12 +693,25 @@ async def _seeded_replay_boundary(
     latest_checkpoint: Any,
     messages: list[Any],
     target_index: int,
+    seed_metadata: Mapping[str, Any],
 ) -> int:
-    """Return the last message index inherited from a seeded branch snapshot."""
-    if _is_branch_checkpoint(latest_checkpoint):
-        return len(messages) - 1
+    """Exempt only the prefix inherited from this journal seed's snapshot."""
     if target_index >= len(messages) - 1:
         return target_index
+    seed_id = seed_metadata.get("history_seed_checkpoint_id")
+    branch = seed_metadata.get("branch_seed") is True
+    if not branch and not (isinstance(seed_id, str) and seed_id):
+        # Older backfills have no evidence about controls after the answer.
+        return target_index
+
+    def is_seed(snapshot: Any) -> bool:
+        if branch:
+            metadata = getattr(snapshot, "metadata", None)
+            return isinstance(metadata, Mapping) and metadata.get("deerflow_branch") is True
+        return _checkpoint_configurable(snapshot).get("checkpoint_id") == seed_id
+
+    if is_seed(latest_checkpoint):
+        return len(messages) - 1
 
     current = latest_checkpoint
     visited: set[str] = set()
@@ -724,10 +734,10 @@ async def _seeded_replay_boundary(
             raise _checkpoint_mode_http_error(exc, thread_id) from exc
         if parent is None or not checkpoint_exists(parent) or not _checkpoint_configurable(parent).get("checkpoint_id"):
             break
-        if _is_branch_checkpoint(parent):
-            branch_messages = _checkpoint_messages(parent)
-            if len(branch_messages) > target_index and _branch_prefix_matches(branch_messages, messages):
-                return len(branch_messages) - 1
+        if is_seed(parent):
+            seed_messages = _checkpoint_messages(parent)
+            if len(seed_messages) > target_index and _seed_prefix_matches(seed_messages, messages):
+                return len(seed_messages) - 1
             break
         if len(_checkpoint_messages(parent)) <= target_index:
             break
@@ -1005,7 +1015,7 @@ async def _resolve_target_run(
     target_message: Any,
     source_human: Any,
     request: Request,
-) -> tuple[str, bool]:
+) -> tuple[str, Mapping[str, Any] | None]:
     user_id = await _run_scope_user_id(request, thread_id)
     run_mgr = get_run_manager(request)
     hidden_run_ids = await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
@@ -1052,14 +1062,14 @@ async def _resolve_target_run(
                 if prompt and human_id and strip_injected_user_message_id_suffix(_event_message_id(prompt)) == human_id:
                     if prompt.get("run_id") != run_id:
                         raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
-                    metadata = row.get("metadata") or {}
-                    same_seeded_run = metadata.get("branch_seed") is True or metadata.get("checkpoint_history_seed") is True
-                    return run_id, same_seeded_run
-                return run_id, False
+                    metadata = row.get("metadata")
+                    if isinstance(metadata, Mapping) and (metadata.get("branch_seed") is True or metadata.get("checkpoint_history_seed") is True):
+                        return run_id, metadata
+                return run_id, None
 
     source_run_id = _message_additional_kwargs(source_human).get("run_id")
     if isinstance(source_run_id, str) and source_run_id and source_run_id not in hidden_run_ids:
-        return source_run_id, False
+        return source_run_id, None
 
     records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=REGENERATE_RUN_FALLBACK_LIMIT)
     fallback_record = next(
@@ -1067,7 +1077,7 @@ async def _resolve_target_run(
         None,
     )
     if fallback_record is not None:
-        return fallback_record.run_id, False
+        return fallback_record.run_id, None
     if len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
         logger.warning(
             "Could not find source run for regenerate message %s in recent run events for thread %s (limit=%s)",
@@ -1302,15 +1312,15 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
 
         previous_human = next((message for message in reversed(messages[:target_index]) if _is_regenerate_human_message(message)), None)
         if previous_human is not None:
-            target_run_id, same_seeded_run = await _resolve_target_run(
+            target_run_id, seed_metadata = await _resolve_target_run(
                 thread_id,
                 message_id,
                 target_message,
                 previous_human,
                 request,
             )
-            if same_seeded_run:
-                seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, target_index)
+            if seed_metadata is not None:
+                seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, target_index, seed_metadata)
         else:
             target_run_id = None
     if previous_human is None:
@@ -1426,9 +1436,9 @@ async def _prepare_edit_regenerate_payload(
     )
     seeded_until: int | None = None
     if target_run_id is None:
-        target_run_id, same_seeded_run = await _resolve_target_run(thread_id, source_ai_id, source_ai, source_human, request)
-        if same_seeded_run:
-            seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, last_ai_index)
+        target_run_id, seed_metadata = await _resolve_target_run(thread_id, source_ai_id, source_ai, source_human, request)
+        if seed_metadata is not None:
+            seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, last_ai_index, seed_metadata)
     _check_replay_turn(messages, source_human, seeded_until=seeded_until)
     source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)

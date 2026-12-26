@@ -77,7 +77,10 @@ subsequent turns. Same-run controls (such as in-run goal continuations),
 replayable. When a branch or checkpoint-seeded thread groups an inherited turn
 (including an inherited background update) under one synthetic `branch_seed` or
 `checkpoint_history_seed` run, immediate regeneration stays allowed until a new
-cross-run update arrives on that thread.
+cross-run update arrives on that thread. Checkpoint history backfills record
+the source checkpoint ID so hidden controls after the last answer are covered
+only while they match the inherited snapshot. If an older backfill has no
+source ID, the exemption ends at the answer.
 When the prompt changed, the edited message copies its uploaded files and
 quoted-message context from the source message. Its @ selections,
 `skill_references` and `extension_mentions`, are copied only while their

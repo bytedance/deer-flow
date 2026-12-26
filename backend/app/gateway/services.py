@@ -31,7 +31,7 @@ from langgraph.types import Command
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
-from app.gateway.checkpoint_lineage import checkpoint_exists
+from app.gateway.checkpoint_lineage import checkpoint_configurable, checkpoint_exists, checkpoint_messages
 from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
@@ -2367,16 +2367,13 @@ async def ensure_checkpoint_history_seeded(
     if await get_checkpointer(request).aget_tuple(checkpoint_config) is None:
         return
 
-    async def checkpoint_messages() -> list:
+    async def read_head() -> Any:
         accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=thread_id, assistant_id=assistant_id)
-        snapshot = await accessor.aget(config)
-        values = getattr(snapshot, "values", None)
-        messages = values.get("messages") if isinstance(values, dict) else None
-        return messages if isinstance(messages, list) else []
+        return await accessor.aget(config)
 
     # Eligibility is advisory; an empty head needs no migration reservation.
     # Discard this preview and reread under admission before any publication.
-    if not await checkpoint_messages():
+    if not checkpoint_messages(await read_head()):
         return
 
     async with reserve_history_seed(request, thread_id) as reservation:
@@ -2385,7 +2382,8 @@ async def ensure_checkpoint_history_seeded(
         if await get_checkpointer(request).aget_tuple(checkpoint_config) is None:
             return
 
-        messages = await checkpoint_messages()
+        snapshot = await read_head()
+        messages = checkpoint_messages(snapshot)
         if not messages:
             return
 
@@ -2393,6 +2391,7 @@ async def ensure_checkpoint_history_seeded(
             messages,
             thread_id=thread_id,
             run_id_prefix=f"checkpoint-seed-{thread_id}",
+            checkpoint_id=checkpoint_configurable(snapshot).get("checkpoint_id"),
         )
         if not events:
             return
