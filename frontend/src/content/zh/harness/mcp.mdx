@@ -103,6 +103,26 @@ tool_search:
 
 OAuth 流程对 Lead Agent 是透明的——它只是调用工具，DeerFlow 处理认证。
 
+## 使用 Claude-Mem 实现持久化记忆（可选）
+
+[Claude-Mem](https://github.com/thedotmack/claude-mem) 是一个可选的本地 `stdio` MCP 服务器，提供跨会话持久化记忆工具（`search`、`timeline`、`get_observations`、`save_memory`、`work_state_read`、`work_state_write`）。`extensions_config.example.json` 中已包含默认关闭（`"enabled": false`）的 `"claude-mem"` 示例条目；启用该条目只会添加显式的 MCP 记忆工具，同时保持 DeerFlow 内置 `memory` 后端（`memory.enabled`）不变：
+
+```json
+{
+  "mcpServers": {
+    "claude-mem": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "claude-mem@17.18.1", "mcp"]
+    }
+  }
+}
+```
+
+- **运行依赖：** 需在 `PATH` 中提供 Node.js（`^20.19.0 || >=22.12.0`）以及 `bun >=1.2.16`（`claude-mem@17.18.1` 及其 worker 所需）。
+- **凭证、数据边界与共享 `HOME` 假设：** 对本地 `~/.claude-mem` 执行 SQLite/FTS5 MCP 读写无需任何 API 密钥或外部账号。由于该根级配置在 Gateway 操作系统账户下运行并继承同一 `HOME`，不同的 DeerFlow 会话会指向同一个 `~/.claude-mem` 路径——请仅用于单用户或有意共享存储的场景，切勿将 DeerFlow 的会话隔离等同于按用户隔离数据库。
+
 ## 管理 MCP 服务器
 
 MCP 服务器可以通过多种方式管理：

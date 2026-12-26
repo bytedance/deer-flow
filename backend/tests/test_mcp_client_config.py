@@ -393,3 +393,27 @@ def test_parallel_search_example_is_explicitly_opt_in_and_uses_anonymous_http_tr
         "url": "https://search.parallel.ai/mcp",
         "headers": {"User-Agent": "deer-flow"},
     }
+
+
+def test_claude_mem_example_is_explicitly_opt_in_and_uses_stdio_transport():
+    """The shipped Claude-Mem example must stay opt-in and use local stdio transport."""
+    import json
+    from pathlib import Path
+
+    example = json.loads((Path(__file__).parents[2] / "extensions_config.example.json").read_text())
+    claude_mem = example["mcpServers"]["claude-mem"]
+
+    assert claude_mem["enabled"] is False
+    assert claude_mem["type"] == "stdio"
+    assert claude_mem["command"] == "npx"
+    assert claude_mem["args"] == ["-y", "claude-mem@17.18.1", "mcp"]
+
+    config = ExtensionsConfig.model_validate(example)
+    assert "claude-mem" not in build_servers_config(config)
+
+    config.mcp_servers["claude-mem"].enabled = True
+    assert build_servers_config(config)["claude-mem"] == {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "claude-mem@17.18.1", "mcp"],
+    }
