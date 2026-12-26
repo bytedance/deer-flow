@@ -454,21 +454,76 @@ def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_f
     decide = updater._capacity_decision
     calls: list[int] = []
 
-    def decide_with_shifted_usage(facts, *, policy, usage):
-        # Usage is read again for the second selection; a concurrent recall
-        # can change the ranking between the two reads.
+    def decide_with_a_changed_ranking(facts, *, policy, usage, now=None):
+        # Both passes share one scoring snapshot, so this cannot happen today;
+        # the guard keeps the replacement if the ranking ever changes.
         calls.append(len(facts))
-        decision = decide(facts, policy=policy, usage=usage)
+        decision = decide(facts, policy=policy, usage=usage, now=now)
         if len(calls) == 2:
             decision = dataclasses.replace(decision, kept=[fact for fact in facts if fact["content"] != "User now prefers VS Code"])
         return decision
 
-    monkeypatch.setattr(updater, "_capacity_decision", decide_with_shifted_usage)
+    monkeypatch.setattr(updater, "_capacity_decision", decide_with_a_changed_ranking)
 
     result = updater._apply_updates(current, update)
 
     assert calls == [4, 3]
     assert [fact["content"] for fact in result["facts"]] == ["User now prefers VS Code"]
+
+
+def test_correction_at_capacity_refill_ignores_a_search_between_the_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _RacingStorage(_Storage):
+        def __init__(self) -> None:
+            self.usage_reads = 0
+
+        def get_fact_usage(self, *, agent_name: str, user_id: str | None = None) -> dict[str, dict[str, object]]:
+            # A memory_search after the first read heats the two facts the
+            # first trim evicted.
+            self.usage_reads += 1
+            if self.usage_reads == 1:
+                return {}
+            searched_at = datetime.now(UTC).isoformat()
+            return {fact_id: {"accessHeat": 50, "lastAccessedAt": searched_at} for fact_id in ("fact_zone", "fact_note_7")}
+
+    config = DeerMemConfig()
+    config.fact_confidence_threshold = 0.7
+    config.max_facts = 10
+    config.fact_eviction_policy = "hybrid-v1"
+    storage = _RacingStorage()
+    stored = [_stored_fact("fact_editor", "User prefers Vim")]
+    stored += [_stored_fact(f"fact_note_{index}", f"User keeps durable note {index}") for index in range(8)]
+    stored.append({**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8})
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User now prefers VS Code"), _fact("User reads poetry", confidence=0.75)],
+        "factsToRemove": [
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 0,
+            }
+        ],
+    }
+
+    updater = MemoryUpdater(config, storage, llm=None)
+    decide = updater._capacity_decision
+    clocks: list[object] = []
+
+    def decide_and_record_clock(facts, *, policy, usage, now=None):
+        clocks.append(now)
+        return decide(facts, policy=policy, usage=usage, now=now)
+
+    monkeypatch.setattr(updater, "_capacity_decision", decide_and_record_clock)
+
+    result = updater._apply_updates(_memory(stored), update, agent_name="default", user_id="user-1")
+
+    # Both passes score against one usage read and one clock.
+    assert storage.usage_reads == 1
+    assert len(clocks) == 2 and clocks[0] is not None and clocks[0] is clocks[1]
+    assert len(result["facts"]) == 10
+    assert "User now prefers VS Code" in {fact["content"] for fact in result["facts"]}
 
 
 @pytest.mark.parametrize("hybrid_accepts", [False, True])
