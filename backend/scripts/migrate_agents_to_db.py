@@ -95,7 +95,7 @@ def main() -> int:
         # (only the keys the operator actually wrote), matching the file layout.
         document = cfg.model_dump(exclude_unset=True)
         try:
-            agent_dest.create(cfg.name, document, soul, user_id=user_id)
+            agent_dest.import_existing(cfg.name, document, soul, user_id=user_id)
             imported_agents += 1
             logger.info("imported Custom Agent %s/%s", user_id, cfg.name)
         except AgentExistsError:

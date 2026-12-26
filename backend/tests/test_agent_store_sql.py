@@ -309,6 +309,12 @@ def test_sql_store_rejects_reserved_names_on_create_and_upsert(store, name):
     assert store.list(user_id="u1") == []
 
 
+def test_import_existing_rejects_invalid_agent_name(store):
+    with pytest.raises(ValueError, match="Invalid agent name"):
+        store.import_existing("../escape", {}, "", user_id="u1")
+    assert store.list(user_id="u1") == []
+
+
 def test_sql_store_keeps_an_existing_reserved_name_editable(store):
     """A row stored before the reserved-name rule must stay readable and editable.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -150,6 +151,42 @@ def test_importer_is_idempotent(file_home, monkeypatch):
     dest = SqlAgentStore(cfg.database.app_sync_sqlalchemy_url)
     assert len(dest.list_all()) == 2
     assert [item.name for item in SqlManagedSubagentStore(cfg.database.app_sync_sqlalchemy_url).list()] == ["researcher"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Reserved device names cannot be stored as directories on Windows")
+def test_importer_migrates_existing_reserved_names_and_skips_on_rerun(file_home, monkeypatch):
+    # Seed historical definitions directly: new store creation must still reject
+    # reserved names, but the operator importer must carry them across intact.
+    sources = {}
+    for name in ("alpha", "nul", "zulu"):
+        directory = file_home / "users" / "u1" / "agents" / name
+        directory.mkdir(parents=True)
+        config = f"name: {name}\ndescription: original {name}\n"
+        soul = f"soul for {name}"
+        (directory / "config.yaml").write_text(config, encoding="utf-8")
+        (directory / "SOUL.md").write_text(soul, encoding="utf-8")
+        sources[directory] = (config, soul)
+
+    cfg = _cfg("db", "sqlite", str(file_home / "db"))
+    importer = _patch_importer(monkeypatch, cfg)
+    monkeypatch.setattr(sys, "argv", ["migrate_agents_to_db"])
+
+    assert importer.main() == 0
+    dest = SqlAgentStore(cfg.database.app_sync_sqlalchemy_url)
+    assert [agent.name for agent in dest.list(user_id="u1")] == ["alpha", "nul", "reviewer", "zulu"]
+    for name in ("alpha", "nul", "zulu"):
+        assert dest.get(name, user_id="u1").description == f"original {name}"
+        assert dest.get_soul(name, user_id="u1") == f"soul for {name}"
+
+    # A rerun must not overwrite changes made to the imported definition.
+    dest.update("nul", {"description": "edited"}, "edited soul", user_id="u1")
+    assert importer.main() == 0
+    assert len(dest.list_all()) == 5
+    assert dest.get("nul", user_id="u1").description == "edited"
+    assert dest.get_soul("nul", user_id="u1") == "edited soul"
+    for directory, (config, soul) in sources.items():
+        assert (directory / "config.yaml").read_text(encoding="utf-8") == config
+        assert (directory / "SOUL.md").read_text(encoding="utf-8") == soul
 
 
 def test_importer_dry_run_writes_nothing(file_home, monkeypatch):

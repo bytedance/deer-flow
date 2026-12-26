@@ -1175,6 +1175,11 @@ uv run --no-sync --project backend python backend/scripts/migrate_agents_to_db.p
 
 The importer is idempotent (already-present agents are skipped) and leaves the source files untouched, so reverting `agent_storage.backend` to `file` is a clean rollback. Agent *memory* (`memory.json`) is unaffected by this switch.
 
+The importer also preserves existing Windows reserved device names (such as
+`nul`) from older POSIX installations. New definitions still reject these
+names. With the file backend, setup can edit an existing per-user reserved
+definition but cannot create one by shadowing a shared definition.
+
 With `backend: db`, retained legacy files do not block HTTP or `update_agent`
 updates to the imported SQL definitions. With `backend: file`, shared legacy
 agents still require the user-isolation migration before they can be updated.

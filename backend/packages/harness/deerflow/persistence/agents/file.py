@@ -158,13 +158,10 @@ class FileAgentStore(AgentStore):
         if must_exist and not (agent_dir / "config.yaml").is_file():
             raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
         # ``update`` is an upsert: setup_agent and a first write mint a record.
-        # Apply the reserved-name rule only when neither layout already holds a
-        # definition. A memory-only directory is not an agent, and a directory
-        # that merely exists must not skip the check. Reads and edits of a
-        # legacy reserved name stay allowed because that definition is already
-        # on disk.
-        definition_dirs = (agent_dir, paths.agent_dir(name))
-        if not any((directory / "config.yaml").is_file() for directory in definition_dirs):
+        # Only a definition in the write destination makes this an edit.
+        # A shared legacy definition or a memory-only user directory must not
+        # allow setup_agent to mint a new per-user reserved name.
+        if not (agent_dir / "config.yaml").is_file():
             name = validate_agent_name(name, for_creation=True)
         pre_existing = agent_dir.exists()
         agent_dir.mkdir(parents=True, exist_ok=True)
