@@ -12,6 +12,7 @@ import re
 import stat
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -321,6 +322,25 @@ _WECOM_MEDIA_COS_HOST_RE = re.compile(r"^ww-aibot-img-(?P<appid>\d+)\.cos\.[a-z0
 _METADATA_DROP_KEYS = frozenset({"raw_message", "ref_msg"})
 
 
+async def _open_offloop_client[ClientT](factory: Callable[..., ClientT], *args: Any, **kwargs: Any) -> ClientT:
+    """Build an async HTTP/SDK client off-loop and close any client built after cancellation."""
+    construction = asyncio.create_task(asyncio.to_thread(factory, *args, **kwargs))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_late_client() -> None:
+            client = await construction
+            aclose = getattr(client, "aclose", None)
+            if callable(aclose):
+                await aclose()
+
+        # Preserve the original cancellation even if construction or close fails.
+        with suppress(Exception, asyncio.CancelledError):
+            await await_drained(close_late_client())
+        raise
+
+
 def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     """Build the short-lived client for Gateway control-plane calls.
 
@@ -330,6 +350,11 @@ def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     provider stack.
     """
     return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
+
+
+async def _open_gateway_client(gateway_url: str) -> httpx.AsyncClient:
+    """Load TLS trust off-loop for a short-lived Gateway control-plane client."""
+    return await _open_offloop_client(_make_gateway_client, gateway_url)
 
 
 # Mirrors the client ``langgraph_sdk.get_client()`` builds, so the loopback path
@@ -1535,19 +1560,7 @@ def _make_inbound_file_sandbox_readable(file_path: Path) -> None:
 
 async def _open_inbound_http_client() -> httpx.AsyncClient:
     """Load TLS trust off-loop and close any client built after cancellation."""
-    construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient, timeout=httpx.Timeout(20.0)))
-    try:
-        return await asyncio.shield(construction)
-    except asyncio.CancelledError:
-
-        async def close_late_client() -> None:
-            client = await construction
-            await client.aclose()
-
-        # Preserve the original cancellation even if construction or close fails.
-        with suppress(Exception, asyncio.CancelledError):
-            await await_drained(close_late_client())
-        raise
+    return await _open_offloop_client(httpx.AsyncClient, timeout=httpx.Timeout(20.0))
 
 
 async def _ingest_inbound_files(thread_id: str, msg: InboundMessage, *, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -1726,6 +1739,7 @@ class ChannelManager:
         # spawned to auto-drain it (see _maybe_spawn_followup_watcher).
         self._get_stream_bridge = get_stream_bridge
         self._client = None  # lazy init — langgraph_sdk async client
+        self._client_init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._channel_metadata_synced: set[str] = set()
         # Explicit /agent selections are pinned to the newly-created thread.
         # Cache the durable thread metadata so the hot path does not GET the
@@ -2064,7 +2078,7 @@ class ChannelManager:
             )
             return
 
-        client = self._get_client()
+        client = await self._aget_client()
         await self._drain_followups_for_thread(client, thread_id, carrier_msg)
 
     async def _drain_followups_for_thread(
@@ -2417,14 +2431,33 @@ class ChannelManager:
             "Cookie": f"{CSRF_COOKIE_NAME}={self._csrf_token}",
         }
 
+    def _build_langgraph_client(self):
+        """Construct the ``langgraph_sdk`` async client for this manager."""
+        return _make_langgraph_client(
+            self._langgraph_url,
+            {**create_internal_auth_headers(), **self._csrf_headers()},
+        )
+
     def _get_client(self):
         """Return the ``langgraph_sdk`` async client, creating it on first use."""
         if self._client is None:
-            self._client = _make_langgraph_client(
-                self._langgraph_url,
-                {**create_internal_auth_headers(), **self._csrf_headers()},
-            )
+            self._client = self._build_langgraph_client()
         return self._client
+
+    async def _aget_client(self):
+        """Return the ``langgraph_sdk`` async client, loading TLS trust off-loop once."""
+        if self._client is not None:
+            return self._client
+        loop = asyncio.get_running_loop()
+        lock = self._client_init_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._client_init_locks[loop] = lock
+        async with lock:
+            if self._client is not None:
+                return self._client
+            self._client = await _open_offloop_client(self._build_langgraph_client)
+            return self._client
 
     def _get_skill_storage(self) -> SkillStorage:
         if self._skill_storage is None:
@@ -3347,7 +3380,7 @@ class ChannelManager:
             await self._reject_unbound_channel_message(msg, bound_identity_rejection=bound_identity_rejection)
             return
 
-        client = self._get_client()
+        client = await self._aget_client()
         storage_user_id = _channel_storage_user_id(msg)
 
         # Look up the existing DeerFlow thread, creating one if this is the
@@ -3865,7 +3898,7 @@ class ChannelManager:
 
         if reply is None and command == "new":
             # Create a new thread through Gateway
-            client = self._get_client()
+            client = await self._aget_client()
             old_thread_id = await self._lookup_thread_id(msg)
             await self._create_thread(client, msg)
             # Retire pending interactive cards for the replaced thread so stale
@@ -3891,7 +3924,7 @@ class ChannelManager:
                 model_thread_id = await self._lookup_thread_id(msg)
                 if model_thread_id:
                     try:
-                        pinned_model = await self._load_thread_model(self._get_client(), msg, model_thread_id)
+                        pinned_model = await self._load_thread_model(await self._aget_client(), msg, model_thread_id)
                     except Exception:
                         logger.warning("[Manager] failed to load model pin for /models footer (thread_id=%s)", model_thread_id, exc_info=True)
                         pinned_model = None
@@ -3929,7 +3962,7 @@ class ChannelManager:
         elif reply is None:
             thread_id = await self._lookup_thread_id(msg)
             if thread_id:
-                await self._load_thread_agent(self._get_client(), msg, thread_id)
+                await self._load_thread_agent(await self._aget_client(), msg, thread_id)
             slash_resolution = await asyncio.to_thread(
                 lambda: _resolve_slash_skill_command(
                     raw_text,
@@ -4029,7 +4062,7 @@ class ChannelManager:
                     return f"Failed to select agent '{agent_name}'."
                 display_name = agent_name
 
-            await self._create_thread(self._get_client(), msg, agent_name=agent_name)
+            await self._create_thread(await self._aget_client(), msg, agent_name=agent_name)
             return f"Agent '{display_name}' selected. New conversation started."
 
         return "Usage: /agent list or /agent use <name>"
@@ -4059,7 +4092,7 @@ class ChannelManager:
         """
         if expected_pin is None or not _is_model_allowlist_error(exc):
             return None
-        client = self._get_client()
+        client = await self._aget_client()
         current: str | None = self._thread_model_names.get(thread_id)
         if current is None:
             try:
@@ -4129,13 +4162,13 @@ class ChannelManager:
             pinned: str | None = None
             if thread_id:
                 try:
-                    pinned = await self._load_thread_model(self._get_client(), msg, thread_id)
+                    pinned = await self._load_thread_model(await self._aget_client(), msg, thread_id)
                 except Exception:
                     logger.warning("[Manager] failed to load model pin for /model status (thread_id=%s)", thread_id, exc_info=True)
                     return "Current model: unknown. Use /models to list available models."
             if pinned:
                 return f"Current model: {pinned} (pinned for this conversation). Use /model default to reset."
-            configured, source = await self._resolve_configured_model_name(self._get_client(), msg, thread_id)
+            configured, source = await self._resolve_configured_model_name(await self._aget_client(), msg, thread_id)
             if configured:
                 # "session" covers default, channel, and user layers alike —
                 # naming one layer would misreport the other two.
@@ -4149,7 +4182,7 @@ class ChannelManager:
         if thread_id is None:
             return "No active conversation. Send a message first, then use /model."
 
-        client = self._get_client()
+        client = await self._aget_client()
         name = parts[0]
 
         if name.lower() == "default":
@@ -4213,7 +4246,7 @@ class ChannelManager:
         suffix: str = "",
         timeout: float | httpx.Timeout = 10,
     ) -> dict[str, Any]:
-        async with _make_gateway_client(self._gateway_url) as http:
+        async with await _open_gateway_client(self._gateway_url) as http:
             request = getattr(http, method.lower())
             kwargs: dict[str, Any] = {"timeout": timeout, "headers": {**headers, **self._csrf_headers()}}
             if json is not None:
@@ -4289,7 +4322,7 @@ class ChannelManager:
             return await self._handle_goal_from_chat(msg, thread_id, guidance=command.objective, headers=headers)
 
         if not thread_id:
-            thread_id, _ = await self._create_first_thread(self._get_client(), msg)
+            thread_id, _ = await self._create_first_thread(await self._aget_client(), msg)
 
         try:
             await self._goal_request("put", thread_id, headers=headers, json={"objective": command.objective})
@@ -4414,7 +4447,7 @@ class ChannelManager:
         replies should catch and degrade (see ``_fetch_gateway``).
         """
         headers = _owner_headers(msg) if msg is not None else None
-        async with _make_gateway_client(self._gateway_url) as http:
+        async with await _open_gateway_client(self._gateway_url) as http:
             resp = await http.get(
                 f"{self._gateway_url}{path}",
                 timeout=10,
