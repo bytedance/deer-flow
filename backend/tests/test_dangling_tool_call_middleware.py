@@ -1104,6 +1104,28 @@ class TestMalformedToolCallIdRecovery:
         assert patched[1].tool_call_id == patched[0].tool_calls[0]["id"]
         assert patched[1].status != "error"
 
+    @pytest.mark.parametrize("result_id", ["missing_tool_call_id", "missing_id", "missing-id", "missing-tool-call-id"])
+    def test_producer_spelling_of_an_absent_id_keeps_its_paired_tool_result(self, result_id):
+        """Each middleware fallback id answers the call that had no provider id.
+
+        read_before_write, sandbox_audit and harness_guard write these sentinels into
+        their own error results. Recognizing only one spelling drops the result and
+        puts a generic interrupted placeholder on the wire instead.
+        """
+        mw = DanglingToolCallMiddleware()
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "")]),
+            ToolMessage(content="REAL RESULT", tool_call_id=result_id, name="bash"),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert len(patched) == 2
+        assert patched[1].content == "REAL RESULT"
+        assert patched[1].tool_call_id == patched[0].tool_calls[0]["id"]
+        assert patched[1].status != "error"
+
     def test_multiple_empty_ids_get_distinct_ids_and_pair_in_order(self):
         mw = DanglingToolCallMiddleware()
         msgs = [
