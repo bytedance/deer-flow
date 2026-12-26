@@ -31,7 +31,7 @@ except ImportError:
     _HAS_PROMPT_TOOLKIT = False
 
 if not load_selected_env_file():
-    load_dotenv()
+    load_dotenv(encoding="utf-8-sig")
 
 _LOG_FMT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"

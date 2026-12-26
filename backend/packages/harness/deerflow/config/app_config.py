@@ -73,7 +73,7 @@ from deerflow.env import load_selected_env_file
 from deerflow.extensions.loader import ExtensionSpec
 
 if not load_selected_env_file():
-    load_dotenv()
+    load_dotenv(encoding="utf-8-sig")
 
 logger = logging.getLogger(__name__)
 

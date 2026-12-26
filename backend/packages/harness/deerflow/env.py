@@ -11,7 +11,8 @@ def load_selected_env_file() -> bool:
     """Load DEER_FLOW_ENV_FILE; return False only when the option is unset.
 
     Relative paths use the process working directory. Callers retain their
-    original load_dotenv() call for default discovery when this returns False.
+    own load_dotenv(encoding="utf-8-sig") call for default discovery when this
+    returns False, so a BOM-prefixed default .env keeps its first variable too.
     Existing process variables (including empty values) always take precedence.
     """
     selected = os.environ.get("DEER_FLOW_ENV_FILE")
