@@ -643,6 +643,8 @@ class FTS5Retrieval:
 
         try:
             dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
             age_days = (datetime.now(UTC) - dt).days
             time_decay = 1.0 if age_days < 30 else math.exp(-0.01 * (age_days - 30))
             score *= time_decay
