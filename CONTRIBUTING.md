@@ -13,6 +13,13 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    community can help create the repository and set up and maintain its
    integration CI and release workflows through
    [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+4. For organization hosting, select **Yes, I would like a repository under
+   deer-flow** in the proposal. After confirming scope, package name, license,
+   attribution and maintainers, a maintainer adds
+   `extension:provision-approved`. The `extension` label is only for
+   classification and is not provisioning approval. The separate approval
+   label triggers a draft provisioning PR; its review and merge remain a
+   maintainer decision. Do not add the approval label during routine triage.
 
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.

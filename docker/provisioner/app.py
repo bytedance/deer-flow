@@ -250,6 +250,16 @@ def _load_sandbox_resources() -> k8s_client.V1ResourceRequirements:
     return k8s_client.V1ResourceRequirements(requests=requests, limits=limits)
 
 
+def _read_readiness_seconds(name: str, *, minimum: int) -> int:
+    raw = os.environ.get(name, "5")
+    # Kubernetes Probe timing fields are signed 32-bit integers.
+    if not re.fullmatch(r"[0-9]{1,10}", raw) or not minimum <= int(raw) <= 2_147_483_647:
+        raise RuntimeError(f"Invalid {name}={raw!r}, expected an integer in [{minimum}, 2147483647]")
+    return int(raw)
+
+
+SANDBOX_READINESS_INITIAL_DELAY_SECONDS = _read_readiness_seconds("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", minimum=0)
+SANDBOX_READINESS_PERIOD_SECONDS = _read_readiness_seconds("SANDBOX_READINESS_PERIOD_SECONDS", minimum=1)
 SANDBOX_RESOURCES = _load_sandbox_resources()
 
 
@@ -1541,8 +1551,8 @@ def _build_pod(
                             path="/v1/sandbox",
                             port=SANDBOX_CONTAINER_PORT,
                         ),
-                        initial_delay_seconds=5,
-                        period_seconds=5,
+                        initial_delay_seconds=SANDBOX_READINESS_INITIAL_DELAY_SECONDS,
+                        period_seconds=SANDBOX_READINESS_PERIOD_SECONDS,
                         timeout_seconds=3,
                         failure_threshold=3,
                     ),

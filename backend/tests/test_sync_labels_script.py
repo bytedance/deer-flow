@@ -15,29 +15,23 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# The script imports pyyaml at module load; the stub keeps these tests hermetic
-# (pyyaml is not a backend dependency — the Makefile runs the script with
-# `uv run --with pyyaml`).
-STUB_YAML = """\
-def safe_load(text):
-    return {
-        "labels": [
-            {"name": "test-label", "color": "#ff0000", "description": "中文 描述"},
-        ]
-    }
-"""
-
-LABELS_YAML = """\
+LIMIT_DESCRIPTION = "中" * 100
+LABELS_YAML = f"""\
 labels:
   - name: test-label
-    color: ff0000
-    description: "中文 描述"
+    color: "#ff0000"
+    description: "{LIMIT_DESCRIPTION}"
 """
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="the stub gh is a POSIX shell script")
+
+def test_repository_label_descriptions_fit_github_limit():
+    manifest = yaml.safe_load((REPO_ROOT / ".github" / "labels.yml").read_text(encoding="utf-8"))
+    for label in manifest["labels"]:
+        assert len(str(label.get("description", ""))) <= 100, label["name"]
 
 
 @pytest.fixture
@@ -49,14 +43,13 @@ def script_checkout(tmp_path: Path) -> Path:
         (REPO_ROOT / "scripts" / "sync_labels.py").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    (tmp_path / ".github" / "labels.yml").write_text(LABELS_YAML, encoding="utf-8")
-    stubs = tmp_path / "stubs"
-    stubs.mkdir()
-    (stubs / "yaml.py").write_text(STUB_YAML, encoding="utf-8")
+    (tmp_path / ".github" / "labels.yml").write_text(LABELS_YAML, encoding="utf-8", newline="\n")
     return tmp_path
 
 
 def _stub_gh(tmp_path: Path, body: str) -> Path:
+    if os.name == "nt":
+        pytest.skip("the stub gh is a POSIX shell script")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
@@ -65,16 +58,15 @@ def _stub_gh(tmp_path: Path, body: str) -> Path:
     return bin_dir
 
 
-def _run(script_checkout: Path, tmp_path: Path, bin_dir: Path | None, *args: str):
+def _run(script_checkout: Path, bin_dir: Path | None, *args: str):
     env = {
         **os.environ,
         "PYTHONIOENCODING": "ascii",
-        "PYTHONPATH": str(script_checkout / "stubs"),
+        "PATH": str(bin_dir) if bin_dir else "",
     }
-    if bin_dir is not None:
-        env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
     return subprocess.run(
         [sys.executable, str(script_checkout / "scripts" / "sync_labels.py"), *args],
+        cwd=script_checkout,
         env=env,
         capture_output=True,
         check=False,
@@ -85,7 +77,7 @@ def _run(script_checkout: Path, tmp_path: Path, bin_dir: Path | None, *args: str
 def test_success_path_emits_utf8_glyphs_into_non_utf8_stdout(script_checkout: Path, tmp_path: Path):
     bin_dir = _stub_gh(tmp_path, "exit 0")
 
-    result = _run(script_checkout, tmp_path, bin_dir, "--repo", "octo/demo")
+    result = _run(script_checkout, bin_dir, "--repo", "octo/demo")
 
     # Before the fix this crashed with UnicodeEncodeError after the label was
     # already created on GitHub.
@@ -98,7 +90,7 @@ def test_success_path_emits_utf8_glyphs_into_non_utf8_stdout(script_checkout: Pa
 def test_gh_failure_decodes_utf8_and_reports_gracefully(script_checkout: Path, tmp_path: Path):
     bin_dir = _stub_gh(tmp_path, "printf '%s\\n' '中文 失败' >&2\nexit 1")
 
-    result = _run(script_checkout, tmp_path, bin_dir, "--repo", "octo/demo")
+    result = _run(script_checkout, bin_dir, "--repo", "octo/demo")
 
     # Before the fix the UTF-8 stderr was decoded with the host codec and
     # raised UnicodeDecodeError instead of printing the failure line.
@@ -109,10 +101,26 @@ def test_gh_failure_decodes_utf8_and_reports_gracefully(script_checkout: Path, t
     assert b"UnicodeDecodeError" not in result.stderr
 
 
-def test_dry_run_works_under_ascii_stdout(script_checkout: Path, tmp_path: Path):
+def test_dry_run_works_under_ascii_stdout(script_checkout: Path):
     # No gh on PATH: the dry run must not invoke it.
-    result = _run(script_checkout, tmp_path, None, "--dry-run")
+    result = _run(script_checkout, None, "--dry-run")
 
     assert result.returncode == 0, result.stderr
     assert b"[dry-run]" in result.stdout
+    assert f"--description {LIMIT_DESCRIPTION}".encode() in result.stdout
     assert "Done — 1 labels in sync.".encode() in result.stdout
+
+
+@pytest.mark.parametrize("args", [(), ("--dry-run",)], ids=["sync", "dry-run"])
+def test_overlong_description_stops_before_first_label(script_checkout: Path, args: tuple[str, ...]):
+    labels = LABELS_YAML + f'  - name: too-long\n    description: "{LIMIT_DESCRIPTION}x"\n'
+    (script_checkout / ".github" / "labels.yml").write_text(labels, encoding="utf-8", newline="\n")
+    bin_dir = _stub_gh(script_checkout, "echo called > gh-called") if not args else None
+
+    result = _run(script_checkout, bin_dir, *args)
+
+    assert not (script_checkout / "gh-called").exists()
+    assert b"[dry-run]" not in result.stdout
+    assert result.returncode == 1
+    assert b"too-long" in result.stderr
+    assert b"101" in result.stderr and b"100" in result.stderr

@@ -110,6 +110,82 @@ use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
 
+## Execution identity for per-user tools
+
+An embedded client without a caller still stores files under `default`.
+Its lead agent and direct Tasks skip personal tools and user-mapped stdio
+discovery. Ordinary HTTP/SSE calls with `user_auth` follow the existing
+`on_missing` policy for anonymous callers. They deny the call by default or
+forward static headers when the operator selects `passthrough`. An explicit
+`user_id="default"` selects that user's mapping as usual. Static servers still
+work without a caller. The embedded client can reuse a compiled graph for
+the same caller. Switching callers or enabling per-user authentication on
+a selected server in the configuration file requires a fresh graph.
+Anonymous turns also use a separate static stdio session from the named
+`default` user, even on the same thread. Hosts still need to isolate
+thread history and storage when serving unrelated callers.
+
+Durable `batch_task` workers also keep anonymous execution separate from
+the storage bucket. Anonymous items can use shared tools, skip personal
+and user-mapped stdio discovery, and retain an anonymous caller for file
+checks. A named batch can use the polling graph's personal catalog when
+the graph identity matches the execution owner. Otherwise the worker
+uses its usual graphless catalog selection. The graph's callbacks and
+authentication proof never accompany the selector.
+A retry cannot switch between anonymous and named `default`. Automatic
+follow-up and workers that require account verification need a named owner.
+Older batches retain their recorded owner. Drain pending work and upgrade
+all workers together before submitting anonymous batches.
+
+An omitted caller can inherit the current request identity. An explicit
+`user_id=None` in run context keeps the turn anonymous even on a reused
+worker. Authenticated Agent Server identity still takes precedence.
+Model selection (`model:use`), tool filtering, tool calls and sandbox checks pass
+`None` to authorization providers for anonymous callers, including when a
+direct Task selects a model.
+If your policy relied on the storage fallback, review its anonymous rules.
+Pass `user_id="default"` only for the named user.
+Plugin model tools require a named caller because their handlers receive
+a user principal. ACP workspaces use the same storage bucket as the sandbox
+in both standalone and embedded graphs. The run context's thread takes
+precedence over checkpoint coordinates. Invalid graph workspace IDs stop
+the call before process launch.
+
+The SDK captures the caller and
+host authentication when the stream first advances. Knowledge providers
+receive a verified identity only if it matches that turn's non-anonymous
+caller. Resuming or closing the stream under another request cannot change
+that proof. Each step restores the host's context before returning control.
+An agent credential grant also requires its own execution owner, even if
+an anonymous turn shares the same storage bucket.
+
+The embedded client discovers only the caller's enabled personal connections
+selected by the agent's `mcp_plugins`. Omitting the list includes all eligible
+connections. An empty list skips personal discovery. Explicit installation IDs
+must be unique across deployment and personal entries, including disabled ones.
+A deployment server takes precedence over a personal server with the same runtime name.
+
+Before reusing a graph, the client rechecks explicit installation IDs even
+for anonymous callers. During personal discovery, it checks the selection
+again against the latest personal configuration. Editing an excluded
+connection leaves discovery and reuse unaffected unless it changes the
+selection. A duplicate discovered on the second read also removes an
+ambiguous deployment tool from that turn. The client pairs deployment
+tools with their published configuration and refreshes a cached graph when
+a selected deployment endpoint changes, even under the same name.
+If a selected deployment server fails discovery, the client can still use
+healthy tools on this turn. It retries missing groups on the next turn
+without rediscovering successful deployment servers. An unselected failure
+does not prevent graph reuse. Selected personal connection changes and
+retries after incomplete discovery take effect on the next turn. A successful empty tool
+list and a connection omitted by policy both allow reuse. For privileged
+connections the client checks current access before reuse and rebuilds
+when the authorized catalog changes. Tool calls still check access.
+
+For standalone graphs, pass the caller in the run context. The legacy
+`configurable.user_id` field alone selects storage during graph assembly
+and does not supply an MCP caller or authorization principal.
+
 ## Per-user stdio credentials
 
 A shared stdio server can authenticate each DeerFlow user through a child-process
@@ -519,7 +595,9 @@ configuration error instead: no MCP tools load until the names match.
 
 For deployment-level HTTP/SSE servers with `task_toolsets`, discovery, ordinary
 tool calls, and background submit/status/cancel calls share the cached access
-token, rotated refresh token, and refresh lock for one Gateway process lifetime.
+token, rotated refresh token, and loop-independent refresh-completion signal for
+one Gateway process lifetime. A thread lock protects only short state transitions;
+callers waiting for refresh completion suspend on their own event loops.
 Tool-cache resets and rediscovery keep that state. Token rotation does not
 modify the parsed configuration or trigger the startup-snapshot drift guard;
 real operator configuration changes still require a restart.
@@ -538,16 +616,48 @@ instead of retrying forever; if the user had requested cancellation, it also
 ends as `failed` because the remote task can no longer be reached. Restoring
 the same definition does not revive an already terminal task.
 
-When `user_auth` is enabled on an HTTP/SSE server, background status and
-cancellation calls use the persisted task owner's configured credential,
-including after a Gateway restart.
+On a static stdio server, ordinary calls and durable submit, status and
+cancel calls reuse the same live session for the same caller, thread
+incarnation and event loop. New tasks record whether the caller was anonymous
+so a worker can select the correct session even when the storage owner is
+`default`. Older records keep their stored owner. A restart or another event
+loop opens a new session, so the server must still persist its task handles.
+Remote task IDs must be unique per server and storage owner across sessions
+and threads. This includes anonymous and named `default` calls that share a
+storage bucket. DeerFlow rejects a duplicate ID without cancelling the
+original task.
+If the server starts requiring owner credentials, outstanding anonymous tasks
+fail without using the named user's credentials. Check anonymous task status
+with `list_background_tasks` in an anonymous turn. Listing and cancellation
+separate anonymous and named tasks even on the same thread. The Gateway
+requires an owner to launch a notification run, so it marks anonymous
+notifications as `dead_letter` and leaves the task result intact.
+Upgrade all workers together before accepting anonymous tasks.
+Existing named-only repositories keep their list and cancel signatures,
+including for the named `default` account. To accept anonymous work, custom
+repositories must declare an `anonymous` keyword on both `list_by_thread`
+and `request_cancel` and filter by it before pagination or cancellation.
+Wrappers can preserve the signature with `functools.wraps`. The service
+rejects unsupported anonymous work before contacting the remote server.
+The built-in SQL repository supports both caller types.
+
+When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
+task requires an identified caller, even with `on_missing: "passthrough"`.
+DeerFlow rejects anonymous submissions before contacting the remote tool.
+Submission uses the execution owner's mapping even when a different host
+user invokes the tool with an explicit runtime. Background status and
+cancellation use that same owner's configured credential, including after
+a Gateway restart. Driving a worker from another request does not transfer
+that request's authentication.
 Only the user ID is carried from the task record; no request credential is stored.
 An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task
 credentials and are unavailable to later background polls; use configured
 authentication for a task toolset. `headers_from_context` follows the same
-rule: submit is awaited inside the Agent run and carries the mapped headers,
-while status and cancel polls skip them and authenticate with the server's
+rule. Submit uses the explicit tool runtime's request headers, even if a
+different run invokes the tool. A missing key follows `on_missing` without
+borrowing a value from the outer run. Status and cancel polls skip those
+headers and authenticate with the server's
 static/OAuth credentials or the owner's configured `user_auth` credential — so
 `headers_from_context.on_missing: "deny"` guards the submit but not
 those polls. Declaring both on one server logs a warning at startup.
@@ -987,7 +1097,18 @@ node injects the runtime into any tool parameter named `runtime`, which is how
 both the pooled stdio wrapper and `langchain-mcp-adapters`' HTTP/SSE tool
 receive it. When the call originates outside a tool node, fall back to
 `langgraph.runtime.get_runtime()` (see
-`deerflow/mcp/context_headers.py::_current_runtime`).
+`deerflow/mcp/context_headers.py::_current_runtime`). Durable status and cancel
+calls run outside the polling graph. Both runtime sources are absent there,
+so handle the missing runtime explicitly. The ordinary task driver supplies
+the stored owner for implicit user and storage lookups, including for static
+connections. Anonymous tasks use the default storage bucket without a named
+user. Inline submission still has access to the submitting run.
+
+Custom callers for the ordinary task driver can declare an optional
+`submit_runtime` keyword parameter to receive the live runtime on submission.
+A wrapper that accepts only `**kwargs` may forward to an older caller, so
+the driver requires the explicit parameter or a signature preserved with
+`functools.wraps`. The driver never retries a submission on a signature error.
 
 Supply the credential on each run request through `config.context.secrets`:
 

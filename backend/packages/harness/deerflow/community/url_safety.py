@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import string
 from collections.abc import Callable
 from urllib.parse import ParseResult, urlparse
 
@@ -11,7 +12,32 @@ from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 _BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
 _IDNA_DOT_TRANSLATION = str.maketrans("\u3002\uff0e\uff61", "...")
+_IPV4_BASE_DIGITS = {
+    8: frozenset(string.octdigits),
+    10: frozenset(string.digits),
+    16: frozenset(string.hexdigits),
+}
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
+
+
+def _normalize_hostname(host: str) -> str:
+    """Canonicalize whitespace, Unicode IDNA label separators, case, and trailing dots."""
+    return host.strip().translate(_IDNA_DOT_TRANSLATION).lower().rstrip(".")
+
+
+def _is_blocked_hostname(normalized_host: str) -> bool:
+    return not normalized_host or normalized_host in _BLOCKED_HOSTNAMES or normalized_host.endswith(".localhost")
+
+
+def _embedded_ipv4(address: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """Extract an IPv4 address embedded in a mapped, 6to4, NAT64, or IPv4-compatible IPv6 address."""
+    embedded = address.ipv4_mapped or address.sixtofour
+    if embedded is None and address in _NAT64_WELL_KNOWN_PREFIX:
+        embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    if embedded is None and 1 < int(address) < 1 << 32:
+        embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    return embedded
 
 
 def safe_public_result_url(value: object) -> str:
@@ -57,24 +83,17 @@ def validate_hosted_fetch_url(url: str) -> str | None:
 def _is_public_url_host(host: str) -> bool:
     # IDNA clients treat these Unicode label separators as ASCII dots. Screen
     # the normalized host so an IP literal cannot masquerade as a DNS name.
-    host = host.translate(_IDNA_DOT_TRANSLATION).lower().rstrip(".")
-    if not host or host in _BLOCKED_HOSTNAMES or host.endswith(".localhost"):
+    host = _normalize_hostname(host)
+    if _is_blocked_hostname(host):
         return False
 
     try:
-        address = ipaddress.ip_address(host)
+        address: ipaddress._BaseAddress = ipaddress.ip_address(host)
     except ValueError:
-        address = _decode_result_ipv4(host)
-        if address is None:
+        decoded = _decode_result_ipv4(host)
+        if decoded is None:
             return True
-    if isinstance(address, ipaddress.IPv6Address):
-        embedded = address.ipv4_mapped or address.sixtofour
-        if embedded is None and address in ipaddress.ip_network("64:ff9b::/96"):
-            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-        if embedded is None and 1 < int(address) < 1 << 32:
-            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-        if embedded is not None and is_blocked_address(embedded):
-            return False
+        address = decoded
     return not is_blocked_address(address)
 
 
@@ -85,11 +104,15 @@ def _decode_result_ipv4(host: str) -> ipaddress.IPv4Address | None:
         return None
     values: list[int] = []
     for part in parts:
-        try:
-            base = 16 if part.startswith(("0x", "0X")) else 8 if part.startswith("0") and len(part) > 1 else 10
-            values.append(int(part, base))
-        except ValueError:
+        if part.startswith(("0x", "0X")):
+            base, digits = 16, part[2:]
+        elif part.startswith("0") and len(part) > 1:
+            base, digits = 8, part[1:]
+        else:
+            base, digits = 10, part
+        if not digits or any(ch not in _IPV4_BASE_DIGITS[base] for ch in digits):
             return None
+        values.append(int(digits, base))
     *leading, last = values
     if any(not 0 <= value <= 255 for value in leading):
         return None
@@ -129,8 +152,14 @@ def is_blocked_address(address: ipaddress._BaseAddress) -> bool:
     notably the 100.64.0.0/10 shared address space (CGNAT, Tailscale, and
     Alibaba Cloud's ``100.100.100.200`` instance metadata endpoint). The flags
     stay because some non-public forms still report ``is_global``, such as the
-    NAT64 spelling of a metadata address (``64:ff9b::a9fe:a9fe``).
+    NAT64 spelling of a metadata address (``64:ff9b::a9fe:a9fe``). IPv6
+    addresses that embed an IPv4 address (IPv4-mapped, 6to4, NAT64, or
+    IPv4-compatible) are also checked against the embedded target.
     """
+    if isinstance(address, ipaddress.IPv6Address):
+        embedded = _embedded_ipv4(address)
+        if embedded is not None and is_blocked_address(embedded):
+            return True
     return not address.is_global or address.is_private or address.is_loopback or address.is_link_local or address.is_reserved or address.is_multicast or address.is_unspecified
 
 
@@ -148,14 +177,14 @@ def resolve_public_addresses(
     name again at connect time, closes the DNS-rebinding window a check-only
     screen leaves open. Blocking like :func:`resolve_host_addresses`.
     """
-    normalized_host = hostname.strip().rstrip(".").lower()
-    if normalized_host in _BLOCKED_HOSTNAMES:
+    normalized_host = _normalize_hostname(hostname)
+    if _is_blocked_hostname(normalized_host):
         raise ValueError(f"Error: Refusing to {action} a private or loopback address")
 
     try:
-        literal_ip = ipaddress.ip_address(normalized_host)
+        literal_ip: ipaddress._BaseAddress | None = ipaddress.ip_address(normalized_host)
     except ValueError:
-        literal_ip = None
+        literal_ip = _decode_result_ipv4(normalized_host)
 
     if literal_ip is not None:
         candidates = [literal_ip]
@@ -197,6 +226,34 @@ def _parse_url(value: str) -> ParseResult | None:
     return parsed
 
 
+def _parse_http_url(url: str) -> ParseResult:
+    parsed = _parse_url(url)
+    if parsed is None:
+        raise ValueError("Error: URL could not be parsed")
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Error: Only http:// and https:// URLs are supported")
+    return parsed
+
+
+def resolve_public_http_addresses(
+    url: str,
+    *,
+    action: str = "connect to",
+    resolver: Callable[[str], list[ipaddress._BaseAddress]] | None = None,
+) -> list[ipaddress._BaseAddress]:
+    """Validate an http(s) URL and return the vetted public addresses to use.
+
+    Applies the same URL checks as :func:`validate_public_http_url` and returns
+    the normalized addresses from :func:`resolve_public_addresses` directly.
+    Blocking like :func:`resolve_public_addresses`.
+    """
+    parsed = _parse_http_url(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("Error: URL host could not be parsed")
+    return resolve_public_addresses(hostname, action=action, resolver=resolver)
+
+
 def validate_public_http_url(
     url: str,
     *,
@@ -222,11 +279,10 @@ def validate_public_http_url(
     crawl4ai, fastcrw, firecrawl) resolve on their own side and cannot be pinned
     from here.
     """
-    parsed = _parse_url(url)
-    if parsed is None:
-        return "Error: URL could not be parsed"
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return "Error: Only http:// and https:// URLs are supported"
+    try:
+        parsed = _parse_http_url(url)
+    except ValueError as exc:
+        return str(exc)
 
     if allow_private_addresses:
         return None

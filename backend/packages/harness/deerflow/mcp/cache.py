@@ -1,6 +1,7 @@
 """Cache for MCP tools to avoid repeated loading."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import threading
@@ -25,6 +26,7 @@ from deerflow.mcp.lifecycle import (
 from deerflow.mcp.tools import ServerDiscoveryResult
 
 if TYPE_CHECKING:
+    from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.mcp.session_pool import MCPSessionPool
 
 logger = logging.getLogger(__name__)
@@ -112,6 +114,24 @@ class _ServerToolCacheEntry:
     snapshot: str = field(repr=False)
     interceptors: str = field(repr=False)
     result: ServerDiscoveryResult = field(repr=False)
+
+
+class _PublishedTools(list[BaseTool]):
+    """Keep the source revision with the list even after cache replacement."""
+
+    def __init__(self, tools: list[BaseTool], config: "ExtensionsConfig", groups: Mapping[str, ServerDiscoveryResult]) -> None:
+        super().__init__(tools)
+        # A successful empty group still covers its server. Keep only digests,
+        # not connection details, on the list returned to callers.
+        self._servers = {name: self._revision(config, name) for name in groups}
+
+    @staticmethod
+    def _revision(config: "ExtensionsConfig", name: str) -> bytes:
+        snapshot = _server_config_snapshot(config.mcp_servers[name])
+        return hashlib.sha256((_interceptors_snapshot(config) + snapshot).encode()).digest()
+
+    def covers(self, config: "ExtensionsConfig", name: str) -> bool:
+        return self._servers.get(name) == self._revision(config, name)
 
 
 _mcp_tools_cache: list[BaseTool] | None = None
@@ -922,7 +942,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
         with _init_condition:
             if _cache_initialized:
                 logger.info("MCP tools already initialized")
-                return _mcp_tools_cache or []
+                return _mcp_tools_cache if _mcp_tools_cache is not None else []
 
             if _initializing_generation is None:
                 claim_generation = _cache_generation
@@ -1181,7 +1201,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                     retired_pool = _apply_mcp_reconciliation_locked(plan)
             else:
                 _server_tool_cache = pending_entries
-                _mcp_tools_cache = loaded_tools
+                _mcp_tools_cache = _PublishedTools(loaded_tools, loaded_config, candidate_groups)
                 _cache_initialized = True
                 _config_path, _config_signature = post_path, post_sig
                 _mcp_config_snapshot = post_snapshot
@@ -1227,7 +1247,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
             # Applying a plan always clears the published cache, so this return
             # cannot skip a retirement produced above.
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                return _mcp_tools_cache if _mcp_tools_cache is not None else []
 
             if _initializing_generation is not None:
                 waiting_generation = _initializing_generation
@@ -1276,7 +1296,40 @@ def get_cached_mcp_tools() -> list[BaseTool]:
 
         with _init_lock:
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                return _mcp_tools_cache if _mcp_tools_cache is not None else []
+
+
+def get_deployment_catalog(config: "ExtensionsConfig") -> tuple["ExtensionsConfig", list[BaseTool]]:
+    """Read the selection input after refresh, including disabled ID conflicts."""
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    tools = get_cached_mcp_tools()
+    if isinstance(tools, _PublishedTools):
+        try:
+            config = ExtensionsConfig.from_file()
+        except Exception:
+            raise RuntimeError("Could not verify MCP deployment during assembly") from None
+    return config, tools
+
+
+def select_deployment_tools(tools: list[BaseTool], config: "ExtensionsConfig", selected: frozenset[str] | None, *, retry_missing: bool) -> tuple[list[BaseTool], bool]:
+    """Match only the requested shared servers against the exact publication."""
+    from deerflow.capabilities.runtime import filter_mcp_server_names
+
+    expected = {name for name, server in config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
+    if not isinstance(tools, _PublishedTools):
+        # Lazy initialization returns a plain empty list on total failure.
+        return list(tools), bool(tools) or not expected
+
+    ready = {name for name in expected if tools.covers(config, name)}
+    complete = ready == expected
+    if not complete and retry_missing:
+        with _init_condition:
+            if tools is _mcp_tools_cache:
+                # Preserve successful per-server entries and live sessions.
+                # The next assembly retries only missing groups.
+                _invalidate_published_tools_locked()
+    return filter_mcp_server_names(tools, ready), complete
 
 
 def refresh_mcp_cache_if_active() -> bool:

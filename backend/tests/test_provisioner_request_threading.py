@@ -224,6 +224,41 @@ def test_sandbox_capability_allowlist_matches_local_docker_backend(provisioner_m
     assert pod_caps == docker_caps, f"provisioner allowlist {sorted(pod_caps)} drifted from local Docker allowlist {sorted(docker_caps)}"
 
 
+@pytest.mark.parametrize(
+    ("delay", "period", "expected_delay", "expected_period"),
+    [(None, None, 5, 5), ("0", None, 0, 5), (None, "2", 5, 2), ("1", "1", 1, 1)],
+)
+def test_sandbox_readiness_timing(monkeypatch, request, delay, period, expected_delay, expected_period):
+    for key, value in (("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", delay), ("SANDBOX_READINESS_PERIOD_SECONDS", period)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", "9090")
+    module = request.getfixturevalue("provisioner_module")
+    spec = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_pod("sandbox-1", "thread-1"))["spec"]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    probe = {"httpGet": {"path": "/v1/sandbox", "port": 9090}, "timeoutSeconds": 3, "failureThreshold": 3}
+    assert sandbox["readinessProbe"] == {**probe, "initialDelaySeconds": expected_delay, "periodSeconds": expected_period}
+    assert sandbox["livenessProbe"] == {**probe, "initialDelaySeconds": 10, "periodSeconds": 10}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", "-1"),
+        ("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", ""),
+        ("SANDBOX_READINESS_PERIOD_SECONDS", "0"),
+        ("SANDBOX_READINESS_PERIOD_SECONDS", "1.5"),
+        ("SANDBOX_READINESS_PERIOD_SECONDS", "2147483648"),
+    ],
+)
+def test_invalid_sandbox_readiness_rejected_at_startup(monkeypatch, request, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=name):
+        request.getfixturevalue("provisioner_module")
+
+
 @pytest.mark.parametrize("port", ["1", "80", "1023"])
 def test_low_sandbox_container_port_propagates_and_lowers_the_port_floor(monkeypatch, request, port):
     """A low port reaches every consumer, and the Pod can bind it without NET_BIND_SERVICE."""

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -50,9 +51,8 @@ async def _select_session_model(conn, session, model: str) -> None:
 def _get_work_dir(thread_id: str | None) -> str:
     """Get the per-thread ACP workspace directory.
 
-    Each thread gets an isolated workspace under
-    ``{base_dir}/threads/{thread_id}/acp-workspace/`` so that concurrent
-    sessions cannot read or overwrite each other's ACP agent outputs.
+    Use the same owner and business thread as the sandbox. Standalone graphs
+    and direct Tasks can carry the thread only in runtime context.
 
     Falls back to the legacy global ``{base_dir}/acp-workspace/`` when
     ``thread_id`` is not available (e.g. embedded / direct invocation).
@@ -62,11 +62,24 @@ def _get_work_dir(thread_id: str | None) -> str:
     Returns:
         An absolute physical filesystem path to use as the working directory.
     """
+    from langgraph.runtime import get_runtime
+
     from deerflow.config.paths import get_paths
-    from deerflow.runtime.user_context import get_effective_user_id
+    from deerflow.runtime.user_context import get_effective_user_id, resolve_runtime_user_id
 
     paths = get_paths()
-    if thread_id:
+    try:
+        runtime = get_runtime()
+    except (RuntimeError, KeyError):
+        # A graphless host may have no runnable config or a partial one without "configurable".
+        runtime = None
+    context = getattr(runtime, "context", None)
+    if isinstance(context, Mapping) and context.get("thread_id") is not None:
+        thread_id = context["thread_id"]
+    if runtime is not None and thread_id is not None:
+        # A scoped graph must never fall back to a shared directory on invalid input.
+        work_dir = paths.acp_workspace_dir(thread_id, user_id=resolve_runtime_user_id(runtime))
+    elif thread_id:
         try:
             work_dir = paths.acp_workspace_dir(thread_id, user_id=get_effective_user_id())
         except ValueError:
@@ -341,7 +354,11 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
         # Resolve against the PATH the agent subprocess will see, not the Gateway's:
         # the SDK merges agent_env over its inherited environment at spawn time.
         args = agent_config.args or []
-        physical_cwd = await asyncio.to_thread(_get_work_dir, thread_id)
+        try:
+            physical_cwd = await asyncio.to_thread(_get_work_dir, thread_id)
+        except ValueError:
+            return "Error: Invalid ACP workspace identity or thread."
+
         try:
             mcp_servers = await asyncio.to_thread(_build_acp_mcp_servers)
         except ValueError as exc:

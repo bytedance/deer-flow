@@ -175,14 +175,17 @@ coverage contract. Consumers claiming this protocol must validate the event
 inside the captured boundary; a code upgrade or Seal state alone is insufficient.
 Later recovery appends do not silently upgrade that historical coverage.
 
-`run_events.backend` names one of the built-in stores (`memory`, `db`,
+`run_events.backend` defaults to [database storage](CONFIGURATION.md#chat-history-across-gateway-restarts).
+It names one of the built-in stores (`memory`, `db`,
 `jsonl`) or a store an enabled extension registers with
 `ExtensionRegistry.run_event_store(name, factory)`. Config load checks only the
 name's syntax (`^[a-z][a-z0-9_-]{0,63}$`), because extensions load after config.
 The Gateway resolves the name against its own loaded extensions at startup and
 stops when none provides it, naming the backend, the extension-provided
-backends and any extension that failed to load. It never falls back to another
-backend. `producer_fencing: strict` still requires `db`.
+backends and any extension that failed to load. An unresolved extension name
+never falls back to another backend. With a memory-only database, `db`
+uses the in-memory event store and the Gateway warns at startup.
+`producer_fencing: strict` requires `db` with PostgreSQL.
 
 For maintainers: the registry only collects factories. `make_run_event_store`
 resolves against the extension snapshot it is passed, never a process-global
@@ -295,10 +298,10 @@ summarized messages, and the middleware's cumulative counters; see
 [summarization.md](summarization.md). Summary text and message content are
 never copied into this event.
 
-Ordinary task-tool subagents forward loop-detection, tool-promotion, and
-tool-progress appends to the parent run loop through dedicated recorder context
-keys. The loop-bound `RunJournal` itself never enters the isolated subagent
-loop.
+Ordinary task-tool subagents forward guardrail, loop-detection, tool-promotion,
+and tool-progress appends to the parent run loop through dedicated recorder
+context keys. The loop-bound `RunJournal` itself never enters the isolated
+subagent loop.
 
 ### Opaque Run Outputs
 
@@ -412,8 +415,8 @@ be used by new producers.
 - Nested non-JSON values in `run.end.content` have backend-dependent
   representations: memory retains Python values, while JSONL and database
   stores read them back as strings.
-- Durable batch subagent loop detection, deferred-tool promotion, and
-  tool-progress transitions do not emit middleware events because those runs
-  have no parent run journal.
+- Durable batch subagent guardrail decisions, loop detection, deferred-tool
+  promotion, and tool-progress transitions do not emit middleware events because
+  those runs have no parent run journal.
 - Journal attribution, token accounting, and external tracing metadata still
   depend on manual instrumentation at several LLM call sites.
