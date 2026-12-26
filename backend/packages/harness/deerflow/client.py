@@ -63,12 +63,10 @@ from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
 from deerflow.runtime import CheckpointStateAccessor
 from deerflow.runtime.checkpoint_mode import (
-    CheckpointModeReconfigurationError,
+    check_checkpoint_config_compatible,
     ensure_checkpoint_mode_compatible,
     freeze_checkpoint_channel_mode,
     freeze_checkpoint_snapshot_frequency,
-    frozen_checkpoint_channel_mode,
-    frozen_checkpoint_snapshot_frequency,
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
@@ -305,28 +303,11 @@ class DeerFlowClient:
         owned_binding: EffectiveSandboxBindingSpec | None = None
         pending_adoption: EffectiveSandboxBindingSpec | None = None
 
-        def _check_checkpoint_mode_compatible(cfg: Any) -> None:
-            database = getattr(cfg, "database", None)
-            if database is None:
-                return
-            mode = getattr(database, "checkpoint_channel_mode", None)
-            frozen_mode = frozen_checkpoint_channel_mode()
-            if mode is not None and frozen_mode is not None and frozen_mode != mode:
-                raise CheckpointModeReconfigurationError("checkpoint_channel_mode is restart-required and cannot change in a running process")
-            delta = getattr(database, "checkpoint_delta", None)
-            freq = getattr(delta, "snapshot_frequency", None)
-            if isinstance(freq, int) and not isinstance(freq, bool):
-                if freq <= 0:
-                    raise ValueError("snapshot frequency must be positive")
-                frozen_freq = frozen_checkpoint_snapshot_frequency()
-                if frozen_freq is not None and frozen_freq != freq:
-                    raise CheckpointModeReconfigurationError("checkpoint_delta.snapshot_frequency is restart-required and cannot change in a running process")
-
         def _bind_if_present(cfg: Any) -> None:
             nonlocal bound_in_commit, owned_binding, pending_adoption
             # Fail fast on restart-required checkpoint mode mismatches before installing
             # a process-wide sandbox binding or committing AppConfig singletons.
-            _check_checkpoint_mode_compatible(cfg)
+            check_checkpoint_config_compatible(cfg)
             bindable = extract_bindable_sandbox_config(cfg)
             if bindable is not None:
                 binding, installed_here = _bind_sandbox_config_with_ownership(

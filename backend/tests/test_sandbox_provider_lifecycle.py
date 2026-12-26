@@ -943,3 +943,49 @@ def test_cold_start_racing_reset_and_same_config_rebind_returns_winning_provider
         release.set()
         worker.join(timeout=5.0)
         sandbox_provider.reset_sandbox_provider()
+
+
+def test_shutdown_unadopted_binding_restores_state_when_reset_only_provider_raises(monkeypatch):
+    """A reset-only provider whose ``reset()`` raises must restore binding/provider state for retry."""
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    class FailingResetProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return "id"
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+        def reset(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("reset boom")
+
+    sandbox_provider.reset_sandbox_provider()
+    provider = FailingResetProvider()
+    factory_path = "tests.test_sandbox_provider_lifecycle:FailingResetProvider"
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: lambda: provider)
+    try:
+        spec = sandbox_provider.bind_sandbox_config(SandboxConfig(use=factory_path))
+        assert sandbox_provider._get_sandbox_provider_internal(mark_borrowed=False) is provider
+
+        with pytest.raises(RuntimeError, match="reset boom"):
+            sandbox_provider._shutdown_unadopted_sandbox_binding(spec)
+
+        assert sandbox_provider.get_active_sandbox_binding() is spec
+        assert sandbox_provider.get_initialized_sandbox_provider() is provider
+        assert sandbox_provider._active_binding_token is not None
+        assert sandbox_provider._active_binding_token.rolled_back is False
+
+        assert sandbox_provider._shutdown_unadopted_sandbox_binding(spec) is True
+        assert provider.attempts == 2
+        assert sandbox_provider.get_active_sandbox_binding() is None
+        assert sandbox_provider.get_initialized_sandbox_provider() is None
+    finally:
+        sandbox_provider.reset_sandbox_provider()

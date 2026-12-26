@@ -1155,3 +1155,116 @@ def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and
         assert app_config_module._app_config is None
     finally:
         sandbox_provider_module.shutdown_sandbox_provider()
+
+
+@pytest.mark.parametrize("input_kind", ["dict", "namespace"])
+def test_direct_bind_sandbox_config_captures_snapshot_for_dict_and_namespace(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    input_kind: str,
+) -> None:
+    """Every accepted input form (mapping and namespace) must capture a construction snapshot."""
+    import importlib
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_create_backend", lambda _self: MagicMock(list_running=lambda: []))
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
+
+    disk_cfg = isolated_project / "config.yaml"
+    _write_config(
+        disk_cfg,
+        model_name="disk-model",
+        sandbox={"use": "aio", "image": "file:v1", "idle_timeout": 0},
+        skills={"container_path": "/custom/skills"},
+    )
+    reset_app_config()
+
+    payload = {"use": "aio", "image": "direct:v2", "idle_timeout": 0} if input_kind == "dict" else SimpleNamespace(use="aio", image="direct:v2", idle_timeout=0)
+    sandbox_provider_module.bind_sandbox_config(payload)
+    try:
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert provider._config["image"] == "direct:v2"
+        assert provider._config["skills_container_path"] == "/custom/skills"
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # An input whose fields cannot be normalized into a construction snapshot must be rejected before binding.
+    bad_payload = {"use": "aio", "port": "not-an-int"} if input_kind == "dict" else SimpleNamespace(use="aio", port="not-an-int")
+    with pytest.raises(SandboxConfigValidationError):
+        sandbox_provider_module.bind_sandbox_config(bad_payload)
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+
+def test_aio_binding_reuse_rejects_max_running_exceeding_pinned_shell_budget(isolated_project: Path) -> None:
+    """Reusing a lazy AIO binding must reject a higher ``subagent_runtime.max_running`` that exceeds the pinned shell budget."""
+    from deerflow.config.title_config import get_title_config
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
+    from deerflow.subagents import capacity as capacity_module
+
+    cfg1 = isolated_project / "aio-1.yaml"
+    cfg2 = isolated_project / "aio-2.yaml"
+    _write_config(
+        cfg1,
+        model_name="model-1",
+        sandbox={"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}},
+        subagent_runtime={"max_running": 3},
+        title={"enabled": False},
+    )
+    _write_config(
+        cfg2,
+        model_name="model-2",
+        sandbox={"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}},
+        subagent_runtime={"max_running": 50},
+        title={"enabled": True},
+    )
+
+    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
+    saved_title = get_title_config()
+    try:
+        with capacity_module._state_lock:
+            capacity_module._config = capacity_module.SubagentRuntimeConfig()
+            capacity_module._controller = None
+            capacity_module._controller_loop = None
+
+        DeerFlowClient(config_path=str(cfg1))
+        first_binding = sandbox_provider_module.get_active_sandbox_binding()
+        assert first_binding is not None
+        assert first_binding.provider_id == "aio"
+        assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+        assert capacity_module.configured_subagent_max_running() == 3
+        assert get_title_config().enabled is False
+
+        with pytest.raises(SandboxConfigBindingError, match="shell budget"):
+            DeerFlowClient(config_path=str(cfg2))
+
+        assert sandbox_provider_module.get_active_sandbox_binding() is first_binding
+        assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+        assert app_config_module._app_config is not None
+        assert app_config_module._app_config.subagent_runtime.max_running == 3
+        assert get_title_config().enabled is False
+        assert capacity_module.configured_subagent_max_running() == 3
+
+        # Direct bind_sandbox_config() against a disk config with max_running=50 also rejects at bind time.
+        sandbox_provider_module.reset_sandbox_provider()
+        disk_cfg = isolated_project / "config.yaml"
+        _write_config(
+            disk_cfg,
+            model_name="disk-model",
+            sandbox={"use": "aio"},
+            subagent_runtime={"max_running": 50},
+        )
+        reset_app_config()
+        with pytest.raises(sandbox_provider_module.SandboxConfigValidationError, match="MAX_SHELL_SESSIONS"):
+            sandbox_provider_module.bind_sandbox_config({"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}})
+        assert sandbox_provider_module.get_active_sandbox_binding() is None
+    finally:
+        load_title_config_from_dict(saved_title.model_dump())
+        with capacity_module._state_lock:
+            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state

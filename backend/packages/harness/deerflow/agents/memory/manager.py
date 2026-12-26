@@ -777,11 +777,15 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
     """
 
     def __init__(self, *, extensions=None) -> None:
-        if extensions is None:
-            from deerflow.extensions import get_loaded_extensions
+        self._explicit_extensions = extensions
 
-            extensions = get_loaded_extensions()
-        self._extensions = extensions
+    @property
+    def _extensions(self):
+        if self._explicit_extensions is not None:
+            return self._explicit_extensions
+        from deerflow.extensions import get_loaded_extensions
+
+        return get_loaded_extensions()
 
     def on_memory_llm_call(
         self,
@@ -814,7 +818,7 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
         duration_ms: float,
         model_name: str | None,
     ) -> None:
-        """Forward a DeerMem provider result using the captured snapshot."""
+        """Forward a DeerMem provider result using the explicit snapshot or currently loaded extensions."""
         extensions = self._extensions
         if not extensions.has_system_model_observers:
             return

@@ -78,6 +78,25 @@ def resolve_checkpoint_snapshot_frequency(snapshot_frequency: int | None = None)
     return frozen if frozen is not None else DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY
 
 
+def check_checkpoint_config_compatible(cfg: Any) -> None:
+    """Verify *cfg*'s checkpoint mode and delta snapshot frequency against frozen process state without mutating it."""
+    database = getattr(cfg, "database", None)
+    if database is None:
+        return
+    mode = getattr(database, "checkpoint_channel_mode", None)
+    frozen_mode = frozen_checkpoint_channel_mode()
+    if mode is not None and frozen_mode is not None and frozen_mode != mode:
+        raise CheckpointModeReconfigurationError("checkpoint_channel_mode is restart-required and cannot change in a running process")
+    delta = getattr(database, "checkpoint_delta", None)
+    freq = getattr(delta, "snapshot_frequency", None)
+    if isinstance(freq, int) and not isinstance(freq, bool):
+        if freq <= 0:
+            raise ValueError("snapshot frequency must be positive")
+        frozen_freq = frozen_checkpoint_snapshot_frequency()
+        if frozen_freq is not None and frozen_freq != freq:
+            raise CheckpointModeReconfigurationError("checkpoint_delta.snapshot_frequency is restart-required and cannot change in a running process")
+
+
 def inject_checkpoint_mode(config: dict[str, Any], mode: CheckpointChannelMode) -> None:
     configurable = config.setdefault("configurable", {})
     configurable[INTERNAL_CHECKPOINT_MODE_KEY] = mode

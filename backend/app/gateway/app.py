@@ -106,6 +106,25 @@ _SHUTDOWN_HOOK_TIMEOUT_SECONDS = 5.0
 _RETRIEVAL_WARM_SHUTDOWN_TIMEOUT_SECONDS = 1.0
 
 
+def _has_loaded_extension_contributions(loaded: Any) -> bool:
+    """Return True when *loaded* carries any registered extension contributions."""
+    return bool(
+        loaded.middleware_contributors
+        or loaded.task_lifecycle
+        or loaded.system_model_observers
+        or loaded.agent_assembly_observers
+        or loaded.context_compaction_observers
+        or loaded.services
+        or loaded.routers
+        or loaded.plugins
+        or loaded.knowledge_providers
+        or loaded.workspace_search_providers
+        or loaded.run_event_store_factories
+        or loaded.document_converters
+        or loaded.documentation
+    )
+
+
 def _installed_plugin_namespace(request: Request, namespace: str) -> bool:
     """True when *namespace* is a plugin installed for this app instance."""
     state = getattr(getattr(request, "app", None), "state", None)
@@ -651,21 +670,102 @@ async def _close_computer_sessions() -> None:
 
 
 @asynccontextmanager
+async def _scoped_pending_extensions(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Scope Gateway startup services to candidate extensions before global publish."""
+    if getattr(app.state, "_extensions_pending_publish", False):
+        from deerflow.extensions import bind_agent_build_extensions
+
+        with bind_agent_build_extensions(app.state.extensions):
+            yield
+    else:
+        yield
+
+
+def _commit_gateway_startup(app: FastAPI, bind_state: _GatewaySandboxBindState) -> None:
+    """Publish deferred extensions and confirm provisional sandbox adoption once startup succeeds."""
+    if getattr(app.state, "_extensions_pending_publish", False):
+        from deerflow.extensions import initialize_runtime_diagnostics, set_loaded_extensions
+
+        set_loaded_extensions(app.state.extensions)
+        app.state.extension_diagnostics = initialize_runtime_diagnostics(list(app.state.extension_diagnostics))
+        app.state._extensions_pending_publish = False
+    if bind_state.adopted_here and bind_state.binding is not None:
+        from deerflow.sandbox.sandbox_provider import _confirm_sandbox_binding_adoption
+
+        _confirm_sandbox_binding_adoption(bind_state.binding)
+        bind_state.adopted_here = False
+    bind_state.startup_committed = True
+
+
+async def _warm_gateway_memory(startup_config: AppConfig) -> asyncio.Task[None] | None:
+    """Kick off background retrieval warm-up and tiktoken warm-up."""
+    retrieval_warm_task: asyncio.Task[None] | None = None
+    try:
+        from deerflow.agents.memory import get_memory_manager
+
+        if startup_config.memory.enabled:
+            manager = await asyncio.to_thread(get_memory_manager)
+            warm_retrieval = getattr(manager, "warm_retrieval", None)
+            if callable(warm_retrieval):
+                retrieval_warm_task = asyncio.create_task(
+                    _warm_memory_retrieval(manager),
+                    name="memory-retrieval-warm-up",
+                )
+        else:
+            logger.info("Memory is disabled; skipping retrieval index rebuild")
+    except Exception:
+        logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+
+    # Pre-warm tiktoken encoding cache so the first memory-injection request
+    # never blocks on the BPE data download (which hits an OpenAI/Azure URL
+    # that may be unreachable in restricted networks — see issue #3402).
+    # Warm-up runs via the manager's `warm()` tier-3 hook. DeerMem.warm re-checks
+    # token_counting=="char" and returns early, so char-mode backends never touch
+    # tiktoken (avoids even the 5s probe in network-restricted deployments - see
+    # issue #3429). A backend with nothing to warm (e.g. noop) returns None from
+    # the base default -- log "skipping" instead of the misleading "warmed
+    # successfully" so the log reflects what actually happened.
+    try:
+        from deerflow.agents.memory import get_memory_manager
+
+        manager = await asyncio.to_thread(get_memory_manager)
+        warmed = await asyncio.wait_for(
+            asyncio.to_thread(manager.warm),
+            timeout=5,
+        )
+        if warmed is None:
+            logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(manager).__name__)
+        elif warmed:
+            logger.info("tiktoken encoding cache warmed successfully")
+        else:
+            logger.warning("tiktoken encoding cache warm-up failed; token counting will use character-based fallback until tiktoken loads successfully")
+    except TimeoutError:
+        logger.warning("tiktoken encoding cache warm-up timed out; token counting will use character-based fallback until tiktoken loads successfully")
+    except Exception:
+        logger.warning("tiktoken warm-up skipped", exc_info=True)
+    except BaseException:
+        if retrieval_warm_task is not None and not retrieval_warm_task.done():
+            retrieval_warm_task.cancel()
+            with suppress(BaseException):
+                await retrieval_warm_task
+        raise
+
+    return retrieval_warm_task
+
+
+@asynccontextmanager
 async def _runtime_with_mcp_pool_shutdown(
     app: FastAPI,
     startup_config: AppConfig,
     *,
     bind_state: _GatewaySandboxBindState | None = None,
+    defer_startup_commit: bool = False,
 ) -> AsyncGenerator[Callable[[], Awaitable[None]] | None, None]:
     """Bind startup sandbox config, then close MCP transports and initialized sandboxes on shutdown."""
-    from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
-
     signal_handlers = ExitStack()
     if bind_state is None:
         bind_state = _GatewaySandboxBindState()
     bind_state.runtime_entered = True
-    runtime_started = False
-    had_provider_before_enter = get_initialized_sandbox_provider() is not None
     try:
         if bind_state.completed:
             sandbox_binding = bind_state.binding
@@ -688,34 +788,35 @@ async def _runtime_with_mcp_pool_shutdown(
         ownership = getattr(getattr(startup_config, "sandbox", None), "ownership", None)
         if ownership is not None and ownership.redis_mode == "cluster":
             # Discover Redis slots before async request handlers can cold-start the provider.
-            provider = await await_drained(asyncio.to_thread(get_sandbox_provider))
+            from deerflow.sandbox import sandbox_provider as _sandbox_provider_mod
+
+            warmup_fn = _sandbox_provider_mod._get_sandbox_provider_for_host_warmup if get_sandbox_provider is _sandbox_provider_mod.get_sandbox_provider else get_sandbox_provider
+            provider = await await_drained(asyncio.to_thread(warmup_fn))
             signal_handlers.enter_context(provider.gateway_signal_handlers())
         async with langgraph_runtime(app, startup_config) as drain_runs:
-            if bind_state.adopted_here and bind_state.binding is not None:
-                from deerflow.sandbox.sandbox_provider import _confirm_sandbox_binding_adoption
-
-                _confirm_sandbox_binding_adoption(bind_state.binding)
-                bind_state.adopted_here = False
-            runtime_started = True
+            if not defer_startup_commit:
+                _commit_gateway_startup(app, bind_state)
             yield drain_runs
     finally:
-        # Only close shared session pools and shut down a pre-existing host's
-        # sandbox provider once ``langgraph_runtime`` has actually started. If
-        # startup fails or is cancelled before yielding:
-        # - if this Gateway installed a brand-new binding AND constructed a
-        #   provider during this attempt (including Redis Cluster warmup
-        #   cancelled inside ``await_drained`` or pre-yield runtime hooks),
-        #   shut down that provider and clear the binding;
-        # - if this Gateway installed a binding without constructing a provider,
-        #   roll back the binding;
+        # Only close shared session pools and unconditionally shut down the
+        # process-wide sandbox provider once startup has committed (for direct
+        # callers when ``langgraph_runtime`` yields; for ``_gateway_lifespan``
+        # once all startup services succeed right before serving). If startup
+        # fails or is cancelled earlier:
+        # - if this Gateway installed a brand-new binding, atomically check
+        #   pending/confirmed adopters under ``_provider_lock`` via
+        #   ``_shutdown_unadopted_sandbox_binding()`` so an embedded client that
+        #   adopted the binding (and may have already constructed the provider)
+        #   keeps both intact, while an unadopted binding/provider is cleanly
+        #   torn down;
         # - if this Gateway provisionally reused an existing binding, release
         #   that adoption only so the running host keeps its provider, binding,
         #   and shared sessions intact;
         # - a rejected bind leaves everything untouched.
-        provider_built_during_attempt = bind_state.installed_here and not had_provider_before_enter and get_initialized_sandbox_provider() is not None
-        should_close_sessions = runtime_started
-        should_shutdown_sandbox = runtime_started or provider_built_during_attempt
-        should_rollback_binding = not should_shutdown_sandbox and (bind_state.installed_here or bind_state.adopted_here)
+        should_close_sessions = bind_state.startup_committed
+        should_shutdown_sandbox = bind_state.startup_committed
+        should_cleanup_failed_install = not bind_state.startup_committed and bind_state.installed_here and bind_state.binding is not None
+        should_release_adoption = not bind_state.startup_committed and not bind_state.installed_here and bind_state.adopted_here and bind_state.binding is not None
         try:
             if should_close_sessions:
                 # RunManager drains active graph tasks by the time langgraph_runtime exits.
@@ -757,7 +858,14 @@ async def _runtime_with_mcp_pool_shutdown(
                     from deerflow.sandbox.sandbox_provider import shutdown_sandbox_provider
 
                     await await_drained(asyncio.to_thread(shutdown_sandbox_provider))
-                elif should_rollback_binding:
+                elif should_cleanup_failed_install:
+                    from deerflow.sandbox.sandbox_provider import _shutdown_unadopted_sandbox_binding
+
+                    binding = bind_state.binding
+                    bind_state.installed_here = False
+                    assert binding is not None
+                    await await_drained(asyncio.to_thread(_shutdown_unadopted_sandbox_binding, binding))
+                elif should_release_adoption:
                     await _rollback_gateway_sandbox_bind(app, bind_state)
             except Exception:
                 logger.exception("Failed to shut down sandbox provider")
@@ -771,6 +879,10 @@ async def _runtime_with_mcp_pool_shutdown(
                         app.state._sandbox_binding_source = None
                     elif bind_state.binding is not None:
                         app.state.sandbox_binding = bind_state.binding
+                elif should_cleanup_failed_install:
+                    if getattr(app.state, "sandbox_binding", None) is bind_state.binding:
+                        app.state.sandbox_binding = None
+                        app.state._sandbox_binding_source = None
                 signal_handlers.close()
 
 
@@ -837,6 +949,10 @@ async def _gateway_lifespan(
         if extensions is not None:
             warn_raw_cua_driver_mcp(extensions.get_enabled_mcp_servers(), source="config")
     except Exception as e:
+        from deerflow.runtime.checkpoint_mode import CheckpointModeReconfigurationError
+
+        if isinstance(e, CheckpointModeReconfigurationError):
+            raise
         error_msg = f"Failed to load configuration during gateway startup: {e}"
         logger.exception(error_msg)
         raise RuntimeError(error_msg) from e
@@ -859,53 +975,12 @@ async def _gateway_lifespan(
     except Exception:  # observability must never break startup
         logger.exception("Monocle tracing setup failed; continuing without it")
 
-    # Rebuild the derived memory retrieval index in the background. Scoped
-    # searches remain correct while this runs because DeerMem lazily rebuilds
-    # the requested scope when the full warm-up has not completed yet.
-    retrieval_warm_task: asyncio.Task[None] | None = None
-    try:
-        from deerflow.agents.memory import get_memory_manager
-
-        if startup_config.memory.enabled:
-            manager = await asyncio.to_thread(get_memory_manager)
-            warm_retrieval = getattr(manager, "warm_retrieval", None)
-            if callable(warm_retrieval):
-                retrieval_warm_task = asyncio.create_task(
-                    _warm_memory_retrieval(manager),
-                    name="memory-retrieval-warm-up",
-                )
-        else:
-            logger.info("Memory is disabled; skipping retrieval index rebuild")
-    except Exception:
-        logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
-
-    # Pre-warm tiktoken encoding cache so the first memory-injection request
-    # never blocks on the BPE data download (which hits an OpenAI/Azure URL
-    # that may be unreachable in restricted networks — see issue #3402).
-    # Warm-up runs via the manager's `warm()` tier-3 hook. DeerMem.warm re-checks
-    # token_counting=="char" and returns early, so char-mode backends never touch
-    # tiktoken (avoids even the 5s probe in network-restricted deployments - see
-    # issue #3429). A backend with nothing to warm (e.g. noop) returns None from
-    # the base default -- log "skipping" instead of the misleading "warmed
-    # successfully" so the log reflects what actually happened.
-    try:
-        from deerflow.agents.memory import get_memory_manager
-
-        manager = await asyncio.to_thread(get_memory_manager)
-        warmed = await asyncio.wait_for(
-            asyncio.to_thread(manager.warm),
-            timeout=5,
-        )
-        if warmed is None:
-            logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(manager).__name__)
-        elif warmed:
-            logger.info("tiktoken encoding cache warmed successfully")
-        else:
-            logger.warning("tiktoken encoding cache warm-up failed; token counting will use character-based fallback until tiktoken loads successfully")
-    except TimeoutError:
-        logger.warning("tiktoken encoding cache warm-up timed out; token counting will use character-based fallback until tiktoken loads successfully")
-    except Exception:
-        logger.warning("tiktoken warm-up skipped", exc_info=True)
+    # Warm memory manager BEFORE starting background services (scheduler,
+    # channels, MCP tasks, subagent batches) so cancellation during warm-up
+    # never leaves started services unstopped. LangfuseMemoryCallbacks reads
+    # get_loaded_extensions() dynamically, so both new and pre-existing cached
+    # managers observe deferred extensions immediately once startup commits.
+    retrieval_warm_task = await _warm_gateway_memory(startup_config)
 
     try:
         removed_upload_staging_files = await asyncio.to_thread(cleanup_stale_upload_staging_files)
@@ -921,7 +996,8 @@ async def _gateway_lifespan(
     async with (
         personal_mcp_authority(),
         mcp_oauth_token_persistence(startup_config),
-        _runtime_with_mcp_pool_shutdown(app, startup_config, bind_state=bind_state) as drain_runs,
+        _scoped_pending_extensions(app),
+        _runtime_with_mcp_pool_shutdown(app, startup_config, bind_state=bind_state, defer_startup_commit=True) as drain_runs,
     ):
         logger.info("LangGraph runtime initialised")
 
@@ -1129,6 +1205,9 @@ async def _gateway_lifespan(
             if workers is not None:
                 workers.start_recovery()
                 set_coordination_task_runtime(workers)
+            # Final synchronous commit immediately before yield: zero awaits
+            # remain between committing adoption/extensions and serving traffic.
+            _commit_gateway_startup(app, bind_state)
             yield
         finally:
             if workers is not None:
@@ -1470,6 +1549,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     from deerflow.extensions import (
         EMPTY_EXTENSIONS,
         ExtensionLoadError,
+        get_loaded_extensions,
         initialize_runtime_diagnostics,
         load_extensions,
         record_runtime_diagnostics,
@@ -1502,9 +1582,22 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
         except Exception:
             logger.exception("Extension loading failed; continuing with no extensions")
             loaded_extensions, extension_diagnostics = EMPTY_EXTENSIONS, []
-    set_loaded_extensions(loaded_extensions)
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    defer_extension_publish = get_active_sandbox_binding() is not None or _has_loaded_extension_contributions(get_loaded_extensions())
     app.state.extensions = loaded_extensions
-    app.state.extension_diagnostics = initialize_runtime_diagnostics(extension_diagnostics)
+    if defer_extension_publish:
+        # Another host/client already owns the active sandbox binding or has
+        # already published loaded extensions in this process. Keep candidate
+        # extensions and diagnostics local to this app until lifespan validates
+        # compatibility and enters serving state so a rejected Gateway cannot
+        # clobber the running host's extensions.
+        app.state.extension_diagnostics = list(extension_diagnostics)
+        app.state._extensions_pending_publish = True
+    else:
+        set_loaded_extensions(loaded_extensions)
+        app.state.extension_diagnostics = initialize_runtime_diagnostics(extension_diagnostics)
+        app.state._extensions_pending_publish = False
 
     # Include routers
     # Models API is mounted at /api/models
@@ -1679,7 +1772,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # attributed diagnostic while unrelated extension routers still mount.
     from deerflow.extensions.gateway import include_contributed_routers
 
-    record_runtime_diagnostics(include_contributed_routers(app, loaded_extensions))
+    router_diagnostics = include_contributed_routers(app, loaded_extensions)
+    if defer_extension_publish:
+        app.state.extension_diagnostics.extend(router_diagnostics)
+    else:
+        record_runtime_diagnostics(router_diagnostics)
 
     return app
 

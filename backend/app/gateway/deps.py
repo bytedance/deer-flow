@@ -481,6 +481,9 @@ class _DeferredStartupExit(Exception):
 
 def _validate_gateway_startup_gates(config: AppConfig) -> None:
     """Run synchronous, side-effect-free Gateway startup gates against *config*."""
+    from deerflow.runtime.checkpoint_mode import check_checkpoint_config_compatible
+
+    check_checkpoint_config_compatible(config)
     _enforce_postgres_for_multi_worker(config)
     _validate_checkpoint_lease_storage(config)
     _enforce_credentials_key(config)
@@ -495,6 +498,7 @@ class _GatewaySandboxBindState:
     completed: bool = False
     runtime_entered: bool = False
     startup_gates_validated: bool = False
+    startup_committed: bool = False
 
 
 def _format_sandbox_startup_exit(exc: SandboxConfigValidationError) -> SystemExit:
@@ -1498,8 +1502,14 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         await host_capabilities.start()
         attempted_services: list[tuple[str, Any]] = []
 
+        def _record_host_extension_diagnostics(diagnostics: list[Any]) -> None:
+            if getattr(app.state, "_extensions_pending_publish", False):
+                app.state.extension_diagnostics.extend(diagnostics)
+            else:
+                record_runtime_diagnostics(diagnostics)
+
         async def stop_extension_services() -> None:
-            record_runtime_diagnostics(
+            _record_host_extension_diagnostics(
                 await await_drained(
                     stop_services(
                         extensions,
@@ -1518,7 +1528,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             host = await _agent_runs_host_after_install(app, agent_runs_host_installed)
             return await host.restore_delegated_authority(user_id=user_id, grant=grant, validator=validator, plugin_namespace=plugin_namespace)
 
-        record_runtime_diagnostics(
+        _record_host_extension_diagnostics(
             await start_services(
                 extensions,
                 config,
