@@ -67,6 +67,17 @@ A changed prompt can receive a new title when its replay base is untitled.
 A stopped turn is editable when its owner-scoped run journal shows a terminal
 assistant text reply and no pending clarification, even if the reply has yet to
 reach a checkpoint.
+Regenerate and Edit & Rerun rewind the checkpoint past the source prompt while
+hiding only one `regenerate_from_run_id` in the message journal, so both
+prepare endpoints return HTTP 409 when a hidden control run (such as a
+background worker wakeup) or another cross-run boundary sits between the source
+prompt and the target reply; sending a new message restores normal replay on
+subsequent turns. Same-run controls (such as in-run goal continuations),
+`summary` messages, and confirmed hidden `human_input_response` replies remain
+replayable. When a branch or checkpoint-seeded thread groups an inherited turn
+(including an inherited background update) under one synthetic `branch_seed` or
+`checkpoint_history_seed` run, immediate regeneration stays allowed until a new
+cross-run update arrives on that thread.
 When the prompt changed, the edited message copies its uploaded files and
 quoted-message context from the source message. Its @ selections,
 `skill_references` and `extension_mentions`, are copied only while their

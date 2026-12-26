@@ -819,6 +819,33 @@ async def test_edit_replay_allows_confirmed_hidden_reply_in_the_user_turn():
     assert prepared.source_message_ids == [human.id, reply.id, "ai-1"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_branch_wakeup", [False, True], ids=["seeded-wakeup-only", "new-wakeup-after-branch"])
+async def test_branch_seed_allows_inherited_wakeup_regenerate_until_new_cross_run_update(new_branch_wakeup):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run-1"})
+    first_ai = AIMessage(id="ai-1", content="first answer")
+    inherited_wakeup = HumanMessage(id="wakeup-1", content="worker update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "parent-run-2"})
+    report_ai = AIMessage(id="ai-2", content="report")
+    messages = [human, first_ai, inherited_wakeup, report_ai]
+    seed_events = build_branch_history_seed_events(messages, thread_id="branch-1", run_id_prefix="branch-seed-branch-1", parent_thread_id="parent-1")
+    if new_branch_wakeup:
+        messages = [*messages, HumanMessage(id="wakeup-2", content="later update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "branch-run-3"})]
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(seed_events), run_manager=FakeRunManager([]))
+
+    if new_branch_wakeup:
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert exc.value.status_code == 409
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert prepared.target_run_id == "branch-seed-branch-1-1"
+        assert prepared.checkpoint["checkpoint_id"] == "base"
+        assert prepared.input["messages"][0]["id"] == "human-1"
+
+
 def test_prepare_regenerate_payload_preserves_latest_thread_title():
     from app.gateway.routers import thread_runs
 

@@ -4256,7 +4256,7 @@ async def test_worker_wakeup_blocks_replay_until_the_next_user_turn(worker_gatew
     client, runs, state, _, owner = worker_gateway
     parent, _, _ = completed_background_worker
     state.feedback_repo = FeedbackRepository(state.coordination_workers.repo._sessions)
-    state.chat_model = FakeListChatModel(responses=["Report finished", "Next answer", "New answer"])
+    state.chat_model = FakeListChatModel(responses=["Report finished", "Branched answer", "Next answer", "New answer"] if not edit else ["Report finished", "Next answer", "New answer"])
     await state.coordination_workers.recover_wakeups()
     update, _ = await state.run_manager.list_by_thread(parent, user_id=owner)
     await asyncio.wait_for(asyncio.shield(update.task), 10)
@@ -4274,6 +4274,21 @@ async def test_worker_wakeup_blocks_replay_until_the_next_user_turn(worker_gatew
     assert report["content"] == "Report finished"
     rejected = await prepare(original, report)
     assert rejected.status_code == 409, rejected.text
+
+    if not edit:
+        # Branching from the wakeup answer seeds H1/A1/A2 under one branch-seed run,
+        # so immediate regeneration on the branch remains safe and duplicate-free.
+        branched = (await client.post(f"{url}/branches", json={"message_id": report["id"], "message_ids": [report["id"]]})).raise_for_status().json()
+        branch_id = branched["thread_id"]
+        branch_prepared = (await client.post(f"/api/threads/{branch_id}/runs/regenerate/prepare", json={"message_id": report["id"]})).raise_for_status().json()
+        assert branch_prepared["target_run_id"] == f"branch-seed-{branch_id}-1"
+        branch_payload = {key: branch_prepared[key] for key in ("input", "checkpoint", "metadata")}
+        branch_submitted = (await client.post(f"/api/threads/{branch_id}/runs", json=branch_payload)).raise_for_status()
+        branch_replay = await state.run_manager.get(branch_submitted.json()["run_id"], user_id=owner)
+        await asyncio.wait_for(asyncio.shield(branch_replay.task), 10)
+        branch_history = (await client.get(f"/api/threads/{branch_id}/messages")).raise_for_status().json()
+        assert [row["run_id"] for row in branch_history] == [branch_replay.run_id, branch_replay.run_id]
+        assert len(branch_history) == 2
 
     question = {"role": "user", "content": "Next question"}
     finished = (await client.post(f"{url}/runs/wait", json={"input": {"messages": [question]}})).raise_for_status()
