@@ -21,6 +21,7 @@ _RESULT_BRIEF_CAP = 2000
 _DESCRIPTION_CAP = 200
 _LEDGER_RENDER_CHAR_BUDGET = 6000
 _LEDGER_ENTRY_RESULT_RENDER_CAP = 120
+_COMPACTED_EXCERPT_CAP = 400
 _STATUS_ONLY_RESULT_BRIEFS = {
     "failed": "Task failed.",
     "cancelled": "Task cancelled by user.",
@@ -202,9 +203,14 @@ def _render_entry_line(entry: DelegationEntry) -> str:
 
 
 def render_delegation_ledger(entries: list[DelegationEntry], *, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> str:
-    """Render the delegation ledger as model-visible durable context data."""
+    """Render the compact delegation ledger without supplemental excerpts."""
+    return _compact_ledger(entries, max_chars)[0]
+
+
+def _compact_ledger(entries: list[DelegationEntry], max_chars: int) -> tuple[str, int]:
+    """Return the original ledger and the number of visible entries, newest first."""
     if not entries:
-        return ""
+        return "", 0
 
     lines = [
         "## Work already delegated",
@@ -230,5 +236,43 @@ def render_delegation_ledger(entries: list[DelegationEntry], *, max_chars: int =
 
     rendered = "\n".join(lines)
     if len(rendered) <= max_chars:
-        return rendered
-    return rendered[: max(0, max_chars - 4)] + "\n..."
+        return rendered, max(0, len(entries) - omitted)
+    return rendered[: max(0, max_chars - 4)] + "\n...", 0
+
+
+def render_delegation_sections(entries: list[DelegationEntry], *, active_result_refs: set[str] | None, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> dict[str, str]:
+    """Spend only the space left after all visible statuses, verdicts and gaps.
+
+    Keep excerpts in a separate section so compaction alone does not cause the
+    append-only context to repeat the entire unchanged ledger.
+    """
+    ledger, visible = _compact_ledger(entries, max_chars)
+    sections = {"delegations": ledger} if ledger else {}
+    if not visible or active_result_refs is None:
+        return sections
+
+    candidates = [
+        (number, entry)
+        for number, entry in enumerate(reversed(entries[-visible:]), 1)
+        if entry["status"] == "completed" and isinstance(entry.get("result_ref"), str) and entry["result_ref"] and entry["result_ref"] not in active_result_refs and len(entry.get("result_brief") or "") > _LEDGER_ENTRY_RESULT_RENDER_CAP
+    ]
+    header = "## Additional task excerpts (numbered from newest in Work already delegated)"
+    remaining = max_chars - len(ledger) - len("\n\n") - len(header)
+    lines = [header]
+    for index, (number, entry) in enumerate(candidates):
+        prefix = f"- #{number} {_escape_context_text(entry['description'])} -> "
+        share = remaining // (len(candidates) - index)
+        budget = share - len(prefix) - 1  # newline
+        brief = entry["result_brief"]
+        cap = min(_COMPACTED_EXCERPT_CAP, budget)
+        while cap > _LEDGER_ENTRY_RESULT_RENDER_CAP:
+            excerpt = _escape_context_text(brief[:cap]) + ("..." if len(brief) > cap else "")
+            if len(excerpt) <= budget:
+                lines.append(prefix + excerpt)
+                remaining -= len(lines[-1]) + 1
+                break
+            # Account for escaping and the truncation marker before spending this share.
+            cap -= len(excerpt) - budget
+    if len(lines) > 1:
+        sections["delegation_excerpts"] = "\n".join(lines)
+    return sections
