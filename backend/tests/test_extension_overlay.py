@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import os
 import re
+import shutil
 import site
 import subprocess
 import sys
@@ -596,6 +597,10 @@ def test_a_fresh_process_loads_the_persisted_overlay(overlay_env, tmp_path, monk
     manager = ExtensionManager(project)
     manager.install("deerflow-extension-demo==1.2.3", yes=True)
     manager.set_config("demo", {"top_k": 7})
+    assert _restart() == {"calls": 1, "config": {"top_k": 7}, "errors": []}
+
+
+def _restart(*, expect_other=False):
     script = (
         "import json\n"
         "from deerflow.extensions.loader import load_extensions\n"
@@ -605,21 +610,22 @@ def test_a_fresh_process_loads_the_persisted_overlay(overlay_env, tmp_path, monk
         " 'errors': [d.message for d in diagnostics if d.level == 'error']}))\n"
     )
 
+    if expect_other:
+        script += "import deerflow_extension_other\nassert deerflow_extension_other.CALLS == 1\n"
     completed = subprocess.run([sys.executable, "-c", script], env=dict(os.environ), capture_output=True, text=True, check=False, timeout=120)
 
     assert completed.returncode == 0, completed.stderr
-    assert json.loads(completed.stdout.splitlines()[-1]) == {"calls": 1, "config": {"top_k": 7}, "errors": []}
+    return json.loads(completed.stdout.splitlines()[-1])
 
 
 def test_config_yaml_entry_wins_over_an_overlay_spec_and_is_reported(overlay_env, tmp_path, monkeypatch):
-    project, config_path = _write_project(
-        tmp_path,
-        "plugins:\n  - name: baked-demo\n    package: deerflow-extension-baked\n    use: deerflow_extension_demo:install\n    enabled: true\n",
-    )
+    project, config_path = _write_project(tmp_path)
     monkeypatch.setattr(overlay, "_run_uv", _installer(_default_packages(), []))
     manager = ExtensionManager(project, config_path=config_path)
     manager.install("deerflow-extension-demo==1.2.3", yes=True)
 
+    # The operator may add an overriding entry after installation.
+    config_path.write_text("plugins:\n  - name: baked-demo\n    package: deerflow-extension-baked\n    use: deerflow_extension_demo:install\n    enabled: true\n", encoding="utf-8")
     _, diagnostics = load_extensions([ExtensionSpec.model_validate({"name": "baked-demo", "package": "deerflow-extension-baked", "use": "deerflow_extension_demo:install"})])
 
     import deerflow_extension_demo
@@ -660,6 +666,7 @@ def test_overlay_reports_requirements_the_host_cannot_satisfy(overlay_env, tmp_p
     assert any("requires missing-host-package>=9" in issue.message and not issue.required for issue in issues)
     _, diagnostics = load_extensions([])
     assert any(d.level == "warning" and d.source == "overlay" for d in diagnostics)
+    assert "deerflow_extension_demo" not in sys.modules
 
 
 def test_overlay_required_compatibility_failure_stops_startup(overlay_env, tmp_path, monkeypatch):
@@ -733,3 +740,114 @@ def test_runtime_python_prefers_the_project_virtualenv(tmp_path):
 
     assert overlay._runtime_python(backend_dir) == str(python)
     assert overlay._runtime_python(tmp_path / "missing") == sys.executable
+
+
+@pytest.mark.parametrize("through_helper", [False, True])
+def test_remove_preserves_required_dependents(overlay_env, tmp_path, monkeypatch, through_helper):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["helper"] = {"version": "1", "requires": ("demo-dep>=2",)}
+    packages["other"] = {"version": "1", "requires": ("helper" if through_helper else "demo-dep>=2",), "module": "deerflow_extension_other"}
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    manager.install("other", yes=True, required=True)
+    before = _manifest(overlay_env)
+    with pytest.raises(ValueError, match="other requires demo-dep"):
+        manager.remove("demo")
+    assert _manifest(overlay_env) == before
+    assert _restart(expect_other=True)["errors"] == []
+
+
+def test_upgrade_can_depend_on_later_entry_at_first_start(overlay_env, tmp_path, monkeypatch):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["deerflow-extension-other"] = {"version": "1", "requires": (), "module": "deerflow_extension_other"}
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True, required=True)
+    manager.install("deerflow-extension-other", yes=True)
+    packages["deerflow-extension-demo"].update(version="2", requires=("deerflow-extension-other>=1",))
+    manager.upgrade("deerflow-extension-demo", yes=True)
+    assert _restart(expect_other=True) == {"calls": 1, "config": {}, "errors": []}
+
+
+def test_upgrade_cannot_shadow_later_pin_with_transitive_dependency(overlay_env, tmp_path, monkeypatch):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["deerflow-extension-demo"]["requires"] = ()
+    packages["other"] = {"version": "1", "requires": ("demo-dep==1",), "module": "deerflow_extension_other"}
+    packages["demo-dep"]["version"] = "1"
+    install = _installer(packages, [])
+
+    def install_with_transitive(command, cwd):
+        install(command, cwd)
+        if command[-1] == "helper":
+            _write_dist(Path(command[command.index("--target") + 1]), name="demo-dep", version="2", requires=())
+
+    monkeypatch.setattr(overlay, "_run_uv", install_with_transitive)
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    manager.install("other", yes=True, required=True)
+    before = _manifest(overlay_env)
+    packages["deerflow-extension-demo"].update(version="2", requires=("helper",))
+    packages["helper"] = {"version": "1", "requires": ("demo-dep>=1",)}
+    with pytest.raises(ValueError, match="demo-dep"):
+        manager.upgrade("deerflow-extension-demo", yes=True)
+    assert _manifest(overlay_env) == before
+    assert _restart(expect_other=True)["errors"] == []
+
+
+def test_disabled_config_shadows_missing_required_overlay(overlay_env, tmp_path, monkeypatch):
+    project, _ = _write_project(tmp_path)
+    monkeypatch.setattr(overlay, "_run_uv", _installer(_default_packages(), []))
+    ExtensionManager(project).install("deerflow-extension-demo", yes=True, required=True)
+    shutil.rmtree(overlay_env / "installs")
+    with pytest.raises(ExtensionLoadError, match="overlay directory is missing"):
+        load_extensions([])
+    _, diagnostics = load_extensions([ExtensionSpec(use="deerflow_extension_demo:install", enabled=False)])
+    assert [d.level for d in diagnostics] == ["warning"]
+    assert "deerflow_extension_demo" not in sys.modules
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_discovered_name_cannot_conflict_with_granted_plugin(overlay_env, tmp_path, monkeypatch, upgrade):
+    project, _ = _write_project(tmp_path, "plugins:\n  - name: baked\n    use: baked_extension:install\n    host_access:\n      evidence:\n        owners: [owner]\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _write_dist(tmp_path, name="baked", version="1", requires=(), module="baked_extension")
+    packages = _default_packages()
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    if upgrade:
+        manager.install("deerflow-extension-demo", yes=True)
+    before = _manifest(overlay_env) if upgrade else None
+    packages["deerflow-extension-demo"]["entry"] = ("baked", "deerflow_extension_demo:install")
+    with pytest.raises(ValueError, match="config.yaml.*baked"):
+        manager.install("deerflow-extension-demo", yes=True, replace=upgrade)
+    if upgrade:
+        assert _manifest(overlay_env) == before
+    else:
+        assert not (overlay_env / "manifest.json").exists()
+    _, diagnostics = load_extensions([ExtensionSpec(name="baked", use="baked_extension:install", host_access={"evidence": {"owners": ["owner"]}})])
+    import baked_extension
+
+    assert not diagnostics
+    assert baked_extension.CALLS == 1
+
+
+@pytest.mark.skipif(shutil.which("make") is None or os.name != "posix", reason="needs make and a POSIX shell")
+def test_make_extension_config(overlay_env, tmp_path, monkeypatch):
+    project, _ = _write_project(tmp_path)
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(overlay, "_run_uv", _installer(_default_packages(), []))
+    ExtensionManager(project).install("deerflow-extension-demo", yes=True)
+    shutil.copyfile(BACKEND_DIR.parent / "Makefile", project / "Makefile")
+    # Bypass uv's environment sync in the temporary checkout, then run the real CLI.
+    uv = project / "uv"
+    uv.write_text('#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != deerflow ]; do shift; done\nexec "$@"\n', encoding="utf-8", newline="\n")
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(project), str(Path(sys.executable).parent), os.environ["PATH"]]))
+    result = subprocess.run(["make", "extension-config", "NAME=demo", 'CONFIG={"top_k":7}'], cwd=project, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert _manifest(overlay_env)["extensions"][0]["config"] == {"top_k": 7}

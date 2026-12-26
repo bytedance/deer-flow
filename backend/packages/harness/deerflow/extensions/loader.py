@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from deerflow_extension_api import API_VERSION
-from packaging.utils import canonicalize_name
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from deerflow.extensions.documentation import read_documentation
@@ -166,7 +165,7 @@ def load_extensions(specs: Sequence[ExtensionSpec]) -> tuple[LoadedExtensions, l
     the Gateway still starts. `required: true` flips that to fail-closed for
     extensions whose absence changes behaviour rather than just observability.
     """
-    from deerflow.extensions.overlay import activate_overlay, overlay_plugin_specs
+    from deerflow.extensions.overlay import overlay_plugin_specs
 
     registry = ExtensionRegistry()
     diagnostics: list[Diagnostic] = []
@@ -175,9 +174,7 @@ def load_extensions(specs: Sequence[ExtensionSpec]) -> tuple[LoadedExtensions, l
     # the manifest-owned plugin entries after the config.yaml entries. A
     # config entry for the same use/package wins, so baked extensions keep
     # their operator configuration.
-    overlay_issues = list(activate_overlay())
-    overlay_specs, spec_issues = overlay_plugin_specs()
-    overlay_issues.extend(spec_issues)
+    overlay_specs, overlay_issues = overlay_plugin_specs(specs)
     for issue in overlay_issues:
         if issue.required:
             diagnostics.append(Diagnostic.error("overlay", issue.message))
@@ -188,21 +185,7 @@ def load_extensions(specs: Sequence[ExtensionSpec]) -> tuple[LoadedExtensions, l
     required_overlay_issue = next((issue for issue in overlay_issues if issue.required), None)
     if required_overlay_issue is not None:
         raise ExtensionLoadError(f"required extension failed to load: {required_overlay_issue.message}")
-    merged_specs = list(specs)
-    for overlay_spec in overlay_specs:
-        shadow = next(
-            (existing for existing in merged_specs if existing.use == overlay_spec.use or (existing.package and overlay_spec.package and canonicalize_name(existing.package) == canonicalize_name(overlay_spec.package))),
-            None,
-        )
-        if shadow is not None:
-            # Install-time checks keep this from happening, so it means the
-            # manifest or config.yaml was edited by hand. Say which entry wins.
-            message = f"overlay extension {overlay_spec.name or overlay_spec.use} is ignored because {shadow.use} is already configured"
-            diagnostics.append(Diagnostic.warning("overlay", message))
-            logger.warning("Extension overlay: %s", message)
-            continue
-        merged_specs.append(overlay_spec)
-    specs = merged_specs
+    specs = [*specs, *overlay_specs]
     # Validate attribution before importing any extension, even optional ones.
     bind_host_access(specs)
     loaded_sources: list[str] = []

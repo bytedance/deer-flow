@@ -716,20 +716,25 @@ How the Gateway loads the directory:
 - `manifest.json` in that directory owns the plugin entries of overlay-installed
   extensions: name, entry point, `enabled`, `required` and `config`. The
   Gateway merges them after the `plugins:` list in `config.yaml`, and a
-  `config.yaml` entry wins when both configure the same entry point or package.
+  `config.yaml` entry wins when both configure the same name, entry point or
+  package. Disabling the configured entry also suppresses the matching overlay
+  entry, even when the overlay entry is required.
 - The installed packages are appended to `sys.path` after the image's own, so
-  the image's versions always win.
+  the image's versions always win. The Gateway adds all overlay directories
+  before checking requirements, so extensions can depend on later entries.
 - An install is refused when the image already provides the distribution, when
   `config.yaml` already configures it, or when the image or another installed
-  extension provides one of its dependencies in an incompatible version. An
-  upgrade that would replace a dependency another installed extension relies on
-  is refused for the same reason.
+  extension provides one of its dependencies in an incompatible version.
+  Upgrades and removals are refused if they would break another extension's
+  dependencies. Remove dependent extensions first or upgrade them to versions
+  that no longer need the shared package.
 - An upgrade is transactional: a failure leaves the previous version and the
   previous manifest in place.
 - At startup the Gateway reports a diagnostic when an installed extension's
-  requirements are no longer met, for example after an image upgrade. An
-  extension installed with `--required` turns that into a startup failure;
-  `deerflow extensions disable` is the way back to a starting Gateway.
+  requirements are no longer met, for example after an image upgrade. The
+  Gateway skips incompatible optional extensions. For a required extension,
+  startup fails until you fix the incompatibility or disable the extension
+  with `deerflow extensions disable`.
 
 The Helm chart needs `persistence.home.enabled` (the default) for the
 directory to survive a Pod recreate. One Gateway replica only: an install must

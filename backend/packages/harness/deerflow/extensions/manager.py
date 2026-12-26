@@ -179,29 +179,10 @@ class ExtensionManager:
             if not yes:
                 action = "upgrading" if replace else "installing"
                 raise PermissionError(f"{action} an extension executes trusted third-party code; pass yes=True to continue")
-            self._reject_overlay_shadow(source)
-            return overlay.install_overlay_extension(source, project_root=self.project_root, required=required, replace=replace)
+            plugins = self._read_plugins()[1] if self.config_path.is_file() else []
+            return overlay.install_overlay_extension(source, project_root=self.project_root, required=required, replace=replace, configured=[plugin for plugin in plugins if isinstance(plugin, dict)])
         with _manager_lock(self.project_root):
             return self._install(source, yes=yes, required=required, replace=replace)
-
-    def _reject_overlay_shadow(self, source: str) -> None:
-        """Refuse an overlay install that a ``config.yaml`` entry would shadow.
-
-        Configured plugins win over overlay entries at load time, so recording
-        a second entry for the same distribution would install code that never
-        loads and report a version the Gateway does not run.
-        """
-        if not self.config_path.is_file():
-            return
-        try:
-            distribution = _normalize_distribution(Requirement(source).name)
-        except InvalidRequirement:
-            # Not a named requirement; the overlay reports unsupported sources.
-            return
-        _, plugins = self._read_plugins()
-        for plugin in plugins:
-            if isinstance(plugin, dict) and _same_distribution(plugin.get("package"), distribution):
-                raise ValueError(f"config.yaml already configures {distribution}; remove its plugins entry before installing it into the overlay")
 
     def _configures(self, identifier: str) -> bool:
         """Whether ``config.yaml`` has a plugin *identifier* names.
@@ -439,7 +420,7 @@ class ExtensionManager:
         if _overlay_extension_enabled() and not self._configures(identifier):
             from deerflow.extensions import overlay
 
-            removed = overlay.remove_overlay_extension(identifier)
+            removed = overlay.remove_overlay_extension(identifier, project_root=self.project_root)
             if removed is not None:
                 return removed
         with _manager_lock(self.project_root):
@@ -569,7 +550,7 @@ class ExtensionManager:
             from deerflow.extensions import overlay
 
             for item in overlay.list_overlay_configured():
-                if any(_same_distribution(existing.distribution, item.distribution) or existing.use == item.use for existing in configured):
+                if any(_same_distribution(existing.distribution, item.distribution) or existing.use == item.use or existing.name == item.name for existing in configured):
                     continue
                 configured.append(item)
         return tuple(configured)

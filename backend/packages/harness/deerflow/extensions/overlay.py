@@ -13,7 +13,7 @@ Kubernetes PVC), runtime installs live there instead of editing the host's
     The extension package plus the third-party dependencies the host does not
     already provide.
 
-At Gateway startup :func:`activate_overlay` appends every installed
+At Gateway startup :func:`overlay_plugin_specs` appends every installed
 ``site-packages`` directory after the host's own entries
 (``site.addsitedir``), so host-provided packages always win and the overlay
 only supplies what the host lacks. The manifest doubles as the plugin-entry
@@ -54,12 +54,12 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -74,6 +74,9 @@ from deerflow.extensions.manager import (
     _validate_entry_point,
 )
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
+
+if TYPE_CHECKING:
+    from deerflow.extensions.loader import ExtensionSpec
 
 logger = logging.getLogger(__name__)
 
@@ -431,36 +434,57 @@ def _entry_requirements(entry: dict[str, Any]) -> list[Requirement]:
     return _applicable_requirements([str(line) for line in requires])
 
 
-def _check_upgrade_dependents(
+def _dependent_requirements(root: Path, entry: dict[str, Any]) -> Iterator[Requirement]:
+    yield from _entry_requirements(entry)
+    # The manifest records only the extension's direct requirements. Helpers
+    # installed beside it can also rely on a shared package.
+    site_rel = entry.get("site_packages")
+    if isinstance(site_rel, str):
+        for _, name, _, requires in _iter_distributions(root / site_rel):
+            if not _same_distribution(name, _entry_package(entry)):
+                yield from _applicable_requirements(requires)
+
+
+def _check_dependents(
+    root: Path,
     entries: list[dict[str, Any]],
     *,
     replaced: dict[str, Any],
     host: dict[str, str],
-    existing_dependencies: dict[str, str],
-    staged_versions: dict[str, str],
+    staged_versions: dict[str, str] | None = None,
 ) -> None:
-    """Refuse an upgrade that pulls a package out from under another entry.
-
-    Another entry may resolve a requirement from this entry's directory, and
-    the upgrade replaces that directory wholesale. One version of each package
-    stays the rule, so the upgrade is refused rather than silently leaving the
-    other extension importing a version its metadata does not allow.
-    """
+    """Check shared requirements before publishing an upgrade or removal."""
+    action = "removal" if staged_versions is None else "upgrade"
+    # Match a fresh interpreter: host first, then the manifest in order.
+    # The new directory replaces the old one in place, never at the end.
+    available_versions = dict(host)
     provided = _provided_packages(replaced)
+    affected = provided.keys() | (staged_versions or {}).keys()
+    for entry in entries:
+        if entry is replaced:
+            packages = staged_versions or {}
+        else:
+            site_rel = entry.get("site_packages")
+            if not isinstance(site_rel, str) or not (root / site_rel).is_dir():
+                continue
+            packages = _provided_packages(entry)
+        for name, version in packages.items():
+            available_versions.setdefault(name, version)
+
     for candidate in entries:
         if candidate is replaced:
             continue
-        for requirement in _entry_requirements(candidate):
+        for requirement in _dependent_requirements(root, candidate):
             package = canonicalize_name(requirement.name)
-            if package not in provided or package in host:
-                # Either this entry does not provide the package, or the host
-                # decides which version is imported whatever this upgrade does.
+            if package not in affected or package in host:
                 continue
-            available = existing_dependencies.get(package) or staged_versions.get(package)
+            available = available_versions.get(package)
             if _satisfies(requirement, available):
                 continue
+            if package not in provided:
+                raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this upgrade would provide {package} {available}")
             replacement = available if available is not None else "nothing"
-            raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this upgrade would replace {package} {provided[package]} with {replacement}")
+            raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this {action} would replace {package} {provided[package]} with {replacement}")
 
 
 def _pending_requirements(
@@ -508,14 +532,17 @@ def _validate_staged_requirements(
 ) -> dict[str, str]:
     """Validate every requirement of every staged distribution.
 
-    Precedence mirrors startup: host environment, then earlier overlay
-    entries, then this extension's own directory. Returns the resolved
-    dependency versions installed in this extension's directory.
+    The host wins. Reject conflicting overlay copies even for transitive
+    dependencies, since an upgrade retains its original import position.
     """
     distributions = list(_iter_distributions(site_dir))
     staged_versions: dict[str, str] = {}
     for _, name, version, _ in distributions:
-        staged_versions[canonicalize_name(name)] = version
+        package = canonicalize_name(name)
+        previous = existing_dependencies.get(package)
+        if previous is not None and previous != version and package not in host:
+            raise ValueError(f"staged {package} {version} conflicts with installed overlay version {previous}")
+        staged_versions[package] = version
 
     for _, name, _, requires in distributions:
         label = f"{name} {staged_versions[canonicalize_name(name)]}"
@@ -550,6 +577,7 @@ def install_overlay_extension(
     project_root: Path,
     required: bool = False,
     replace: bool = False,
+    configured: Sequence[dict[str, Any]] = (),
 ) -> InstalledExtension:
     """Install one extension into the persistent overlay directory.
 
@@ -563,6 +591,8 @@ def install_overlay_extension(
         raise ValueError(f"{OVERLAY_ENV} is not configured")
     parsed = _parse_requirement(requirement)
     distribution = _normalize_distribution(parsed.name)
+    if any(_same_distribution(plugin.get("package"), distribution) for plugin in configured):
+        raise ValueError(f"config.yaml already configures {distribution}; remove its plugins entry before installing it into the overlay")
     backend_dir = Path(project_root) / "backend"
     host = _host_versions(backend_dir)
     with _overlay_lock(root):
@@ -595,6 +625,8 @@ def install_overlay_extension(
             dist_info = _find_dist_info(site_dir, distribution)
             dist_name, version, requires = _read_distribution_metadata(dist_info)
             entry_name, use = _read_entry_point(dist_info)
+            if any(plugin.get("name") == entry_name or plugin.get("use") == use for plugin in configured):
+                raise ValueError(f"config.yaml already configures extension name {entry_name!r} or entry point {use}")
             for candidate in entries:
                 if candidate is existing:
                     continue
@@ -607,11 +639,11 @@ def install_overlay_extension(
                 _run_uv_target(site_dir, ["--", *pending], backend_dir=backend_dir)
             staged_versions = _validate_staged_requirements(site_dir, host=host, existing_dependencies=existing_dependencies)
             if existing is not None:
-                _check_upgrade_dependents(
+                _check_dependents(
+                    root,
                     entries,
                     replaced=existing,
                     host=host,
-                    existing_dependencies=existing_dependencies,
                     staged_versions=staged_versions,
                 )
             dependencies = {package: staged_version for package, staged_version in staged_versions.items() if package != canonicalize_name(dist_name)}
@@ -696,7 +728,7 @@ def set_overlay_config(identifier: str, config: dict[str, Any]) -> str | None:
         return str(entry.get("name") or entry.get("use") or identifier)
 
 
-def remove_overlay_extension(identifier: str) -> str | None:
+def remove_overlay_extension(identifier: str, *, project_root: Path) -> str | None:
     """Uninstall one overlay extension; None means it is not in the overlay."""
     root = overlay_root()
     if root is None:
@@ -706,6 +738,14 @@ def remove_overlay_extension(identifier: str) -> str | None:
         entry = _find_entry(manifest["extensions"], identifier)
         if entry is None:
             return None
+        entries = _valid_entries(manifest)
+        if len(entries) > 1:
+            _check_dependents(
+                root,
+                entries,
+                replaced=entry,
+                host=_host_versions(project_root / "backend"),
+            )
         manifest["extensions"] = [candidate for candidate in manifest["extensions"] if candidate is not entry]
         _write_manifest(root, manifest)
         package = _entry_package(entry)
@@ -748,13 +788,8 @@ def list_overlay_configured() -> tuple[ConfiguredExtension, ...]:
     return tuple(configured)
 
 
-def overlay_plugin_specs() -> tuple[list[Any], list[OverlayIssue]]:
-    """Build ExtensionSpec entries from the overlay manifest.
-
-    Returns ``(specs, issues)``; malformed entries become issues instead of
-    preventing startup. An invalid entry marked ``required: true`` fails
-    startup through its issue, unless the entry is disabled.
-    """
+def overlay_plugin_specs(configured: Sequence[ExtensionSpec] = ()) -> tuple[list[ExtensionSpec], list[OverlayIssue]]:
+    """Activate a single manifest snapshot and return only loadable specs."""
     from deerflow.extensions.loader import ExtensionSpec
 
     root = overlay_root()
@@ -764,18 +799,33 @@ def overlay_plugin_specs() -> tuple[list[Any], list[OverlayIssue]]:
         manifest = _read_manifest(root)
     except ValueError as error:
         return [], [OverlayIssue(str(error))]
-    specs: list[Any] = []
+    entries = _valid_entries(manifest)
+    missing = _activate_directories(root, entries)
+    specs: list[ExtensionSpec] = []
     issues: list[OverlayIssue] = []
-    for entry in _valid_entries(manifest):
+    for index, entry in enumerate(entries):
+        shadow = next(
+            (spec for spec in (*configured, *specs) if spec.use == entry.get("use") or (spec.name and spec.name == entry.get("name")) or _same_distribution(spec.package, _entry_package(entry))),
+            None,
+        )
+        if shadow is not None:
+            label = entry.get("name") or entry.get("use")
+            issues.append(OverlayIssue(f"overlay extension {label} is ignored because {shadow.use} is already configured"))
+            continue
         active = bool(entry.get("enabled", True))
         required = bool(entry.get("required", False)) and active
+        if active:
+            messages = [missing[index]] if index in missing else _compatibility_messages(entry)
+            if messages:
+                issues.extend(OverlayIssue(message, required=required) for message in messages)
+                continue
         payload = {
             "name": entry.get("name"),
             "package": _entry_package(entry) or None,
             "use": entry.get("use"),
             "enabled": active,
             "required": bool(entry.get("required", False)),
-            "config": dict(entry.get("config") or {}),
+            "config": entry.get("config") or {},
         }
         try:
             specs.append(ExtensionSpec.model_validate(payload))
@@ -789,7 +839,7 @@ def _compatibility_messages(entry: dict[str, Any]) -> list[str]:
     distribution = _entry_label(entry)
     for requirement in _entry_requirements(entry):
         # The effective sys.path now holds the host entries and every overlay
-        # directory added so far, so a satisfied requirement may come from any.
+        # directory, so a satisfied requirement may come from any.
         available = _available_version(requirement.name)
         if _satisfies(requirement, available):
             continue
@@ -798,45 +848,30 @@ def _compatibility_messages(entry: dict[str, Any]) -> list[str]:
     return messages
 
 
-def activate_overlay() -> list[OverlayIssue]:
-    """Append installed overlay site-packages dirs to sys.path.
+def _activate_directories(root: Path, entries: list[dict[str, Any]]) -> dict[int, str]:
+    """Append every directory in order before validating any requirement.
 
-    Returns compatibility issues for the Gateway diagnostics projection; an
-    unreadable manifest or missing directory never raises here. Callers turn
-    ``required`` issues into startup failures. A disabled entry still puts its
-    directory on the path, because its packages stay importable for the
-    extensions that share them exactly as a disabled ``plugins:`` entry keeps
-    its distribution installed, but it reports nothing: disabling a broken
-    extension is always a way back to a starting Gateway.
+    Disabled entries still supply shared packages. Keep missing directories
+    indexed by manifest position until the operator overrides are resolved.
     """
-    root = overlay_root()
-    if root is None:
-        return []
-    try:
-        manifest = _read_manifest(root)
-    except ValueError as error:
-        return [OverlayIssue(str(error))]
-    issues: list[OverlayIssue] = []
-    for entry in _valid_entries(manifest):
-        active = bool(entry.get("enabled", True))
-        required = bool(entry.get("required", False)) and active
-        label = _entry_label(entry)
+    missing: dict[int, str] = {}
+    for index, entry in enumerate(entries):
         site_rel = entry.get("site_packages")
         if not isinstance(site_rel, str):
-            if active:
-                issues.append(OverlayIssue(f"extension {label}: overlay entry has no site_packages", required=required))
+            missing[index] = f"extension {_entry_label(entry)}: overlay entry has no site_packages"
             continue
         site_dir = (root / site_rel).resolve()
         if not site_dir.is_dir():
-            if active:
-                issues.append(OverlayIssue(f"extension {label}: overlay directory is missing", required=required))
+            missing[index] = f"extension {_entry_label(entry)}: overlay directory is missing"
             continue
         key = str(site_dir)
         if key not in _ACTIVATED:
             site.addsitedir(key)
             _ACTIVATED.add(key)
-        if not active:
-            continue
-        for message in _compatibility_messages(entry):
-            issues.append(OverlayIssue(message, required=required))
+    return missing
+
+
+def activate_overlay() -> list[OverlayIssue]:
+    """Activate the overlay without operator overrides and return diagnostics."""
+    _, issues = overlay_plugin_specs()
     return issues

@@ -150,7 +150,7 @@ extension-config: export DEER_FLOW_EXTENSION_CONFIG := $(value CONFIG)
 extension-config:
 	$(if $(and $(filter command line,$(origin NAME)),$(strip $(value NAME))),,$(error usage: make extension-config NAME=<extension> CONFIG='{"key":"value"}'))
 	$(if $(and $(filter command line,$(origin CONFIG)),$(strip $(value CONFIG))),,$(error usage: make extension-config NAME=<extension> CONFIG='{"key":"value"}'))
-	@cd backend && uv run --frozen --no-group extensions deerflow extensions config --name-env --config-env __deerflow_extension_config__
+	@cd backend && uv run --frozen --no-group extensions deerflow extensions config --name-env --config-env __deerflow_extension_name__ __deerflow_extension_config__
 
 extension-remove: export DEER_FLOW_EXTENSION_NAME := $(value NAME)
 extension-remove:
