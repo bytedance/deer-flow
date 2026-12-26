@@ -44,6 +44,7 @@ from langgraph.types import Command, Overwrite, StateSnapshot
 from deerflow.agents.goal_state import GoalEvaluation, GoalState
 from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run_interaction_policy
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
+from deerflow.agents.middlewares.lead_turn_budget_middleware import LeadTurnLimitExceeded
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
 from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
@@ -70,6 +71,7 @@ from deerflow.runtime.context_keys import (
     DEFAULT_AGENT_NAME_METADATA_VALUE,
     MCP_BROWSER_USER_CONTEXT_KEY,
     PROJECT_CONTEXT_KEY,
+    RECURSION_LIMIT_FALLBACK_KEY,
     checkpoint_agent_binding_metadata,
 )
 from deerflow.runtime.events.message_identity import attach_message_seq, message_identity
@@ -410,14 +412,15 @@ async def _graph_stream_events(stream: AsyncIterator[Any], accessor: CheckpointS
             raise
 
 
-def _recursion_capped_message(recursion_limit: object, delivery_content: dict[str, Any] | None) -> str:
+def _recursion_capped_message(recursion_limit: object, delivery_content: dict[str, Any] | None, *, max_turns: int | None = None) -> str:
     """Say a run hit its step budget, listing outputs it created but never presented.
 
     LangGraph's own text points at a config key and a troubleshooting URL; users
     see it as an unexplained failure and assume the files they waited for are lost.
     """
     limit = f" (recursion_limit={recursion_limit})" if isinstance(recursion_limit, int) and not isinstance(recursion_limit, bool) else ""
-    message = f"The run stopped at its step limit{limit} before finishing."
+    budget = f"model-turn limit (max_turns={max_turns})" if max_turns is not None else f"step limit{limit}"
+    message = f"The run stopped at its {budget} before finishing."
     content = delivery_content or {}
     presented = set(content.get("matched_paths") or [])
     unpresented = [path for path in content.get("produced_paths") or [] if path not in presented]
@@ -1681,7 +1684,19 @@ async def run_agent(
             agent = _agent_graph(agent_result)
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
+        # Follow-ups reuse the effective budget, but a new worker must resolve
+        # its own defaults unless the parent request supplied a limit.
+        requested_turns = any(type(value) is int and value > 0 for value in (runtime_ctx.get("max_turns"), (config.get("configurable") or {}).get("max_turns")))
+        runtime_ctx[RECURSION_LIMIT_FALLBACK_KEY] = config.pop(RECURSION_LIMIT_FALLBACK_KEY, False) is True and not requested_turns
+        initial_runnable_config.pop(RECURSION_LIMIT_FALLBACK_KEY, None)
+        turn_budget = agent_result.turn_budget if isinstance(agent_result, LeadAgentAssembly) else None
+        if turn_budget is not None:
+            # A native batch follow-up starts a new graph with its own step cost.
+            runtime_ctx["max_turns"] = turn_budget.max_turns
         if isinstance(agent_result, LeadAgentAssembly):
+            if agent_result.recursion_limit is not None:
+                config["recursion_limit"] = agent_result.recursion_limit
+                initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
@@ -2101,6 +2116,7 @@ async def run_agent(
         await detect_pending_pause()
         while not pending_pause and not record.abort_event.is_set() and not llm_error_fallback_message and (journal is None or not journal.had_llm_error_fallback):
             continuation_input = await _prepare_goal_continuation_input(
+                remaining_turns=turn_budget.remaining_turns if turn_budget is not None else None,
                 bridge=bridge,
                 accessor=accessor,
                 checkpointer=checkpointer,
@@ -2275,7 +2291,7 @@ async def run_agent(
             # The run used up its step budget: an expected stop, not a crash.
             # Report it plainly with the outputs it never presented, and stand
             # the goal down without an evaluator call.
-            logger.warning("Run %s stopped at its step limit: %s", run_id, error_msg)
+            logger.warning("Run %s exhausted its execution budget: %s", run_id, error_msg)
             produced_output_paths = await _produced_output_paths(
                 pre_run_workspace_snapshot,
                 thread_id=thread_id,
@@ -2287,7 +2303,7 @@ async def run_agent(
                 produced_output_paths,
                 pre_run_snapshot=pre_run_workspace_snapshot,
             )
-            error_msg = _recursion_capped_message(config.get("recursion_limit"), delivery_content)
+            error_msg = _recursion_capped_message(config.get("recursion_limit"), delivery_content, max_turns=exc.max_turns if isinstance(exc, LeadTurnLimitExceeded) else None)
             if not record.abort_event.is_set():
                 await _prepare_goal_continuation_input(
                     bridge=bridge,
@@ -3292,6 +3308,7 @@ async def _prepare_goal_continuation_input(
     task_store: Any | None = None,
     extensions: Any | None = None,
     run_stop_reason: str | None = None,
+    remaining_turns: int | None = None,
     interaction_policy: RunInteractionPolicy | None = None,
     expected_goal: GoalState | None = None,
     verdict_callback: Callable[[GoalState, GoalEvaluation, str | None], None] | None = None,
@@ -3519,6 +3536,9 @@ async def _prepare_goal_continuation_input(
         # Both guards keep their safety state across hidden turns in this run.
         # Respect the hard stop instead of re-entering the same run budget.
         stand_down_reason = run_stop_reason
+    if stand_down_reason is None and remaining_turns == 0:
+        # The last answer can satisfy the goal, but cannot fund another entry.
+        stand_down_reason = _RECURSION_CAPPED_STOP_REASON
     if stand_down_reason is not None or not should_continue_goal(goal, evaluation, no_progress_count=no_progress_count):
         await _persist(goal, evaluation, no_progress_count, stand_down_reason=stand_down_reason)
         return None

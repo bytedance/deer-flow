@@ -100,7 +100,7 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
-from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
+from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY, RECURSION_LIMIT_FALLBACK_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_checkpoint_history_seed_events
@@ -1243,6 +1243,7 @@ async def _discard_failed_resume_admission(request: Request, run_mgr: RunManager
 
 
 _DEFAULT_ASSISTANT_ID = "lead_agent"
+RECURSION_LIMIT_FALLBACK_CONTEXT_KEY = "recursion_limit_is_fallback"
 
 
 # Whitelist of run-context keys that the langgraph-compat layer forwards from
@@ -1262,6 +1263,7 @@ _CONTEXT_CONFIGURABLE_KEYS: frozenset[str] = frozenset(
         "is_plan_mode",
         "subagent_enabled",
         "max_concurrent_subagents",
+        "max_turns",
         "max_total_subagents",
         "agent_name",
         "is_bootstrap",
@@ -1413,6 +1415,10 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
             existing_runtime_context["locale"] = locale
     for section in (existing_configurable, existing_runtime_context):
         if isinstance(section, dict):
+            # Invalid nested placeholders must not shadow a valid body.context budget.
+            turns = section.get("max_turns")
+            if not isinstance(turns, int) or isinstance(turns, bool) or turns <= 0:
+                section.pop("max_turns", None)
             # A previous turn's mode preset only applies when this request sends it again.
             previous_defaults = section.pop("mode_default_fields", None)
             if isinstance(previous_defaults, list):
@@ -1430,6 +1436,11 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
 
     if not context:
         return
+
+    # The browser keeps its legacy step budget as a fallback for runs with no
+    # turn budget. Consume this request-only preference before graph assembly.
+    if context.get(RECURSION_LIMIT_FALLBACK_CONTEXT_KEY) is True:
+        config[RECURSION_LIMIT_FALLBACK_KEY] = True
 
     configurable = config.setdefault("configurable", {})
     runtime_context = config.setdefault("context", {})
@@ -1785,7 +1796,7 @@ def build_run_config(
     # limit via `subagents.max_turns`. Do not conflate this budget with the
     # general-purpose subagent's max_turns.
     default_recursion_limit, max_recursion_limit = _resolve_gateway_recursion_limits(app_config)
-    config: dict[str, Any] = {"recursion_limit": default_recursion_limit}
+    config: dict[str, Any] = {"recursion_limit": default_recursion_limit, RECURSION_LIMIT_FALLBACK_KEY: True}
     if request_config:
         caller_configurable = request_config.get("configurable")
         if caller_configurable is not None and not isinstance(caller_configurable, Mapping):
@@ -1824,24 +1835,29 @@ def build_run_config(
             # not caller config, so mirror it here while keeping secret-bearing
             # context keys out of configurable.
             config["configurable"] = {"thread_id": thread_id}
+            if caller_configurable and "max_turns" in caller_configurable:
+                config["configurable"]["max_turns"] = caller_configurable["max_turns"]
         else:
             configurable = {"thread_id": thread_id}
             configurable.update(caller_configurable or {})
             configurable["thread_id"] = thread_id
             config["configurable"] = configurable
         for k, v in request_config.items():
-            if k not in ("configurable", "context"):
+            if k not in ("configurable", "context", RECURSION_LIMIT_FALLBACK_KEY):
                 config[k] = v
         # Never trust a client-supplied recursion_limit verbatim: clamp it to a
         # safe server range so a single run cannot execute unbounded LangGraph
         # super-steps (runaway LLM cost / DoS). Applied after the passthrough so
         # it overrides whatever the client sent.
         if "recursion_limit" in request_config:
-            clamped = _clamp_recursion_limit(request_config["recursion_limit"], max_recursion_limit, default_recursion_limit)
-            if clamped != request_config["recursion_limit"]:
+            requested_limit = request_config["recursion_limit"]
+            clamped = _clamp_recursion_limit(requested_limit, max_recursion_limit, default_recursion_limit)
+            if isinstance(requested_limit, int) and not isinstance(requested_limit, bool) and requested_limit > 0:
+                config.pop(RECURSION_LIMIT_FALLBACK_KEY)
+            if clamped != requested_limit:
                 logger.warning(
                     "build_run_config: clamped client recursion_limit %r -> %d (max %d). thread_id=%s",
-                    request_config["recursion_limit"],
+                    requested_limit,
                     clamped,
                     max_recursion_limit,
                     thread_id,
@@ -3443,6 +3459,7 @@ async def start_run_reporting_reuse(
                                 **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
                                 **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
                                 "config": run_record_config,
+                                **({RECURSION_LIMIT_FALLBACK_CONTEXT_KEY: True} if body_context.get(RECURSION_LIMIT_FALLBACK_CONTEXT_KEY) is True else {}),
                                 **({"conversation_references": conversation_references} if conversation_references else {}),
                             },
                             idempotency_request=idempotency_request,

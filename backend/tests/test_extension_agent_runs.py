@@ -4863,6 +4863,81 @@ async def test_worker_wakeup_waits_for_parent_reply_or_discards_replaced_parent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turns, plan_mode, fallback", [(1, False, False), (1, True, False), (None, False, False), (None, False, True), (4, True, True)])
+async def test_background_worker_preserves_effective_turn_or_explicit_step_limit(worker_gateway, monkeypatch, turns, plan_mode, fallback):
+    import asyncio
+
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+    from langchain_core.tools import tool
+
+    from app.gateway import services
+    from deerflow import coordination_runtime
+    from deerflow.agents.lead_agent import agent
+    from deerflow.config.app_config import AppConfig, get_app_config, set_app_config
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.runtime.context_keys import RECURSION_LIMIT_FALLBACK_KEY
+    from deerflow.tools.builtins.background_task_tool import start_background_task
+
+    _, runs, state, entered, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+    parent = await runs.create_thread(thread_id="budget-parent")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(entered.wait(), 5)
+    thread = await state.thread_store.get(parent, user_id=owner)
+
+    @tool
+    def ping() -> str:
+        """Return a test response."""
+        return "pong"
+
+    model = build_single_tool_call_model(tool_name="ping", tool_args={})
+    generate = Mock(wraps=model._generate)
+    monkeypatch.setattr(type(model), "_generate", generate)
+    app_config = AppConfig(sandbox=get_app_config().sandbox, max_turns=1, models=[ModelConfig(name="worker", display_name="Worker", use="langchain_openai:ChatOpenAI", model="worker")])
+    set_app_config(app_config)
+    app_config.title.enabled = False
+    app_config.memory.enabled = app_config.memory.injection_enabled = False
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda _: agent.assemble_lead_agent)
+    monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [ping])
+    context = {
+        AGENT_RUNS_CONTEXT_KEY: runs,
+        THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"],
+        "thread_id": parent,
+        "run_id": source.run_id,
+        "user_id": owner,
+        "is_plan_mode": plan_mode,
+    }
+    context[RECURSION_LIMIT_FALLBACK_KEY] = fallback
+    # The parent worker publishes max_turns only when it translated a turn budget.
+    if turns is not None:
+        context["max_turns"] = turns
+    runtime = SimpleNamespace(
+        context=context,
+        config={"recursion_limit": 80},
+        state=_tool_origin("start_background_task", "budget", "assistant-budget"),
+        tool_call_id="budget",
+    )
+    try:
+        receipt = (await start_background_task.coroutine("Check", "Call ping", runtime)).update["messages"][0]
+        task_id = receipt.additional_kwargs["background_task_id"]
+        await service.recover_once()
+        await asyncio.wait_for(service._drivers[(owner, task_id)], 12)
+        finished = await service.view(owner, task_id)
+        run = await state.run_manager.get(finished["execution"]["run_id"], user_id=owner)
+        assert generate.call_count == (1 if turns or fallback else 2)
+        assert run.stop_reason == ("recursion_capped" if turns or fallback else None)
+        assert finished["task"]["status"] == ("failed" if turns or fallback else "succeeded")
+    finally:
+        state.release_worker.set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stop_reason", "run_status", "execution_status"),
     [("recursion_capped", "error", "error"), ("model_length_capped", "success", "stopped")],
