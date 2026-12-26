@@ -70,15 +70,37 @@ _SUMMARY_MAX_CHARS = 160
 _MARKDOWN_PREFIX = re.compile(r"^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)+")
 _MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _MARKDOWN_MARKERS = re.compile(r"(\*\*|__|~~|`+)")
+# The label of a backtick fence cannot contain a backtick: ```word``` is inline code.
+_CODE_FENCE = re.compile(r"^(?:`{3,}[^`]*|~{3,}.*)$")
+# A reply inside one of these blocks is still prose. Any other label names code or data.
+_PROSE_LABELS = frozenset({"", "markdown", "md"})
+_QUOTE_PREFIX = re.compile(r"^(?:>\s*)+")
+# Strings are matched whole, so that a bracket inside one does not count.
+_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|[{}\[\]]')
 _LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _TASK_CHECKBOX = re.compile(r"^\[[ xX]\]\s*")
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 
 
+def _without_prefix(line: str) -> str:
+    """The line without its list, heading or quote prefix and without a task checkbox."""
+    return _TASK_CHECKBOX.sub("", _MARKDOWN_PREFIX.sub("", line.strip()))
+
+
+def _fence_label(line: str) -> str | None:
+    """The label of a code fence line ("" when it has none), or None for any other line."""
+    text = _without_prefix(line)
+    return text.lstrip("`~ ").partition(" ")[0].lower() if _CODE_FENCE.match(text) else None
+
+
 def _summary_line(line: str) -> str:
-    """One reply line as plain text: no list/heading/quote prefix, checkbox, links or emphasis markers."""
-    text = _MARKDOWN_PREFIX.sub("", line.strip())
-    text = _TASK_CHECKBOX.sub("", text)
+    """One reply line as plain text: no list/heading/quote prefix, checkbox, links or emphasis markers.
+
+    A code fence line gives an empty string, with or without a label.
+    """
+    if _fence_label(line) is not None:
+        return ""
+    text = _without_prefix(line)
     text = _MARKDOWN_MARKERS.sub("", _MARKDOWN_LINK.sub(r"\1", text)).strip()
     if text.startswith(("*", "_")) and text.endswith(("*", "_")) and len(text) > 2:
         text = text[1:-1].strip()
@@ -102,22 +124,62 @@ def _lead_in_items(lines: list[str]) -> list[str]:
     return items
 
 
-def run_summary(last_ai_message: str | None) -> str | None:
+def _json_value(lines: list[str]) -> str:
+    """The JSON value that opens ``lines``, on one line and with its text unchanged.
+
+    It ends at its closing bracket. The stored reply can be cut off before that
+    bracket, so the value is not parsed. It then ends at the next code fence or
+    with the reply.
+    """
+    parts: list[str] = []
+    depth = 0
+    for line in lines:
+        if _fence_label(line) is not None:
+            break
+        text = _QUOTE_PREFIX.sub("", line.strip())
+        for token in _JSON_TOKEN.finditer(text):
+            if token[0] in "{[":
+                depth += 1
+            elif token[0] in "}]":
+                depth -= 1
+                if depth == 0:
+                    return " ".join([*parts, text[: token.end()]])
+        if text:
+            parts.append(text)
+    return " ".join(parts)
+
+
+def run_summary(last_ai_message: str | None, *, include_code: bool = False) -> str | None:
     """One readable line from the agent's final reply, without markdown markers.
 
-    It is the reply's first non-empty line. When that line only introduces a
-    list (it ends with ":" or "："), the list items follow it, joined with
-    "；" for CJK text and "; " otherwise, so the line still says something.
-    The result is capped at ``_SUMMARY_MAX_CHARS`` with an ellipsis.
+    It is the reply's first non-empty line, not counting code fences. When that
+    line only introduces a list (it ends with ":" or "："), the list items follow
+    it, joined with "；" for CJK text and "; " otherwise, so the line still says
+    something. The result is capped at ``_SUMMARY_MAX_CHARS`` with an ellipsis.
+
+    A reply can also open with code: a block whose label is not in
+    ``_PROSE_LABELS``, or pretty-printed JSON. It has a summary only with
+    ``include_code``. The text is then kept as it is, and of JSON only the
+    first value is used. The run history sets the flag. IM notices do not,
+    because their redaction still misses keys such as ``"password"`` and
+    ``DB_PASSWORD`` (issue #9606).
     """
     if not isinstance(last_ai_message, str):
         return None
     lines = last_ai_message.splitlines()
+    is_code = False
     for index, line in enumerate(lines):
-        text = _summary_line(line)
+        if (label := _fence_label(line)) is not None:
+            is_code = label not in _PROSE_LABELS
+            continue
+        text = _QUOTE_PREFIX.sub("", line.strip()) if is_code else _summary_line(line)
         if not (text and set(text) - set("-*_=|: ")):
             continue
-        if text.endswith((":", "：")):
+        if not set(text) - set("{["):
+            # Pretty-printed JSON: the opening bracket alone says nothing.
+            is_code = True
+            text = _json_value([text, *lines[index + 1 :]])
+        elif text.endswith((":", "：")) and not is_code:
             items = _lead_in_items(lines[index + 1 :])
             if items:
                 if _CJK.search(text):
@@ -125,6 +187,8 @@ def run_summary(last_ai_message: str | None) -> str | None:
                     text = f"{text}{' ' if text.endswith(':') else ''}{'；'.join(items)}"
                 else:
                     text = f"{text} {'; '.join(items)}"
+        if is_code and not include_code:
+            return None
         return text if len(text) <= _SUMMARY_MAX_CHARS else text[: _SUMMARY_MAX_CHARS - 1].rstrip() + "…"
     return None
 
@@ -466,7 +530,7 @@ class ScheduledTaskRunRepository:
                 data = self._row_to_dict(row)
                 data["run_number"] = int(run_number) if run_number is not None else None
                 data["total_tokens"] = int(total_tokens) if total_tokens is not None else None
-                data["summary"] = run_summary(last_ai_message)
+                data["summary"] = run_summary(last_ai_message, include_code=True)
                 rows.append(data)
             return rows
 
