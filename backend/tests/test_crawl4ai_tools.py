@@ -246,20 +246,55 @@ class TestCrawl4AiTools:
         with patch("deerflow.community.crawl4ai.tools._validate_backend_base_url", return_value=None):
             yield
 
-    @patch("deerflow.community.crawl4ai.tools._build_client")
+    @pytest.mark.parametrize(
+        ("http_status", "payload", "expected_text", "expected_meta"),
+        [
+            (200, {"success": True, "markdown": "# HTTP 401 in page text"}, "# HTTP 401 in page text", ("success", None)),
+            (401, None, "Error: Crawl4AI HTTP 401: unavailable", ("error", "auth")),
+            (429, None, "Error: Crawl4AI HTTP 429: unavailable", ("error", "rate_limited")),
+            (503, None, "Error: Crawl4AI HTTP 503: unavailable", ("error", "transient")),
+            (200, {"success": False}, "Error: Crawl4AI reported failure for https://example.com/article", ("error", "unknown")),
+        ],
+        ids=["success", "auth", "rate-limited", "transient", "business-failure"],
+    )
     @pytest.mark.usefixtures("public_dns")
-    async def test_web_fetch_tool_success(self, mock_build):
+    async def test_web_fetch_tool_preserves_http_failure_status(self, http_status, payload, expected_text, expected_meta):
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
         from deerflow.community.crawl4ai import tools
 
-        mock_client = MagicMock()
-        mock_client.fetch_markdown = AsyncMock(return_value="# Title\n\nContent")
-        mock_build.return_value = mock_client
+        url = "https://example.com/article"
+        requests = []
 
-        with patch("deerflow.community.crawl4ai.tools._get_tool_config", return_value=None):
-            result = await tools.web_fetch_tool.ainvoke("https://example.com/article")
+        def respond(request):
+            requests.append((request.method, request.url.path, json.loads(request.content)))
+            if payload is not None:
+                return httpx.Response(http_status, json=payload)
+            return httpx.Response(http_status, text="unavailable")
 
-        assert result == "# Title\n\nContent"
-        assert "Error:" not in result
+        transport = httpx.MockTransport(respond)
+        local_httpx = SimpleNamespace(
+            AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs),
+            TimeoutException=httpx.TimeoutException,
+            RequestError=httpx.RequestError,
+        )
+        expected_request = ("POST", "/md", {"url": url, "f": "fit"})
+        with (
+            patch("deerflow.community.crawl4ai.crawl4ai_client.httpx", local_httpx),
+            patch("deerflow.community.crawl4ai.tools._get_tool_config", return_value=None),
+        ):
+            assert set(tools.web_fetch_tool.args) == {"url"}
+            direct = await tools.web_fetch_tool.ainvoke(url)
+            assert type(direct) is str
+            assert direct == expected_text
+            assert requests == [expected_request]
+            requests.clear()
+            message = await tools.web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "fetch-1", "args": {"url": url}})
+
+        assert requests == [expected_request]
+        assert message.content == direct
+        meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == expected_meta
+        assert message.artifact == ({"deerflow_http_response": {"status_code": http_status}} if http_status != 200 else None)
 
     @pytest.mark.parametrize(
         ("cfg", "length", "kept"),
