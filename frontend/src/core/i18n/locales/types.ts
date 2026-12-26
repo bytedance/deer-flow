@@ -1124,6 +1124,7 @@ export interface Translations {
       runAt: string;
       invalidRunAt: string;
       timezone: string;
+      unsupportedTimezone: string;
       intervalAmount: string;
       intervalUnit: string;
       intervalUnitSeconds: string;

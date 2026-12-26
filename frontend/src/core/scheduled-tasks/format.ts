@@ -4,6 +4,7 @@
  * `t.scheduledTasks.time` so this module never bundles a locale itself.
  */
 
+import { instantMs, timeZoneFormatter } from "./timezones";
 import type { ScheduledTask } from "./types";
 
 /** `t.scheduledTasks.time`: "{time}" templates for relative days and the viewer's own time. */
@@ -92,6 +93,11 @@ function isZh(locale: string): boolean {
   return locale.toLowerCase().startsWith("zh");
 }
 
+/** Read-only text when the browser cannot calculate the task's local time. */
+export function storedTimeText(value: string): string {
+  return value.replace(/T/i, " ").replace(/(?:Z|\+00:00)$/i, " UTC");
+}
+
 /**
  * Calendar-day label of `date` relative to `now`, both read in `timeZone`;
  * null for a plain date. Without `labels` there are no relative words, so
@@ -141,8 +147,8 @@ function render(
   options: Omit<FormatTaskTimeOptions, "labels"> & {
     labels?: FormatTaskTimeOptions["labels"];
   },
-): { day: string; time: string; text: string } | null {
-  const date = new Date(iso);
+): { day: string; time: string; text: string; fallback?: boolean } | null {
+  const date = new Date(instantMs(iso));
   if (Number.isNaN(date.getTime())) {
     return null;
   }
@@ -151,9 +157,13 @@ function render(
   try {
     parts = zonedParts(date, options.timeZone);
     nowParts = zonedParts(options.now ?? new Date(), options.timeZone);
-  } catch {
-    // Unknown zone name.
-    return null;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // An explicit instant is still known. Label it instead of guessing a zone.
+    const utc = date.toISOString();
+    const day = utc.slice(0, 10);
+    const time = `${utc.slice(11, 16)} UTC`;
+    return { day, time, text: `${day} ${time}`, fallback: true };
   }
   const time = `${pad2(parts.hour)}:${pad2(parts.minute)}`;
   const { relative, absolute } = dayPart(parts, nowParts, options);
@@ -206,12 +216,13 @@ export function formatWithViewerTime(
   if (!task) {
     return "";
   }
+  if (task.fallback) return task.text;
   const viewerTimeZone = options.viewerTimeZone ?? browserTimeZone();
   if (sameZone(viewerTimeZone, taskTimeZone, iso)) {
     return task.text;
   }
   const viewer = render(iso, { ...options, timeZone: viewerTimeZone });
-  if (!viewer) {
+  if (!viewer || viewer.fallback) {
     return task.text;
   }
   const viewerText = viewer.day === task.day ? viewer.time : viewer.text;
@@ -234,7 +245,8 @@ function sameZone(a: string, b: string, iso: string): boolean {
       left.hour === right.hour &&
       left.minute === right.minute
     );
-  } catch {
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
     return false;
   }
 }
@@ -243,13 +255,11 @@ function sameZone(a: string, b: string, iso: string): boolean {
 export function browserTimeZone(): string {
   try {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (typeof timeZone === "string" && timeZone.length > 0) {
-      return timeZone;
-    }
-  } catch {
-    // resolvedOptions unavailable
+    return timeZoneFormatter(timeZone) ? timeZone : "UTC";
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return "UTC";
   }
-  return "UTC";
 }
 
 /**

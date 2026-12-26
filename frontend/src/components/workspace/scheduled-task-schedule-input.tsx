@@ -35,6 +35,7 @@ import {
   type Weekday,
 } from "@/core/scheduled-tasks/cron";
 import { browserTimeZone } from "@/core/scheduled-tasks/format";
+import { timezoneOptions } from "@/core/scheduled-tasks/timezones";
 
 export type ScheduleValue = {
   schedule_type: ScheduleType;
@@ -63,32 +64,6 @@ const PRESETS: CronPreset[] = [
   "monthly",
   "custom",
 ];
-
-const FALLBACK_TIMEZONES = [
-  "UTC",
-  "Asia/Shanghai",
-  "Asia/Tokyo",
-  "Asia/Singapore",
-  "Europe/London",
-  "Europe/Berlin",
-  "America/New_York",
-  "America/Chicago",
-  "America/Los_Angeles",
-];
-
-function timezoneOptions(): string[] {
-  const supported = (
-    Intl as unknown as {
-      supportedValuesOf?: (key: string) => string[] | undefined;
-    }
-  ).supportedValuesOf?.("timeZone");
-  if (Array.isArray(supported) && supported.length > 0) {
-    return supported;
-  }
-  return FALLBACK_TIMEZONES;
-}
-
-const TIMEZONE_OPTIONS = timezoneOptions();
 
 export function ScheduledTaskScheduleInput({
   initial,
@@ -121,12 +96,14 @@ export function ScheduledTaskScheduleInput({
   const [timezone, setTimezone] = useState<string>(
     () => initial.timezone || browserTimeZone(),
   );
-  const [runAtLocal, setRunAtLocal] = useState<string>(
+  // Retain the saved spelling even after switching to another zone.
+  const [timezones] = useState(() => timezoneOptions(timezone));
+  const [runAtLocal, setRunAtLocal] = useState(() =>
     initial.schedule_type === "once" && initial.schedule_spec.run_at
-      ? utcToZonedLocalInput(
+      ? (utcToZonedLocalInput(
           onceRunAtInstant(initial.schedule_spec.run_at, timezone),
           timezone,
-        )
+        ) ?? "")
       : "",
   );
 
@@ -497,7 +474,7 @@ export function ScheduledTaskScheduleInput({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          {TIMEZONE_OPTIONS.map((tzOption) => (
+          {timezones.map((tzOption) => (
             <SelectItem key={tzOption} value={tzOption}>
               {tzOption}
             </SelectItem>

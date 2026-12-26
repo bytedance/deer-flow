@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "@rstest/core";
+import { afterAll, afterEach, describe, expect, rs, test } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import {
@@ -7,7 +7,15 @@ import {
 } from "@/components/workspace/scheduled-task-schedule-input";
 import { I18nProvider } from "@/core/i18n/context";
 
-afterEach(cleanup);
+// Also covers implementations that enumerate zones at module load.
+const zones = rs.hoisted(() =>
+  rs.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Europe/London"]),
+);
+afterAll(() => zones.mockRestore());
+afterEach(() => {
+  cleanup();
+  rs.unstubAllGlobals();
+});
 
 describe("ScheduledTaskScheduleInput", () => {
   test.each(["2026-12-07T09:00.5", "2026-12-07T09:00,5"])(
@@ -96,7 +104,7 @@ describe("ScheduledTaskScheduleInput", () => {
     fireEvent.click(await screen.findByRole("option", { name }));
   }
 
-  function renderCron(cron: string) {
+  function renderCron(cron: string, timezone = "UTC") {
     const emitted: ScheduleValue[] = [];
     render(
       <I18nProvider initialLocale="en-US">
@@ -104,7 +112,7 @@ describe("ScheduledTaskScheduleInput", () => {
           initial={{
             schedule_type: "cron",
             schedule_spec: { cron },
-            timezone: "UTC",
+            timezone,
           }}
           onChange={(value) => emitted.push(value)}
         />
@@ -112,6 +120,78 @@ describe("ScheduledTaskScheduleInput", () => {
     );
     return emitted;
   }
+
+  test("opening the picker only probes names missing from the browser list", async () => {
+    const formatter = rs.spyOn(Intl, "DateTimeFormat");
+    try {
+      zones.mockReturnValueOnce([
+        "Europe/London",
+        "UTC",
+        "Europe/London",
+        "UTC",
+      ]);
+      renderCron("0 9 * * *", "Europe/London");
+      expect(formatter).not.toHaveBeenCalled();
+      fireEvent.keyDown(screen.getByTestId("schedule-timezone"), {
+        key: "ArrowDown",
+      });
+      await screen.findByRole("option", { name: "UTC" });
+      expect(screen.getAllByRole("option")).toHaveLength(2);
+      cleanup();
+      formatter.mockClear();
+      renderCron("0 9 * * *", "US/Eastern");
+      expect(formatter).toHaveBeenCalledTimes(1);
+    } finally {
+      formatter.mockRestore();
+    }
+  });
+
+  test.each(["UTC", "Etc/UTC", "US/Eastern", "US/Pacific", "Asia/Kolkata"])(
+    "keeps %s selectable by its saved name after switching zones",
+    async (timezone) => {
+      const emitted = renderCron("0 9 * * *", timezone);
+      const picker = screen.getByTestId("schedule-timezone");
+      expect(picker.textContent).toBe(timezone);
+      for (const name of ["Europe/London", timezone]) {
+        fireEvent.keyDown(picker, { key: "ArrowDown" });
+        fireEvent.click(await screen.findByRole("option", { name }));
+        expect(emitted.at(-1)?.timezone).toBe(name);
+      }
+    },
+  );
+
+  test.each([
+    undefined,
+    false,
+    () => [],
+    () => {
+      throw new RangeError();
+    },
+  ])(
+    "retains the fallback list and the detected browser alias without enumeration (%#)",
+    async (supportedValuesOf) => {
+      const options = Intl.DateTimeFormat().resolvedOptions();
+      const browser = rs
+        .spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions")
+        .mockReturnValue({ ...options, timeZone: "US/Eastern" });
+      rs.stubGlobal(
+        "Intl",
+        Object.create(Intl, {
+          supportedValuesOf: { value: supportedValuesOf },
+        }),
+      );
+      try {
+        renderCron("0 9 * * *", "");
+        const picker = screen.getByTestId("schedule-timezone");
+        expect(picker.textContent).toBe("US/Eastern");
+        fireEvent.keyDown(picker, { key: "ArrowDown" });
+        await screen.findByRole("option", { name: "Asia/Shanghai" });
+        expect(screen.getAllByRole("option", { name: "UTC" })).toHaveLength(1);
+      } finally {
+        browser.mockRestore();
+      }
+    },
+  );
 
   test.each(["15 * * * *", "30 14 * * *", "30 14 * * 1,3,5", "30 14 21 * *"])(
     "keeps %s when opening the custom cron editor",

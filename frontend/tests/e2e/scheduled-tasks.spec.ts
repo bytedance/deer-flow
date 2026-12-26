@@ -757,12 +757,19 @@ test("editing only the title keeps the one-time instant and the agent untouched"
         title: "Original title",
         schedule_type: "once",
         schedule_spec: { run_at: "2027-06-01T12:30:45Z" },
-        timezone: "America/New_York",
+        timezone: "US/Eastern",
         next_run_at: "2027-06-01T12:30:45Z",
       }),
     ],
   });
   await detail(page).getByRole("button", { name: "Edit" }).click();
+  const timezone = form(page).getByTestId("schedule-timezone");
+  await expect(timezone).toHaveText("US/Eastern");
+  for (const name of ["UTC", "US/Eastern"]) {
+    await timezone.press("ArrowDown");
+    await page.getByRole("option", { name, exact: true }).click();
+    await expect(timezone).toHaveText(name);
+  }
   await form(page).getByLabel("Title", { exact: true }).fill("Renamed task");
   await form(page).getByRole("button", { name: "Save changes" }).click();
   await expect(detail(page).getByRole("heading")).toHaveText("Renamed task");

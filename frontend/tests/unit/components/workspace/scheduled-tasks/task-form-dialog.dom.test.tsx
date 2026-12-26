@@ -72,6 +72,7 @@ rs.mock("sonner", () => ({
 const clients: QueryClient[] = [];
 afterEach(() => {
   cleanup();
+  rs.restoreAllMocks();
   clients.splice(0).forEach((client) => client.clear());
   createTask.mockReset();
   updateTask.mockReset();
@@ -124,11 +125,11 @@ function renderForm(
     defaultOptions: { queries: { retry: false } },
   });
   clients.push(client);
-  const tree = () => (
+  const tree = (current = request) => (
     <QueryClientProvider client={client}>
       <I18nProvider initialLocale={locale}>
         <TaskFormDialog
-          request={request}
+          request={current}
           toolEnabled={toolEnabled}
           onOpenChange={rs.fn()}
         />
@@ -136,10 +137,108 @@ function renderForm(
     </QueryClientProvider>
   );
   const view = render(tree());
-  return { ...view, rerenderForm: () => view.rerender(tree()) };
+  return {
+    ...view,
+    rerenderForm: (next?: TaskFormRequest) => view.rerender(tree(next)),
+  };
 }
 
 describe("TaskFormDialog", () => {
+  test("switching tasks replaces the rescued alias", async () => {
+    rs.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Europe/London"]);
+    const { rerenderForm } = renderForm({
+      mode: "edit",
+      task: task({ timezone: "US/Pacific" }),
+    });
+    expect(screen.getByTestId("schedule-timezone").textContent).toBe(
+      "US/Pacific",
+    );
+    rerenderForm({
+      mode: "edit",
+      task: task({ id: "other", timezone: "US/Eastern" }),
+    });
+    fireEvent.keyDown(screen.getByTestId("schedule-timezone"), {
+      key: "ArrowDown",
+    });
+    await screen.findByRole("option", { name: "US/Eastern" });
+    expect(screen.queryByRole("option", { name: "US/Pacific" })).toBeNull();
+  });
+
+  test.each([
+    ["once", { run_at: "2099-01-01T09:00:30.123456" }],
+    ["cron", { cron: "0 9 * * *" }],
+  ] as const)(
+    "an unsupported %s timezone leaves the saved timing untouched",
+    async (schedule_type, schedule_spec) => {
+      const source = task({
+        schedule_type,
+        schedule_spec,
+        timezone: "Not/AZone",
+      });
+      updateTask.mockResolvedValue(source);
+      renderForm({ mode: "edit", task: source });
+      expect(screen.getByText(/this browser.*Not\/AZone/i)).toBeTruthy();
+      expect(screen.queryByTestId("schedule-timezone")).toBeNull();
+      expect(screen.getByLabelText(/end by/)).toHaveProperty("disabled", true);
+      fireEvent.change(screen.getByLabelText("Title"), {
+        target: { value: "New title" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() =>
+        expect(updateTask).toHaveBeenCalledWith(source.id, {
+          title: "New title",
+        }),
+      );
+    },
+  );
+
+  test("returning to UTC after a DST gap preserves the original fractional seconds", async () => {
+    rs.spyOn(Intl, "supportedValuesOf").mockReturnValue(["America/New_York"]);
+    const source = task({
+      schedule_type: "once",
+      schedule_spec: { run_at: "2027-03-14T02:30:45.123456" },
+      timezone: "UTC",
+      end_at: null,
+    });
+    updateTask.mockResolvedValue(source);
+    renderForm({ mode: "edit", task: source });
+    const save = screen.getByRole("button", { name: "Save changes" });
+    const picker = screen.getByTestId("schedule-timezone");
+    async function selectZone(name: string) {
+      fireEvent.keyDown(picker, { key: "ArrowDown" });
+      fireEvent.click(await screen.findByRole("option", { name }));
+    }
+
+    await selectZone("America/New_York");
+    const runAt = screen.getByLabelText("Run at");
+    expect(runAt).toHaveProperty("value", "2027-03-14T02:30");
+    expect(runAt.getAttribute("aria-invalid")).toBe("true");
+    expect(save).toHaveProperty("disabled", true);
+
+    await selectZone("UTC");
+    const title = "New title";
+    fireEvent.change(screen.getByLabelText("Title"), {
+      target: { value: title },
+    });
+    expect(save).toHaveProperty("disabled", false);
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith(source.id, { title }),
+    );
+  });
+
+  test("a duplicate cannot submit an unsupported timezone even without an end time", () => {
+    renderForm({
+      mode: "duplicate",
+      task: task({ timezone: "Not/AZone", end_at: null }),
+    });
+    expect(screen.getByRole("button", { name: "Create" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.queryByTestId("schedule-timezone")).toBeNull();
+  });
+
   test("a pending capability preserves the saved group through a title edit and then shows the enabled selector", async () => {
     groupNotifications.value = false;
     groupNotifications.isLoading = true;
@@ -672,14 +771,15 @@ describe("TaskFormDialog", () => {
     ).toBeNull();
   });
 
-  test("clearing the run limit and stop condition sends null, and nothing else", async () => {
+  test("clearing both limits and the stop condition sends only explicit nulls", async () => {
     updateTask.mockResolvedValue(
-      task({ max_runs: null, stop_condition: null }),
+      task({ max_runs: null, end_at: null, stop_condition: null }),
     );
     renderForm({ mode: "edit", task: task() });
     fireEvent.click(
       screen.getByRole("button", { name: "Clear Safety cap: number of runs" }),
     );
+    fireEvent.click(screen.getByRole("button", { name: /Clear .*end by/ }));
     fireEvent.change(
       screen.getByRole("textbox", { name: "Stops when (optional)" }),
       { target: { value: "   " } },
@@ -688,6 +788,7 @@ describe("TaskFormDialog", () => {
     await waitFor(() => expect(updateTask).toHaveBeenCalledTimes(1));
     expect(updateTask).toHaveBeenCalledWith("task-1", {
       max_runs: null,
+      end_at: null,
       stop_condition: null,
     });
   });

@@ -73,10 +73,19 @@ describe("formatTaskTime", () => {
     ).toBe("Today 23:30");
   });
 
-  it("returns an empty string for an invalid time or zone", () => {
+  it("leaves invalid times empty but labels known instants when the zone is unavailable", () => {
     expect(formatTaskTime("not a time", { ...en, timeZone: "UTC" })).toBe("");
     expect(
       formatTaskTime("2026-10-07T01:00:00Z", { ...en, timeZone: "Mars/Base" }),
+    ).toContain("01:00 UTC");
+    expect(
+      formatWithViewerTime("2026-10-07T01:00:00Z", "Mars/Base", {
+        ...en,
+        viewerTimeZone: "Asia/Shanghai",
+      }),
+    ).toContain("01:00 UTC");
+    expect(
+      formatTaskTime("2026-10-07T01:00:00", { ...en, timeZone: "Mars/Base" }),
     ).toBe("");
   });
 
@@ -166,6 +175,23 @@ describe("display zone", () => {
       };
     }) as unknown as typeof Intl.DateTimeFormat);
   }
+
+  it.each(["Not/AZone", "+08:00"])(
+    "does not use %s as the default timezone",
+    (zone) => {
+      mockViewerTimeZone(zone);
+      expect(browserTimeZone()).toBe("UTC");
+    },
+  );
+
+  it("does not suppress unrelated errors from Intl", () => {
+    rs.spyOn(Intl, "DateTimeFormat").mockImplementation(function () {
+      throw new TypeError("unrelated");
+    });
+    expect(() =>
+      formatTaskTime("2026-10-07T01:00:00Z", { ...en, timeZone: "UTC" }),
+    ).toThrow(TypeError);
+  });
 
   it("shows interval tasks in the viewer's zone, never the stored UTC", () => {
     mockViewerTimeZone("Europe/Berlin");

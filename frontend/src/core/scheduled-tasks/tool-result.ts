@@ -134,11 +134,7 @@ export function localTimeToIso(
   if (!match) {
     return null;
   }
-  try {
-    return zonedLocalToUtcIso(`${match[1]}T${match[2]}`, match[3]!);
-  } catch {
-    return null;
-  }
+  return zonedLocalToUtcIso(`${match[1]}T${match[2]}`, match[3]!) || null;
 }
 
 /**
