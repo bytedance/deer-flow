@@ -891,13 +891,11 @@ def _imported_history_note(messages: list[Any]) -> str:
 
 def _with_held_back_evictions(
     refit: FactEvictionDecision | None,
-    first: FactEvictionDecision | None,
+    first: FactEvictionDecision,
     held_back_ids: set[str],
     kept: list[dict[str, Any]],
-) -> FactEvictionDecision | None:
+) -> FactEvictionDecision:
     """Add the first trim's evictions that a capacity refit kept out of its input."""
-    if first is None:
-        return refit
     held_back = [item for item in first.evicted if item.fact_id in held_back_ids]
     if refit is None:
         return dataclasses.replace(first, kept=kept, evicted=held_back, reserved_correction_slots=0)
@@ -1042,7 +1040,7 @@ class MemoryUpdater:
         policy: str,
         usage: dict[str, Any],
         now: datetime,
-    ) -> tuple[list[dict[str, Any]], FactEvictionDecision | None] | None:
+    ) -> tuple[list[dict[str, Any]], FactEvictionDecision] | None:
         """Apply one policy again after the removals its first trim accepted.
 
         The first trim ran before the removals freed their seats, so it could
@@ -1053,29 +1051,34 @@ class MemoryUpdater:
         exists.
         """
         kept_ids = {id(fact) for fact in first.kept if fact.get("id") not in removal_ids}
-        remaining_keys: dict[Any, set[str | None]] = {}
-        for fact in untrimmed:
-            if fact.get("id") not in removal_ids:
-                remaining_keys.setdefault(fact.get("id"), set()).add(_fact_content_key(fact.get("content")))
+        candidates = [(index, fact) for index, fact in enumerate(untrimmed) if fact.get("id") not in removal_ids]
+
+        targets_by_key: dict[str, set[str]] = {}
+        for target_id, replacement_key in rejected_removals:
+            targets_by_key.setdefault(replacement_key, set()).add(target_id)
+
+        def beside_target(fact: dict[str, Any], stored: list[dict[str, Any]]) -> bool:
+            target_ids = targets_by_key.get(_fact_content_key(fact.get("content")), ())
+            return any(other.get("id") in target_ids for other in stored)
+
         # A replacement whose correction was rejected because this trim evicted
-        # it stays out while a fact it contradicts can still be stored;
-        # otherwise the refill would keep both. A target that holds the
-        # replacement's own content or names no stored fact leaves nothing to
-        # contradict.
-        contradicting_keys = {replacement_key for target_id, replacement_key in rejected_removals if any(key != replacement_key for key in remaining_keys.get(target_id, ()))}
-        held_back_ids: set[str] = set()
-        refit_input: list[dict[str, Any]] = []
-        for index, fact in enumerate(untrimmed):
-            if fact.get("id") in removal_ids:
-                continue
-            if id(fact) not in kept_ids and _fact_content_key(fact.get("content")) in contradicting_keys:
-                held_back_ids.add(str(fact.get("id") or f"__missing_{index}"))
-                continue
-            refit_input.append(fact)
-        refit = self._capacity_decision(refit_input, policy=policy, usage=usage, now=now) if len(refit_input) > self._config.max_facts else None
-        refit_facts = refit.kept if refit is not None else refit_input
+        # it stays out while that correction's target is stored; otherwise the
+        # refill would keep both. Once the target is the held-back fact itself,
+        # names no stored fact or wins no seat, the replacement is released and
+        # the policy applied again. A released fact only adds competition, so
+        # no target returns.
+        held_back = {index for index, fact in candidates if id(fact) not in kept_ids and beside_target(fact, [other for _, other in candidates])}
+        while True:
+            refit_input = [fact for index, fact in candidates if index not in held_back]
+            refit = self._capacity_decision(refit_input, policy=policy, usage=usage, now=now) if len(refit_input) > self._config.max_facts else None
+            refit_facts = refit.kept if refit is not None else refit_input
+            released = {index for index in held_back if not beside_target(untrimmed[index], refit_facts)}
+            if not released:
+                break
+            held_back -= released
         if not kept_ids <= {id(fact) for fact in refit_facts}:
             return None
+        held_back_ids = {str(untrimmed[index].get("id") or f"__missing_{index}") for index in held_back}
         return refit_facts, _with_held_back_evictions(refit, first, held_back_ids, refit_facts)
 
     def _record_capacity_decision(
@@ -2637,9 +2640,8 @@ class MemoryUpdater:
                     now=capacity_now,
                 )
                 if refill is not None:
-                    current_memory["facts"], capacity_decision = refill
-                    if capacity_decision is not None and not capacity_decision.evicted:
-                        capacity_decision = None
+                    current_memory["facts"], refill_decision = refill
+                    capacity_decision = refill_decision if refill_decision.evicted else None
                     # The refill keeps every accepted target out, including one
                     # the first trim had already evicted. That target leaves as
                     # a correction, not as a capacity eviction.

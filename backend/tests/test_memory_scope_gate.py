@@ -433,6 +433,44 @@ def test_correction_at_capacity_refills_a_replacement_whose_target_another_corre
     assert capacity_decisions == []
 
 
+def test_correction_at_capacity_releases_a_replacement_whose_target_wins_no_seat() -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=4)
+    stored = [
+        _stored_fact("fact_shell", "User uses bash"),
+        _stored_fact("fact_mux", "User uses tmux"),
+        {**_stored_fact("fact_editor", "User prefers Vim"), "confidence": 0.7},
+        {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.75},
+    ]
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [
+            _fact("User now prefers VS Code", confidence=0.85),
+            _fact("User now works in the UTC+1 time zone", confidence=0.8),
+            _fact("User writes Rust", confidence=0.95),
+            _fact("User reads poetry", confidence=0.95),
+            _fact("User drinks tea", confidence=0.78),
+        ],
+        "factsToRemove": [
+            {"id": "fact_shell", "scope": "user", "reason": "User no longer uses bash"},
+            {"id": "fact_mux", "scope": "user", "reason": "User no longer uses tmux"},
+            {"id": "fact_editor", "scope": "user", "reason": "User switched editors", "replacementFactIndex": 0},
+            {"id": "fact_zone", "scope": "user", "reason": "User moved", "replacementFactIndex": 1},
+        ],
+    }
+    capacity_decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] = []
+
+    result = updater._apply_updates(_memory(stored), update, capacity_decisions=capacity_decisions)
+
+    # The trim evicts both replacements and both targets, so both corrections
+    # are rejected. Vim wins neither freed seat, which releases VS Code. VS
+    # Code then outranks the old time zone, which releases the new one.
+    assert {fact["content"] for fact in result["facts"]} == {"User writes Rust", "User reads poetry", "User now prefers VS Code", "User now works in the UTC+1 time zone"}
+    [(decision, _)] = capacity_decisions
+    assert len(decision.evicted) == 3
+    assert {"fact_editor", "fact_zone"} < {item.fact_id for item in decision.evicted}
+
+
 def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_fact(monkeypatch: pytest.MonkeyPatch) -> None:
     updater = _updater(fact_confidence_threshold=0.7, max_facts=2)
     unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8}
