@@ -182,6 +182,18 @@ class AgentStore(abc.ABC):
         ``file``; a deterministic digest of stored agent contents for ``db``).
         """
 
+    def snapshot(self) -> tuple[Hashable, list[tuple[str, AgentConfig]]]:
+        """Return the change token and :meth:`list_all` from one logical read.
+
+        The GitHub registry builds a cache entry from a single call so the token
+        it stores was computed from the very contents the index was built from:
+        a write landing between two reads cannot pair one state's token with
+        another state's registry. Backends that can serve both from one read
+        override this; the default keeps the two-call contract for stores where
+        the reads are already serialised.
+        """
+        return self.signature(), self.list_all()
+
     def shared_owner(self, name: str, *, user_id: str | None = None) -> str | None:
         """Return the owner of the agent ``name`` that a group share gives ``user_id``.
 

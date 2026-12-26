@@ -72,12 +72,15 @@ def test_signature_changes_on_soul_only_edit(store: FileAgentStore) -> None:
 
     store.update("x", None, "second soul", user_id="u1")
     assert store.get_soul("x", user_id="u1") == "second soul"
-    assert store.signature() != before
+    after_edit = store.signature()
+    assert after_edit != before
 
+    # Compare deletion against the edited state, not the first one: `before`
+    # would already differ after the edit even if deletion did not move it.
     soul_path = _config_path("u1", "x").with_name("SOUL.md")
     soul_path.unlink()
     assert store.get_soul("x", user_id="u1") is None
-    assert store.signature() != before
+    assert store.signature() != after_edit
 
 
 def test_signature_keeps_config_digest_when_soul_unreadable(store: FileAgentStore) -> None:

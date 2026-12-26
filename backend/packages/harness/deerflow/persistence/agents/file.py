@@ -118,13 +118,7 @@ class FileAgentStore(AgentStore):
         return agents
 
     def list_all(self) -> list[tuple[str, AgentConfig]]:
-        result: list[tuple[str, AgentConfig]] = []
-        for user_id, name in self._discover():
-            try:
-                result.append((user_id, self.get(name, user_id=user_id)))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
-        return result
+        return self.snapshot()[1]
 
     def create(self, name: str, config: dict, soul: str, *, user_id: str | None = None) -> None:
         name = validate_agent_name(name, for_creation=True)
@@ -197,21 +191,22 @@ class FileAgentStore(AgentStore):
         shutil.rmtree(agent_dir)
         return "deleted"
 
-    def signature(self) -> Hashable:
-        # The GitHub registry uses this token to decide whether cached agent
-        # bindings are still current. File metadata alone is not sufficient:
-        # a rewrite can reuse the same mtime (coarse filesystem resolution,
-        # timestamp-preserving copy/restore) or keep the same byte length, and
-        # a SOUL.md-only edit never touches config.yaml. Digest the effective
-        # definition — config.yaml and SOUL.md contents — like the SQL store.
-        entries: list[tuple[str, str, bytes]] = []
+    def _scan(self) -> list[tuple[str, str, bytes, bytes]]:
+        """Return ``(user_id, name, digest, config_bytes)`` per readable agent, sorted.
+
+        The digest and the bytes to parse come from the same read, so a caller
+        that needs both a token and the parsed agents cannot mix two states.
+        """
+        entries: list[tuple[str, str, bytes, bytes]] = []
         for user_id, name in self._discover():
             agent_dir = resolve_agent_dir(name, user_id=user_id)
             digest = hashlib.sha256()
             try:
-                digest.update((agent_dir / "config.yaml").read_bytes())
-            except OSError:
+                config_bytes = (agent_dir / "config.yaml").read_bytes()
+            except OSError as e:
+                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
                 continue
+            digest.update(config_bytes)
             soul_path = agent_dir / SOUL_FILENAME
             digest.update(b"\x00soul\x00")
             try:
@@ -227,9 +222,39 @@ class FileAgentStore(AgentStore):
             else:
                 digest.update(b"\x01")
                 digest.update(soul_bytes)
-            entries.append((user_id, name, digest.digest()))
+            entries.append((user_id, name, digest.digest(), config_bytes))
         entries.sort(key=lambda entry: (entry[0], entry[1]))
-        return tuple(entries)
+        return entries
+
+    def signature(self) -> Hashable:
+        # The GitHub registry uses this token to decide whether cached agent
+        # bindings are still current. File metadata alone is not sufficient:
+        # a rewrite can reuse the same mtime (coarse filesystem resolution,
+        # timestamp-preserving copy/restore) or keep the same byte length, and
+        # a SOUL.md-only edit never touches config.yaml. Digest the effective
+        # definition — config.yaml and SOUL.md contents — like the SQL store.
+        return tuple((user_id, name, digest) for user_id, name, digest, _ in self._scan())
+
+    def snapshot(self) -> tuple[Hashable, list[tuple[str, AgentConfig]]]:
+        """Return the change token and ``list_all()`` from the same file reads.
+
+        Both are derived from one ``_scan()``: the token hashes the exact
+        ``config.yaml``/``SOUL.md`` bytes the configs are parsed from, and an
+        agent whose config cannot be read stays out of both. A transient read
+        error therefore cannot cache one agent's binding under a token that
+        does not describe it (or under the empty token left by a skipped scan).
+        """
+        entries = self._scan()
+        signature = tuple((user_id, name, digest) for user_id, name, digest, _ in entries)
+        agents: list[tuple[str, AgentConfig]] = []
+        for user_id, name, _digest, config_bytes in entries:
+            try:
+                validate_agent_name(name)
+                data = yaml.safe_load(config_bytes.decode("utf-8")) or {}
+                agents.append((user_id, parse_agent_config(data, name)))
+            except Exception as e:  # noqa: BLE001 — one bad agent must not hide the rest
+                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
+        return signature, agents
 
     # -- internals --
 

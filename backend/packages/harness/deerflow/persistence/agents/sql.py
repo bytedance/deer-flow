@@ -121,6 +121,26 @@ def _shared_with(user_id: str) -> Select[tuple[AgentRow]]:
     return select(AgentRow).where(AgentRow.user_id != user_id, member, active_admin).order_by(AgentRow.name, AgentRow.created_at, AgentRow.id)
 
 
+def _agents_digest(rows: Iterable[tuple[str, str, dict | None, str | None]]) -> str:
+    """Deterministic digest over every stored agent row's owner, name, config and soul."""
+    payload = [
+        {
+            "user_id": user_id,
+            "name": name,
+            "config": config or {},
+            "soul": soul or "",
+        }
+        for user_id, name, config, soul in rows
+    ]
+    serialized = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 class SqlAgentStore(AgentStore):
     def __init__(self, url: str, *, sqlite_synchronous: SqliteSynchronous | None = None) -> None:
         self._Session = get_sync_sessionmaker(url, sqlite_synchronous=sqlite_synchronous)
@@ -356,20 +376,12 @@ class SqlAgentStore(AgentStore):
                     AgentRow.soul,
                 ).order_by(AgentRow.user_id, AgentRow.name)
             ).all()
+        return _agents_digest(rows)
 
-        payload = [
-            {
-                "user_id": user_id,
-                "name": name,
-                "config": config or {},
-                "soul": soul or "",
-            }
-            for user_id, name, config, soul in rows
-        ]
-        serialized = json.dumps(
-            payload,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    def snapshot(self) -> tuple[Hashable, list[tuple[str, AgentConfig]]]:
+        """Return the change token and ``list_all()`` from one table read."""
+        with self._Session() as session:
+            rows = list(session.execute(select(AgentRow).order_by(AgentRow.user_id.asc(), AgentRow.name.asc())).scalars())
+        signature = _agents_digest((row.user_id, row.name, row.config, row.soul) for row in rows)
+        agents = [(row.user_id, parse_agent_config(row.config or {}, row.name)) for row in rows]
+        return signature, agents

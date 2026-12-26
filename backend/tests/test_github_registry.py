@@ -374,6 +374,92 @@ def test_registry_cache_invalidates_on_config_edit_with_unreadable_soul(base_dir
     assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"unreadable-soul"}
 
 
+def test_registry_does_not_pair_an_old_token_with_a_newer_index(base_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A config edit between the token and index reads must not poison the cache.
+
+    The old flow read ``signature()`` and ``list_all()`` separately: an edit
+    landing between them cached the newer registry under the older token, so
+    restoring the original binding kept routing by the newer one. Both now come
+    from one snapshot of the same bytes.
+    """
+    import os
+
+    agent_dir = _write_agent(
+        base_dir,
+        "default",
+        "raced",
+        {"name": "raced", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
+    )
+    config = agent_dir / "config.yaml"
+    metadata = config.stat()
+    original_bytes = config.read_bytes()
+    original_read_bytes = Path.read_bytes
+    mutated = False
+
+    def read_bytes_then_edit(path_obj: Path) -> bytes:
+        nonlocal mutated
+        payload = original_read_bytes(path_obj)
+        if path_obj == config and not mutated:
+            mutated = True
+            config.write_text(
+                yaml.safe_dump({"name": "raced", "github": {"bindings": [{"repo": "c/d", "triggers": {"pull_request": {}}}]}}),
+                encoding="utf-8",
+            )
+            os.utime(config, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        return payload
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_then_edit)
+    first = build_github_agent_registry()
+    assert mutated
+    assert {m.agent.name for m in lookup_agents(first, "a/b", "pull_request")} == {"raced"}
+    assert lookup_agents(first, "c/d", "pull_request") == []
+
+    # Put the original binding back; the cache key is the original digest again,
+    # so the cached index must be the one built from those same bytes.
+    config.write_bytes(original_bytes)
+    os.utime(config, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    second = build_github_agent_registry()
+    assert {m.agent.name for m in lookup_agents(second, "a/b", "pull_request")} == {"raced"}
+    assert lookup_agents(second, "c/d", "pull_request") == []
+
+
+def test_registry_does_not_cache_a_binding_after_a_failed_config_read(base_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transient config read error must not let the registry keep a deleted binding.
+
+    If the token drops an unreadable agent's entry (or is left empty) while the
+    index still reads the agent, that index is cached under a token that still
+    matches once the agent is deleted. The snapshot skips the agent in both, so
+    nothing is cached for it.
+    """
+    import shutil
+
+    agent_dir = _write_agent(
+        base_dir,
+        "default",
+        "transient",
+        {"name": "transient", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
+    )
+    config = agent_dir / "config.yaml"
+    original_read_bytes = Path.read_bytes
+    failed = False
+
+    def fail_once(path_obj: Path) -> bytes:
+        nonlocal failed
+        if path_obj == config and not failed:
+            failed = True
+            raise OSError("transient read error")
+        return original_read_bytes(path_obj)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_once)
+    first = build_github_agent_registry()
+    assert failed
+    assert lookup_agents(first, "a/b", "pull_request") == []
+
+    shutil.rmtree(agent_dir)
+    second = build_github_agent_registry()
+    assert lookup_agents(second, "a/b", "pull_request") == []
+
+
 # ---------------------------------------------------------------------------
 # Legacy shared layout ({base_dir}/agents/) for unmigrated installations
 # ---------------------------------------------------------------------------

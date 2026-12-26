@@ -188,6 +188,16 @@ def test_signature_changes_on_mutation(store):
     assert store.signature() != after_create
 
 
+def test_snapshot_returns_the_signature_and_agents_from_the_same_rows(store):
+    store.create("x", {"name": "x", "description": "first"}, "soul", user_id="u1")
+    store.create("y", {"name": "y"}, None, user_id="u2")
+
+    signature, agents = store.snapshot()
+
+    assert signature == store.signature()
+    assert agents == store.list_all()
+
+
 def test_signature_changes_when_update_reuses_timestamp(store, monkeypatch):
     store.create(
         "x",
