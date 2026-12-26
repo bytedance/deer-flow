@@ -70,7 +70,13 @@ test("rewrites URLs inside SVG style elements and inline style attributes", asyn
   expect(result.content).toContain("#blur");
 });
 
-test("authenticates images, scripts and nested CSS assets in the parent", async () => {
+test.each([
+  '@import "nested.css"',
+  '@import"nested.css"',
+  '@import/**/"nested.css"',
+  '@import /* url(ignored.css) */ /**/ "nested.css"',
+  '@IMPORT/**/url("nested.css")',
+])("authenticates nested assets with %s", async (importRule) => {
   request.mockImplementation(async (input) => {
     const pathname = new URL(
       typeof input === "string"
@@ -81,7 +87,7 @@ test("authenticates images, scripts and nested CSS assets in the parent", async 
     ).pathname;
     if (pathname.endsWith("main.css"))
       return new Response(
-        '@import "nested.css" screen; .hero{background:url("chart%2520.png")}',
+        `${importRule} screen; .hero{background:url("chart%2520.png")}`,
       );
     if (pathname.endsWith("nested.css"))
       return new Response(".icon{background:url(../uploads/icon.png)}");
@@ -323,21 +329,40 @@ test("bounds repeated data URLs and preserves out-of-route CSS resolution", asyn
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-test("quotes absolute CSS URLs that replace escaped unquoted references", async () => {
-  request.mockResolvedValue(
-    new Response(".chart{background:url(//cdn.example/chart\\(1\\).png)}"),
-  );
-  const result = await prepareHtmlPreview(
-    '<link rel="stylesheet" href="style.css">',
-    url,
-  );
-  const document = new DOMParser().parseFromString(result.content, "text/html");
-  const stylesheet = atob(
-    document.querySelector("link")!.getAttribute("href")!.split(",")[1]!,
-  );
-  expect(stylesheet).toContain('url("https://cdn.example/chart(1).png")');
-  expect(result.failedResources).toBe(0);
-});
+test.each([
+  [
+    String.raw`.chart{background:url(//cdn.example/chart\(1\).png)}`,
+    'url("https://cdn.example/chart(1).png")',
+  ],
+  ...[" ", "/**/"].flatMap((separator) => [
+    [
+      String.raw`@import${separator}'//cdn.example/a\'b.css';`,
+      String.raw`'https://cdn.example/a\'b.css'`,
+    ],
+    [
+      String.raw`@import${separator}url('//cdn.example/a\27 b.css');`,
+      String.raw`'https://cdn.example/a\'b.css'`,
+    ],
+  ]),
+] as [string, string][])(
+  "quotes rewritten CSS references in %s",
+  async (input, expected) => {
+    request.mockResolvedValue(new Response(input));
+    const result = await prepareHtmlPreview(
+      '<link rel="stylesheet" href="style.css">',
+      url,
+    );
+    const document = new DOMParser().parseFromString(
+      result.content,
+      "text/html",
+    );
+    const stylesheet = atob(
+      document.querySelector("link")!.getAttribute("href")!.split(",")[1]!,
+    );
+    expect(stylesheet).toContain(expected);
+    expect(result.failedResources).toBe(0);
+  },
+);
 
 test("aborts late responses before exposing prepared HTML", async () => {
   const controller = new AbortController();

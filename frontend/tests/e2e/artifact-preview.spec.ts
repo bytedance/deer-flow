@@ -244,8 +244,7 @@ test.describe("Artifact preview stability", () => {
     }, testInfo) => {
       const threadId = "00000000-0000-0000-0000-000000003140";
       const filepath = "/mnt/user-data/outputs/authenticated-report.html";
-      const stylesheet =
-        '@import "nested.css"; h1{background-image:url(chart.png)}';
+      const stylesheet = String.raw`@import/* quoted theme */'/public/a\'b.css'; @import/* bundled theme */"nested.css"; h1{background-image:url(chart.png)}`;
       const integrity = `sha256-${createHash("sha256").update(stylesheet).digest("base64")}`;
       const wrongIntegrity = `sha256-${Buffer.alloc(32).toString("base64")}`;
       const browserResources =
@@ -254,6 +253,12 @@ test.describe("Artifact preview stability", () => {
           : "";
       const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script>${browserResources}<h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href=" &#x09;#details&#x0A; ">Jump to section</a><div style="height:1500px"></div><h2 id="details">Report section</h2>`;
       const publicRequests: string[] = [];
+      await page.route("**/public/a'b.css", (route) =>
+        route.fulfill({
+          contentType: "text/css",
+          body: "h1{font-style:italic}",
+        }),
+      );
       await page.route("**/public/review-integrity.*", async (route) => {
         const script = route.request().url().endsWith(".js");
         publicRequests.push(script ? "script" : "style");
@@ -360,6 +365,7 @@ test.describe("Artifact preview stability", () => {
         );
       }
       await expect(frame.locator("h1")).toHaveCSS("color", "rgb(1, 2, 3)");
+      await expect(frame.locator("h1")).toHaveCSS("font-style", "italic");
       if (fixture.name === "empty") {
         await expect
           .poll(() => [...new Set(publicRequests)].sort())
