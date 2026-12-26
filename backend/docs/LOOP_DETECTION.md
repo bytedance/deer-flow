@@ -76,7 +76,11 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
    command/file/URL tools). Successful `grep` calls must also use the same
-   `glob` filter. Empty searches of `*.py` and `*.yaml` count separately.
+   file scope. The built-in sandbox matches `*.py` and `**/*.py` at any
+   depth, so they count together. In patterns with a slash, redundant `.`
+   segments and repeated separators are ignored, and consecutive `**`
+   segments count as one. The root-only `./*.py` and a different extension
+   such as `*.yaml` each count separately.
    Changing only `max_results` keeps the same search scope. Repeated errors
    such as an invalid regex still count across filters.
 
