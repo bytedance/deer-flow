@@ -36,6 +36,7 @@ from app.gateway.checkpoint_lineage import (
     CheckpointLineageTimeoutError,
     CheckpointParentMissingError,
     checkpoint_configurable,
+    checkpoint_exists,
     checkpoint_messages,
     find_checkpoint_before_message_chronologically,
     find_replay_checkpoint_before_message,
@@ -672,6 +673,68 @@ def _check_replay_turn(messages: list[Any], source_human: Any, *, seeded_until: 
         raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
 
 
+def _is_branch_checkpoint(snapshot: Any) -> bool:
+    metadata = getattr(snapshot, "metadata", None)
+    return isinstance(metadata, Mapping) and metadata.get("deerflow_branch") is True
+
+
+def _branch_prefix_matches(branch_messages: list[Any], current_messages: list[Any]) -> bool:
+    if len(branch_messages) > len(current_messages):
+        return False
+    for inherited, current in zip(branch_messages, current_messages, strict=False):
+        inherited_id = _message_id(inherited)
+        if inherited_id != _message_id(current) or _message_type(inherited) != _message_type(current):
+            return False
+        if inherited_id is None and _message_content(inherited) != _message_content(current):
+            return False
+    return True
+
+
+async def _seeded_replay_boundary(
+    accessor: Any,
+    thread_id: str,
+    latest_checkpoint: Any,
+    messages: list[Any],
+    target_index: int,
+) -> int:
+    """Return the last message index inherited from a seeded branch snapshot."""
+    if _is_branch_checkpoint(latest_checkpoint):
+        return len(messages) - 1
+    if target_index >= len(messages) - 1:
+        return target_index
+
+    current = latest_checkpoint
+    visited: set[str] = set()
+    head_id = _checkpoint_configurable(current).get("checkpoint_id")
+    if isinstance(head_id, str) and head_id:
+        visited.add(head_id)
+
+    for _ in range(REGENERATE_HISTORY_RAW_SCAN_LIMIT):
+        parent_config = getattr(current, "parent_config", None)
+        if not isinstance(parent_config, dict):
+            break
+        parent_configurable = parent_config.get("configurable")
+        parent_id = parent_configurable.get("checkpoint_id") if isinstance(parent_configurable, dict) else None
+        if not isinstance(parent_id, str) or not parent_id or parent_id in visited:
+            break
+        visited.add(parent_id)
+        try:
+            parent = await accessor.aget(parent_config)
+        except _CHECKPOINT_MODE_ERRORS as exc:
+            raise _checkpoint_mode_http_error(exc, thread_id) from exc
+        if parent is None or not checkpoint_exists(parent) or not _checkpoint_configurable(parent).get("checkpoint_id"):
+            break
+        if _is_branch_checkpoint(parent):
+            branch_messages = _checkpoint_messages(parent)
+            if len(branch_messages) > target_index and _branch_prefix_matches(branch_messages, messages):
+                return len(branch_messages) - 1
+            break
+        if len(_checkpoint_messages(parent)) <= target_index:
+            break
+        current = parent
+    return target_index
+
+
 def _checkpoint_messages(snapshot: Any) -> list[Any]:
     return checkpoint_messages(snapshot)
 
@@ -1247,7 +1310,7 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
                 request,
             )
             if same_seeded_run:
-                seeded_until = target_index
+                seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, target_index)
         else:
             target_run_id = None
     if previous_human is None:
@@ -1365,7 +1428,7 @@ async def _prepare_edit_regenerate_payload(
     if target_run_id is None:
         target_run_id, same_seeded_run = await _resolve_target_run(thread_id, source_ai_id, source_ai, source_human, request)
         if same_seeded_run:
-            seeded_until = last_ai_index
+            seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, last_ai_index)
     _check_replay_turn(messages, source_human, seeded_until=seeded_until)
     source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)

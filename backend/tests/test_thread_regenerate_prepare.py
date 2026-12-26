@@ -33,6 +33,7 @@ def _checkpoint(
     metadata: dict | None = None,
     goal: dict | None = None,
     next_tasks: tuple[str, ...] = (),
+    parent_config: dict | None = None,
 ):
     channel_values = {"messages": messages}
     if goal is not None:
@@ -48,6 +49,7 @@ def _checkpoint(
         },
         checkpoint={"channel_values": channel_values},
         metadata=metadata or {},
+        parent_config=parent_config,
         next=next_tasks,
     )
 
@@ -885,6 +887,51 @@ async def test_branch_seed_allows_inherited_wakeup_regenerate_until_new_cross_ru
         assert exc.value.status_code == 409
     else:
         prepared = await thread_runs._prepare_regenerate_payload("branch-1", "ai-2", request)
+        assert prepared.target_run_id == "branch-seed-branch-1-1"
+        assert prepared.checkpoint["checkpoint_id"] == "base"
+        assert prepared.input["messages"][0]["id"] == "human-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "inherited-tail-fresh-branch",
+        "inherited-tail-after-metadata-update",
+        "new-wakeup-after-inherited-tail",
+        "new-wakeup-after-clean-branch",
+    ],
+)
+async def test_branch_seed_exempts_inherited_hidden_tail_until_post_branch_wakeup(case: str):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run-1"})
+    first_ai = AIMessage(id="ai-1", content="first answer")
+    stopped_wakeup = HumanMessage(id="wakeup-1", content="stopped update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "parent-run-2"})
+    new_wakeup = HumanMessage(id="wakeup-2", content="later branch update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "branch-run-3"})
+
+    branch_messages = [human, first_ai] if case == "new-wakeup-after-clean-branch" else [human, first_ai, stopped_wakeup]
+    seed_events = build_branch_history_seed_events(branch_messages, thread_id="branch-1", run_id_prefix="branch-seed-branch-1", parent_thread_id="parent-1")
+
+    base = _checkpoint("base", [], metadata={"deerflow_branch": True})
+    branch_head = _checkpoint("branch-head", branch_messages, metadata={"deerflow_branch": True}, parent_config=base.config)
+    if case == "inherited-tail-fresh-branch":
+        history = [branch_head, base]
+    elif case == "inherited-tail-after-metadata-update":
+        latest = _checkpoint("post-rename", list(branch_messages), metadata={"source": "update"}, parent_config=branch_head.config)
+        history = [latest, branch_head, base]
+    else:
+        latest = _checkpoint("post-wakeup", [*branch_messages, new_wakeup], metadata={"source": "loop"}, parent_config=branch_head.config)
+        history = [latest, branch_head, base]
+
+    request = _request(FakeCheckpointer(history), FakeEventStore(seed_events), run_manager=FakeRunManager([]))
+    if case.startswith("new-wakeup"):
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_regenerate_payload("branch-1", "ai-1", request)
+        assert exc.value.status_code == 409
+    else:
+        prepared = await thread_runs._prepare_regenerate_payload("branch-1", "ai-1", request)
         assert prepared.target_run_id == "branch-seed-branch-1-1"
         assert prepared.checkpoint["checkpoint_id"] == "base"
         assert prepared.input["messages"][0]["id"] == "human-1"
