@@ -540,3 +540,97 @@ class TestThreadOwnersFromDatabase:
                 assert (base_dir / "users" / "default" / "threads" / "t-anon").is_dir()
             finally:
                 admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def test_global_upgrade_and_user_import_keep_jsonl_history_in_place(paths):
+    from deerflow.persistence.thread_meta.directory_upgrade import upgrade_global_thread_root
+    from scripts.migrate_user_isolation import migrate_thread_dirs
+
+    old = paths.base_dir / "threads" / "Notes"
+    (old / "runs").mkdir(parents=True)
+    (old / "runs" / ".seq-watermark").write_text("12", encoding="ascii")
+    (old / "runs" / "run.jsonl").write_bytes(b'{"seq":12}\n')
+    (old / "user-data").mkdir()
+    owners = {"Notes": "alice"}
+    upgrade_global_thread_root(paths.base_dir, owners)
+    current = paths.thread_dir("Notes")
+    # Simulate interruption after staging the workspace, before its publication.
+    stage = current / ".user-isolation-payload"
+    stage.mkdir()
+    (current / "user-data").rename(stage / "user-data")
+    migrate_thread_dirs(paths, owners)
+    upgrade_global_thread_root(paths.base_dir, owners)
+    assert migrate_thread_dirs(paths, owners) == []
+    assert (paths.thread_dir("Notes", user_id="alice") / "user-data").is_dir()
+    assert sorted(p.name for p in current.iterdir()) == ["runs"]
+    assert (current / "runs" / ".seq-watermark").read_text(encoding="ascii") == "12"
+    assert (current / "runs" / "run.jsonl").read_bytes() == b'{"seq":12}\n'
+
+
+def test_global_upgrade_preserves_unattributed_files(paths):
+    from deerflow.persistence.thread_meta.directory_upgrade import upgrade_global_thread_root
+
+    old = paths.base_dir / "threads" / "Notes"
+    old.mkdir(parents=True)
+    (old / "note").write_bytes(b"original")
+    with pytest.raises(RuntimeError, match="original thread IDs"):
+        upgrade_global_thread_root(paths.base_dir, None)
+    upgrade_global_thread_root(paths.base_dir, [])
+    assert not old.exists()
+    assert (old.parent / ".attachment-recovery" / "Notes" / "note").read_bytes() == b"original"
+    assert not paths.thread_dir("Notes").exists()
+
+
+def test_separate_jsonl_root_upgrades_only_runs(paths):
+    from deerflow.persistence.thread_meta.directory_upgrade import upgrade_global_thread_root
+
+    old = paths.base_dir / "threads" / "Notes"
+    (old / "runs").mkdir(parents=True)
+    (old / "user-data").mkdir()
+    upgrade_global_thread_root(paths.base_dir, ["Notes"], runs_only=True)
+    assert (old / "user-data").is_dir()
+    assert not (old / "runs").exists()
+    assert (paths.thread_dir("Notes") / "runs").is_dir()
+
+
+def test_full_upgrade_after_events_only_rejoins_the_workspace(paths):
+    from deerflow.persistence.thread_meta.directory_upgrade import upgrade_global_thread_root
+
+    old = paths.base_dir / "threads" / "Notes"
+    (old / "runs").mkdir(parents=True)
+    (old / "scratch.txt").write_bytes(b"workspace")
+    (old / "runs" / ".seq-watermark").write_bytes(b"10")
+    upgrade_global_thread_root(paths.base_dir, ["Notes"], runs_only=True)
+    upgrade_global_thread_root(paths.base_dir, ["Notes"])
+    new = paths.thread_dir("Notes")
+    assert (new / "scratch.txt").read_bytes() == b"workspace"
+    assert (new / "runs" / ".seq-watermark").read_bytes() == b"10"
+    assert not old.exists()
+
+
+@pytest.mark.anyio
+async def test_memory_startup_requires_inventory_only_for_an_existing_volume(paths, monkeypatch):
+    from deerflow.persistence.thread_meta import directory_upgrade
+
+    monkeypatch.setattr(directory_upgrade, "get_paths", lambda: paths)
+    old = paths.base_dir / "users" / "alice" / "threads" / "Notes"
+    old.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="original thread owners"):
+        await directory_upgrade.upgrade_user_thread_directories(None)
+    assert old.is_dir()
+    directory_upgrade.upgrade_user_thread_root(paths.base_dir, [("Notes", "alice")])
+    await directory_upgrade.upgrade_user_thread_directories(None)
+    assert paths.thread_dir("Notes", user_id="alice").is_dir()
+
+
+def test_global_upgrade_accounts_for_a_case_variant_without_its_own_files(paths):
+    from deerflow.persistence.thread_meta.directory_upgrade import upgrade_global_thread_root
+
+    old = paths.base_dir / "threads" / "Notes"
+    old.mkdir(parents=True)
+    (old / "note").write_bytes(b"original")
+    aliased = (old.parent / "notes").is_dir()
+    upgrade_global_thread_root(paths.base_dir, ["Notes", "notes"])
+    expected = old.parent / ".attachment-recovery" / "Notes" if aliased else paths.thread_dir("Notes")
+    assert (expected / "note").read_bytes() == b"original"
+    assert not paths.thread_dir("notes").exists()

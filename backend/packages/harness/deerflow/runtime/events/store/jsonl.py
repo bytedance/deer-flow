@@ -1,7 +1,7 @@
 """JSONL file-backed RunEventStore implementation.
 
 Each run's events are stored in a single file:
-``.deer-flow/threads/{thread_id}/runs/{run_id}.jsonl``
+``.deer-flow/threads/{thread_directory_name}/runs/{run_id}.jsonl``
 
 All categories (message, trace, lifecycle) are in the same file.
 This backend is suitable for lightweight single-node deployments.
@@ -40,6 +40,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from deerflow.config.paths import thread_directory_name
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, match_ai_message_run_id, normalize_message_ids
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
@@ -47,12 +48,13 @@ from deerflow.utils.thread_id import validate_thread_id
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_JSONL_ROOT = Path(".deer-flow")
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
 class JsonlRunEventStore(RunEventStore):
     def __init__(self, base_dir: str | Path | None = None):
-        self._base_dir = Path(base_dir) if base_dir else Path(".deer-flow")
+        self._base_dir = Path(base_dir) if base_dir else DEFAULT_JSONL_ROOT
         self._seq_counters: dict[str, int] = {}  # thread_id -> current max seq
         # Weak ownership avoids leaking one lock per historical thread without
         # splitting a live lock generation while a holder/waiter still owns it.
@@ -110,8 +112,7 @@ class JsonlRunEventStore(RunEventStore):
         return value
 
     def _thread_dir(self, thread_id: str) -> Path:
-        validate_thread_id(thread_id)
-        return self._base_dir / "threads" / thread_id / "runs"
+        return self._base_dir / "threads" / thread_directory_name(thread_id) / "runs"
 
     def _run_file(self, thread_id: str, run_id: str) -> Path:
         self._validate_id(run_id, "run_id")

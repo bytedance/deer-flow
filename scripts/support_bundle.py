@@ -606,9 +606,12 @@ def _candidate_thread_data_dirs(project_root: Path, thread_id: str) -> list[tupl
                 candidates.extend(("legacy-user", bucket / thread_id / "user-data") for bucket in buckets if not (bucket / directory).exists())
         global_bucket = root / "threads"
         host_upgraded = (global_bucket / ".host-thread-user-data-v1").is_file()
-        if directory != thread_id or host_upgraded:
+        global_upgraded = (root / ".global-thread-directories-v1").is_file()
+        if global_upgraded:
+            candidates.append(("global", global_bucket / directory / "user-data"))
+        elif directory != thread_id or host_upgraded:
             candidates.append(("host-path", global_bucket / directory / "user-data"))
-        if not host_upgraded:
+        if not host_upgraded and not global_upgraded:
             candidates.append(("legacy-global", global_bucket / thread_id / "user-data"))
     return candidates
 

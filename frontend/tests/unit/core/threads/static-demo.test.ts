@@ -1,8 +1,19 @@
-import { readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "@rstest/core";
 
+import { demoDirectoryName } from "@/core/threads/demo-directory.js";
 import {
   DEMO_THREAD_IDS,
   isDemoThreadId,
@@ -69,6 +80,12 @@ describe("resolveStaticDemoArtifact", () => {
 });
 
 describe("public demo threads", () => {
+  it("uses the host directory encoding for static files and preserves public IDs", () => {
+    expect(demoDirectoryName("Notes")).toBe("~4e6f746573");
+    expect(demoDirectoryName("notes")).toBe("notes");
+    expect(pathOfPublicDemoThread("Notes")).toBe("/showcase/Notes");
+  });
+
   it("recognizes only bundled demo thread IDs", () => {
     expect(isDemoThreadId(DEMO_THREAD_IDS[0])).toBe(true);
     expect(isDemoThreadId("not-a-demo-thread")).toBe(false);
@@ -79,4 +96,48 @@ describe("public demo threads", () => {
       "/showcase/thread%2Fid%3F",
     );
   });
+});
+
+it("exports and refreshes a Gateway history entry without an embedded thread ID", () => {
+  const root = mkdtempSync(join(tmpdir(), "deerflow-demo-"));
+  try {
+    const home = join(root, "data");
+    const outputs = join(home, "threads/~4e6f746573/user-data/outputs");
+    mkdirSync(outputs, { recursive: true });
+    writeFileSync(join(outputs, "result.txt"), "saved");
+    writeFileSync(join(home, ".global-thread-directories-v1"), "");
+    const transport = join(root, "history.mjs");
+    writeFileSync(
+      transport,
+      'globalThis.fetch = async () => Response.json([{ checkpoint_id: "c1", values: { title: "Notes" } }]);',
+    );
+    const script = join(
+      import.meta.dirname,
+      "../../../../scripts/save-demo.js",
+    );
+    for (let run = 0; run < 2; run++) {
+      execFileSync(
+        process.execPath,
+        [
+          "--import",
+          pathToFileURL(transport).href,
+          script,
+          "http://demo.local/threads/Notes",
+        ],
+        {
+          cwd: root,
+          env: { ...process.env, DEER_FLOW_HOME: home },
+        },
+      );
+    }
+    const exported = join(root, "public/demo/threads/~4e6f746573");
+    expect(
+      JSON.parse(readFileSync(join(exported, "thread.json"), "utf8")),
+    ).toMatchObject({ thread_id: "Notes", checkpoint_id: "c1" });
+    expect(
+      readFileSync(join(exported, "user-data/outputs/result.txt"), "utf8"),
+    ).toBe("saved");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
