@@ -49,7 +49,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 import urllib3
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
@@ -159,9 +159,22 @@ def _validate_skills_pvc_subpath_template(raw: str) -> str:
         raise RuntimeError(
             f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must not contain literal braces"
         )
-    if rendered.startswith("/") or ".." in rendered.split("/"):
+    if "\\" in rendered or "\x00" in rendered:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must not contain backslashes or NUL bytes"
+        )
+    if rendered.startswith("/"):
         raise RuntimeError(
             f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must be relative and must not contain a '..' path segment"
+        )
+    segments = rendered.split("/")
+    if ".." in segments:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must be relative and must not contain a '..' path segment"
+        )
+    if "" in segments or "." in segments:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must not contain empty or '.' path segments"
         )
     return raw
 
@@ -177,8 +190,17 @@ if not (1 <= SANDBOX_CONTAINER_PORT <= 65535):
     raise RuntimeError(f"Invalid SANDBOX_CONTAINER_PORT={SANDBOX_CONTAINER_PORT}; expected a value in [1, 65535]")
 if SANDBOX_SERVICE_TYPE not in {"NodePort", "ClusterIP"}:
     raise RuntimeError(f"Invalid SANDBOX_SERVICE_TYPE={SANDBOX_SERVICE_TYPE!r}; expected 'NodePort' or 'ClusterIP'")
+# Pod names are ``sandbox-{id}`` and Service DNS labels are
+# ``sandbox-{id}-svc`` (max 63 chars, RFC 1123/1035 label) and ``sandbox-id``
+# labels must start and end with alphanumeric characters. Limiting sandbox_id
+# to 1..51 lowercase alphanumerics/hyphens also satisfies SAFE_THREAD_ID_PATTERN
+# when create_sandbox falls back to ``thread_id = req.thread_id or sandbox_id``.
+SAFE_SANDBOX_ID_PATTERN = r"^[a-z0-9](?:[a-z0-9-]{0,49}[a-z0-9])?$"
 SAFE_THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 SAFE_USER_ID_PATTERN = r"^[A-Za-z0-9_\-]+$"
+_SAFE_SANDBOX_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,49}[a-z0-9])?\Z")
+_SAFE_THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+_SAFE_USER_ID_RE = re.compile(r"\A[A-Za-z0-9_\-]+\Z")
 DEFAULT_USER_ID = "default"
 DEFAULT_SKILLS_CONTAINER_PATH = "/mnt/skills"
 DEFAULT_MAX_SHELL_SESSIONS = 10
@@ -288,8 +310,29 @@ def join_host_path(base: str, *parts: str) -> str:
 
 
 def _is_windows_host_path(path: str) -> bool:
-    """Whether *path* is expressed with Windows host-path syntax."""
-    return bool(re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\") or "\\" in path)
+    """Whether *path* is expressed with Windows host-path syntax (drive or UNC)."""
+    return bool(re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\"))
+
+
+def _validate_sandbox_id(sandbox_id: str) -> str:
+    """Validate *sandbox_id* for K8s Pod/Service names, labels, and path fallback."""
+    if not isinstance(sandbox_id, str) or not _SAFE_SANDBOX_ID_RE.fullmatch(sandbox_id):
+        raise HTTPException(status_code=400, detail=f"Invalid sandbox_id: {sandbox_id!r}")
+    return sandbox_id
+
+
+def _validate_thread_id(thread_id: str) -> str:
+    """Validate *thread_id* before using it in hostPath or PVC subPath segments."""
+    if not isinstance(thread_id, str) or not _SAFE_THREAD_ID_RE.fullmatch(thread_id):
+        raise HTTPException(status_code=400, detail=f"Invalid thread_id: {thread_id!r}")
+    return thread_id
+
+
+def _validate_user_id(user_id: str) -> str:
+    """Validate *user_id* before using it in hostPath or PVC subPath segments."""
+    if not isinstance(user_id, str) or not _SAFE_USER_ID_RE.fullmatch(user_id):
+        raise HTTPException(status_code=400, detail=f"Invalid user_id: {user_id!r}")
+    return user_id
 
 
 def _norm_host_path(path: str) -> str:
@@ -321,6 +364,7 @@ def _is_abs_host_path(path: str) -> bool:
 
 def _thread_directory_name(thread_id: str) -> str:
     """Mirror deerflow.config.paths for this standalone image."""
+    _validate_thread_id(thread_id)
     return thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
 
 
@@ -338,18 +382,28 @@ def _host_base_dir_for_extra_mounts() -> str:
 
 def _is_path_under_base(path: str, base: str) -> bool:
     """Return whether *path* is inside *base* after normalization."""
-    if not base:
+    if not path or not base or "\x00" in path or "\x00" in base:
         return False
-    segments = ntpath if _is_windows_host_path(path) or _is_windows_host_path(base) else posixpath
+    base_is_windows = _is_windows_host_path(base)
+    if _is_windows_host_path(path) != base_is_windows:
+        return False
+    if not base_is_windows and ("\\" in path or "\\" in base):
+        return False
+    if base_is_windows:
+        try:
+            return PureWindowsPath(ntpath.normpath(path)).is_relative_to(PureWindowsPath(ntpath.normpath(base)))
+        except ValueError:
+            return False
     try:
-        return segments.commonpath([segments.normpath(path), segments.normpath(base)]) == segments.normpath(base)
+        norm_base = posixpath.normpath(base)
+        return posixpath.commonpath([posixpath.normpath(path), norm_base]) == norm_base
     except ValueError:
         return False
 
 
 def _normalize_skills_container_path(container_path: str) -> str:
     """Return a canonical skills root that cannot overlap platform mounts."""
-    if not container_path or not container_path.startswith("/") or container_path.startswith("//"):
+    if not container_path or "\x00" in container_path or "\\" in container_path or not container_path.startswith("/") or container_path.startswith("//"):
         raise HTTPException(status_code=400, detail="The skills container path must be an absolute non-root path")
 
     normalized = posixpath.normpath(container_path)
@@ -382,6 +436,8 @@ def _normalize_extra_mount_container_path(
     *,
     skills_container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
 ) -> str:
+    if "\x00" in container_path or "\\" in container_path:
+        raise HTTPException(status_code=400, detail=f"Unsupported extra mount path: {container_path}")
     normalized = posixpath.normpath(container_path)
     if not normalized.startswith("/"):
         raise HTTPException(status_code=400, detail=f"Extra mount path must be absolute: {container_path}")
@@ -405,9 +461,14 @@ def _validated_extra_mounts(
         raise HTTPException(status_code=400, detail=f"Too many extra mounts; max is {MAX_EXTRA_MOUNTS}")
 
     host_base_dir = _host_base_dir_for_extra_mounts()
+    base_is_windows = _is_windows_host_path(host_base_dir)
     seen_container_paths: set[str] = set()
     validated: list[ExtraMount] = []
     for mount in extra_mounts:
+        if "\x00" in mount.host_path:
+            raise HTTPException(status_code=400, detail=f"Invalid extra mount host path: {mount.host_path}")
+        if not base_is_windows and "\\" in mount.host_path:
+            raise HTTPException(status_code=400, detail=f"Extra mount host path is outside DeerFlow state: {mount.host_path}")
         host_path = _norm_host_path(mount.host_path)
         if not _is_abs_host_path(host_path):
             raise HTTPException(status_code=400, detail=f"Extra mount host path must be absolute: {mount.host_path}")
@@ -528,12 +589,21 @@ def _extra_mount_pvc_sub_path(host_path: str) -> str:
     if not _is_path_under_base(host_path, host_base_dir):
         raise HTTPException(status_code=400, detail=f"Extra mount host path is outside DeerFlow state: {host_path}")
 
-    if _is_windows_host_path(host_path):
-        rel_path = ntpath.relpath(ntpath.normpath(host_path), host_base_dir)
+    if _is_windows_host_path(host_base_dir):
+        try:
+            rel_parts = [
+                part
+                for part in PureWindowsPath(ntpath.normpath(host_path))
+                .relative_to(PureWindowsPath(ntpath.normpath(host_base_dir)))
+                .parts
+                if part and part != "."
+            ]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Extra mount host path is outside DeerFlow state: {host_path}") from exc
     else:
-        rel_path = posixpath.relpath(posixpath.normpath(host_path), host_base_dir)
-    rel_parts = [part for part in rel_path.replace(os.sep, "/").split("/") if part and part != "."]
-    if not rel_parts or any(part == ".." for part in rel_parts):
+        rel_path = posixpath.relpath(posixpath.normpath(host_path), posixpath.normpath(host_base_dir))
+        rel_parts = [part for part in rel_path.split("/") if part and part != "."]
+    if not rel_parts or any(part == ".." or "\\" in part or "\x00" in part for part in rel_parts):
         raise HTTPException(status_code=400, detail=f"Invalid extra mount host path: {host_path}")
     return posixpath.join("deer-flow", *rel_parts)
 
@@ -938,7 +1008,7 @@ class ExtraMount(BaseModel):
 
 
 class CreateSandboxRequest(BaseModel):
-    sandbox_id: str
+    sandbox_id: str = Field(pattern=SAFE_SANDBOX_ID_PATTERN)
     thread_id: str | None = Field(default=None, pattern=SAFE_THREAD_ID_PATTERN)
     user_id: str = Field(default=DEFAULT_USER_ID, pattern=SAFE_USER_ID_PATTERN)
     extra_mounts: list[ExtraMount] = Field(default_factory=list)
@@ -1004,11 +1074,11 @@ class SandboxPresenceResponse(BaseModel):
 
 
 def _pod_name(sandbox_id: str) -> str:
-    return f"sandbox-{sandbox_id}"
+    return f"sandbox-{_validate_sandbox_id(sandbox_id)}"
 
 
 def _svc_name(sandbox_id: str) -> str:
-    return f"sandbox-{sandbox_id}-svc"
+    return f"sandbox-{_validate_sandbox_id(sandbox_id)}-svc"
 
 
 def _sandbox_url(sandbox_id: str, node_port: int | None = None) -> str:
@@ -1090,6 +1160,8 @@ def _build_volumes(
     correctly inside the sandbox — matching the hostPath layout produced by
     ``LocalSandboxProvider`` and ``AioSandboxProvider``.
     """
+    _validate_thread_id(thread_id)
+    _validate_user_id(user_id)
     volumes: list[k8s_client.V1Volume] = []
     skills_root = _normalize_skills_container_path(skills_container_path)
     managed_skill_paths = _managed_skill_category_mount_paths(skills_root)
@@ -1253,6 +1325,8 @@ def _build_volume_mounts(
     PVC mode falls back to a single ``<skills-root>`` mount and can optionally
     scope that mount with ``SKILLS_PVC_SUBPATH_TEMPLATE``.
     """
+    _validate_thread_id(thread_id)
+    _validate_user_id(user_id)
     mounts: list[k8s_client.V1VolumeMount] = []
     skills_root = _normalize_skills_container_path(skills_container_path)
     managed_skill_paths = _managed_skill_category_mount_paths(skills_root)
@@ -1490,6 +1564,9 @@ def _build_pod(
     environment: dict[str, str] | None = None,
 ) -> k8s_client.V1Pod:
     """Construct a Pod manifest for a single sandbox."""
+    _validate_sandbox_id(sandbox_id)
+    _validate_thread_id(thread_id)
+    _validate_user_id(user_id)
     _validate_lark_provisioning_request(provision_lark_cli_runtime, provision_lark_cli_broker)
     init_containers = (
         _build_lark_cli_init_containers(provision_lark_cli_runtime, provision_lark_cli_broker) or None
@@ -1618,6 +1695,7 @@ _SERVICE_POD_UID = "deer-flow/pod-uid"
 
 def _build_service(sandbox_id: str, *, pod_uid: str | None = None) -> k8s_client.V1Service:
     """Construct a Service manifest for the configured access mode."""
+    _validate_sandbox_id(sandbox_id)
     return k8s_client.V1Service(
         metadata=k8s_client.V1ObjectMeta(
             name=_svc_name(sandbox_id),
@@ -1870,7 +1948,7 @@ def _sweep_orphaned_pods(*, exclude_sandbox_id: str) -> None:
     now = time.time()
     for pod in pods:
         sandbox_id = (pod.metadata.labels or {}).get("sandbox-id")
-        if not sandbox_id or sandbox_id == exclude_sandbox_id or sandbox_id in serviced:
+        if not sandbox_id or not _SAFE_SANDBOX_ID_RE.fullmatch(sandbox_id) or sandbox_id == exclude_sandbox_id or sandbox_id in serviced:
             continue
         created_at = getattr(pod.metadata, "creation_timestamp", None)
         if created_at is None or now - created_at.timestamp() < _ORPHAN_POD_GRACE_SECONDS:
@@ -2168,7 +2246,7 @@ def create_sandbox(req: CreateSandboxRequest):
 
 
 @app.delete("/api/sandboxes/{sandbox_id}")
-def destroy_sandbox(sandbox_id: str):
+def destroy_sandbox(sandbox_id: str = Path(pattern=SAFE_SANDBOX_ID_PATTERN)):
     """Destroy a sandbox Pod + Service."""
     errors: list[str] = []
 
@@ -2195,7 +2273,7 @@ def destroy_sandbox(sandbox_id: str):
 
 
 @app.delete("/api/sandboxes/{sandbox_id}/recovery")
-def destroy_sandbox_generation(sandbox_id: str, pod_uid: str = Query(min_length=1)):
+def destroy_sandbox_generation(sandbox_id: str = Path(pattern=SAFE_SANDBOX_ID_PATTERN), pod_uid: str = Query(min_length=1)):
     """Delete the expected Pod and the Service created for that generation."""
     try:
         pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
@@ -2243,7 +2321,7 @@ def destroy_sandbox_generation(sandbox_id: str, pod_uid: str = Query(min_length=
 
 
 @app.get("/api/sandboxes/{sandbox_id}/presence", response_model=SandboxPresenceResponse)
-def sandbox_presence(sandbox_id: str):
+def sandbox_presence(sandbox_id: str = Path(pattern=SAFE_SANDBOX_ID_PATTERN)):
     """Attest Pod presence even while its Service is missing or unready."""
     try:
         pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
@@ -2259,7 +2337,7 @@ def sandbox_presence(sandbox_id: str):
 
 
 @app.get("/api/sandboxes/{sandbox_id}", response_model=SandboxResponse)
-def get_sandbox(sandbox_id: str):
+def get_sandbox(sandbox_id: str = Path(pattern=SAFE_SANDBOX_ID_PATTERN)):
     """Return current status and URL for a sandbox."""
     try:
         endpoint = _read_service_endpoint(sandbox_id)
@@ -2299,6 +2377,13 @@ def list_sandboxes():
             raise ListingError(
                 error_code="service_missing_sandbox_id",
                 detail=f"Sandbox Service {name} has no sandbox-id label",
+            )
+        if not _SAFE_SANDBOX_ID_RE.fullmatch(sid):
+            name = getattr(svc.metadata, "name", "<unknown>")
+            logger.warning("Sandbox Service %s has an invalid sandbox-id label: %r", name, sid)
+            raise ListingError(
+                error_code="pod_metadata_invalid",
+                detail=f"Sandbox Service {name} has an invalid sandbox-id label",
             )
         sandbox_url = _url_from_service(svc, sid)
         if not sandbox_url:

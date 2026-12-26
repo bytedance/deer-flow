@@ -621,6 +621,8 @@ class TestBuildVolumeMounts:
             "/mnt/user-data/skills",
             "/mnt/acp-workspace/skills",
             "/mnt/integrations/lark-cli/skills",
+            r"/custom\..\skills",
+            "/custom\x00skills",
         ],
     )
     def test_rejects_unsafe_skills_container_roots(
@@ -674,6 +676,13 @@ def test_skills_subpath_template_accepts_supported_templates(provisioner_module,
         "/deer-flow/users/{user_id}/skills",
         "../users/{user_id}/skills",
         "deer-flow/users/{user_id}/../../skills",
+        r"users\..\{user_id}",
+        r"\etc\passwd",
+        r"users\{user_id}\skills",
+        "users/\x00/{user_id}",
+        "users//skills",
+        "./users/{user_id}",
+        "users/{user_id}/",
     ],
 )
 def test_skills_subpath_template_rejects_invalid_templates(provisioner_module, template):
@@ -1192,3 +1201,105 @@ class TestWindowsHostSimulation:
             skills_container_path="/mnt/skills",
         )
         assert mounts[0].host_path == "/state/users/alice/config"
+
+
+class TestPathAndIdentifierHardening:
+    """Reject traversal, backslash confusion under POSIX bases, and unsafe IDs."""
+
+    @pytest.mark.parametrize(
+        "host_path",
+        [
+            r"/.deer-flow\users\victim",
+            "/.deer-flow/users/victim\x00",
+        ],
+    )
+    def test_posix_base_rejects_backslash_and_nul_extra_mounts(self, provisioner_module, host_path):
+        """A backslash or NUL in client input must not bypass a POSIX base directory."""
+        provisioner_module.DEER_FLOW_HOST_BASE_DIR = "/.deer-flow"
+        assert not provisioner_module._is_path_under_base(host_path, "/.deer-flow")
+        with pytest.raises(provisioner_module.HTTPException) as exc_info:
+            provisioner_module._validated_extra_mounts(
+                [
+                    provisioner_module.ExtraMount(
+                        host_path=host_path,
+                        container_path="/mnt/integrations/lark-cli/config",
+                        read_only=True,
+                    )
+                ]
+            )
+        assert exc_info.value.status_code == 400
+        with pytest.raises(provisioner_module.HTTPException) as pvc_exc:
+            provisioner_module._extra_mount_pvc_sub_path(host_path)
+        assert pvc_exc.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        ("base_dir", "host_path", "expected_host_path", "expected_sub_path"),
+        [
+            (
+                r"C:\state",
+                r"C:\state\users\alice\integrations\lark-cli\config",
+                r"C:\state\users\alice\integrations\lark-cli\config",
+                "deer-flow/users/alice/integrations/lark-cli/config",
+            ),
+            (
+                r"C:\state",
+                "C:/state/users/alice/integrations/lark-cli/config",
+                r"C:\state\users\alice\integrations\lark-cli\config",
+                "deer-flow/users/alice/integrations/lark-cli/config",
+            ),
+            (
+                r"\\server\share",
+                r"\\server\share\users\alice\integrations\lark-cli\config",
+                r"\\server\share\users\alice\integrations\lark-cli\config",
+                "deer-flow/users/alice/integrations/lark-cli/config",
+            ),
+        ],
+    )
+    def test_windows_base_accepts_legitimate_windows_mounts_and_normalizes_pvc_subpath(
+        self,
+        provisioner_module,
+        base_dir,
+        host_path,
+        expected_host_path,
+        expected_sub_path,
+    ):
+        """Real Windows drive/UNC bases stay supported and always emit POSIX PVC subPaths."""
+        provisioner_module.DEER_FLOW_HOST_BASE_DIR = base_dir
+        mounts = provisioner_module._validated_extra_mounts(
+            [
+                provisioner_module.ExtraMount(
+                    host_path=host_path,
+                    container_path="/mnt/integrations/lark-cli/config",
+                    read_only=True,
+                )
+            ]
+        )
+        assert mounts[0].host_path == expected_host_path
+        sub_path = provisioner_module._extra_mount_pvc_sub_path(mounts[0].host_path)
+        assert sub_path == expected_sub_path
+        assert "\\" not in sub_path
+
+    @pytest.mark.parametrize("bad_id", ["../../etc", "bad_id", "UPPER", "-leading", "trailing-", "a" * 52, "abc\n"])
+    def test_k8s_name_helpers_reject_unsafe_sandbox_ids(self, provisioner_module, bad_id):
+        for helper in (provisioner_module._pod_name, provisioner_module._svc_name, provisioner_module._build_service):
+            with pytest.raises(provisioner_module.HTTPException) as exc_info:
+                helper(bad_id)
+            assert exc_info.value.status_code == 400
+
+    @pytest.mark.parametrize("bad_thread_id", ["../../etc", "", "a" * 65, "thread\n"])
+    def test_volume_helpers_reject_unsafe_thread_ids(self, provisioner_module, bad_thread_id):
+        for helper in (
+            provisioner_module._thread_directory_name,
+            provisioner_module._build_volumes,
+            provisioner_module._build_volume_mounts,
+        ):
+            with pytest.raises(provisioner_module.HTTPException) as exc_info:
+                helper(bad_thread_id)
+            assert exc_info.value.status_code == 400
+
+    @pytest.mark.parametrize("bad_user_id", ["../victim", "", "user\n"])
+    def test_volume_helpers_reject_unsafe_user_ids(self, provisioner_module, bad_user_id):
+        for helper in (provisioner_module._build_volumes, provisioner_module._build_volume_mounts):
+            with pytest.raises(provisioner_module.HTTPException) as exc_info:
+                helper("thread-1", user_id=bad_user_id)
+            assert exc_info.value.status_code == 400

@@ -2222,3 +2222,159 @@ async def test_auth_middleware_whitespace_only_key_stays_unset(monkeypatch: pyte
 
         r = await client.get("/api/sandboxes", headers={"X-API-Key": "anything"})
         assert r.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_sandbox_id",
+    [
+        "../../etc",
+        "bad_id",
+        "UPPER",
+        "-leading",
+        "trailing-",
+        "",
+        "a" * 52,
+        "abc\ndef",
+        "abc\x00def",
+    ],
+)
+async def test_create_sandbox_route_rejects_unsafe_sandbox_id(
+    bad_sandbox_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    provisioner_module,
+) -> None:
+    """POST /api/sandboxes rejects traversal and non-DNS-label sandbox_id values before touching K8s."""
+    fake_core_v1 = _RecordingCoreV1(event_loop_thread_id=-1)
+    monkeypatch.setattr(provisioner_module, "core_v1", fake_core_v1)
+    monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "test-secret")
+
+    transport = httpx.ASGITransport(app=provisioner_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/api/sandboxes",
+            json={"sandbox_id": bad_sandbox_id},
+            headers={"X-API-Key": "test-secret"},
+        )
+
+    assert response.status_code == 422
+    assert not fake_core_v1.created_pods
+    assert not fake_core_v1.created_services
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/sandboxes/..%5C..%5Cetc"),
+        ("DELETE", "/api/sandboxes/..%5C..%5Cetc"),
+        ("DELETE", "/api/sandboxes/..%5C..%5Cetc/recovery?pod_uid=uid-1"),
+        ("GET", "/api/sandboxes/..%5C..%5Cetc/presence"),
+        ("GET", "/api/sandboxes/bad_id"),
+        ("DELETE", "/api/sandboxes/UPPER"),
+        ("DELETE", "/api/sandboxes/trailing-/recovery?pod_uid=uid-1"),
+        ("GET", f"/api/sandboxes/{'a' * 52}/presence"),
+    ],
+)
+async def test_sandbox_path_routes_reject_unsafe_sandbox_id(
+    method: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    provisioner_module,
+) -> None:
+    """Every path-parameter route fails closed on unsafe sandbox_id values before touching K8s."""
+    fake_core_v1 = _RecordingCoreV1(event_loop_thread_id=-1)
+    monkeypatch.setattr(provisioner_module, "core_v1", fake_core_v1)
+    monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "test-secret")
+
+    transport = httpx.ASGITransport(app=provisioner_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.request(method, path, headers={"X-API-Key": "test-secret"})
+
+    assert response.status_code == 422
+    assert not fake_core_v1.thread_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "valid_sandbox_id",
+    [
+        "a",
+        "a1b2c3d4",
+        "0123456789abcdef",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "a" * 51,
+    ],
+)
+async def test_sandbox_routes_accept_valid_sandbox_ids(
+    valid_sandbox_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    provisioner_module,
+) -> None:
+    """Legitimate hex, UUID, and max-length RFC 1123 sandbox_id values work across all routes."""
+    fake_core_v1 = _RecordingCoreV1(
+        event_loop_thread_id=-1,
+        ready_after_service_reads={valid_sandbox_id: 1},
+    )
+    monkeypatch.setattr(provisioner_module, "core_v1", fake_core_v1)
+    monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "test-secret")
+    headers = {"X-API-Key": "test-secret"}
+
+    transport = httpx.ASGITransport(app=provisioner_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        created = await client.post("/api/sandboxes", json={"sandbox_id": valid_sandbox_id}, headers=headers)
+        assert created.status_code == 200
+        assert created.json()["sandbox_id"] == valid_sandbox_id
+        assert (await client.get(f"/api/sandboxes/{valid_sandbox_id}", headers=headers)).status_code == 200
+        assert (await client.get(f"/api/sandboxes/{valid_sandbox_id}/presence", headers=headers)).status_code == 200
+        assert (await client.delete(f"/api/sandboxes/{valid_sandbox_id}", headers=headers)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_route_rejects_backslash_extra_mount_under_posix_base(
+    monkeypatch: pytest.MonkeyPatch,
+    provisioner_module,
+) -> None:
+    """POST /api/sandboxes rejects backslash-obfuscated extra_mounts under a POSIX base directory."""
+    fake_core_v1 = _RecordingCoreV1(event_loop_thread_id=-1)
+    monkeypatch.setattr(provisioner_module, "core_v1", fake_core_v1)
+    monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "test-secret")
+    monkeypatch.setattr(provisioner_module, "DEER_FLOW_HOST_BASE_DIR", "/.deer-flow")
+
+    transport = httpx.ASGITransport(app=provisioner_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/api/sandboxes",
+            json={
+                "sandbox_id": "a1b2c3d4",
+                "extra_mounts": [
+                    {
+                        "host_path": r"/.deer-flow\users\victim",
+                        "container_path": "/mnt/integrations/lark-cli/config",
+                        "read_only": True,
+                    }
+                ],
+            },
+            headers={"X-API-Key": "test-secret"},
+        )
+
+    assert response.status_code == 400
+    assert not fake_core_v1.created_pods
+
+
+def test_list_sandboxes_rejects_invalid_sandbox_id_label(monkeypatch: pytest.MonkeyPatch, provisioner_module) -> None:
+    """list_sandboxes fails closed with pod_metadata_invalid if a cluster Service carries an unsafe sandbox-id label."""
+    bad_service = SimpleNamespace(
+        metadata=SimpleNamespace(name="sandbox-bad-svc", labels={"app": "deer-flow-sandbox", "sandbox-id": "../../etc"}),
+        spec=SimpleNamespace(ports=[SimpleNamespace(name="http", node_port=31001)]),
+    )
+    core = MagicMock()
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[bad_service])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.ListingError) as exc_info:
+        provisioner_module.list_sandboxes()
+
+    assert exc_info.value.error_code == "pod_metadata_invalid"
+    assert exc_info.value.sandbox_id is None
+    core.read_namespaced_pod.assert_not_called()
