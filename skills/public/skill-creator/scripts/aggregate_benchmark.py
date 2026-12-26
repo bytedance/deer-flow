@@ -460,6 +460,9 @@ def main():
 
     args = parser.parse_args()
 
+    if args.output and args.output.suffix.lower() == ".md":
+        parser.error("--output must not end in .md (reserved for the Markdown report)")
+
     if not args.benchmark_dir.exists():
         print(f"Directory not found: {args.benchmark_dir}", file=sys.stderr)
         sys.exit(1)
@@ -475,6 +478,10 @@ def main():
     # Determine output paths
     output_json = args.output or (args.benchmark_dir / "benchmark.json")
     output_md = output_json.with_suffix(".md")
+    if output_json.resolve() == output_md.resolve() or (
+        output_json.exists() and output_md.exists() and output_json.samefile(output_md)
+    ):
+        parser.error("JSON and Markdown outputs resolve to the same file")
 
     # Write benchmark.json
     with open(output_json, "w", encoding="utf-8") as f:
