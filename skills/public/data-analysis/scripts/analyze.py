@@ -510,6 +510,15 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
     return result
 
 
+def _raise_sql_query_error(error: Exception, con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> None:
+    error_msg = f"SQL Error: {error}\n\nAvailable tables:\n"
+    for orig, tbl in table_map.items():
+        cols = con.execute(f"DESCRIBE {_quote_identifier(tbl)}").fetchall()
+        col_names = [c[0] for c in cols]
+        error_msg += f'  "{tbl}" ({orig}): {", ".join(col_names)}\n'
+    raise ValueError(error_msg.rstrip("\n")) from error
+
+
 def action_query(
     con: duckdb.DuckDBPyConnection,
     sql: str,
@@ -531,14 +540,25 @@ def action_query(
         result = con.execute(sql)
         columns = [desc[0] for desc in result.description]
         column_types = [desc[1] for desc in result.description]
+    except Exception as e:
+        _raise_sql_query_error(e, con, table_map)
+
+    if (
+        output_file
+        and os.path.splitext(output_file)[1].lower() == ".json"
+        and len(set(columns)) == len(columns)
+    ):
+        try:
+            _reject_infinite_map_keys(con, table_map, sql, columns, column_types)
+        except ValueError:
+            raise
+        except Exception as e:
+            _raise_sql_query_error(e, con, table_map)
+
+    try:
         rows = result.fetchall()
     except Exception as e:
-        error_msg = f"SQL Error: {e}\n\nAvailable tables:\n"
-        for orig, tbl in table_map.items():
-            cols = con.execute(f"DESCRIBE {_quote_identifier(tbl)}").fetchall()
-            col_names = [c[0] for c in cols]
-            error_msg += f'  "{tbl}" ({orig}): {", ".join(col_names)}\n'
-        raise ValueError(error_msg.rstrip("\n")) from e
+        _raise_sql_query_error(e, con, table_map)
 
     # Format output
     if output_file:
@@ -699,6 +719,112 @@ def _lossy_map_key_type(column_type: object) -> str | None:
         if found:
             return found
     return None
+
+
+_INFINITE_MAP_KEY_TYPES = frozenset(
+    {"date", "timestamp", "timestamp_s", "timestamp_ms", "timestamp with time zone"}
+)
+
+
+def _infinite_map_key_type(column_type: object) -> str | None:
+    """Return a non-lossy MAP key type whose infinity collides with a boundary."""
+    type_id = getattr(column_type, "id", None)
+    if type_id not in ("map", "list", "array", "struct", "union"):
+        return None
+    children = list(column_type.children)
+    if type_id == "map":
+        key_type = children[0][1]
+        if getattr(key_type, "id", None) in _INFINITE_MAP_KEY_TYPES:
+            return str(key_type)
+    for _, child in children:
+        found = _infinite_map_key_type(child)
+        if found:
+            return found
+    return None
+
+
+def _json_has_infinite_map_key(value: object, column_type: object) -> bool:
+    """Walk decoded JSON alongside its DuckDB type to spot infinite MAP keys."""
+    type_id = getattr(column_type, "id", None)
+    if type_id == "map":
+        if not isinstance(value, dict):
+            return False
+        children = list(column_type.children)
+        if (
+            getattr(children[0][1], "id", None) in _INFINITE_MAP_KEY_TYPES
+            and ("infinity" in value or "-infinity" in value)
+        ):
+            return True
+        return any(
+            _json_has_infinite_map_key(item, children[1][1])
+            for item in value.values()
+        )
+    if type_id in ("list", "array"):
+        if not isinstance(value, list):
+            return False
+        child_type = list(column_type.children)[0][1]
+        return any(_json_has_infinite_map_key(item, child_type) for item in value)
+    if type_id == "struct":
+        if not isinstance(value, dict):
+            return False
+        return any(
+            field_name in value
+            and _json_has_infinite_map_key(value[field_name], field_type)
+            for field_name, field_type in column_type.children
+        )
+    if type_id == "union":
+        return any(
+            _json_has_infinite_map_key(value, child_type)
+            for _, child_type in column_type.children
+        )
+    return False
+
+
+def _reject_infinite_map_keys(
+    con: duckdb.DuckDBPyConnection,
+    table_map: dict[str, str],
+    sql: str,
+    columns: list[str],
+    column_types: Sequence[object],
+) -> None:
+    """Reject JSON exports whose DATE/TIMESTAMP MAP keys contain infinities."""
+    risky = []
+    for col, column_type in zip(columns, column_types):
+        if _lossy_map_key_type(column_type) is not None:
+            continue
+        key_type = _infinite_map_key_type(column_type)
+        if key_type:
+            risky.append((col, column_type, key_type))
+    if not risky:
+        return
+    expressions = ", ".join(
+        f"to_json({_quote_identifier(col)}) AS {_quote_identifier(f'__map_key_check_{index}')}"
+        for index, (col, _, _) in enumerate(risky)
+    )
+    probe = con.cursor()
+    try:
+        for original_name, table_name in table_map.items():
+            if original_name != table_name:
+                probe.execute(
+                    f"CREATE OR REPLACE TEMP VIEW {_quote_identifier(original_name)} "
+                    f"AS SELECT * FROM main.{_quote_identifier(table_name)}"
+                )
+        rows = probe.sql(sql).project(expressions).fetchall()
+    finally:
+        probe.close()
+    for row in rows:
+        for (col, column_type, key_type), cell in zip(risky, row):
+            if isinstance(cell, str) and _json_has_infinite_map_key(
+                json.loads(cell), column_type
+            ):
+                hint = f"map_entries({_quote_identifier(col)})"
+                raise ValueError(
+                    "JSON export cannot preserve infinite MAP keys: "
+                    f"column {col!r} has {key_type} keys whose infinity values "
+                    "collide with finite boundary keys during fetch. "
+                    f"Use {hint} in SQL to export key-value pairs as a list, "
+                    "or CAST the keys to VARCHAR."
+                )
 
 
 def _json_key(key: object, column: str) -> str:

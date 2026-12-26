@@ -63,6 +63,11 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   keys with the same UTC time can merge before row checks. The check reads
   the result column types and fails before the output file is opened; the error
   suggests `map_entries(<column>)` or a CAST of the keys.
+- **JSON export rejects infinite DATE and TIMESTAMP MAP keys.** DuckDB maps
+  `infinity` and `-infinity` dates/timestamps to the same Python boundary values
+  as finite `9999-12-31`/`0001-01-01` keys, so fetchall() can merge them. A
+  type-aware probe over a cursor's `to_json` output finds those keys before the
+  main result is fetched; ordinary finite date/timestamp keys keep exporting.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.

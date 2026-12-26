@@ -231,6 +231,18 @@ def test_json_export_writes_decimals_as_numbers(
         ("MAP {1: 'one'}", {"1": "one"}),
         ("MAP {DATE '2024-01-02': 1}", {"2024-01-02": 1}),
         ("MAP {TIMESTAMP '2024-01-02 03:04:05': 1}", {"2024-01-02T03:04:05": 1}),
+        (
+            "MAP([DATE '2024-01-02', DATE '2024-01-03'], [1, 2])",
+            {"2024-01-02": 1, "2024-01-03": 2},
+        ),
+        (
+            "MAP([TIMESTAMP '2024-01-02 03:04:05', TIMESTAMP '2024-01-03 04:05:06'], [1, 2])",
+            {"2024-01-02T03:04:05": 1, "2024-01-03T04:05:06": 2},
+        ),
+        (
+            "{'dates': MAP([DATE '2024-01-02'], [1]), 'labels': MAP {'infinity': 2}}",
+            {"dates": {"2024-01-02": 1}, "labels": {"infinity": 2}},
+        ),
         ("MAP {1.50::DECIMAL(3, 2): 'x'}", {"1.50": "x"}),
         ("MAP {'\\xDE\\xAD'::BLOB: 1}", {"dead": 1}),
         ("MAP {'k': 2.50::DECIMAL(10, 2)}", {"k": 2.5}),
@@ -321,6 +333,38 @@ def test_json_export_rejects_maps_whose_keys_python_can_merge(
     assert output.read_bytes() == original if existing else not output.exists()
 
 
+_INFINITE_DATE_MAPS = [
+    "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])",
+    "MAP([DATE '-infinity', DATE '0001-01-01'], [17, 23])",
+    "MAP([TIMESTAMP 'infinity', TIMESTAMP '9999-12-31 23:59:59.999999'], [17, 23])",
+    "MAP([TIMESTAMP '-infinity', TIMESTAMP '0001-01-01 00:00:00'], [17, 23])",
+    "MAP([TIMESTAMP_S '-infinity', TIMESTAMP_S '0001-01-01 00:00:00'], [17, 23])",
+    "MAP([TIMESTAMP_MS '-infinity', TIMESTAMP_MS '0001-01-01 00:00:00'], [17, 23])",
+    "MAP([TIMESTAMPTZ 'infinity', TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'], [17, 23])",
+    "[MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])]",
+    "{'nested': MAP([DATE 'infinity'], [17])}",
+]
+
+
+@pytest.mark.parametrize("expression", _INFINITE_DATE_MAPS)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_infinite_map_keys_before_writing(
+    analysis, tmp_path, expression, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[{"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError, match="infinite MAP keys.*collide.*CAST"):
+            analysis["action_query"](
+                con, f"SELECT {expression} AS m", {}, str(output)
+            )
+
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
 @pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
 def test_json_export_rejects_distinct_keys_with_the_same_json_text(
     analysis, tmp_path, pair
@@ -343,6 +387,10 @@ def test_json_export_rejects_distinct_keys_with_the_same_json_text(
             f"map_entries({_LOSSY_MAPS[0]})",
             [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
         ),
+        (
+            "CAST(MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS MAP(VARCHAR, INTEGER))",
+            {"infinity": 17, "9999-12-31": 23},
+        ),
     ],
 )
 def test_json_export_keeps_maps_whose_entries_stay_distinct(
@@ -362,6 +410,10 @@ def test_json_export_keeps_maps_whose_entries_stay_distinct(
         (
             "SELECT id * 1.00000000000000000001 AS ratio FROM input",
             "DECIMAL value 1.00000000000000000001 cannot be exported",
+        ),
+        (
+            "SELECT MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m FROM input",
+            "JSON export cannot preserve infinite MAP keys",
         ),
     ],
 )
