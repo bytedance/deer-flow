@@ -31,6 +31,14 @@ def clear_tracing_env(monkeypatch):
         "MONOCLE_TRACING",
         "MONOCLE_EXPORTERS",
         "OKAHU_API_KEY",
+        "OTEL_TRACING",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+        "OTEL_SERVICE_NAME",
     ):
         monkeypatch.delenv(name, raising=False)
     _reset_tracing_cache()
@@ -147,4 +155,81 @@ def test_langfuse_enabled_requires_public_and_secret_keys(monkeypatch):
     assert tracing_module.get_tracing_config().explicitly_enabled_providers == ["langfuse"]
 
     with pytest.raises(ValueError, match="LANGFUSE_PUBLIC_KEY"):
+        tracing_module.validate_enabled_tracing_providers()
+
+
+def test_otel_config_resolves_base_endpoint_and_defaults(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318/")
+
+    _reset_tracing_cache()
+    cfg = tracing_module.get_tracing_config()
+
+    assert cfg.otel.enabled is True
+    assert cfg.otel.endpoint == "http://collector:4318/v1/traces"
+    assert cfg.otel.service_name == "deer-flow"
+    assert cfg.otel.protocol == "http/protobuf"
+    assert cfg.otel.headers == {}
+    assert tracing_module.is_tracing_enabled() is True
+    assert tracing_module.get_enabled_tracing_providers() == ["otel"]
+
+
+def test_otel_config_prefers_traces_specific_env_values(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://base:4318")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://traces:4318/custom/traces")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer base")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=Bearer traces,x-tenant=team-a")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "deer-flow-staging")
+
+    _reset_tracing_cache()
+    cfg = tracing_module.get_tracing_config()
+
+    assert cfg.otel.endpoint == "http://traces:4318/custom/traces"
+    assert cfg.otel.headers == {"authorization": "Bearer traces", "x-tenant": "team-a"}
+    assert cfg.otel.protocol == "http/protobuf"
+    assert cfg.otel.service_name == "deer-flow-staging"
+    cfg.otel.validate()
+
+
+def test_otel_headers_are_percent_decoded_like_the_sdk(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20test,X-Label=red%2Cgreen")
+
+    _reset_tracing_cache()
+    cfg = tracing_module.get_tracing_config()
+    cfg.otel.validate()
+
+    assert cfg.otel.headers == {"authorization": "Bearer test", "x-label": "red,green"}
+
+
+def test_otel_enabled_requires_an_endpoint(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+
+    _reset_tracing_cache()
+
+    assert tracing_module.get_tracing_config().is_configured is False
+    assert tracing_module.get_enabled_tracing_providers() == []
+    assert tracing_module.get_tracing_config().explicitly_enabled_providers == ["otel"]
+    with pytest.raises(ValueError, match="OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+        tracing_module.validate_enabled_tracing_providers()
+
+
+def test_otel_rejects_unsupported_protocol_and_malformed_headers(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    _reset_tracing_cache()
+    with pytest.raises(ValueError, match="http/protobuf"):
+        tracing_module.validate_enabled_tracing_providers()
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization")
+    _reset_tracing_cache()
+    with pytest.raises(ValueError, match="malformed entry"):
         tracing_module.validate_enabled_tracing_providers()
