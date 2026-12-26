@@ -95,11 +95,20 @@ class ApprovalRuntime:
         row = await self.store.get(plan["request_id"], scope=self.scope)
         if row is None:
             await self.store.create(self._row(plan, kind="audit", payload=payload))
-        await self.store.finish(plan["request_id"], scope=self.scope, decision=decision)
+        # A checkpoint can replay the same approval after authorization but
+        # before the tool result was saved. Keep this evidence across repeated
+        # rejections, without retaining a usable thread grant.
+        prior_authorization = False
+        if decision == "reject" and row is not None and row["kind"] == "audit":
+            prior_authorization = row["decision"] in ("approve", "approve_thread", "edit", "allow") or (row["response"] or {}).get("prior_authorization") is True
+        response = {**(row["response"] or {}), "prior_authorization": True} if prior_authorization else None
+        await self.store.finish(plan["request_id"], scope=self.scope, decision=decision, response=response)
         if self.journal is not None:
             self.journal.record_middleware(
                 "tool_approval", name="ToolApprovalMiddleware", hook="wrap_tool_call", action=decision, changes={"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "tool_name": plan["tool_name"], "mode": plan["mode"]}
             )
+
+        return prior_authorization
 
     async def record_usage(self, response, model_name):
         if self.journal is None:
