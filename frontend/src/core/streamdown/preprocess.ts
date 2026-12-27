@@ -190,6 +190,21 @@ function convertLatexDelimitersInLine(
   };
 }
 
+// Indentation, marker and spacing of a list item, up to its text.
+const LIST_ITEM_RE = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]{1,4}(?=\S)/;
+// A backtick fence has no other backticks on its line: "```a``` b" is inline
+// code.
+const OPENING_FENCE_RE = /^(`{3,}(?=[^`]*$)|~{3,})/;
+
+/** Width of leading whitespace or of a list marker, with tabs expanded. */
+function columnWidth(prefix: string): number {
+  let column = 0;
+  for (const char of prefix) {
+    column += char === "\t" ? 4 - (column % 4) : 1;
+  }
+  return column;
+}
+
 /**
  * Normalize common LLM LaTeX delimiters for remark-math.
  *
@@ -208,26 +223,69 @@ export function normalizeLatexMathDelimiters(markdown: string): string {
     return markdown;
   }
 
-  let insideFence = false;
   let mathState: DelimiterState = {
     openBlock: null,
     inlineCodeDelimiterLength: null,
   };
+  // Marker of the open code fence.
+  let fence: string | null = null;
+  // Column where the text of the latest list item starts, 0 outside lists.
+  // Nested items and paragraphs are indented too, so only a line indented four
+  // columns further than this is code.
+  let listColumn = 0;
+  // Column of an open display formula in a list item, otherwise 0.
+  let formulaColumn = 0;
 
   return markdown
     .split("\n")
     .map((line) => {
-      if (CODE_FENCE_RE.test(line) && !mathState.openBlock) {
-        insideFence = !insideFence;
-        return line;
+      const indent = columnWidth(/^[ \t]*/.exec(line)![0]);
+
+      if (!mathState.openBlock) {
+        if (!line.trim()) {
+          // Inline code cannot span a blank line.
+          mathState.inlineCodeDelimiterLength = null;
+          return line;
+        }
+
+        // A line outside the list item ends the item's fence.
+        if (fence && indent >= listColumn) {
+          const text = " ".repeat(indent - listColumn) + line.trimStart();
+          if (isClosingFence(text, fence)) {
+            fence = null;
+          }
+          return line;
+        }
+
+        listColumn = Math.min(listColumn, indent);
+        if (indent >= listColumn + 4) {
+          return line;
+        }
+
+        const item = LIST_ITEM_RE.exec(line)?.[0];
+        if (item) {
+          listColumn = columnWidth(item);
+          mathState.inlineCodeDelimiterLength = null;
+        }
+
+        const text = item ? line.slice(item.length) : line.trimStart();
+        fence = OPENING_FENCE_RE.exec(text)?.[1] ?? null;
+        if (fence) {
+          return line;
+        }
       }
-      if (
-        insideFence ||
-        (INDENTED_CODE_RE.test(line) && !mathState.openBlock)
-      ) {
-        return line;
-      }
+
       const converted = convertLatexDelimitersInLine(line, mathState);
+      if (!mathState.openBlock) {
+        // Only a delimiter at the end of its line starts a display formula.
+        const startsFormula = converted.line.trimEnd().endsWith("$$");
+        formulaColumn =
+          listColumn > 0 && startsFormula ? Math.max(indent, listColumn) : 0;
+      } else if (line.trim() && indent < formulaColumn) {
+        // A less indented line would end the list item before the closing "$$"
+        // and turn the rest of the message into a formula.
+        converted.line = " ".repeat(formulaColumn - indent) + converted.line;
+      }
       mathState = converted.state;
       return converted.line;
     })

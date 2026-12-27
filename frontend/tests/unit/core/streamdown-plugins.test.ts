@@ -221,6 +221,24 @@ test("sanitize step preserves legitimate artifact HTML", () => {
   expect(html).toContain('width="100"');
 });
 
+test("renders LaTeX delimiters inside nested list items", () => {
+  const html = renderSharedMarkdown(
+    [
+      "1. **Solve**",
+      "    - The root is \\(x_1\\).",
+      "",
+      "    \\[",
+      "    x = 1",
+      "    \\]",
+      "",
+      "2. Next",
+    ].join("\n"),
+  );
+  expect(html.match(/class="katex"/g)).toHaveLength(2);
+  expect(html.match(/class="katex-display"/g)).toHaveLength(1);
+  expect(html).not.toContain("(x_1)");
+});
+
 test("sanitize step does not break KaTeX math rendering", () => {
   const html = renderArtifactMarkdown(
     ["Inline $x^2$ math", "", "$$", "E=mc^2", "$$"].join("\n"),

@@ -152,6 +152,71 @@ test("normalizeStreamdownMathMarkdown leaves fenced and indented code untouched"
   expect(normalizeStreamdownMathMarkdown(input)).toBe(expected);
 });
 
+test("normalizeStreamdownMathMarkdown converts math in nested list items", () => {
+  const input = [
+    "1. Press ` to open:",
+    "    - The root is \\(x_1\\).",
+    "\t- Tab \\(x_2\\)",
+    "",
+    "    \\[",
+    "    x = 1",
+    "\\]",
+    "",
+    "2. Next \\(y\\)",
+  ].join("\n");
+  const expected = [
+    "1. Press ` to open:",
+    "    - The root is $x_1$.",
+    "\t- Tab $x_2$",
+    "",
+    "    $$",
+    "    x = 1",
+    "    $$",
+    "",
+    "2. Next $y$",
+  ].join("\n");
+  expect(normalizeStreamdownMathMarkdown(input)).toBe(expected);
+});
+
+test("normalizeStreamdownMathMarkdown leaves code in list items untouched", () => {
+  const code = [
+    "- Item",
+    "",
+    "      \\(indented\\)",
+    "",
+    "    - ~~~tex",
+    "      \\(tilde\\)",
+    "      ~~~",
+    "    ````md",
+    "    ```tex",
+    "    \\(`nested`\\)",
+    "    ```",
+    "    ````",
+    "",
+    "Outside",
+    "",
+    "    \\(top level\\)",
+    "",
+  ].join("\n");
+  expect(normalizeStreamdownMathMarkdown(`${code}\\(x\\)`)).toBe(`${code}$x$`);
+});
+
+test("normalizeStreamdownMathMarkdown stays linear on long marker runs", () => {
+  // Takes a few milliseconds per line. Rescanning the rest of the line for
+  // every marker or backtick would take seconds to minutes.
+  for (const line of [
+    "- ".repeat(200_000) + "x",
+    "- 1. * ".repeat(100_000) + "x",
+    "- " + " ".repeat(200_000) + "x",
+    "`".repeat(200_000) + " x`",
+  ]) {
+    const start = performance.now();
+    const result = normalizeStreamdownMathMarkdown(`\\(y\\)\n\n${line}`);
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(result).toBe(`$y$\n\n${line}`);
+  }
+});
+
 test("compactDisplayMathBlocks keeps display math as display math", () => {
   const input = ["Before", "$$", "x", "=", "y", "$$", "After"].join("\n");
   const expected = ["Before", "$$", "x = y", "$$", "After"].join("\n");
