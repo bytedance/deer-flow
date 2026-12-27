@@ -78,6 +78,7 @@ import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, override
 from urllib.parse import urlsplit
 
@@ -420,7 +421,7 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
             # equivalent for cycle detection, as in ASCII searches.
             return _search_signature(args, " ".join(query.lower().split()))
         feat = _extract_jitter_feature(tool_calls)
-        return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
+        return _search_signature(args, " ".join(sorted(feat[1]))) if feat else None
     if name in {"grep", "glob"}:
         path = _tool_file_path(tc) or ""
         pattern = str(args.get("pattern") or "")
@@ -449,10 +450,15 @@ _CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 �
 _EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
 
 
+def _search_filter_scope(args: dict) -> str | None:
+    # A provider can override the requested result count. When a larger
+    # request actually returns more results, the result hash records progress.
+    filters = {k: v for k, v in args.items() if k not in {"query", "max_results"} and v is not None}
+    return _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else None
+
+
 def _search_signature(args: dict, query: str) -> str:
-    filters = {k: v for k, v in args.items() if k != "query" and v is not None}
-    scope = _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else ""
-    return f"web_search:{scope}:{query}"
+    return f"web_search:{_search_filter_scope(args) or ''}:{query}"
 
 
 def _has_quoted_phrase(query: str) -> bool:
@@ -472,12 +478,29 @@ def _trim_cjk_qualifier(word: str) -> str:
     return core if len(core) >= 2 and _CJK_KANA_RE.fullmatch(core) else word
 
 
+def _grep_glob_key(pattern: str) -> str:
+    # Match sandbox.search.path_matches: a bare name matches at any depth.
+    # Check for a slash before dropping "." so ./*.py stays root-only.
+    parts = PurePosixPath(pattern).parts if "/" in pattern else ("**", pattern)
+    normalized: list[str] = []
+    for part in parts:
+        if part == "**" and normalized and normalized[-1] == "**":
+            continue
+        normalized.append(part)
+    return "grep:" + "/".join(normalized)
+
+
 def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
-    """Group CJK retries once at admission, without weakening cycle detection."""
+    """Compare retries within the same search filters, preserving CJK query grouping."""
     args, _ = _normalize_tool_call_args(call.get("args", {}))
+    if call.get("name") == "grep":
+        # Different file sets can produce identical empty results under one root.
+        glob = args.get("glob")
+        return _grep_glob_key(glob) if isinstance(glob, str) else None
     query = str(args.get("query") or "")
     if not _CJK_SEARCH_RE.search(query):
-        return None
+        # Token similarity already compares these queries. A new time range is a new search.
+        return _search_filter_scope(args)
     if _has_quoted_phrase(query):
         return _search_signature(args, " ".join(query.split()))
 
@@ -534,6 +557,11 @@ class _CallObservation:
     is_error: bool = False
     error_signature: str | None = None
     failed_tools: frozenset[str] = frozenset()
+    # (tool, call hash, result hash) of each successful call in the batch.
+    successes: frozenset[tuple[str, str, str]] = frozenset()
+    # Tools with a success that was new when the batch settled. Decided once, so
+    # it cannot change when the earlier call leaves the window.
+    new_success_tools: frozenset[str] = frozenset()
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
     search_key: str | None = None
@@ -547,6 +575,8 @@ class _CallObservation:
             return False
         if tool == "web_search" and not self.is_error:
             return self.search_key == current.search_key
+        if tool == "grep" and not self.is_error and self.search_key != current.search_key:
+            return False
         return _compatible_identifiers(prior, tokens)
 
     @property
@@ -634,6 +664,7 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
         any_error = False
         error_sigs: list[str] = []
         failed_tools: set[str] = set()
+        successes: set[tuple[str, str, str]] = set()
         tool_error_pairs: set[tuple[str, str]] = set()
         for occurrence in occurrences:
             result = occurrence.result
@@ -657,6 +688,8 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
                     error_sigs.append(sig)
                     if call_name:
                         tool_error_pairs.add((call_name, sig))
+            elif call_name:
+                successes.add((call_name, _hash_tool_calls([call]), result_hash))
             if result.status == "success" and not is_err and call_name in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
@@ -672,6 +705,7 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             is_error=any_error,
             error_signature=merged_err_sig,
             failed_tools=frozenset(failed_tools),
+            successes=frozenset(successes),
             tool_error_signatures=tuple(sorted(tool_error_pairs)),
             settled=(len(outcomes) == len(ids)),
         )
@@ -1265,9 +1299,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     continue
                 if tool_name not in entry.tool_names:
                     continue
-                # Attribute errors strictly to the paired tool that failed; if
-                # *tool_name* succeeded in a mixed batch, reset its streak.
-                if tool_name not in entry.failed_tools:
+                # Attribute errors strictly to the paired tool that failed. A
+                # parallel success of *tool_name* resets its streak too, unless it
+                # only repeats an earlier call with the same result.
+                if tool_name not in entry.failed_tools or tool_name in entry.new_success_tools:
                     break
                 sigs_for_tool = [sig for t_name, sig in entry.tool_error_signatures if t_name == tool_name]
                 if not sigs_for_tool:
@@ -1395,7 +1430,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             history = self._history.get(scope_key)
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
                 # Keep the grouping chosen before this call ran.
-                history[-1] = replace(previous, search_key=history[-1].search_key)
+                seen = {item for entry in history[:-1] for item in entry.successes}
+                history[-1] = replace(
+                    previous,
+                    search_key=history[-1].search_key,
+                    new_success_tools=frozenset(item[0] for item in previous.successes - seen),
+                )
             if not tool_calls:
                 return None
 
@@ -1423,7 +1463,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 tool_names=tool_names_tuple,
                 jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
-                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] == "web_search" else None,
+                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep"} else None,
             )
             history.append(observation)
             if len(history) > self.window_size:

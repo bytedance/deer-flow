@@ -44,16 +44,28 @@ describe("skill card presentation", () => {
     }
   });
 
-  it("falls back to source metadata for uncurated public skills", () => {
-    for (const name of [...publicSkillNames, "new-public-skill"]) {
-      if (Object.hasOwn(builtinSkillPresentation, name)) continue;
-      const source = skill(name);
-      expect(presentSkill(source, "zh-CN")).toEqual({
-        title: source.name,
-        description: source.description,
-        icon: undefined,
-      });
+  it("defines curated zh-CN metadata for every public skill", () => {
+    const uncuratedNames = publicSkillNames.filter(
+      (name) => !Object.hasOwn(builtinSkillPresentation, name),
+    );
+    expect(uncuratedNames).toEqual([]);
+    for (const name of publicSkillNames) {
+      const presented = presentSkill(skill(name), "zh-CN");
+      expect(presented.title).not.toBe(name);
+      expect(presented.description).not.toBe(
+        "Current description from the skill manifest.",
+      );
+      expect(presented.icon).toBeDefined();
     }
+  });
+
+  it("falls back to source metadata for uncurated public skills", () => {
+    const source = skill("new-public-skill");
+    expect(presentSkill(source, "zh-CN")).toEqual({
+      title: source.name,
+      description: source.description,
+      icon: undefined,
+    });
   });
 
   it.each(["custom", "integrations", "legacy"])(

@@ -47,7 +47,7 @@ Expected. A failed subagent is an ordinary tool result; the parent run does not 
 
 ### Status `failed` with the error `Reached max_turns=N`
 
-The turns ran out and the last assistant message had no usable text; the result reads `Task failed (capped: turn budget). Error: Reached max_turns=N`. Same fix as above.
+The turns ran out and the last assistant message had no usable text; the result reads `Task failed (capped: turn budget). Error: Reached max_turns=N`. With more than one turn, this usually means the model kept calling tools on its last turn although it was told to write its report. An agent with `max_turns: 1` is not told, so a reply that only calls a tool is enough. Same fix as above.
 
 ## Capacity and limits
 

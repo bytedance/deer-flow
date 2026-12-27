@@ -449,11 +449,16 @@ class ScheduledTaskRunRepository:
         evaluator's reason is deliberately not the summary; it stays in
         ``goal_verdict``.
         """
-        number = run_number_expression(ScheduledTaskRunRow).label("run_number")
-        stmt = select(ScheduledTaskRunRow, number, RunRow.total_tokens, RunRow.last_ai_message).outerjoin(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id).where(ScheduledTaskRunRow.task_id == task_id)
+        # Pick the page before counting launches for each row. Otherwise SQLite
+        # can run the correlated count for every occurrence it considers while sorting.
+        order = (ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+        ids = select(ScheduledTaskRunRow.id).where(ScheduledTaskRunRow.task_id == task_id)
         if status is not None:
-            stmt = stmt.where(ScheduledTaskRunRow.status == status)
-        stmt = stmt.order_by(ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc()).limit(limit).offset(offset)
+            ids = ids.where(ScheduledTaskRunRow.status == status)
+        page = ids.order_by(*order).limit(limit).offset(offset).subquery()
+        number = run_number_expression(ScheduledTaskRunRow).label("run_number")
+        stmt = select(ScheduledTaskRunRow, number, RunRow.total_tokens, RunRow.last_ai_message).join(page, page.c.id == ScheduledTaskRunRow.id)
+        stmt = stmt.outerjoin(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id).order_by(*order)
         async with self._sf() as session:
             result = await session.execute(stmt)
             rows = []

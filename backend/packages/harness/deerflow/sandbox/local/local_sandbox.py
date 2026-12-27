@@ -25,7 +25,7 @@ from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
+from deerflow.sandbox.search import GrepCoverage, GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
 from deerflow.utils.atomic_write import publish_bytes_atomically
 
 logger = logging.getLogger(__name__)
@@ -1553,6 +1553,7 @@ class LocalSandbox(Sandbox):
         literal: bool = False,
         case_sensitive: bool = False,
         max_results: int = 100,
+        coverage: GrepCoverage | None = None,
     ) -> tuple[list[GrepMatch], bool]:
         user_data = self._is_user_data_path(path)
         try:
@@ -1570,6 +1571,7 @@ class LocalSandbox(Sandbox):
                         relative_prefix=child,
                         user_data=user_data,
                         display_line=self._grep_line_with_virtual_paths,
+                        coverage=coverage,
                     )
                     results.extend(GrepMatch(path=f"{path.rstrip('/')}/{child}/{Path(match.path).relative_to(root).as_posix()}", line_number=match.line_number, line=match.line) for match in matches)
                     if len(results) > max_results:
@@ -1585,6 +1587,7 @@ class LocalSandbox(Sandbox):
                 max_results=max_results,
                 user_data=user_data,
                 display_line=self._grep_line_with_virtual_paths,
+                coverage=coverage,
             )
         except OSError as e:
             if e.filename is None:

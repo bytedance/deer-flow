@@ -8,7 +8,7 @@ import html
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
@@ -36,6 +36,10 @@ from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
+from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+from deerflow.models.patched_mimo import PatchedChatMiMo
+from deerflow.models.patched_minimax import PatchedChatMiniMax
+from deerflow.models.patched_stepfun import PatchedChatStepFun
 from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
@@ -185,6 +189,37 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
+def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
+    """Select the run model's replay counter and its release identity together."""
+    bound_kwargs: dict[str, Any] = {}
+    seen_bindings: set[int] = set()
+    while isinstance(model, RunnableBinding) and id(model) not in seen_bindings:
+        seen_bindings.add(id(model))
+        # Outer bindings pass their options as invocation kwargs to inner ones.
+        bound_kwargs = {**model.kwargs, **bound_kwargs}
+        model = model.bound
+
+    if isinstance(model, VllmChatModel):
+        if not model.replays_reasoning(**bound_kwargs):
+            return None
+        return "vllm_reasoning_v2", count_tokens_with_replayed_reasoning
+    if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
+        return None
+    if model._use_responses_api({**model._default_params, **bound_kwargs}):
+        return None
+
+    # These adapters send only reasoning_content, even if a vLLM reasoning alias is present.
+    skip_fallback = isinstance(model, PatchedChatDeepSeek)
+
+    def pick_reasoning(fields: Mapping[str, Any]) -> Any:
+        if skip_fallback and fields.get("deerflow_error_fallback"):
+            return None
+        return fields.get("reasoning_content")
+
+    mode = "reasoning_content_skip_fallback_v2" if skip_fallback else "reasoning_content_v2"
+    return mode, partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
+
+
 class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     """Summarization middleware with pre-compression hook dispatch."""
 
@@ -202,15 +237,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
-        run_model = self.model
-        seen_bindings: set[int] = set()
-        while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
-            seen_bindings.add(id(run_model))
-            run_model = run_model.bound
-        if "token_counter" not in kwargs and isinstance(run_model, VllmChatModel) and run_model.replays_reasoning():
-            self.token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self.token_counter)
-            self._partial_token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self._partial_token_counter)
+        self._reasoning_count_mode: str | None = None
+        if "token_counter" not in kwargs and (replay := _reasoning_counter(self.model)) is not None:
+            self._reasoning_count_mode, count_replay = replay
+            self.token_counter = partial(count_replay, token_counter=self.token_counter)
             # Preserve LangChain's unscaled suffix estimate.
+            self._partial_token_counter = partial(count_replay, token_counter=self._partial_token_counter)
         self._task_continuity_config = task_continuity_config if task_continuity_config is not None and task_continuity_config.enabled is True else None
         self._before_summarization_hooks = before_summarization or []
         # Model-ownership state. The model that actually executes the run is selected
@@ -274,7 +306,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 return [plain_size(child) for child in value]
             return value
 
-        return {
+        policy: dict[str, object] = {
             "trigger": plain_size(self.trigger),
             "keep": plain_size(self.keep),
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
@@ -293,6 +325,9 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             "profile_model": self._anchor_model_name,
             "task_continuity": self._task_continuity_config.model_dump(mode="json") if self._task_continuity_config is not None else None,
         }
+        if self._reasoning_count_mode is not None:
+            policy["reasoning_count_mode"] = self._reasoning_count_mode
+        return policy
 
     def _tag_nostream(self, model: Any) -> Any:
         """Return a copy of ``model`` carrying TAG_NOSTREAM without clobbering tags.

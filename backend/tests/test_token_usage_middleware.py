@@ -10,7 +10,13 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
 from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_data
-from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
+from deerflow.agents.middlewares.todo_middleware import (
+    TODO_REMINDER_MESSAGE_NAME,
+    TodoMiddleware,
+    _build_todo_cleared_notice,
+    _build_todo_reminder,
+    is_todo_reminder_message,
+)
 from deerflow.agents.middlewares.token_usage_middleware import (
     TOKEN_USAGE_ATTRIBUTION_KEY,
     TokenUsageMiddleware,
@@ -328,14 +334,35 @@ class TestTokenUsageMiddleware:
         ("between", "attributed"),
         [
             # DurableContextMiddleware persists this right before the reply.
-            (HumanMessage(content="<durable_context_data/>", additional_kwargs={"hide_from_ui": True, "durable_context_data": True}), True),
+            ([HumanMessage(content="<durable_context_data/>", additional_kwargs={"hide_from_ui": True, "durable_context_data": True})], True),
+            # TodoMiddleware persists a reminder when state["todos"] diverges from visible write_todos.
+            ([_build_todo_reminder("- [in_progress] Finish task", edited_after_write=False)], True),
+            # TodoMiddleware persists a clear notice when todos are emptied after a visible plan.
+            ([_build_todo_cleared_notice()], True),
+            # Both persisted middleware updates can sit between the tool result and the reply.
+            (
+                [
+                    HumanMessage(content="<durable_context_data/>", additional_kwargs={"hide_from_ui": True, "durable_context_data": True}),
+                    _build_todo_reminder("- [in_progress] Finish task", edited_after_write=True),
+                ],
+                True,
+            ),
             # A steer receipt: attribute_deferred_subagent_usage owns this usage.
-            (HumanMessage(content="Also check the tests."), False),
+            ([HumanMessage(content="Also check the tests.")], False),
+            # A caller-supplied message reusing the reminder name/hidden flag still ends the walk.
+            ([HumanMessage(content="Also check the tests.", name=TODO_REMINDER_MESSAGE_NAME, additional_kwargs={"hide_from_ui": True})], False),
         ],
-        ids=["durable-context-update", "user-message"],
+        ids=[
+            "durable-context-update",
+            "todo-reminder",
+            "todo-cleared-notice",
+            "durable-context-and-todo-reminder",
+            "user-message",
+            "forged-todo-reminder",
+        ],
     )
-    def test_subagent_usage_reaches_its_dispatch_only_across_a_durable_context_update(self, between, attributed):
-        assert is_durable_context_data(between) is attributed
+    def test_subagent_usage_reaches_its_dispatch_only_across_persisted_middleware_updates(self, between, attributed):
+        assert all(is_durable_context_data(msg) or is_todo_reminder_message(msg) for msg in between) is attributed
         middleware = TokenUsageMiddleware()
         dispatch = AIMessage(
             id="dispatch",
@@ -350,7 +377,7 @@ class TestTokenUsageMiddleware:
                 tool_call_id="task:1",
                 additional_kwargs={SUBAGENT_TOKEN_USAGE_KEY: {"input_tokens": 9000, "output_tokens": 1000, "total_tokens": 10000}},
             ),
-            between,
+            *between,
             AIMessage(id="reply", content="done"),
         ]
 

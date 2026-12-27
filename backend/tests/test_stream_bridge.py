@@ -23,7 +23,7 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # RedisStreamBridge is no longer re-exported from deerflow.runtime (redis is an
 # optional extra; see the NOTE in runtime/stream_bridge/__init__.py). Import it
 # directly from the submodule.
-from deerflow.runtime.stream_bridge.redis import RedisStreamBridge
+from deerflow.runtime.stream_bridge.redis import _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
 
 _INVALID_NUMERIC_REDIS_CURSORS = [
     pytest.param("9" * 5000 + "-0", id="oversized-milliseconds"),
@@ -116,6 +116,9 @@ class _FakeRedis:
     def _has_end_marker(self, stream_key):
         return any(fields.get("kind") == "end" for _event_id, fields in self.streams.get(stream_key, []))
 
+    def _end_already_present(self, stream_key, legacy_scan_enabled):
+        return self._tail_is_end(stream_key) or (int(legacy_scan_enabled) and self._has_end_marker(stream_key))
+
     async def eval(self, script, numkeys, *args):
         # Redis executes a Lua script atomically. Keep the fake's assertion
         # surface faithful even though individual emulated commands yield.
@@ -125,12 +128,15 @@ class _FakeRedis:
     async def _eval(self, script, numkeys, *args):
         keys = args[:numkeys]
         values = args[numkeys:]
-        if numkeys == 2 and not values:
-            tracking_key, active_key = keys
+        if script == _RECOVER_EXPIRED_PRODUCER_SCRIPT:
+            tracking_key, active_key, stream_key = keys
+            (legacy_scan_enabled,) = values
             if active_key in self.values:
                 return 0
             if tracking_key not in self.values:
                 return 2
+            if stream_key in self.streams and not self._end_already_present(stream_key, legacy_scan_enabled):
+                await self.xadd(stream_key, {"kind": "end", "event": "", "data": ""})
             self.values.pop(tracking_key, None)
             self.deleted.append(tracking_key)
             return 1
@@ -156,7 +162,7 @@ class _FakeRedis:
             if kind == "end" and stream_key not in self.streams:
                 return 2
             if kind == "end":
-                if self._tail_is_end(stream_key) or (int(legacy_scan_enabled) and self._has_end_marker(stream_key)):
+                if self._end_already_present(stream_key, legacy_scan_enabled):
                     return 1
             elif self._tail_is_end(stream_key):
                 return 1
@@ -192,7 +198,7 @@ class _FakeRedis:
             if self.values.get(active_key) != token or self.values.get(tracking_key) != token:
                 return 0
             if kind == "end":
-                if self._tail_is_end(stream_key) or (int(legacy_scan_enabled) and self._has_end_marker(stream_key)):
+                if self._end_already_present(stream_key, legacy_scan_enabled):
                     return 1
             elif self._tail_is_end(stream_key):
                 return 1
@@ -1203,6 +1209,7 @@ async def test_redis_recovery_cleanup_deletes_only_expired_tracking_marker():
     await bridge.finish_producer_lease(run_id)
     assert await bridge.cleanup_expired_producer(run_id) is True
     assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.untracked
+    assert not await bridge.stream_exists(run_id)
     await bridge.cleanup(run_id)
 
 
@@ -2673,6 +2680,39 @@ async def test_redis_integration_end_is_idempotent_across_independent_clients():
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
+async def test_redis_integration_expired_producer_recovery_preserves_replay(real_redis_bridge):
+    bridge = real_redis_bridge
+    client = bridge._redis
+    run_id = "integ-expired-producer"
+    key = bridge._stream_key(run_id)
+    peer = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=bridge._key_prefix, queue_maxsize=2)
+    try:
+        await bridge.publish(run_id, "metadata", {})
+        await peer.cleanup_expired_producer(run_id)
+        await bridge.start_producer_lease(run_id)
+        assert not await peer.cleanup_expired_producer(run_id)
+        await bridge.publish(run_id, "values", {"tail": True})
+        await bridge.finish_producer_lease(run_id)
+        before = await client.xrange(key)
+        assert [fields["kind"] for _, fields in before] == ["event", "event"]
+        await client.expire(key, 60)
+
+        await asyncio.gather(bridge.cleanup_expired_producer(run_id), peer.cleanup_expired_producer(run_id))
+        entries = await client.xrange(key)
+        assert entries[:-1] == before
+        assert entries[-1][1]["kind"] == "end"
+        assert 0 < await client.ttl(key) <= 60
+        assert await peer.producer_lease_state(run_id) == StreamProducerLeaseState.untracked
+        with anyio.fail_after(2):
+            assert [entry async for entry in peer.subscribe(run_id, last_event_id=before[-1][0])] == [END_SENTINEL]
+    finally:
+        await bridge.finish_producer_lease(run_id)
+        await peer.close()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
 async def test_redis_integration_recovery_end_cannot_race_active_owner(real_redis_bridge):
     """Recovery may append END only after the valid producer's lease is released."""
     from redis.asyncio import Redis
@@ -2779,6 +2819,9 @@ async def test_redis_integration_legacy_midstream_end_allows_data_but_deduplicat
         assert len(entries) == 3
         assert entries[-1][1]["event"] == "current-data"
         await bridge.publish_end(run_id)
+        if owned:
+            await bridge.finish_producer_lease(run_id)
+            await bridge.cleanup_expired_producer(run_id)
         assert await client.xrange(key) == entries
     finally:
         if owned:

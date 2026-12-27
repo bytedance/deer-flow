@@ -592,6 +592,52 @@ async def test_wait_survives_cleanup_with_real_bridge(cleanup_bridge, store_only
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("first", ["sse", "wait"])
+async def test_expired_producer_recovery_survives_other_readers(cleanup_bridge, first):
+    from app.gateway.services import sse_consumer, wait_for_run_completion
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    bridge = cleanup_bridge
+    bridge.producer_lease_recovery_enabled = True
+    run_id = "cleanup-gap"
+    store = MemoryRunStore()
+    await store.put(run_id, thread_id="cleanup-thread", status="success")
+    manager = RunManager(store=store)
+    record = await manager.get(run_id)
+
+    def subscribe():
+        return sse_consumer(bridge, record, _ConnectedRequest(), manager, apply_on_disconnect=False)
+
+    async def wait():
+        return await wait_for_run_completion(bridge, record, _ConnectedRequest(), manager, apply_on_disconnect=False)
+
+    slow = subscribe()
+    try:
+        await bridge.start_producer_lease(run_id)
+        await bridge.publish(run_id, "values", {"tail": True})
+        # Simulate a crash after the durable commit and before END.
+        await bridge.finish_producer_lease(run_id)
+        with anyio.fail_after(2):
+            tail = await anext(slow)
+            assert tail.startswith("event: values\n")
+            end = "event: end\ndata: null\n\n"
+            if first == "wait":
+                assert await wait()
+            else:
+                frames = [frame async for frame in subscribe()]
+                assert frames == [tail, ": heartbeat\n\n", end]
+
+            # Resume only after the first reader has cleaned the expired lease.
+            assert await anext(slow) == end
+            assert [frame async for frame in subscribe()] == [tail, end]
+            assert await wait()
+    finally:
+        await slow.aclose()
+        await manager.shutdown()
+
+
+@pytest.mark.anyio
 async def test_sse_terminalizes_retained_stream_after_producer_lease_expires():
     from app.gateway.services import sse_consumer
     from deerflow.runtime.runs.store.memory import MemoryRunStore
