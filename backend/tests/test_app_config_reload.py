@@ -219,6 +219,12 @@ def test_config_example_does_not_enable_empty_extensions_block_by_default():
     assert "extensions" not in config_data
 
 
+def test_config_example_persists_chat_history():
+    example = yaml.safe_load((Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8"))
+    assert example["database"]["backend"] == "sqlite"
+    assert example["run_events"]["backend"] == "db"
+
+
 def test_app_config_defaults_missing_database_to_sqlite(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     extensions_path = tmp_path / "extensions_config.json"
@@ -231,6 +237,7 @@ def test_app_config_defaults_missing_database_to_sqlite(tmp_path, monkeypatch):
 
     assert config.database.backend == "sqlite"
     assert config.database.sqlite_dir == ".deer-flow/data"
+    assert config.run_events.backend == "db"
 
 
 def test_app_config_preserves_config_yaml_extension_middlewares(tmp_path, monkeypatch):

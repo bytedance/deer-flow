@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from hashlib import sha256
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from deerflow_extension_api.agent_runs import AgentRunError
@@ -19,6 +20,9 @@ from deerflow.persistence.coordination.sql import PARENT_DELETING, TaskConflict,
 from deerflow.persistence.coordination.workers import THREAD_PREFIX, WAITING_EXECUTIONS, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN, is_interrupt_resume
 from deerflow.persistence.projects import ProjectNotAssignableError
 from deerflow.runtime.runs.manager import LEASE_ORPHAN_RECOVERY_ERROR, ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR
+
+if TYPE_CHECKING:
+    from deerflow.runtime.runs.manager import RunRecord
 
 logger = logging.getLogger(__name__)
 CANCEL_RESPONSE_TIMEOUT = 5
@@ -470,7 +474,7 @@ class CoordinationWorkers:
 
         event = await self.repo.wakeup_event(owner, task_id, event_key)
         if event is None:
-            await self.repo.suppress_wakeup(owner, task_id, event_key, attempt)
+            # A resume can still roll back. Only reconciliation retires stale events under the tree lock.
             return
         task = await self.repo.get(owner, task_id)
         waiting_for_input = event["event"] == "waiting_for_input"
@@ -541,7 +545,9 @@ class CoordinationWorkers:
                     # Recovery keeps an accepted reply across a temporary delete reservation or grant
                     # rotation. Direct rejections and stale replies roll back for an explicit retry.
                     if not (recovering and (str(exc) == PARENT_DELETING or await self._refresh_rotated_authority(owner, task_id, grant_id) is not None)):
-                        if not await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                        if await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                            self._recovery_wakeup.set()
+                        else:
                             logger.warning(
                                 "Declined rollback of unadmitted resume execution %s for task %s after %s rejection",
                                 execution["id"],
@@ -611,15 +617,14 @@ class CoordinationWorkers:
             artifacts = []
             result_text = None
             status = run.status
-            restart = run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
+            orphaned = run.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+            restart = run.stop_reason == WORKER_SHUTDOWN or (orphaned and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
             # Only clarification replies carry messages as well as a resume key.
             answering = execution["resume_key"] is not None and "messages" in execution["frozen_input"]
             if "expected_revision" in execution["frozen_input"]:
                 if not restart and status == "error" and run.error in (GRANT_REVOKED_ERROR, COORDINATOR_GRANT_STALE_ERROR):
                     await self.authority(owner, task_id)
                     restart = True
-                if restart and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
-                    continue
             elif restart or (answering and status == "error"):
                 state = await runs.coordination_recovery_checkpoint(thread_id=thread, run_id=run.run_id)
                 if state and state.get("checkpoint_id"):
@@ -649,13 +654,15 @@ class CoordinationWorkers:
                     else:
                         status = "delivery_failed"
                         result_text = str(exc)[:2000]
+            if restart and status not in WAITING_EXECUTIONS and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
+                continue
             if status == "success" and run.stop_reason:
                 status = "stopped"
             if status == WAITING_FOR_CLARIFICATION:
                 logger.info("Pausing worker inbox for task %s; thread has an unanswered question", task_id)
             if status not in ("success", *WAITING_EXECUTIONS) and result_text is None:
                 result_text = (run.error or (f"Stopped: {run.stop_reason}" if run.stop_reason else f"Worker run ended with status: {status}"))[:2000]
-            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text):
+            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text, orphaned=orphaned):
                 return  # The Coordinator's children are still running.
             self._recovery_wakeup.set()
 
@@ -717,24 +724,24 @@ class CoordinationWorkers:
                     await asyncio.sleep(0.25)
                 if driver.done():
                     driver.result()
-        turn, sequence = await self.repo.accept_chat(owner, task_id, key=key, content=content, question_execution=question_execution, allow_reopen=reopen, reopen_grant=reopen_grant)
+        turn, sequence, reused = await self.repo.accept_chat(owner, task_id, key=key, content=content, question_execution=question_execution, allow_reopen=reopen, reopen_grant=reopen_grant)
         if reopen_grant is not None:
             # Replaying a settled chat returns its run without reopening the task.
             run_id = turn[1]["run_id"] if turn is not None else await self.repo.run_for_input(owner, task_id, sequence)
             if run_id is not None:
-                return run_id
+                return run_id, reused
             runs, grant_id = await self.authority(owner, task_id)
         if turn is not None:
             run_id = await self._admit(runs, owner, task_id, turn, grant_id)
             self.watch(runs, owner, task_id, grant_id)
-            return run_id
+            return run_id, reused
         driver = self.watch(runs, owner, task_id, grant_id)
         while not (run_id := await self.repo.run_for_input(owner, task_id, sequence)):
             if driver.done():
                 driver.result()
                 raise HTTPException(409, "Input queued; the worker is waiting for an explicit response")
             await asyncio.sleep(0.25)
-        return run_id
+        return run_id, reused
 
     async def cancel(self, runs, owner, task_id, revision):
         # The fence cannot be rolled back, so a caller that may not stop runs
@@ -832,7 +839,12 @@ async def managed_task(request, thread_id):
     return await service.repo.task_for_thread(thread_id) if service is not None else None
 
 
-async def direct_worker_run(request, task_id, body, key):
+class DirectWorkerRun(NamedTuple):
+    record: "RunRecord"
+    reused: bool
+
+
+async def direct_worker_run(request, task_id, body, key) -> DirectWorkerRun:
     from app.gateway.deps import get_run_manager
 
     service, owner, live_runs = worker_context(request)
@@ -852,6 +864,7 @@ async def direct_worker_run(request, task_id, body, key):
             value = body.command["resume"]
             resume_key = key or uuid4().hex
             turn = await service.repo.replay_resume(owner, task_id, key=resume_key, value=value)
+            reused = turn is not None
             if turn is None:
                 current = (await service.repo.view(owner, task_id))["execution"]
                 if current is None or current["status"] != "waiting_for_input":
@@ -874,10 +887,10 @@ async def direct_worker_run(request, task_id, body, key):
             if not isinstance(identifier, str):
                 raise HTTPException(422, "Message ID must be a string")
             chat_key = "chat:" + sha256(identifier.encode()).hexdigest()
-            run_id = await service.direct_chat(live_runs, owner, task_id, chat_key, content)
+            run_id, reused = await service.direct_chat(live_runs, owner, task_id, chat_key, content)
         record = await get_run_manager(request).get(run_id, user_id=owner)
         if record is None:
             raise HTTPException(503, "Worker run is unavailable")
-        return record
+        return DirectWorkerRun(record, reused)
     except (TaskNotFound, TaskConflict, AgentRunError) as exc:
         raise worker_error(exc) from exc
