@@ -23,13 +23,14 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
+from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from deerflow.config.credentials_key import CredentialsCipher
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp import oauth_store
-from deerflow.mcp.oauth import McpOAuthReauthorizationRequired, OAuthTokenManager
+from deerflow.mcp.oauth import McpOAuthReauthorizationRequired, OAuthTokenManager, build_oauth_tool_interceptor
 from deerflow.mcp.oauth_store import (
     DelegatedOAuthContext,
     McpOAuthTokenKey,
@@ -298,6 +299,96 @@ async def test_changed_seed_wins_over_the_stored_rotation(session_factory, ciphe
     assert endpoint.refresh_requests == ["refresh-0", "replacement-seed", "refresh-2"]
     (row,) = _rows(session_factory)
     assert row.config_fingerprint == oauth_config_fingerprint(changed.mcp_servers[SERVER].oauth)
+
+
+@pytest.mark.parametrize("miss_write", [False, True])
+def test_cancelled_tool_call_preserves_the_shared_rotation(session_factory, cipher, endpoint, monkeypatch, miss_write):
+    manager = _replica(session_factory, cipher)
+    interceptor = build_oauth_tool_interceptor(_config(), token_manager=manager)
+    if miss_write:
+        _fail_next_writes(manager._token_store, monkeypatch)
+        monkeypatch.setattr("deerflow.mcp.oauth._UNSAVED_ROTATION_RETRY_SECONDS", 0.0)
+
+    async def tool(request):
+        pytest.fail("a cancelled run must not invoke the tool")
+
+    async def call():
+        owner = asyncio.current_task()
+        handle = endpoint.handle
+
+        async def rotate_then_cancel(request):
+            response = handle(request)  # The provider has already consumed refresh-0.
+            owner.cancel()
+            deliver = asyncio.Event()
+            asyncio.get_running_loop().call_soon(deliver.set)
+            await deliver.wait()
+            return response
+
+        with monkeypatch.context() as patch:
+            patch.setattr(endpoint, "handle", rotate_then_cancel)
+            await interceptor(MCPToolCallRequest(name="lookup", args={}, server_name=SERVER), tool)
+
+    # A sync wrapper closes its loop as soon as the cancelled call returns.
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(call())
+    assert endpoint.refresh_token == "refresh-1"
+    if miss_write:
+        assert _rows(session_factory)[0].refresh_token_enc is None
+        assert asyncio.run(manager.get_authorization_header(SERVER)) == "Bearer access-1"
+
+    (row,) = _rows(session_factory)
+    assert (row.version, row.refresh_lease_owner) == (1, None)
+    assert cipher.decrypt_text(row.refresh_token_enc) == "refresh-1"
+    _expire_access_tokens()
+    assert asyncio.run(_replica(session_factory, cipher).get_authorization_header(SERVER)) == "Bearer access-2"
+    assert endpoint.refresh_requests == ["refresh-0", "refresh-1"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_owner_renews_until_save_finishes_but_waiters_can_leave(session_factory, cipher, endpoint, monkeypatch):
+    manager = _replica(session_factory, cipher)
+    store = manager._token_store
+    save, renew = store.save, store.renew
+    loop = asyncio.get_running_loop()
+    saving, renewed = asyncio.Event(), asyncio.Event()
+    cancelled, release = threading.Event(), threading.Event()
+
+    def held_save(*args, **kwargs):
+        loop.call_soon_threadsafe(saving.set)
+        assert release.wait(10), "test did not release the token write"
+        return save(*args, **kwargs)
+
+    def observed_renew(*args):
+        after_cancel = cancelled.is_set()
+        result = renew(*args)
+        if result and after_cancel:
+            loop.call_soon_threadsafe(renewed.set)
+        return result
+
+    monkeypatch.setattr(store, "save", held_save)
+    monkeypatch.setattr(store, "renew", observed_renew)
+    # Speed up renewal ticks without letting a slow runner expire the lease.
+    monkeypatch.setattr("deerflow.persistence.mcp_oauth_tokens.sql.db_now", lambda dialect: sa.literal(_Clock.current.timestamp()))
+    monkeypatch.setattr(oauth_store, "REFRESH_LEASE_SECONDS", 0.3)
+    owner = asyncio.create_task(manager.get_authorization_header(SERVER))
+    try:
+        await asyncio.wait_for(saving.wait(), 5)
+        owner.cancel()
+        cancelled.set()
+        await asyncio.wait_for(renewed.wait(), 5)
+        assert not owner.done()
+        waiter = asyncio.create_task(manager.get_authorization_header(SERVER))
+        loop.call_soon(waiter.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 5)
+        owner.cancel()
+    finally:
+        release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+    assert owner.cancelled()
+    peer = _replica(session_factory, cipher)
+    assert await asyncio.wait_for(peer.get_authorization_header(SERVER), 5) == "Bearer access-1"
+    assert endpoint.refresh_requests == ["refresh-0"]
 
 
 def test_concurrent_refresh_across_replicas_makes_one_token_request(session_factory, cipher, endpoint, monkeypatch):
