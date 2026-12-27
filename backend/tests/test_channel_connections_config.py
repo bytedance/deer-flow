@@ -1,6 +1,9 @@
 """Tests for user-facing IM channel connection configuration."""
 
-from deerflow.config.channel_connections_config import ChannelConnectionsConfig
+import pytest
+from pydantic import ValidationError
+
+from deerflow.config.channel_connections_config import BindingCodeChannelConnectionConfig, ChannelConnectionsConfig
 
 
 def test_channel_connections_disabled_by_default():
@@ -62,3 +65,36 @@ def test_provider_status_reports_disabled_and_unknown_providers():
     assert config.provider_status("wechat") == {"enabled": False, "configured": False}
     assert config.provider_status("wecom") == {"enabled": False, "configured": False}
     assert config.provider_status("unknown") == {"enabled": False, "configured": False}
+
+
+@pytest.mark.parametrize("binding", [{"enabled": True}, BindingCodeChannelConnectionConfig(enabled=True)], ids=["mapping", "model"])
+def test_provider_config_preserves_known_fields_and_validates_generic_binding_settings(binding):
+    config = ChannelConnectionsConfig(
+        enabled=True,
+        **{"catalog-test": binding, "malformed": {"enabled": "invalid"}, "telegram": {"enabled": True, "bot_username": "fixture_bot"}},
+    )
+    assert config.provider_status("catalog-test") == {"enabled": True, "configured": True}
+    assert config.provider_status("malformed") == {"enabled": False, "configured": False}
+    assert config.provider_status("enabled") == {"enabled": False, "configured": False}
+    assert config.telegram.bot_username == "fixture_bot"
+
+
+def test_qq_connection_configuration_is_opt_in():
+    assert ChannelConnectionsConfig().provider_status("qq") == {
+        "enabled": False,
+        "configured": False,
+    }
+    configured = ChannelConnectionsConfig.model_validate({"enabled": True, "qq": {"enabled": True}})
+    assert configured.provider_status("qq") == {"enabled": True, "configured": True}
+    assert configured.require_bound_identity is True
+
+
+def test_notification_locale_defaults_to_english():
+    assert ChannelConnectionsConfig().notification_locale == "en-US"
+    assert ChannelConnectionsConfig.model_validate({"notification_locale": "zh-CN"}).notification_locale == "zh-CN"
+
+
+@pytest.mark.parametrize("value", ["fr-FR", "zh", "en", "", None, 1])
+def test_notification_locale_accepts_only_the_ui_languages(value):
+    with pytest.raises(ValidationError):
+        ChannelConnectionsConfig.model_validate({"notification_locale": value})

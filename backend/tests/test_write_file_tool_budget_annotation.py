@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from pydantic import BaseModel
 
 from deerflow.config.app_config import AppConfig, ModelConfig, SandboxConfig, ToolConfig
@@ -70,6 +71,14 @@ def test_extract_max_tokens_various_inputs():
     assert _extract_max_tokens(mock_with) == 8000
 
 
+@pytest.mark.parametrize("max_tokens", [float("inf"), float("-inf"), float("nan")], ids=["inf", "negative-inf", "nan"])
+def test_extract_max_tokens_rejects_non_finite_values(max_tokens):
+    """Non-finite caps are unusable for every supported config representation."""
+    assert _extract_max_tokens({"max_tokens": max_tokens}) is None
+    assert _extract_max_tokens(SimpleNamespace(max_tokens=max_tokens)) is None
+    assert _extract_max_tokens(ModelConfig(name="test", model="m", use="u", max_tokens=max_tokens)) is None
+
+
 def test_clone_tool_with_description_preserves_singleton():
     """Verify _clone_tool_with_description returns an isolated copy and keeps original unchanged."""
     original_desc = write_file_tool.description
@@ -105,6 +114,34 @@ def test_get_available_tools_with_model_config_lacking_max_tokens():
     write_tool = next((t for t in tools if t.name == "write_file"), None)
     assert write_tool is not None
     assert "PER-RESPONSE BUDGET:" not in write_tool.description
+
+
+@pytest.mark.parametrize(
+    "yaml_max_tokens",
+    [
+        ".inf",
+        "-.inf",
+        ".nan",
+        pytest.param("1.0e+308", id="huge-finite-float"),
+        pytest.param("1" + "0" * 400, id="huge-integer"),
+        pytest.param('"' + "1" + "0" * 400 + '"', id="huge-integer-string"),
+    ],
+)
+@pytest.mark.parametrize("use_chat_model", [False, True], ids=["profile", "constructed-model"])
+def test_get_available_tools_omits_unusable_budget(yaml_max_tokens, use_chat_model):
+    """Non-finite or overflowing caps must not abort assembly or produce a hint."""
+    baseline_desc = write_file_tool.description
+    max_tokens = yaml.safe_load(f"max_tokens: {yaml_max_tokens}")["max_tokens"]
+    model = ModelConfig(name="budget-model", model="m", use="u", max_tokens=4096 if use_chat_model else max_tokens)
+    config = _build_minimal_app_config([model])
+    chat_model = SimpleNamespace(max_tokens=max_tokens) if use_chat_model else None
+
+    tools = get_available_tools(model_name="budget-model", app_config=config, include_mcp=False, chat_model=chat_model)
+    write_tool = next(t for t in tools if t.name == "write_file")
+
+    assert "PER-RESPONSE BUDGET:" not in write_tool.description
+    assert write_tool.description == baseline_desc
+    assert write_file_tool.description == baseline_desc
 
 
 def test_write_file_singleton_remains_unmutated_across_assemblies():
@@ -171,7 +208,7 @@ def test_repeated_assembly_cross_model_isolation():
 def test_lead_write_file_budget_matches_constructed_model(monkeypatch, profile_overrides, agent_settings, thinking_enabled, bootstrap, expected):
     """Exercise real model and tool assembly, including override precedence."""
     from deerflow.agents.lead_agent import agent as lead_agent_module
-    from deerflow.config.agents_config import AgentConfig
+    from deerflow.config.agents_config import AgentConfig, AgentDefinition
     from deerflow.config.extensions_config import ExtensionsConfig
 
     model = ModelConfig(
@@ -185,7 +222,7 @@ def test_lead_write_file_budget_matches_constructed_model(monkeypatch, profile_o
     )
     app_config = _build_minimal_app_config([model])
     agent_config = AgentConfig(name="researcher", model="budget-model", model_settings=agent_settings)
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda *args, **kwargs: AgentDefinition(agent_config))
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")

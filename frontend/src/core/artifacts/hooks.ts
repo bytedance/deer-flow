@@ -34,12 +34,13 @@ export function useArtifactContent({
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["artifact", filepath, threadId, isMock, fullContentRequested],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       return loadArtifactContent({
         filepath,
         threadId,
         isMock,
         full: fullContentRequested,
+        signal,
       });
     },
     enabled,
@@ -103,12 +104,13 @@ export function useStandaloneArtifactContent({
 
   const { data, isLoading, error } = useQuery({
     queryKey: ["artifact", filepath, threadId, isMock, fullContentRequested],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       loadArtifactContent({
         filepath,
         threadId,
         isMock,
         full: fullContentRequested,
+        signal,
       }),
     staleTime: 0,
     refetchOnWindowFocus: true,
@@ -121,6 +123,7 @@ export function useStandaloneArtifactContent({
   return {
     content: data?.content,
     url: data?.url,
+    svgImageUrl: data?.svgImageUrl,
     truncated: data?.truncated ?? false,
     previewBytes: data?.previewBytes,
     totalBytes: data?.totalBytes,

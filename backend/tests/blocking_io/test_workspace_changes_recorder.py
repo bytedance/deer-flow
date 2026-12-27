@@ -9,6 +9,9 @@ unlinks up to ``max_files`` cached texts). If any of them regresses back onto th
 event loop, the strict Blockbuster gate raises ``BlockingError`` and these tests
 fail.
 
+The run-end diff reads the same cache (each modified file's baseline), so it is
+anchored here too: on the loop, those reads trip the gate.
+
 Both cleanup branches are driven explicitly — the failure branch of
 ``capture_workspace_snapshot`` and the always-run ``finally`` of
 ``record_workspace_changes`` — because the happy path alone never reaches the
@@ -114,6 +117,40 @@ async def test_record_workspace_changes_cleanup_does_not_block_event_loop(tmp_pa
 
     still_there = await asyncio.to_thread(cache_dir.exists)
     assert not still_there, "record_workspace_changes must remove the snapshot text cache"
+
+
+async def test_record_workspace_changes_diffs_cached_baseline_off_event_loop(tmp_path: Path, monkeypatch) -> None:
+    """The run-end diff reads each modified file's baseline from the text cache.
+
+    ``compare_snapshots`` opens those cached texts and runs ``difflib`` over
+    every changed file, so it must run in a worker thread. On the loop, the
+    cache reads trip the strict gate here, and the diff work stalls every other
+    run for as long as the diff takes.
+    """
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    import deerflow.config.paths as paths_mod
+
+    monkeypatch.setattr(paths_mod, "_paths", None)
+
+    def _seed() -> Path:
+        paths = paths_mod.get_paths()
+        paths.ensure_thread_dirs("t1")
+        work = paths.sandbox_work_dir("t1")
+        (work / "edit.txt").write_text("old\n", encoding="utf-8")
+        return work
+
+    work = await asyncio.to_thread(_seed)
+    before = await recorder.capture_workspace_snapshot("t1")
+    assert before.files["/mnt/user-data/workspace/edit.txt"].text_path is not None
+    await asyncio.to_thread((work / "edit.txt").write_text, "new\n", encoding="utf-8")
+
+    store = _RecordingEventStore()
+    await recorder.record_workspace_changes(store, "t1", "r1", before)
+
+    (put,) = store.puts
+    diff = put["metadata"]["workspace_changes"]["files"][0]["diff"]
+    assert "-old" in diff
+    assert "+new" in diff
 
 
 async def test_capture_workspace_snapshot_cancelled_handoff_leaks_no_text_cache(tmp_path: Path, monkeypatch) -> None:

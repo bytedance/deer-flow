@@ -25,7 +25,8 @@ from collections.abc import AsyncIterator
 from langgraph.types import Checkpointer
 
 from deerflow.config.app_config import AppConfig, get_app_config
-from deerflow.persistence.postgres_schema import create_schema_sql, dsn_with_search_path, normalize_libpq_dsn
+from deerflow.persistence.postgres_schema import create_schema_sql, dsn_with_search_path
+from deerflow.persistence.sqlite_durability import apply_sqlite_synchronous_async
 from deerflow.runtime.cancellation import drained_async_context
 from deerflow.runtime.checkpointer.provider import (
     POSTGRES_CONN_REQUIRED,
@@ -68,7 +69,7 @@ def _build_postgres_pool(conn_string: str, schema: str = ""):
     # *on top of* the conninfo and would silently drop a DSN-supplied option
     # such as statement_timeout. This also strips a SQLAlchemy ``+driver``
     # suffix so libpq can parse the DSN. Matches the sync/DSN paths.
-    dsn = dsn_with_search_path(normalize_libpq_dsn(conn_string), schema)
+    dsn = dsn_with_search_path(conn_string, schema)
 
     return AsyncConnectionPool(
         dsn,
@@ -126,6 +127,7 @@ async def _async_checkpointer(config) -> AsyncIterator[Checkpointer]:
 
         conn_str = await asyncio.to_thread(_prepare_sqlite_checkpointer_path, config.connection_string or "store.db")
         async with drained_async_context(AsyncSqliteSaver.from_conn_string(conn_str)) as saver:
+            await apply_sqlite_synchronous_async(saver.conn, config.sqlite_synchronous)
             await saver.setup()
             yield saver
         return
@@ -168,6 +170,7 @@ async def _async_checkpointer_from_database(db_config) -> AsyncIterator[Checkpoi
 
         conn_str = await asyncio.to_thread(_prepare_database_sqlite_checkpointer_path, db_config)
         async with drained_async_context(AsyncSqliteSaver.from_conn_string(conn_str)) as saver:
+            await apply_sqlite_synchronous_async(saver.conn, db_config.sqlite_synchronous)
             await saver.setup()
             yield saver
         return

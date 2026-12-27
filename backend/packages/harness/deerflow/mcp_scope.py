@@ -9,6 +9,12 @@ THREAD_INCARNATION_CONTEXT_KEY = "thread_incarnation"
 THREAD_INCARNATION_METADATA_GUARD_KEY = "__deerflow_thread_incarnation_metadata_guard"
 _MISSING = object()
 
+# Prefix that distinguishes a versioned scope from the legacy ``user:thread``
+# encoding. Shared with :func:`mcp_scope_belongs_to_thread` so the two can
+# never drift apart.
+_V2_SCOPE_PREFIX = "v2:"
+_V3_SCOPE_PREFIX = "v3:"
+
 
 def is_valid_thread_incarnation(value: object) -> TypeGuard[str | None]:
     """Return whether *value* is a supported legacy or versioned incarnation."""
@@ -17,27 +23,74 @@ def is_valid_thread_incarnation(value: object) -> TypeGuard[str | None]:
 
 def mcp_session_scope_key(
     *,
-    user_id: str,
+    user_id: str | None,
     thread_id: str,
     thread_incarnation: str | None = None,
+    credential_generation: str | None = None,
 ) -> str:
     """Return the canonical user/thread/incarnation session key.
 
+    Pass the execution owner, before applying any storage fallback.
     A legacy NULL incarnation retains the pre-activation scope so rolling
     upgrades do not split an existing legacy session.
     """
     if not is_valid_thread_incarnation(thread_incarnation):
         raise RuntimeError("MCP session scope requires a non-empty thread incarnation")
+    if user_id is None:
+        from deerflow.runtime.user_context import DEFAULT_USER_ID
+
+        # Keep teardown keyed by storage bucket while isolating anonymous sessions.
+        user_id = DEFAULT_USER_ID
+        credential_generation = "anonymous"
+    if credential_generation is not None:
+        if not isinstance(credential_generation, str) or not credential_generation:
+            raise RuntimeError("MCP credential generation must be a non-empty string")
+        return _V3_SCOPE_PREFIX + json.dumps(
+            [user_id, thread_id, thread_incarnation, credential_generation],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
     scope = f"{user_id}:{thread_id}"
     if thread_incarnation is None:
         return scope
     # A JSON tuple is an unambiguous, versioned encoding even when an opaque
     # user/thread id contains the delimiter used by the legacy scope.
-    return "v2:" + json.dumps(
+    return _V2_SCOPE_PREFIX + json.dumps(
         [user_id, thread_id, thread_incarnation],
         ensure_ascii=True,
         separators=(",", ":"),
     )
+
+
+def mcp_scope_belongs_to_thread(scope_key: str, *, user_id: str, thread_id: str) -> bool:
+    """Return whether *scope_key* was minted for this user/thread identity.
+
+    Matches the encodings :func:`mcp_session_scope_key` can produce: the legacy
+    ``user:thread`` scope (NULL incarnation) and the versioned
+    ``v2:[user, thread, incarnation]`` and credential-aware
+    ``v3:[user, thread, incarnation, credential_generation]`` scopes. Teardown
+    compares the owner and thread identity to invalidate every generation of
+    the thread. The current generation cannot be read reliably at
+    teardown time (see ``MCPSessionPool.close_thread_scope``).
+
+    The legacy branch is a prefix-free string compare, so a crafted ``user_id``
+    containing ``:`` can collide with another owner's legacy key. That can only
+    ever over-close (tear down an extra session), never leak one, and the
+    versioned encoding — which every incarnation-aware caller uses — is exact.
+    """
+    if scope_key == f"{user_id}:{thread_id}":
+        return True
+    if scope_key.startswith(_V2_SCOPE_PREFIX):
+        prefix, length = _V2_SCOPE_PREFIX, 3
+    elif scope_key.startswith(_V3_SCOPE_PREFIX):
+        prefix, length = _V3_SCOPE_PREFIX, 4
+    else:
+        return False
+    try:
+        decoded = json.loads(scope_key[len(prefix) :])
+    except ValueError:
+        return False
+    return isinstance(decoded, list) and len(decoded) == length and decoded[0] == user_id and decoded[1] == thread_id
 
 
 def runtime_thread_incarnation(runtime: Any | None) -> str | None:

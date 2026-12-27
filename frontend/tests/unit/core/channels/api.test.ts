@@ -15,6 +15,7 @@ import {
   startWechatQRLogin,
   configureChannelProvider,
   connectChannelProvider,
+  getChannelConnectStatus,
   disconnectChannelConnection,
   disconnectChannelProvider,
   listChannelConnections,
@@ -36,6 +37,21 @@ beforeEach(() => {
 });
 
 describe("channels api", () => {
+  test("sends an owner-chosen group name with the binding-code request", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse(200, { provider: "qq", code: "code", expires_in: 600 }),
+    );
+    await connectChannelProvider("qq", { groupName: "Release team" });
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "/backend/api/channels/qq/connect",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group_name: "Release team" }),
+      },
+    );
+  });
+
   test("loads provider catalog", async () => {
     mockedFetch.mockResolvedValueOnce(
       jsonResponse(200, {
@@ -104,6 +120,7 @@ describe("channels api", () => {
         mode: "deep_link",
         url: "https://t.me/deerflow_bot?start=state",
         code: "state",
+        attempt_id: "receipt",
         instruction: "Send /start state to the DeerFlow Telegram bot.",
         expires_in: 600,
       }),
@@ -111,12 +128,27 @@ describe("channels api", () => {
 
     await expect(connectChannelProvider("telegram")).resolves.toMatchObject({
       provider: "telegram",
+      attempt_id: "receipt",
       url: "https://t.me/deerflow_bot?start=state",
       instruction: "Send /start state to the DeerFlow Telegram bot.",
     });
     expect(mockedFetch).toHaveBeenCalledWith(
       "/backend/api/channels/telegram/connect",
       { method: "POST" },
+    );
+  });
+
+  test("reads the status of one receipt without sending the binding code", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse(200, { connection_id: "account-b" }),
+    );
+    const signal = new AbortController().signal;
+    await expect(
+      getChannelConnectStatus("my/provider", "attempt/b", signal),
+    ).resolves.toEqual({ connection_id: "account-b" });
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "/backend/api/channels/my%2Fprovider/connect/attempt%2Fb",
+      { signal, cache: "no-store" },
     );
   });
 

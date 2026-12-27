@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.tools import read_file_tool
+from deerflow.sandbox.tools import read_file_tool, str_replace_tool
 
 
 def _local_runtime(tmp_path: Path) -> SimpleNamespace:
@@ -49,9 +49,34 @@ def test_read_file_tool_binary_file_returns_actionable_hint(tmp_path, monkeypatc
     assert "bash" in result.lower(), result
 
 
+def test_str_replace_tool_binary_file_returns_actionable_hint_without_writing(tmp_path, monkeypatch) -> None:
+    # str_replace reads the current file before writing. Drive the real local
+    # sandbox over a real non-UTF-8 file: the edit must fail with the same
+    # binary hint as read_file, and the original bytes must stay untouched
+    # (a write would persist U+FFFD).
+    runtime = _local_runtime(tmp_path)
+    target = tmp_path / "workspace" / "gbk.csv"
+    original = "省份,城市\n".encode("gbk")
+    target.write_bytes(original)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox("t1"))
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="edit binary",
+        path="/mnt/user-data/workspace/gbk.csv",
+        old_str=",",
+        new_str=";",
+    )
+
+    assert "binary" in result.lower(), result
+    assert "bash" in result.lower(), result
+    assert target.read_bytes() == original
+
+
 def test_read_file_tool_text_file_unaffected(tmp_path, monkeypatch) -> None:
     runtime = _local_runtime(tmp_path)
-    (tmp_path / "uploads" / "notes.txt").write_text("hello 你好\nsecond line", encoding="utf-8")
+    (tmp_path / "uploads" / "notes.txt").write_text("hello 你好\nsecond line", encoding="utf-8", newline="\n")
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox("t1"))
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
 
@@ -71,7 +96,7 @@ def test_read_file_tool_keeps_custom_mount_path_provider_owned(tmp_path, monkeyp
     runtime = _local_runtime(tmp_path)
     mounted = tmp_path / "mounted-code"
     mounted.mkdir()
-    (mounted / "notes.txt").write_text("first\nsecond\nthird", encoding="utf-8")
+    (mounted / "notes.txt").write_bytes(b"first\nsecond\nthird")
     sandbox = LocalSandbox(
         "local:t1",
         path_mappings=[PathMapping(container_path="/mnt/code-read", local_path=str(mounted), read_only=True)],
@@ -163,6 +188,8 @@ def test_read_file_tool_passes_open_ended_ranges_into_sandbox(monkeypatch) -> No
 
 
 def test_read_file_tool_validates_range_order(monkeypatch) -> None:
+    from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY_RANGE
+
     runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "aio:test"}}, context={"thread_id": "t1"})
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: object())
 
@@ -174,4 +201,4 @@ def test_read_file_tool_validates_range_order(monkeypatch) -> None:
         end_line=10,
     )
 
-    assert "start_line > end_line" in result
+    assert result == READ_FILE_EMPTY_RANGE

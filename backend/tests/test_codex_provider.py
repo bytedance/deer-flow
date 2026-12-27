@@ -11,8 +11,10 @@ Covers:
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import patch
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from deerflow.models.credential_loader import CodexCliCredential
@@ -80,6 +82,86 @@ def test_parse_response_text_content():
     }
     result = model._parse_response(response)
     assert result.generations[0].message.content == "Hello world"
+
+
+def test_parse_response_preserves_refusal_explanation_and_signal():
+    model = _make_model()
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "refusal", "refusal": "I cannot help with that request."}],
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        "model": "gpt-5.4",
+    }
+
+    result = model._parse_response(response)
+    msg = result.generations[0].message
+
+    assert msg.content == "I cannot help with that request."
+    assert msg.additional_kwargs == {"refusal": "I cannot help with that request."}
+    assert msg.response_metadata["finish_reason"] == "refusal"
+    assert msg.response_metadata["model"] == "gpt-5.4"
+    assert msg.usage_metadata == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    assert msg.tool_calls == []
+    assert msg.invalid_tool_calls == []
+
+
+def test_parse_response_preserves_refusal_part_order_and_multiple_parts():
+    model = _make_model()
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {"type": "output_text", "text": "Before "},
+                    {"type": "refusal", "refusal": "I cannot share that. "},
+                    {"type": "output_text", "text": "After "},
+                    {"type": "refusal", "refusal": "Please rephrase."},
+                ],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == "Before I cannot share that. After Please rephrase."
+    assert msg.additional_kwargs["refusal"] == "I cannot share that. Please rephrase."
+    assert msg.response_metadata["finish_reason"] == "refusal"
+
+
+@pytest.mark.parametrize(
+    "bad_refusal",
+    [
+        {"type": "refusal"},
+        {"type": "refusal", "refusal": None},
+        {"type": "refusal", "refusal": ""},
+        {"type": "refusal", "refusal": "  \n\t"},
+        {"type": "refusal", "refusal": 42},
+    ],
+)
+def test_parse_response_ignores_blank_or_malformed_refusal_parts(bad_refusal):
+    model = _make_model()
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [bad_refusal, {"type": "output_text", "text": "Normal answer"}],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == "Normal answer"
+    assert "refusal" not in msg.additional_kwargs
+    assert "finish_reason" not in msg.response_metadata
 
 
 def test_parse_response_populates_usage_metadata():
@@ -202,13 +284,85 @@ def test_convert_messages_ai_with_tool_calls():
     assert any(item.get("type") == "function_call" and item["name"] == "search" for item in items)
 
 
-def test_convert_messages_tool_message():
+@pytest.mark.parametrize("call_id", ["tc1", "0", " tc1 "])
+def test_convert_messages_tool_message(call_id, caplog):
     model = _make_model()
-    tool_msg = ToolMessage(content="result data", tool_call_id="tc1")
-    _, items = model._convert_messages([tool_msg])
+    tool_msg = ToolMessage(content="result data", tool_call_id=call_id)
+    with caplog.at_level(logging.WARNING, logger="deerflow.models.openai_codex_provider"):
+        _, items = model._convert_messages([tool_msg])
     assert items[0]["type"] == "function_call_output"
-    assert items[0]["call_id"] == "tc1"
+    assert items[0]["call_id"] == call_id
     assert items[0]["output"] == "result data"
+    assert caplog.record_tuples == []
+
+
+@pytest.mark.parametrize("call_id", ["tc1", "0", " tc1 "])
+def test_convert_messages_preserves_paired_call_ids(call_id):
+    model = _make_model()
+    ai_msg = AIMessage(content="", tool_calls=[{"name": "search", "args": {"q": "foo"}, "id": call_id}])
+    tool_msg = ToolMessage(content="result data", tool_call_id=call_id)
+
+    _, items = model._convert_messages([ai_msg, tool_msg])
+
+    assert items == [
+        {"type": "function_call", "name": "search", "arguments": '{"q": "foo"}', "call_id": call_id},
+        {"type": "function_call_output", "call_id": call_id, "output": "result data"},
+    ]
+    assert ai_msg.tool_calls[0]["id"] == call_id
+    assert tool_msg.tool_call_id == call_id
+
+
+@pytest.mark.parametrize("blank_id", ["", "   ", "\t\r\n"])
+@pytest.mark.parametrize("call_field", ["tool_calls", "invalid_tool_calls"])
+def test_convert_messages_omits_paired_calls_and_results_with_blank_ids(blank_id, call_field):
+    model = _make_model()
+    args = {"q": "foo"} if call_field == "tool_calls" else '{"q":'
+    ai_msg = AIMessage(content="Searching.", **{call_field: [{"name": "search", "args": args, "id": blank_id}]})
+    tool_msg = ToolMessage(content="result data", tool_call_id=blank_id)
+
+    _, items = model._convert_messages([ai_msg, tool_msg])
+
+    assert items == [{"role": "assistant", "content": "Searching."}]
+    assert getattr(ai_msg, call_field)[0]["id"] == blank_id
+    assert tool_msg.tool_call_id == blank_id
+
+
+@pytest.mark.parametrize("blank_id", ["", "   ", "\t\r\n"])
+@pytest.mark.parametrize(
+    ("content", "content_length"),
+    [
+        ("private result", 14),
+        ([{"type": "text", "text": "private"}, {"type": "text", "text": "result"}], 14),
+        ("", 0),
+    ],
+)
+def test_convert_messages_omits_tool_results_with_blank_call_ids(blank_id, content, content_length, caplog):
+    model = _make_model()
+    orphaned_result = ToolMessage(content=content, tool_call_id=blank_id)
+    original_result = orphaned_result.model_dump()
+    messages = [
+        SystemMessage(content="Follow the instructions."),
+        HumanMessage(content="Search for foo."),
+        AIMessage(content="", tool_calls=[{"name": "search", "args": {"q": "foo"}, "id": "tc1"}]),
+        orphaned_result,
+        ToolMessage(content=[{"type": "text", "text": "result data"}], tool_call_id="tc1"),
+        AIMessage(content="Done."),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.models.openai_codex_provider"):
+        instructions, items = model._convert_messages(messages)
+
+    assert instructions == "Follow the instructions."
+    assert items == [
+        {"role": "user", "content": "Search for foo."},
+        {"type": "function_call", "name": "search", "arguments": '{"q": "foo"}', "call_id": "tc1"},
+        {"type": "function_call_output", "call_id": "tc1", "output": "result data"},
+        {"role": "assistant", "content": "Done."},
+    ]
+    assert orphaned_result.model_dump() == original_result
+    assert caplog.record_tuples == [
+        ("deerflow.models.openai_codex_provider", logging.WARNING, f"Dropping tool result with blank call_id (content {content_length} chars)"),
+    ]
 
 
 def test_convert_messages_keeps_placeholder_result_paired_with_invalid_tool_call():

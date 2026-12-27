@@ -153,7 +153,7 @@ test("catalog navigation, search, details, and migrated settings", async ({
   await expect(
     page.getByRole("heading", { name: "能力中心", exact: true }),
   ).toBeVisible();
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   await expect(page.locator("a[href='/workspace/capabilities']")).toBeVisible();
   await screenshot(page, "capability-center-plugins.png");
 
@@ -161,7 +161,9 @@ test("catalog navigation, search, details, and migrated settings", async ({
     .getByRole("textbox", { name: "搜索插件名称或用途" })
     .fill("Notion");
   await expect(page.locator("article")).toHaveCount(1);
-  await page.getByRole("button", { name: "编辑 Notion", exact: true }).click();
+  await page
+    .getByRole("button", { name: "编辑 Notion (我的插件)", exact: true })
+    .click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(
     page.getByRole("textbox", { name: "MCP 服务器 JSON 定义" }),
@@ -229,7 +231,9 @@ test("MCP access errors preserve the independently available Lark integration", 
     page.locator("article").filter({ hasText: "Lark / Feishu" }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Add MCP plugin" }),
+    page
+      .getByRole("region", { name: "My plugins", exact: true })
+      .getByRole("button", { name: "Add MCP plugin (My plugins)" }),
   ).toHaveCount(0);
 });
 
@@ -278,19 +282,21 @@ test("plugin filters remain usable after an MCP refetch fails", async ({
     return route.fallback();
   });
   await page.goto("/workspace/capabilities");
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   const installed = page.getByRole("tab", { name: "Installed", exact: true });
   await installed.click();
   await expect(page.locator("article")).toHaveCount(5);
   await page
-    .getByRole("switch", { name: "Enabled GitHub", exact: true })
+    .getByRole("switch", { name: "Enabled GitHub (My plugins)", exact: true })
     .click();
   await expect(
     page.getByRole("alert").filter({ hasText: "Admin privileges" }),
   ).toBeVisible();
   await expect(installed).toHaveAttribute("aria-selected", "true");
   await expect(
-    page.getByRole("button", { name: "Add MCP plugin" }),
+    page
+      .getByRole("region", { name: "My plugins", exact: true })
+      .getByRole("button", { name: "Add MCP plugin (My plugins)" }),
   ).toHaveCount(0);
   await page.getByRole("tab", { name: "All plugins", exact: true }).click();
   await expect(
@@ -314,7 +320,7 @@ test("plugin categories, setup guides, and installed state remain distinct", asy
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/workspace/capabilities");
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   for (const name of [
     "办公协作",
     "文档与知识",
@@ -375,7 +381,7 @@ test("English plugin catalog preview", async ({ page }) => {
   await page.setViewportSize({ width: 1512, height: 1850 });
   await mockCatalog(page);
   await page.goto("/workspace/capabilities");
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   await screenshot(page, "capability-catalog-en.png");
 });
 
@@ -425,16 +431,69 @@ test("manifest installation saves through the adapter and refreshes the catalog"
     .getByRole("textbox", { name: "Search plugins by name or purpose" })
     .fill("");
   await expect(
-    page.getByRole("button", { name: "Edit team-code", exact: true }),
+    page.getByRole("button", {
+      name: "Edit team-code (My plugins)",
+      exact: true,
+    }),
   ).toBeVisible();
   await expect(
     page.locator("article").filter({ hasText: "team-code" }),
   ).toHaveCount(1);
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "Edit team-code", exact: true }),
+    page.getByRole("button", {
+      name: "Edit team-code (My plugins)",
+      exact: true,
+    }),
   ).toBeVisible();
 });
+
+for (const { locale, hint } of [
+  { locale: "en-US", hint: "Enter an HTTP or HTTPS server URL." },
+  { locale: "zh-CN", hint: "请输入 HTTP 或 HTTPS 服务地址。" },
+]) {
+  test(`${locale} server URL errors use the localized hint`, async ({
+    page,
+    baseURL,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page
+      .context()
+      .addCookies([{ name: "locale", value: locale, url: baseURL! }]);
+    mockLangGraphAPI(page);
+    let submissions = 0;
+    await page.route("**/api/capabilities/installations", (route) => {
+      submissions += 1;
+      return route.fulfill({
+        status: 422,
+        json: { detail: "fixture server rejection" },
+      });
+    });
+    const dialog = page.getByRole("dialog");
+    const url = dialog.locator("#plugin-field-url");
+    const save = dialog.locator("button[type=submit]");
+    // The first two values do not parse as URLs; the last parses with a
+    // scheme the form rejects. All three must read the same to the user. Each
+    // value gets a fresh dialog, so the previous value's alert cannot match.
+    for (const value of ["foo", "example.test/mcp", "ftp://example.test/mcp"]) {
+      await page.goto("/workspace/capabilities?plugin=github");
+      await url.fill(value);
+      await save.click();
+      await expect(dialog.getByRole("alert")).toHaveText(hint);
+      await expect(url).toHaveValue(value);
+    }
+    expect(submissions).toBe(0);
+
+    await url.fill("https://example.test/mcp");
+    await save.click();
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "fixture server rejection",
+    );
+    expect(submissions).toBe(1);
+    expect(errors).toEqual([]);
+  });
+}
 
 test("agent selection saves explicit plugin IDs and an empty skill list", async ({
   page,

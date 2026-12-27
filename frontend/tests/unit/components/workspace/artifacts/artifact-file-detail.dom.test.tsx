@@ -1,9 +1,11 @@
+import type { Message } from "@langchain/langgraph-sdk";
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 
 const mocks = rs.hoisted(() => ({
+  messages: [] as Message[],
   artifactContent: {
     content: undefined as string | undefined,
     url: undefined as string | undefined,
@@ -23,7 +25,10 @@ rs.mock("@/core/artifacts/hooks", () => ({
 }));
 
 rs.mock("@/components/workspace/messages/context", () => ({
-  useThread: () => ({ thread: { isLoading: false }, isMock: false }),
+  useThread: () => ({
+    thread: { isLoading: false, messages: mocks.messages },
+    isMock: false,
+  }),
 }));
 
 rs.mock("@/components/workspace/artifacts/context", () => ({
@@ -48,10 +53,13 @@ rs.mock("@/core/auth/AuthProvider", () => ({
   useAuth: () => ({ user: null }),
 }));
 
-// The real editor pulls CodeMirror into the worker bundle; these tests only
-// exercise the browser-preview iframe branch, which never mounts it.
+// Inspect the source passed to the editor without bundling CodeMirror.
 rs.mock("@/components/workspace/code-editor", () => ({
-  CodeEditor: () => null,
+  CodeEditor: ({ value, language }: { value: string; language: string }) => (
+    <pre data-testid="artifact-source" data-language={language}>
+      {value}
+    </pre>
+  ),
 }));
 
 rs.mock("@/core/config", () => ({
@@ -87,7 +95,83 @@ function renderDetail(filepath: string) {
 }
 
 beforeEach(() => {
+  mocks.messages = [];
   mocks.artifactContent.content = undefined;
+  mocks.artifactContent.sha256 = undefined;
+});
+
+describe("ArtifactFileDetail leading tabular write results", () => {
+  it.each(["OK", "Error: failed", undefined])(
+    "enables table preview only after this call succeeds: %s",
+    (result) => {
+      const path = "/mnt/user-data/outputs/table.csv";
+      mocks.messages = [
+        ...(result === undefined
+          ? []
+          : [
+              {
+                type: "tool",
+                id: "result",
+                tool_call_id: "call_0",
+                content: result,
+              } as Message,
+            ]),
+        {
+          type: "ai",
+          id: "owner",
+          content: "",
+          tool_calls: [
+            {
+              id: "call_0",
+              name: "write_file",
+              args: { path, content: "name,value\nrow,1" },
+            },
+          ],
+        },
+      ];
+      const view = renderDetail(
+        `write-file:${path}?message_id=owner&tool_call_id=call_0`,
+      );
+      expect(view.queryByLabelText("Table preview") !== null).toBe(
+        result === "OK",
+      );
+    },
+  );
+});
+
+describe("ArtifactFileDetail extensionless source files", () => {
+  it.each([
+    ["Dockerfile", "dockerfile", "FROM python:3.13\n"],
+    ["Makefile", "makefile", "all:\n\techo hello\n"],
+  ])("opens a stored %s as editable source", (filename, language, content) => {
+    mocks.artifactContent.content = content;
+    mocks.artifactContent.sha256 = "a".repeat(64);
+
+    const view = renderDetail(`/mnt/user-data/outputs/${filename}`);
+    const source = view.getByTestId("artifact-source");
+
+    expect(source.textContent).toBe(content);
+    expect(source.getAttribute("data-language")).toBe(language);
+    expect(view.getByRole("button", { name: "Edit" })).toBeTruthy();
+  });
+});
+
+describe("ArtifactFileDetail unknown file types", () => {
+  it.each(["constructor", "data.constructor", "__proto__", "data.__proto__"])(
+    "keeps %s on the download fallback instead of passing an invalid language to the editor",
+    (filename) => {
+      mocks.artifactContent.content = "file contents";
+      mocks.artifactContent.sha256 = "a".repeat(64);
+
+      const view = renderDetail(`/mnt/user-data/outputs/${filename}`);
+
+      expect(view.queryByTestId("artifact-source")).toBeNull();
+      expect(view.queryByRole("button", { name: "Edit" })).toBeNull();
+      expect(
+        view.getAllByRole("button", { name: `Download ${filename}` }),
+      ).toHaveLength(2);
+    },
+  );
 });
 
 afterEach(() => {
@@ -125,4 +209,13 @@ describe("ArtifactFileDetail browser-preview iframe", () => {
       `/backend/api/threads/${THREAD_ID}/artifacts/mnt/user-data/outputs/chart.png`,
     );
   });
+});
+
+describe("ArtifactFileDetail malformed write-file URLs", () => {
+  it.each(["write-file:%E0%A4%A", "write-file://["])(
+    "renders the raw value without throwing: %s",
+    (filepath) => {
+      expect(() => renderDetail(filepath)).not.toThrow();
+    },
+  );
 });

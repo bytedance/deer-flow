@@ -17,6 +17,7 @@ from deerflow.agents.memory.tools import (
     memory_search_tool,
     memory_update_tool,
 )
+from deerflow.config.agents_config import AgentDefinition
 
 
 class _NamedTool:
@@ -121,10 +122,10 @@ def _install_manager(monkeypatch, manager):
 class TestGetMemoryTools:
     """Tests for get_memory_tools registry."""
 
-    def test_returns_four_tools(self):
-        """Should return exactly 4 tools."""
+    def test_returns_five_tools(self):
+        """Should return exactly 5 tools."""
         tools = get_memory_tools()
-        assert len(tools) == 4
+        assert len(tools) == 5
 
     def test_tools_have_unique_names(self):
         """All tools should have unique names."""
@@ -132,6 +133,7 @@ class TestGetMemoryTools:
         names = [t.name for t in tools]
         assert len(names) == len(set(names))
         assert "memory_search" in names
+        assert "memory_get" in names
         assert "memory_add" in names
         assert "memory_update" in names
         assert "memory_delete" in names
@@ -392,6 +394,7 @@ class TestModeGating:
 
         tool_names = [t.name for t in extra_tools]
         assert "memory_search" in tool_names
+        assert "memory_get" in tool_names
         assert "memory_add" in tool_names
         assert "memory_update" in tool_names
         assert "memory_delete" in tool_names
@@ -519,17 +522,18 @@ class TestModeGating:
         monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
         monkeypatch.setattr(
             lead_agent_module,
-            "load_agent_config",
-            lambda name, *, user_id=None: SimpleNamespace(model=None, skills=None, tool_groups=None),
+            "load_agent_definition",
+            lambda name, *, user_id=None: AgentDefinition(SimpleNamespace(model=None, skills=None, tool_groups=None)),
         )
-        monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None: [])
+        monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [])
         monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [_NamedTool("memory_search"), _NamedTool("bash")])
 
         app_config = SimpleNamespace(
-            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False),
+            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[]),
             memory=MemoryConfig(enabled=True, mode="tool"),
             skills=SimpleNamespace(deferred_discovery=False, container_path="/tmp/skills"),
             tool_search=SimpleNamespace(enabled=False, auto_promote_top_k=0),
+            hitl_approval=SimpleNamespace(enabled=False),
             database=SimpleNamespace(checkpoint_channel_mode="full"),
             authorization=AuthorizationConfig(enabled=False),
         )
@@ -554,18 +558,19 @@ class TestModeGating:
         monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
         monkeypatch.setattr(
             lead_agent_module,
-            "load_agent_config",
-            lambda name, *, user_id=None: SimpleNamespace(model=None, skills=None, tool_groups=None),
+            "load_agent_definition",
+            lambda name, *, user_id=None: AgentDefinition(SimpleNamespace(model=None, skills=None, tool_groups=None)),
         )
-        monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None: [])
+        monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [])
         monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [_NamedTool("bash"), _NamedTool("bash")])
 
         app_config = SimpleNamespace(
-            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False),
+            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[]),
             memory=MemoryConfig(enabled=True, mode="tool"),
             skills=SimpleNamespace(deferred_discovery=False, container_path="/tmp/skills"),
             tool_search=SimpleNamespace(enabled=False, auto_promote_top_k=0),
             database=SimpleNamespace(checkpoint_channel_mode="full"),
+            hitl_approval=SimpleNamespace(enabled=False),
             authorization=AuthorizationConfig(enabled=False),
         )
 

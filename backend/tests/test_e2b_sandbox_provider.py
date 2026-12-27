@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
-import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -21,8 +23,10 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from e2b import FileNotFoundException, TimeoutException
+from e2b import CommandExitException, FileNotFoundException, TimeoutException
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
+from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools, run_search
 
 from deerflow.community.e2b_sandbox.capacity import (
     CapacityBackendError,
@@ -33,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Fakes for the e2b SDK
@@ -123,7 +128,8 @@ class FakeFilesAPI:
             raise FileNotFoundError(path)
         data = self.store[path]
         if format == "bytes":
-            return data
+            # e2b returns bytearray(r.content) for format="bytes".
+            return bytearray(data)
         if format == "stream":
             stream = _FakeFileStream(data, chunk_size=self._stream_chunk_size)
             self.streams.append(stream)
@@ -135,10 +141,16 @@ class FakeFilesAPI:
 
     def write(self, path: str, content: Any) -> None:
         is_stream = hasattr(content, "read")
+        if not is_stream and not isinstance(content, (str, bytes)):
+            # e2b rejects bytearray and other non-str/bytes payloads; keep the
+            # fake strict so a caller must normalise the pre-image to bytes.
+            raise TypeError(f"Unsupported data type for file: {type(content).__name__}")
         data = content.read() if is_stream else content
         self.write_streamed.append(is_stream)
         self.write_calls.append((path, data))
-        self.store[path] = data
+        # A real sandbox stores UTF-8 bytes; encode str payloads so reads
+        # return what the actual filesystem would hold.
+        self.store[path] = data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
 
 class FakeClient:
@@ -227,7 +239,7 @@ class FakeOwnershipStore:
             return True
 
     def renew(self, sandbox_id: str):
-        from deerflow.community.aio_sandbox.ownership import RenewOutcome
+        from deerflow.sandbox.ownership import RenewOutcome
 
         with self._lock:
             current = self._leases.get(sandbox_id)
@@ -272,12 +284,15 @@ def _make_provider(
     provider._warm_pool = OrderedDict()
     provider._eviction_tombstones = set()
     provider._evictions_in_progress = set()
+    provider._eviction_attempts = {}
+    provider._eviction_attempt_seq = 0
     provider._remote_ops_in_progress = set()
     provider._unowned_remote_ops_in_progress = set()
     provider._reserved_slots = 0
     provider._transitioning_slots = 0
     provider._capacity_cond = threading.Condition(provider._lock)
     provider._shutdown_called = False
+    provider._shutdown_cleanup_pending = False
     provider._owner_id = "owner-a"
     provider._ownership = FakeOwnershipStore({}, owner_id=provider._owner_id)
     provider._ownership_config = SimpleNamespace(
@@ -312,6 +327,7 @@ def _make_provider(
         "reconciliation_max_items": 100,
         "reconciliation_max_seconds": 10.0,
     }
+    provider._start_executors()
     return provider
 
 
@@ -1749,13 +1765,77 @@ def test_execute_command_returns_stdout_on_success():
     assert sb.is_dead is False
 
 
+def _raise_exit(stdout: str, stderr: str, exit_code: int):
+    """The real SDK raises ``CommandExitException`` on a nonzero exit; it
+    never returns a result with ``exit_code != 0``."""
+
+    def run(_cmd: str) -> Any:
+        raise CommandExitException(stderr=stderr, stdout=stdout, exit_code=exit_code, error=f"exit status {exit_code}")
+
+    return run
+
+
 def test_execute_command_appends_exit_marker_when_failure_has_output():
     """LocalSandbox parity: a nonzero exit must survive in the output text
     even when the command produced output, so evidence consumers (acceptance
     checklist) recover the actual shell status."""
-    client = FakeClient(commands=FakeCommandsAPI([SimpleNamespace(stdout="5 passed, 1 error\n", stderr="", exit_code=1)]))
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit("5 passed, 1 error\n", "", 1)]))
     sb = _make_sandbox(client)
     assert sb.execute_command("make test") == "5 passed, 1 error\n\nExit Code: 1"
+
+
+def test_execute_command_keeps_stdout_and_stderr_on_nonzero_exit():
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit("12 passed\n", "coverage below 80%\n", 2)]))
+    sb = _make_sandbox(client)
+    assert sb.execute_command("pytest -q") == "12 passed\n\ncoverage below 80%\n\nExit Code: 2"
+    assert sb.is_dead is False
+
+
+def test_execute_command_reports_exit_code_when_failure_has_no_output():
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit("", "", 1)]))
+    sb = _make_sandbox(client)
+    assert sb.execute_command("false") == "Command exited with code 1"
+
+
+def test_execute_command_nonzero_exit_mentioning_not_found_does_not_mark_dead():
+    """A command's own stderr can contain "sandbox not found"; that is a failed
+    command, not a reaped VM."""
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit("", "error: sandbox not found\n", 1)]))
+    sb = _make_sandbox(client)
+    assert sb.execute_command("mytool status") == "error: sandbox not found\n\nExit Code: 1"
+    assert sb.is_dead is False
+
+
+def test_execute_command_nonzero_exit_is_harvested_as_error():
+    """End-to-end with the real executor harvest. ``tests/conftest.py`` mocks
+    ``deerflow.subagents.executor``, so it is loaded under a unique name."""
+    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_e2b_exit_marker_executor", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        from deerflow.subagents import acceptance_checks
+
+        client = FakeClient(commands=FakeCommandsAPI([_raise_exit("12 passed\n", "coverage below 80%\n", 1)]))
+        out = _make_sandbox(client).execute_command("pytest -q")
+
+        cmd = "pytest -q"
+        ai = AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": cmd}, "id": "tc-1", "type": "tool_call"}])
+        tm = ToolMessage(content=out, tool_call_id="tc-1", name="bash")
+        executions = module._harvest_bash_executions({"messages": [HumanMessage(content="task"), ai, tm]})
+        assert executions, "harvest returned no bash executions"
+        for entry in executions:
+            entry["shell_persistent"] = False
+        assert executions[-1]["status"] == "error"
+        assert executions[-1]["status_marker"] == "Exit Code: 1"
+        assert acceptance_checks._check_tests_passed_leaf(cmd, executions)["holds"] is False
+    finally:
+        sys.modules.pop(spec.name, None)
+        shutdown = getattr(module, "_shutdown_isolated_subagent_loop", None)
+        if shutdown is not None:
+            shutdown()
 
 
 def test_execute_command_does_not_mark_dead_on_unrelated_error():
@@ -1767,6 +1847,22 @@ def test_execute_command_does_not_mark_dead_on_unrelated_error():
     sb = _make_sandbox(client)
     out = sb.execute_command("echo hi")
     assert "Error" in out
+    assert sb.is_dead is False
+
+
+def test_execute_command_timeout_appends_exit_marker():
+    """A command deadline is a shell outcome, not a provider hiccup: the result
+    must end with the same ``Exit Code: 124`` marker Local/AIO/Tenki emit on
+    timeout, so the acceptance-checklist harvest recovers the real status
+    (#6847)."""
+
+    def slow(_cmd: str, **kwargs) -> Any:
+        raise TimeoutException("deadline exceeded")
+
+    client = FakeClient(commands=FakeCommandsAPI([slow]))
+    sb = _make_sandbox(client)
+    out = sb.execute_command("sleep 9999", timeout=5)
+    assert out == "Error: command timed out\nExit Code: 124"
     assert sb.is_dead is False
 
 
@@ -2078,6 +2174,30 @@ def test_reclaim_warm_pool_sandbox_handles_reconnect_exception(monkeypatch):
     assert "sb-broken" not in p._warm_pool
 
 
+def test_reclaim_warm_pool_sandbox_with_missing_sandbox_frees_slot(monkeypatch):
+    """Reclaiming a confirmed-missing warm sandbox frees the transition slot (#6540).
+
+    ``Sandbox.connect`` raising a trusted not-found error is a confirmed-gone
+    result: it must not leave an eviction tombstone behind that pins the
+    transitioning slot forever.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+
+    def missing_sandbox(_sid, **_kw):
+        raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
+
+    fake_cls.connect_factory = missing_sandbox
+    seed = p._stable_seed("t1", "u1")
+    p._warm_pool["sb-gone"] = (seed, 12345.0)
+
+    assert p._reclaim_warm_pool_sandbox("t1", user_id="u1") is None
+    assert "sb-gone" not in p._warm_pool
+    assert p._eviction_tombstones == set()
+    assert p._remote_ops_in_progress == set()
+    assert p._transitioning_slots == 0
+
+
 def test_acquire_discards_warm_sandbox_when_bootstrap_fails(monkeypatch):
     p = _make_provider()
     fake_cls = _install_fake_sdk(monkeypatch, p)
@@ -2108,6 +2228,114 @@ def test_reclaim_warm_pool_sandbox_returns_none_on_seed_mismatch(monkeypatch):
     assert p._reclaim_warm_pool_sandbox("t1", user_id="u1") is None
     # The unrelated entry must remain untouched.
     assert "sb-other" in p._warm_pool
+
+
+def _assert_lease_dropped(p, sandbox_id: str) -> None:
+    assert sandbox_id not in p._owned_sandbox_ids
+    assert p._ownership.owner(sandbox_id) is None
+    # The renewer re-claims a lapsed lease it still tracks, so a single
+    # leftover ID would hold the shared lease until shutdown.
+    p._refresh_owned_leases()
+    assert sandbox_id not in p._owned_sandbox_ids
+    assert p._ownership.owner(sandbox_id) is None
+
+
+@pytest.mark.parametrize("dead_signal", ["is_dead", "ping"])
+def test_acquire_releases_lease_of_dead_in_process_sandbox(monkeypatch, tmp_path, dead_signal):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    _install_fake_sdk(monkeypatch, p)
+    dead_id = p.acquire("t1", user_id="u1")
+    assert p._ownership.owner(dead_id) == p._owner_id
+    if dead_signal == "is_dead":
+        p._sandboxes[dead_id]._dead = True
+    else:
+        p._sandboxes[dead_id].client.commands = FakeCommandsAPI([FakeCommandsAPI.GONE])
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != dead_id
+    _assert_lease_dropped(p, dead_id)
+    assert p._ownership.owner(fresh_id) == p._owner_id
+    assert fresh_id in p._owned_sandbox_ids
+
+
+def test_acquire_releases_lease_of_reaped_warm_pool_sandbox(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    dead_id = p.acquire("t1", user_id="u1")
+    p.release(dead_id)
+    assert dead_id in p._warm_pool
+    assert p._ownership.owner(dead_id) == p._owner_id
+
+    def missing_sandbox(_sid, **_kw):
+        raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
+
+    fake_cls.connect_factory = missing_sandbox
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != dead_id
+    _assert_lease_dropped(p, dead_id)
+    assert p._ownership.owner(fresh_id) == p._owner_id
+    assert p._transitioning_slots == 0
+
+
+def _transient_error(*_args, **_kwargs):
+    # Not one of the trusted gone signatures: the VM may still be alive.
+    raise RuntimeError("connection reset by peer")
+
+
+def test_acquire_keeps_lease_when_in_process_ping_fails_transiently(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    _install_fake_sdk(monkeypatch, p)
+    sandbox_id = p.acquire("t1", user_id="u1")
+    p._sandboxes[sandbox_id].client.commands = FakeCommandsAPI([_transient_error])
+
+    assert p.acquire("t1", user_id="u1") == sandbox_id
+    assert sandbox_id in p._owned_sandbox_ids
+    assert p._ownership.owner(sandbox_id) == p._owner_id
+
+
+def test_acquire_keeps_lease_when_warm_pool_reconnect_fails_transiently(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    warm_id = p.acquire("t1", user_id="u1")
+    p.release(warm_id)
+    fake_cls.connect_factory = _transient_error
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != warm_id
+    assert warm_id not in p._warm_pool
+    assert warm_id in p._owned_sandbox_ids
+    assert p._ownership.owner(warm_id) == p._owner_id
+    # Eviction releases the lease once the VM's state is known.
+    assert warm_id in p._eviction_tombstones
+
+
+def test_dead_sandbox_lease_release_failure_does_not_block_rebuild(monkeypatch, tmp_path):
+    from deerflow.sandbox.ownership import OwnershipBackendError
+
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    _install_fake_sdk(monkeypatch, p)
+    dead_id = p.acquire("t1", user_id="u1")
+    p._sandboxes[dead_id]._dead = True
+
+    def unavailable(_sid):
+        raise OwnershipBackendError("redis down")
+
+    monkeypatch.setattr(p._ownership, "release", unavailable)
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != dead_id
+    # Without a renewer the shared lease expires on its own TTL.
+    assert dead_id not in p._owned_sandbox_ids
 
 
 class _FakePaginator:
@@ -2348,7 +2576,7 @@ def test_reconcile_honors_wall_clock_budget(monkeypatch):
     fake_cls.list_return = [_info("sb-never-probed", "u1", "t1")]
     p._config["reconciliation_max_seconds"] = 0.5
     provider_mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
-    ticks = iter([0.0, 0.0, 1.0, 1.0])
+    ticks = iter([0.0, 0.0, 0.0, 1.0, 1.0])
     monkeypatch.setattr(provider_mod.time, "monotonic", lambda: next(ticks))
 
     stats = p._reconcile_remote_sandboxes(now=100.0)
@@ -2376,7 +2604,7 @@ def test_reconcile_never_probes_or_adopts_a_warm_pool_sandbox(monkeypatch):
     p = _make_provider()
     fake_cls = _install_fake_sdk(monkeypatch, p)
     fake_cls.list_return = [_info("sb-warm", "u1", "t1")]
-    p._warm_pool["sb-warm"] = (p._stable_seed("t1", "u1"), time.time())
+    p._warm_pool["sb-warm"] = (p._stable_seed("t1", "u1"), time.monotonic())
 
     stats = p._reconcile_remote_sandboxes(now=100.0)
 
@@ -2540,7 +2768,7 @@ def test_reconcile_sweeps_expired_warm_pool_entry(monkeypatch):
     fake_cls = _install_fake_sdk(monkeypatch, p)
     store = _install_shared_deployment_capacity(p)
     fake_cls.list_return = []
-    p._warm_pool["sb-old"] = (p._stable_seed("t1", "u1"), time.time() - 601)
+    p._warm_pool["sb-old"] = (p._stable_seed("t1", "u1"), time.monotonic() - 601)
     p._owned_sandbox_ids.add("sb-old")
     p._mount_results["sb-old"] = MagicMock()
     p._ownership.take("sb-old")
@@ -2562,7 +2790,7 @@ def test_reconcile_keeps_unexpired_warm_pool_entry(monkeypatch):
     p = _make_provider(idle_timeout=600)
     fake_cls = _install_fake_sdk(monkeypatch, p)
     fake_cls.list_return = []
-    p._warm_pool["sb-fresh"] = (p._stable_seed("t1", "u1"), time.time())
+    p._warm_pool["sb-fresh"] = (p._stable_seed("t1", "u1"), time.monotonic())
 
     p._reconcile_remote_sandboxes(now=100.0)
 
@@ -2579,7 +2807,7 @@ def test_reconcile_kills_remote_duplicate_of_a_warm_pool_sandbox(monkeypatch):
     ]
     duplicate = FakeClient(sandbox_id="sb-duplicate")
     fake_cls.connect_factory = lambda sid, **_kw: duplicate if sid == "sb-duplicate" else FakeClient(sandbox_id=sid)
-    p._warm_pool["sb-warm"] = (p._stable_seed("t1", "u1"), time.time())
+    p._warm_pool["sb-warm"] = (p._stable_seed("t1", "u1"), time.monotonic())
     p._config["reconciliation_grace_seconds"] = 0.0
 
     stats = p._reconcile_remote_sandboxes(now=100.0)
@@ -2602,7 +2830,7 @@ def test_reconcile_adoption_recheck_treats_warm_pool_as_local(monkeypatch):
     client = FakeClient(sandbox_id="sb-race")
 
     def connect_and_park(sid, **_kw):
-        p._warm_pool[sid] = (p._stable_seed("t1", "u1"), time.time())
+        p._warm_pool[sid] = (p._stable_seed("t1", "u1"), time.monotonic())
         return client
 
     fake_cls.connect_factory = connect_and_park
@@ -2967,6 +3195,69 @@ def test_evict_oldest_warm_releases_destroy_lease_after_kill_failure(monkeypatch
     assert p._ownership.owner("sb-warm") is None
 
 
+def test_evict_oldest_warm_gives_another_warm_entry_a_turn_after_an_uncertain_kill(monkeypatch):
+    """An unconfirmed eviction must not starve the rest of the warm pool.
+
+    The uncertain VM stays charged as a tombstone, but the next attempt picks the
+    other warm entry instead of retrying the same unkillable sandbox.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    survivor = FakeClient(sandbox_id="sb-survivor")
+
+    def connect(sandbox_id, **_kw):
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return survivor
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+    p._warm_pool["sb-survivor"] = ("seed", 2.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    assert p._evict_oldest_warm() == "sb-survivor"
+    assert p._eviction_tombstones == {"sb-uncertain"}
+    assert "sb-survivor" not in p._warm_pool
+    assert survivor.closed is True
+
+    # This call prunes the id that has left the pool, then retries the tombstone.
+    assert p._evict_oldest_warm() is None
+    assert "sb-survivor" not in p._eviction_attempts
+
+
+def test_evict_oldest_warm_queues_a_new_warm_entry_behind_a_pending_retry(monkeypatch):
+    """A released replacement must not keep a tombstone from being retried.
+
+    Under create/release churn every eviction is followed by a newly warmed
+    entry.  If a fresh entry outranked the pending tombstone, the tombstone would
+    never be examined again and its transitioning slot would stay charged.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    connect_calls: list[str] = []
+
+    def connect(sandbox_id, **_kw):
+        connect_calls.append(sandbox_id)
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return FakeClient(sandbox_id=sandbox_id)
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    p._warm_pool["sb-replacement"] = ("seed", 2.0)
+    connect_calls.clear()
+
+    assert p._evict_oldest_warm() is None
+    assert connect_calls == ["sb-uncertain"]
+    assert "sb-replacement" in p._warm_pool
+
+
 def test_evict_oldest_warm_uses_kill_helper_and_closes_client(monkeypatch):
     p = _make_provider()
     fake_cls = _install_fake_sdk(monkeypatch, p)
@@ -3175,6 +3466,143 @@ def test_release_skips_warm_pool_when_sync_reveals_dead_vm(monkeypatch, tmp_path
     assert client.killed is True
 
 
+@pytest.mark.anyio
+async def test_shutdown_defers_teardown_and_fences_cached_acquire_while_maintenance_thread_is_alive():
+    p = _make_provider()
+    p._acquire_executor = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="e2b-shutdown-acquire-test",
+    )
+    client = FakeClient(sandbox_id="sb-owned")
+    sandbox = _make_sandbox(client, sandbox_id="sb-owned")
+    p._sandboxes = {"sb-owned": sandbox}
+    p._owned_sandbox_ids = {"sb-owned"}
+    p._thread_sandboxes[p._thread_key("thread-owned", "user-owned")] = "sb-owned"
+
+    class JoinControlledThread:
+        def __init__(self) -> None:
+            self.alive = True
+            self.join_timeout: float | None = None
+
+        def join(self, timeout: float | None = None) -> None:
+            self.join_timeout = timeout
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    lease_thread = JoinControlledThread()
+    p._lease_thread = lease_thread
+
+    with pytest.raises(RuntimeError, match="lease renewal"):
+        p.shutdown()
+
+    assert p._shutdown_called is True
+    assert p._shutdown_cleanup_pending is True
+    assert p._maintenance_stop.is_set()
+    assert p._sandboxes == {"sb-owned": sandbox}
+    assert p._thread_sandboxes[p._thread_key("thread-owned", "user-owned")] == "sb-owned"
+    assert client.killed is False
+    assert lease_thread.join_timeout == 11.0
+
+    with pytest.raises(SandboxCapacityExceededError) as sync_exc:
+        p.acquire("thread-owned", user_id="user-owned")
+    assert sync_exc.value.reason == "shutdown"
+
+    with pytest.raises(SandboxCapacityExceededError) as async_exc:
+        await p.acquire_async("thread-owned", user_id="user-owned")
+    assert async_exc.value.reason == "shutdown"
+
+    lease_thread.alive = False
+    p.shutdown()
+
+    assert p._shutdown_called is True
+    assert p._shutdown_cleanup_pending is False
+    assert p._sandboxes == {}
+    assert client.killed is True
+
+
+def test_atexit_shutdown_logs_pending_cleanup_without_raising(monkeypatch, caplog):
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    p = _make_provider()
+
+    def blocked_shutdown() -> None:
+        with p._lock:
+            p._shutdown_called = True
+            p._shutdown_cleanup_pending = True
+        raise mod._E2BMaintenanceShutdownTimeout("E2B maintenance thread shutdown timed out: lease renewal")
+
+    monkeypatch.setattr(p, "shutdown", blocked_shutdown)
+
+    p._shutdown_at_exit()
+
+    assert p._shutdown_cleanup_pending is True
+    assert "still pending at interpreter exit" in caplog.text
+
+
+def test_signal_handler_forwards_original_action_when_shutdown_cleanup_is_pending(monkeypatch):
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    p = _make_provider()
+    registered: dict[int, Any] = {}
+    forwarded: list[tuple[int, Any]] = []
+
+    def original_handler(signum, frame):
+        forwarded.append((signum, frame))
+
+    monkeypatch.setattr(signal, "getsignal", lambda _signum: original_handler)
+    monkeypatch.setattr(signal, "signal", lambda signum, handler: registered.__setitem__(signum, handler))
+
+    def blocked_shutdown() -> None:
+        with p._lock:
+            p._shutdown_called = True
+            p._shutdown_cleanup_pending = True
+        raise mod._E2BMaintenanceShutdownTimeout("E2B maintenance thread shutdown timed out: lease renewal")
+
+    monkeypatch.setattr(p, "shutdown", blocked_shutdown)
+    p._register_signal_handlers()
+
+    frame = object()
+    registered[signal.SIGTERM](signal.SIGTERM, frame)
+
+    assert forwarded == [(signal.SIGTERM, frame)]
+    assert p._shutdown_cleanup_pending is True
+
+
+@pytest.mark.parametrize(
+    ("host_owned", "expected"),
+    [(False, {"SIGTERM", "SIGINT", "SIGHUP"}), (True, {"SIGHUP"})],
+    ids=["standalone", "host-owned"],
+)
+def test_signal_handlers_leave_stop_signals_to_a_host_that_owns_shutdown(monkeypatch, host_owned, expected):
+    """The Gateway drains runs before sandbox shutdown; only SIGHUP, which uvicorn ignores, keeps the fallback."""
+    from deerflow.sandbox import sandbox_provider as registry
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+    p = _make_provider()
+    registered: dict[int, Any] = {}
+    forwarded: list[tuple[int, Any]] = []
+    shutdowns: list[None] = []
+
+    def original_handler(signum, frame):
+        forwarded.append((signum, frame))
+
+    monkeypatch.setattr(signal, "getsignal", lambda _signum: original_handler)
+    monkeypatch.setattr(signal, "signal", lambda signum, handler: registered.__setitem__(signum, handler))
+    monkeypatch.setattr(p, "shutdown", lambda: shutdowns.append(None))
+
+    if host_owned:
+        with registry.hold_sandbox_shutdown_ownership():
+            p._register_signal_handlers()
+    else:
+        p._register_signal_handlers()
+
+    assert {signal.Signals(signum).name for signum in registered} == expected
+    frame = object()
+    registered[signal.SIGHUP](signal.SIGHUP, frame)
+    assert shutdowns == [None]
+    assert forwarded == [(signal.SIGHUP, frame)]
+
+
 def test_shutdown_only_kills_sandboxes_owned_by_current_instance(monkeypatch):
     p = _make_provider()
     owned_client = FakeClient(sandbox_id="sb-owned")
@@ -3195,6 +3623,298 @@ def test_shutdown_only_kills_sandboxes_owned_by_current_instance(monkeypatch):
 def _setup_paths(monkeypatch, tmp_path):
     paths_mod = importlib.import_module("deerflow.config.paths")
     monkeypatch.setattr(paths_mod, "get_paths", lambda: Paths(base_dir=tmp_path), raising=False)
+
+
+@pytest.mark.parametrize("home_dir", ["/home/user", "/home/custom"])
+@pytest.mark.parametrize("async_acquire", [False, True])
+def test_recreated_sandbox_restores_saved_thread_files(monkeypatch, tmp_path, home_dir, async_acquire):
+    """A second turn must read saved bytes after the first VM expires."""
+    _setup_paths(monkeypatch, tmp_path)
+    provider = _make_provider()
+    provider._config["home_dir"] = home_dir
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    sdk = _install_fake_sdk(monkeypatch, provider)
+    clients = []
+
+    def create(**kwargs):
+        client = FakeClient(sandbox_id=f"vm-{len(clients)}")
+        clients.append(client)
+        return client
+
+    sdk.create_factory = create
+
+    def acquire():
+        if async_acquire:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                provider._acquire_executor = executor
+                return asyncio.run(provider.acquire_async("t1", user_id="u1"))
+        return provider.acquire("t1", user_id="u1")
+
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+    (paths.sandbox_uploads_dir("t1", user_id="u1") / "input.bin").write_bytes(b"\x00\xff")
+    (paths.acp_workspace_dir("t1", user_id="u1") / "result.md").write_text("ACP result", encoding="utf-8")
+    # Neither another owner nor another thread may supply the restored bytes.
+    for user_id, thread_id in [("u2", "t1"), ("u1", "t2")]:
+        paths.ensure_thread_dirs(thread_id, user_id=user_id)
+        (paths.sandbox_outputs_dir(thread_id, user_id=user_id) / "private.txt").write_text("private", encoding="utf-8")
+
+    first_id = acquire()
+    first = provider.get(first_id)
+    contents = {"outputs/test.md": "# Saved output\n", "workspace/nested/test.md": "# Saved work\n"}
+    for relative, content in contents.items():
+        first.write_file(f"/mnt/user-data/{relative}", content)
+    listing = "".join(f"{len(content.encode())}\t2.000000000\t{home_dir}/{relative}\x00" for relative, content in contents.items())
+    clients[0].commands._responses.append(SimpleNamespace(stdout=listing, stderr="", exit_code=0))
+    provider.release(first_id)
+    for relative, content in contents.items():
+        assert (paths.thread_dir("t1", user_id="u1") / "user-data" / relative).read_text(encoding="utf-8") == content
+
+    def expired(*args, **kwargs):
+        raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
+
+    sdk.connect_factory = expired
+    second_id = acquire()
+    assert second_id != first_id
+    second = provider.get(second_id)
+    for relative, content in contents.items():
+        assert second.read_file(f"/mnt/user-data/{relative}") == content
+    assert clients[1].files.store[f"{home_dir}/uploads/input.bin"] == b"\x00\xff"
+    assert clients[1].files.store[f"{home_dir}/acp-workspace/result.md"] == b"ACP result"
+    assert not any("private.txt" in path for path in clients[1].files.store)
+    assert second.mount_upload_result.completed_files == 4
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("reuse", ["active", "warm", "discovered"])
+def test_thread_restore_does_not_overwrite_live_sandbox(monkeypatch, tmp_path, reuse):
+    _setup_paths(monkeypatch, tmp_path)
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    sdk = _install_fake_sdk(monkeypatch, provider)
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+    (paths.sandbox_outputs_dir("t1", user_id="u1") / "test.md").write_text("stale", encoding="utf-8")
+    client = FakeClient(files=FakeFilesAPI({"/home/user/outputs/test.md": b"newer"}))
+    sdk.connect_factory = lambda *args, **kwargs: client
+    if reuse == "active":
+        provider._sandboxes[client.sandbox_id] = _make_sandbox(client, sandbox_id=client.sandbox_id)
+        provider._thread_sandboxes[provider._thread_key("t1", "u1")] = client.sandbox_id
+    elif reuse == "warm":
+        provider._warm_pool[client.sandbox_id] = (provider._stable_seed("t1", "u1"), time.monotonic())
+    else:
+        sdk.list_return = [_info(client.sandbox_id, "u1", "t1")]
+    sandbox_id = provider.acquire("t1", user_id="u1")
+    assert provider.get(sandbox_id).read_file("/mnt/user-data/outputs/test.md") == "newer"
+    assert client.files.write_calls == []
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["write", "file_limit", "byte_limit", "single_file_limit", "tree_file_limit", "tree_byte_limit", "deadline"])
+def test_thread_restore_failure_discards_unusable_sandbox(monkeypatch, tmp_path, caplog, failure):
+    _setup_paths(monkeypatch, tmp_path)
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    sdk = _install_fake_sdk(monkeypatch, provider)
+    client = FakeClient()
+    sdk.create_factory = lambda **kwargs: client
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+    saved = paths.sandbox_outputs_dir("t1", user_id="u1") / "test.md"
+    saved.write_bytes(b"saved")
+    if failure == "write":
+        monkeypatch.setattr(client.files, "write", MagicMock(side_effect=OSError("upload failed")))
+    elif failure == "file_limit":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_PASS_FILES", 0)
+    elif failure == "byte_limit":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_PASS_TOTAL_BYTES", 1)
+    elif failure == "single_file_limit":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_FILE_SIZE", 1)
+    elif failure == "tree_file_limit":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_FILES", 0)
+    elif failure == "tree_byte_limit":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_TOTAL_SIZE", 1)
+    else:
+        provider._config["mount_upload_deadline_seconds"] = 0
+    with pytest.raises(RuntimeError, match="restore.*thread") as error:
+        provider.acquire("t1", user_id="u1")
+    message = str(error.value)
+    assert str(tmp_path) not in message
+    assert "tree=" in message
+    if failure.endswith("limit"):
+        assert isinstance(error.value, mod._ThreadResourceRestoreLimitError)
+        assert "tree=outputs" in message
+        assert "Operator action required" in message
+        assert "Retrying unchanged data" in message
+        expected_limit = {
+            "file_limit": "file count cap 0",
+            "byte_limit": "total byte budget 1",
+            "single_file_limit": "1-byte file limit",
+            "tree_file_limit": "0-file limit",
+            "tree_byte_limit": "1-byte total limit",
+        }[failure]
+        assert expected_limit in message
+    else:
+        assert not isinstance(error.value, mod._ThreadResourceRestoreLimitError)
+        assert "Operator action required" not in message
+        assert ("OSError" if failure == "write" else "time budget 0s") in message
+    records = [r for r in caplog.records if "Failed to restore" in r.message]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert "u1" in records[0].message and "t1" in records[0].message
+    if failure == "write":
+        assert "upload failed" in caplog.text
+    assert client.killed and client.closed
+    assert not provider._sandboxes
+    assert not provider._thread_sandboxes
+    assert not provider._remote_ops_in_progress
+    assert provider._reserved_slots == 0
+    assert saved.read_bytes() == b"saved"
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("cap", ["_MAX_MOUNT_PASS_FILES", "_MAX_MOUNT_PASS_TOTAL_BYTES"])
+def test_thread_restore_shared_limit_requires_saved_data_remediation(monkeypatch, tmp_path, cap):
+    _setup_paths(monkeypatch, tmp_path)
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    monkeypatch.setattr(mod, cap, 1)
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    sdk = _install_fake_sdk(monkeypatch, provider)
+    clients = []
+
+    def create(**kwargs):
+        client = FakeClient(sandbox_id=f"restore-{len(clients)}")
+        clients.append(client)
+        return client
+
+    sdk.create_factory = create
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+    first = paths.sandbox_work_dir("t1", user_id="u1") / "first.txt"
+    first.write_bytes(b"1")
+    (paths.sandbox_outputs_dir("t1", user_id="u1") / "second.txt").write_bytes(b"2")
+    try:
+        for _ in range(2):
+            with pytest.raises(mod._ThreadResourceRestoreLimitError, match="tree=outputs"):
+                provider.acquire("t1", user_id="u1")
+            assert clients[-1].killed and clients[-1].closed
+            assert not provider._sandboxes
+            assert provider._reserved_slots == 0
+        # Only changing the persisted data resolves a deterministic budget breach.
+        first.unlink()
+        sandbox_id = provider.acquire("t1", user_id="u1")
+        assert provider.get(sandbox_id) is not None
+        assert clients[-1].files.write_calls == [("/home/user/outputs/second.txt", b"2")]
+    finally:
+        provider.shutdown()
+
+
+def test_thread_restore_skips_links_and_unpublished_files(monkeypatch, tmp_path):
+    from support.symlinks import symlink_or_skip
+
+    _setup_paths(monkeypatch, tmp_path)
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+    uploads = paths.sandbox_uploads_dir("t1", user_id="u1")
+    (uploads / "ready.txt").write_bytes(b"ready")
+    (uploads / ".upload-inflight.part").write_bytes(b"partial")
+    (uploads / "result.e2bsync.tmp").write_bytes(b"partial")
+    outside = tmp_path / "private"
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"secret")
+    symlink_or_skip(uploads / "linked.txt", outside / "secret.txt")
+    symlink_or_skip(uploads / "linked-dir", outside, target_is_directory=True)
+    client = FakeClient()
+
+    result = provider._apply_mounts(client, user_id="u1", thread_id="t1")
+
+    assert client.files.write_calls == [("/home/user/uploads/ready.txt", b"ready")]
+    assert result.completed_files == 1
+
+
+@pytest.mark.parametrize("root", ["user", "thread", "workspace"])
+def test_thread_restore_rejects_linked_resource_roots(monkeypatch, tmp_path, root):
+    from support.symlinks import symlink_or_skip
+
+    _setup_paths(monkeypatch, tmp_path)
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    sdk = _install_fake_sdk(monkeypatch, provider)
+    client = FakeClient()
+    sdk.create_factory = lambda **kwargs: client
+    paths = Paths(base_dir=tmp_path)
+    roots = {
+        "user": paths.user_dir("u1"),
+        "thread": paths.thread_dir("t1", user_id="u1"),
+        "workspace": paths.sandbox_work_dir("t1", user_id="u1"),
+    }
+    source = roots[root]
+    source.parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "private"
+    outside.mkdir()
+    symlink_or_skip(source, outside, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="restore.*thread"):
+        provider.acquire("t1", user_id="u1")
+    assert client.files.write_calls == []
+    assert client.killed and client.closed
+    provider.shutdown()
+
+
+def test_thread_restore_shares_budget_with_optional_mounts(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    monkeypatch.setattr(mod, "_MAX_MOUNT_PASS_FILES", 1)
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+    (paths.sandbox_outputs_dir("t1", user_id="u1") / "saved.txt").write_bytes(b"saved")
+    optional = tmp_path / "optional.txt"
+    optional.write_bytes(b"optional")
+    provider._config["mounts"] = [SimpleNamespace(host_path=str(optional), container_path="/mnt/extra", read_only=False)]
+    client = FakeClient()
+
+    result = provider._apply_mounts(client, user_id="u1", thread_id="t1")
+
+    assert client.files.write_calls == [("/home/user/outputs/saved.txt", b"saved")]
+    assert result.truncated
+    assert result.completed_files == 1
+
+
+@pytest.mark.parametrize(
+    "tree,path_method",
+    [
+        ("workspace", "sandbox_work_dir"),
+        ("uploads", "sandbox_uploads_dir"),
+        ("outputs", "sandbox_outputs_dir"),
+        ("acp-workspace", "acp_workspace_dir"),
+    ],
+)
+def test_thread_restore_scan_error_is_not_an_empty_directory(monkeypatch, tmp_path, caplog, tree, path_method):
+    _setup_paths(monkeypatch, tmp_path)
+    provider = _make_provider()
+    paths = Paths(base_dir=tmp_path)
+    paths.ensure_thread_dirs("t1", user_id="u1")
+
+    unreadable_root = getattr(paths, path_method)("t1", user_id="u1")
+    unreadable_root.mkdir(parents=True, exist_ok=True)
+    original_walk = os.walk
+
+    def unreadable(source, *, followlinks, onerror):
+        if source == unreadable_root:
+            onerror(PermissionError(13, "unreadable directory", str(source)))
+        return original_walk(source, followlinks=followlinks, onerror=onerror)
+
+    monkeypatch.setattr(os, "walk", unreadable)
+    with pytest.raises(RuntimeError, match=f"tree={tree}.*PermissionError") as error:
+        provider._apply_mounts(FakeClient(), user_id="u1", thread_id="t1")
+    assert isinstance(error.value.__cause__, PermissionError)
+    assert str(tmp_path) not in str(error.value)
+    assert "unreadable directory" in caplog.text
 
 
 def test_sync_outputs_to_host_writes_new_files(monkeypatch, tmp_path):
@@ -3564,7 +4284,10 @@ def test_read_file_returns_error_for_missing_file():
     client = FakeClient(files=FakeFilesAPI())
     sb = _make_sandbox(client, sandbox_id="sb-read-missing")
 
-    assert sb.read_file("/mnt/user-data/workspace/missing.txt").startswith("Error:")
+    content = sb.read_file("/mnt/user-data/workspace/missing.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
 
 
 def _outputs_dir(tmp_path):
@@ -3837,7 +4560,9 @@ def test_sync_outputs_to_host_skips_oversize_files(monkeypatch, tmp_path):
 # intended one) and assert ``E2BSandbox.grep`` narrows it down to the
 # caller's real directory scope via ``path_matches`` -- the same helper
 # ``glob()`` already uses -- exactly as verified empirically against a real
-# GNU grep binary during development of this fix.
+# GNU grep binary during development of this fix. Results are reported under
+# the virtual prefix, not the backing home dir, so callers can feed them
+# straight back into the file APIs.
 # ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -3849,15 +4574,15 @@ def _search_stdout(raw: str, *, status: int = 0) -> str:
 def test_grep_scoped_glob_excludes_unrelated_directory_matches():
     """Regression: grep(glob="src/*.js") must not leak matches from sibling
     directories that merely share the file extension."""
-    raw_stdout = "/home/user/workspace/other_dir/unrelated.js:1:console.log('needle in other_dir');\n/home/user/workspace/src/app.js:1:console.log('needle in src');\n"
+    raw_stdout = "/home/user/workspace/other_dir/unrelated.js\x001:console.log('needle in other_dir');\n/home/user/workspace/src/app.js\x001:console.log('needle in src');\n"
     client = FakeClient(commands=FakeCommandsAPI([SimpleNamespace(stdout=_search_stdout(raw_stdout), stderr="", exit_code=0)]))
     sb = _make_sandbox(client)
 
     matches, truncated = sb.grep("/mnt/user-data/workspace", "needle", glob="src/*.js")
 
     paths = [m.path for m in matches]
-    assert paths == ["/home/user/workspace/src/app.js"]
-    assert "/home/user/workspace/other_dir/unrelated.js" not in paths
+    assert paths == ["/mnt/user-data/workspace/src/app.js"]
+    assert "/mnt/user-data/workspace/other_dir/unrelated.js" not in paths
     assert truncated is False
 
 
@@ -3865,7 +4590,7 @@ def test_grep_plain_glob_matches_files_in_any_directory():
     """No regression: a plain non-scoped glob (no ``/`` in the pattern) must
     keep matching files at any depth, same as before the directory-scoping
     fix."""
-    raw_stdout = "/home/user/workspace/other_dir/deep/mod.py:1:needle in a deeply nested file\n/home/user/workspace/src/app.py:1:needle in a python file too\n"
+    raw_stdout = "/home/user/workspace/other_dir/deep/mod.py\x001:needle in a deeply nested file\n/home/user/workspace/src/app.py\x001:needle in a python file too\n"
     client = FakeClient(commands=FakeCommandsAPI([SimpleNamespace(stdout=_search_stdout(raw_stdout), stderr="", exit_code=0)]))
     sb = _make_sandbox(client)
 
@@ -3873,8 +4598,8 @@ def test_grep_plain_glob_matches_files_in_any_directory():
 
     paths = {m.path for m in matches}
     assert paths == {
-        "/home/user/workspace/other_dir/deep/mod.py",
-        "/home/user/workspace/src/app.py",
+        "/mnt/user-data/workspace/other_dir/deep/mod.py",
+        "/mnt/user-data/workspace/src/app.py",
     }
     assert truncated is False
 
@@ -3895,29 +4620,43 @@ def test_grep_scoped_glob_still_passes_coarse_include_flag():
 def test_grep_without_glob_is_unaffected():
     """No regression: omitting ``glob`` entirely must return every match
     with no path-based post-filtering."""
-    raw_stdout = "/home/user/workspace/anywhere/file.txt:3:needle here\n"
+    raw_stdout = "/home/user/workspace/anywhere/file.txt\x003:needle here\n"
     client = FakeClient(commands=FakeCommandsAPI([SimpleNamespace(stdout=_search_stdout(raw_stdout), stderr="", exit_code=0)]))
     sb = _make_sandbox(client)
 
     matches, truncated = sb.grep("/mnt/user-data/workspace", "needle")
 
-    assert [m.path for m in matches] == ["/home/user/workspace/anywhere/file.txt"]
+    assert [m.path for m in matches] == ["/mnt/user-data/workspace/anywhere/file.txt"]
     assert truncated is False
 
 
 def test_grep_single_file_path_with_matching_glob():
     """A basename glob must also apply when the search root is one file."""
-    raw_stdout = "/home/user/uploads/report.md:2:needle here\n"
+    raw_stdout = "/home/user/uploads/report.md\x002:needle here\n"
     client = FakeClient(commands=FakeCommandsAPI([SimpleNamespace(stdout=_search_stdout(raw_stdout), stderr="", exit_code=0)]))
     sb = _make_sandbox(client)
 
     matches, truncated = sb.grep("/mnt/user-data/uploads/report.md", "needle", glob="*.md")
 
-    assert [m.path for m in matches] == ["/home/user/uploads/report.md"]
+    assert [m.path for m in matches] == ["/mnt/user-data/uploads/report.md"]
     assert truncated is False
 
 
 # Capacity enforcement tests (#4339)
+
+
+def test_capacity_startup_failure_closes_the_ownership_store(monkeypatch):
+    from deerflow.community.e2b_sandbox import e2b_sandbox_provider as provider
+
+    monkeypatch.setattr(provider.E2BSandboxProvider, "_load_config", lambda self: {"replicas": 1, "overflow_policy": "wait"})
+    ownership = MagicMock()
+    monkeypatch.setattr(provider, "make_sandbox_ownership_store", lambda *args, **kwargs: ownership)
+    capacity = MagicMock(side_effect=CapacityBackendError("discovery failed"))
+    monkeypatch.setattr(provider, "make_e2b_capacity_store", capacity)
+    with pytest.raises(CapacityBackendError, match="discovery failed"):
+        provider.E2BSandboxProvider()
+    capacity.assert_called_once()
+    ownership.close.assert_called_once()
 
 
 def test_deployment_capacity_reserves_commits_and_rejects_globally(monkeypatch) -> None:
@@ -4488,6 +5227,59 @@ def test_capacity_retries_tombstone_until_warm_vm_is_destroyed(monkeypatch):
     assert p._transitioning_slots == 0
 
 
+def test_eviction_of_missing_sandbox_releases_local_capacity(monkeypatch):
+    """A control-plane confirmed missing warm sandbox frees its local slot (#6540).
+
+    The eviction sees a trusted not-found error from ``Sandbox.connect``, so
+    the transitioning slot is released instead of being retained behind a
+    tombstone that can never clear; the next acquire must succeed.
+    """
+    p = _make_provider(replicas=1, overflow_policy="reject")
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+
+    sid = p.acquire("t1", user_id="u1")
+    p.release(sid)
+
+    def missing_sandbox(_sid, **_kw):
+        raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
+
+    fake_cls.connect_factory = missing_sandbox
+
+    sid2 = p.acquire("t2", user_id="u2")
+
+    assert sid2 != sid
+    assert p._eviction_tombstones == set()
+    assert p._evictions_in_progress == set()
+    assert p._transitioning_slots == 0
+
+
+def test_tombstone_retry_of_missing_sandbox_frees_retained_slot(monkeypatch):
+    """Retrying a retained tombstone against a confirmed-missing VM frees the slot exactly once."""
+    p = _make_provider(replicas=1, overflow_policy="reject")
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+
+    sid = p.acquire("t1", user_id="u1")
+    p.release(sid)
+    fake_cls.connect_factory = lambda _sid, **_kw: (_ for _ in ()).throw(RuntimeError("network down"))
+
+    with pytest.raises(SandboxCapacityExceededError) as excinfo:
+        p.acquire("t2", user_id="u2")
+    # A state-unknown failure keeps the slot retained, and the error reports it.
+    assert excinfo.value.transitioning == 1
+    assert p._eviction_tombstones == {sid}
+    assert p._transitioning_slots == 1
+
+    fake_cls.connect_factory = lambda _sid, **_kw: (_ for _ in ()).throw(RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG))
+    assert p._evict_oldest_warm() == sid
+
+    assert p._eviction_tombstones == set()
+    assert p._evictions_in_progress == set()
+    assert p._transitioning_slots == 0
+
+    sid2 = p.acquire("t2", user_id="u2")
+    assert sid2 != sid
+
+
 def test_tombstone_eviction_has_one_retry_owner(monkeypatch):
     """Only one thread can retry a tombstone at a time."""
     p = _make_provider()
@@ -4522,7 +5314,7 @@ def test_shutdown_during_initial_eviction_reconnect_failure_tracks_vm(monkeypatc
     """Shutdown must destroy a VM while its first eviction reconnects."""
     p = _make_provider()
     fake_cls = _install_fake_sdk(monkeypatch, p)
-    p._warm_pool["warm-1"] = ("seed", time.time())
+    p._warm_pool["warm-1"] = ("seed", time.monotonic())
 
     reconnect_started = threading.Event()
     allow_failure = threading.Event()
@@ -4551,6 +5343,44 @@ def test_shutdown_during_initial_eviction_reconnect_failure_tracks_vm(monkeypatc
     assert p._warm_pool == {}
     assert p._eviction_tombstones == set()
     assert p._evictions_in_progress == set()
+
+
+def test_shutdown_during_gone_sandbox_eviction_releases_slot_once(monkeypatch):
+    """Shutdown racing a confirmed-missing eviction leaves no retained slot.
+
+    The eviction's own cleanup must stay idempotent when shutdown has already
+    cleared the bookkeeping sets: no double slot release, no resurrected
+    tombstone.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    p._warm_pool["warm-1"] = ("seed", time.monotonic())
+
+    reconnect_started = threading.Event()
+    allow_failure = threading.Event()
+    calls = 0
+
+    def reconnect(_sid, **_kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            reconnect_started.set()
+            assert allow_failure.wait(timeout=2)
+        raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
+
+    fake_cls.connect_factory = reconnect
+    eviction = threading.Thread(target=p._evict_oldest_warm)
+    eviction.start()
+    assert reconnect_started.wait(timeout=1)
+
+    p.shutdown()
+    allow_failure.set()
+    eviction.join(timeout=5)
+
+    assert p._warm_pool == {}
+    assert p._eviction_tombstones == set()
+    assert p._evictions_in_progress == set()
+    assert p._transitioning_slots == 0
 
 
 def test_capacity_reset_uses_destructive_shutdown_semantics(monkeypatch):
@@ -4633,6 +5463,104 @@ async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
 
     assert sandbox_id == "async-e2b"
     assert thread_names == ["e2b-sandbox-acquire_0"]
+
+
+@pytest.mark.anyio
+async def test_e2b_acquire_async_reuses_live_vm_while_cold_callers_wait(monkeypatch):
+    """A thread that already owns a VM is not queued behind cold callers (#9119)."""
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=30)
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    # One worker: the cold caller parks it in the capacity wait below.
+    p._acquire_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-acquire")
+
+    p.acquire("holder", user_id="u1")
+    warm_id = p.acquire("warm", user_id="u1")
+    creates_before = len(fake_cls.create_calls)
+
+    cold_waiting = threading.Event()
+    reserve_local_capacity = p._reserve_local_capacity
+
+    def observe_capacity_wait(*args, **kwargs):
+        cold_waiting.set()
+        return reserve_local_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(p, "_reserve_local_capacity", observe_capacity_wait)
+
+    cold = asyncio.create_task(p.acquire_async("cold", user_id="u1"))
+    try:
+        assert await asyncio.get_running_loop().run_in_executor(None, cold_waiting.wait, 5)
+
+        assert await asyncio.wait_for(p.acquire_async("warm", user_id="u1"), timeout=5) == warm_id
+        assert not cold.done()
+        assert len(fake_cls.create_calls) == creates_before
+        assert p._reserved_slots == 0
+    finally:
+        p.shutdown()
+    with pytest.raises(SandboxCapacityExceededError):
+        await asyncio.wait_for(cold, timeout=5)
+
+
+class _SignallingExecutor(ThreadPoolExecutor):
+    """A one-worker pool that signals when it picks up its first job."""
+
+    def __init__(self, started: threading.Event) -> None:
+        super().__init__(max_workers=1, thread_name_prefix="test-reuse")
+        self._started = started
+
+    def submit(self, fn, /, *args, **kwargs):
+        def run():
+            self._started.set()
+            return fn(*args, **kwargs)
+
+        return super().submit(run)
+
+
+@pytest.mark.anyio
+async def test_e2b_reuse_probe_never_queues_behind_a_busy_thread_key(monkeypatch):
+    """A held thread key must not fill the reuse pool and starve other threads.
+
+    A cold acquire holds its thread's serializer through the capacity wait, so
+    a blocking reuse probe would let a few same-key callers occupy every reuse
+    worker; an unrelated healthy VM would then wait behind them.
+    """
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=2)
+    _install_fake_sdk(monkeypatch, p)
+    holder_id = p.acquire("holder", user_id="u1")
+    p.acquire("warm", user_id="u1")
+
+    probe_started = threading.Event()
+    original_reuse_executor = p._reuse_executor
+    p._reuse_executor = _SignallingExecutor(probe_started)
+    original_reuse_executor.shutdown(wait=False, cancel_futures=True)
+
+    busy_key = p._thread_key("busy", "u1")
+    key_held = threading.Event()
+    release_key = threading.Event()
+
+    def hold_busy_key():
+        with p._acquire_serializer.hold(busy_key):
+            key_held.set()
+            release_key.wait(20)
+
+    key_holder = threading.Thread(target=hold_busy_key, daemon=True)
+    key_holder.start()
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, key_held.wait, 5)
+
+    busy = asyncio.create_task(p.acquire_async("busy", user_id="u1"))
+    try:
+        # The busy key's probe owns the only reuse worker from here on.
+        assert await loop.run_in_executor(None, probe_started.wait, 5)
+        assert await asyncio.wait_for(p.acquire_async("holder", user_id="u1"), timeout=5) == holder_id
+        release_key.set()
+        key_holder.join(5)
+        with pytest.raises(SandboxCapacityExceededError):
+            await asyncio.wait_for(busy, timeout=10)
+    finally:
+        busy.cancel()
+        release_key.set()
+        key_holder.join(5)
+        p.shutdown()
 
 
 # ── Race-condition regression tests ──────────────────────────────────────
@@ -5462,7 +6390,7 @@ def test_list_dir_preserves_trailing_space_in_filename():
     client = FakeClient(commands=FakeCommandsAPI([listing]))
     sb = _make_sandbox(client)
 
-    assert sb.list_dir("/home/user") == ["/home/user/notes.txt ", "/home/user/sub"]
+    assert sb.list_dir("/home/user") == ["/mnt/user-data/notes.txt ", "/mnt/user-data/sub"]
 
 
 def test_list_dir_raises_when_command_fails():
@@ -5483,8 +6411,9 @@ def test_list_dir_raises_when_client_closed():
 
 @pytest.mark.parametrize("marker, error", [("missing", FileNotFoundError), ("1", OSError)])
 def test_list_dir_classifies_empty_failure(marker, error):
-    listing = SimpleNamespace(stdout=f"\n__DF_FIND_STATUS__:{marker}\n", stderr="", exit_code=1)
-    client = FakeClient(commands=FakeCommandsAPI([listing]))
+    # The listing script exits 1 for both; the SDK raises CommandExitException,
+    # whose stdout still carries the status marker the parser classifies by.
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit(f"\n__DF_FIND_STATUS__:{marker}\n", "", 1)]))
     sb = _make_sandbox(client)
 
     with pytest.raises(error) as exc:
@@ -5492,9 +6421,19 @@ def test_list_dir_classifies_empty_failure(marker, error):
     assert type(exc.value) is error
 
 
+def test_list_dir_returns_entries_when_head_truncation_exits_141():
+    """``head`` closing the pipe on a large listing kills ``find`` with SIGPIPE
+    (141), a successful truncation. The SDK raises for the nonzero exit; the
+    listing must still be returned, not surface as ``OSError``."""
+    stdout = "/home/user\n/home/user/a\n/home/user/b\n\n__DF_FIND_STATUS__:141\n"
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit(stdout, "", 141)]))
+    sb = _make_sandbox(client)
+
+    assert sb.list_dir("/home/user") == ["/mnt/user-data", "/mnt/user-data/a", "/mnt/user-data/b"]
+
+
 def test_list_dir_raises_oserror_when_find_exit_is_not_missing_path():
-    listing = SimpleNamespace(stdout="", stderr="", exit_code=127)
-    client = FakeClient(commands=FakeCommandsAPI([listing]))
+    client = FakeClient(commands=FakeCommandsAPI([_raise_exit("", "", 127)]))
     sb = _make_sandbox(client)
 
     with pytest.raises(OSError, match="exited with code 127"):
@@ -5519,8 +6458,39 @@ def test_glob_preserves_trailing_space_in_filename():
 
     matches, truncated = sb.glob("/home/user", "notes*")
 
-    assert matches == ["/home/user/notes.txt "]
+    assert matches == ["/mnt/user-data/notes.txt "]
     assert truncated is False
+
+
+def test_resolve_access_control_path_maps_virtual_paths_back_to_the_home():
+    """The disabled-skill filter compares against skills.container_path, which
+    uses the sandbox-internal home spelling, not the virtual prefix."""
+    sb = _make_sandbox(FakeClient())
+
+    assert sb.resolve_access_control_path("/mnt/user-data/skills/public/demo/SKILL.md") == "/home/user/skills/public/demo/SKILL.md"
+    assert sb.resolve_access_control_path("/home/user/skills/public/demo/SKILL.md") == "/home/user/skills/public/demo/SKILL.md"
+    assert sb.resolve_access_control_path("/mnt/skills/public/demo/SKILL.md") == "/mnt/skills/public/demo/SKILL.md"
+
+
+def test_disabled_skill_filter_resolves_the_e2b_virtual_alias(monkeypatch):
+    """The provider mapping and the tools filter must agree on the spelling:
+    a result reported under the virtual prefix is checked against the backing
+    home path the configured skills root uses."""
+    from deerflow.sandbox import tools as sandbox_tools
+
+    sb = _make_sandbox(FakeClient())
+    monkeypatch.setattr(sandbox_tools, "_get_skills_container_path", lambda: "/home/user/skills")
+    monkeypatch.setattr(sandbox_tools, "_is_disabled_skill_path", lambda path, user_id=None: "secret-skill" in path)
+
+    kept = sandbox_tools._drop_disabled_skill_paths(
+        [
+            "/mnt/user-data/skills/public/secret-skill/SKILL.md",
+            "/mnt/user-data/skills/public/open-skill/SKILL.md",
+        ],
+        sandbox=sb,
+    )
+
+    assert kept == ["/mnt/user-data/skills/public/open-skill/SKILL.md"]
 
 
 @pytest.mark.parametrize("missing_exc", [FileNotFoundError, FileNotFoundException])
@@ -5538,7 +6508,7 @@ def test_append_creates_file_when_file_does_not_exist(missing_exc):
 
     sb.write_file("/mnt/user-data/outputs/report.txt", "conclusion", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "conclusion")]
+    assert files.write_calls == [("/home/user/outputs/report.txt", b"conclusion")]
 
 
 def test_append_does_not_overwrite_when_read_fails(caplog):
@@ -5573,43 +6543,133 @@ def test_append_accumulates_existing_content():
 
     sb.write_file("/mnt/user-data/outputs/report.txt", " world", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "hello world")]
+    assert files.write_calls == [("/home/user/outputs/report.txt", b"hello world")]
 
 
-def test_append_decodes_bytes_preimage():
-    # FakeFilesAPI.read() returns str for valid utf-8. A bytes pre-image is
-    # what hits the decode branch before concatenation.
-    class BytesFilesAPI(FakeFilesAPI):
-        def read(self, path: str, *, format: str | None = None):
-            self.read_calls.append((path, format))
-            return self.store[path]
-
-    files = BytesFilesAPI(store={"/home/user/outputs/report.txt": b"hello"})
+def test_append_preserves_non_utf8_preimage_bytes():
+    # A text pre-read returns httpx's r.text, which decodes with
+    # errors="replace", and the write re-encodes the str, so appending to a
+    # file that holds non-UTF-8 bytes used to rewrite the original bytes as
+    # U+FFFD. The pre-image must be read and written as bytes instead.
+    original = b"binary\xff\xfepayload"
+    files = FakeFilesAPI(store={"/home/user/outputs/report.bin": original})
     sb = _make_sandbox(FakeClient(files=files))
 
-    sb.write_file("/mnt/user-data/outputs/report.txt", " world", append=True)
+    sb.write_file("/mnt/user-data/outputs/report.bin", " tail", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "hello world")]
+    assert files.read_calls == [("/home/user/outputs/report.bin", "bytes")]
+    assert files.write_calls == [("/home/user/outputs/report.bin", original + b" tail")]
+
+
+def test_append_binary_preimage_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK: drive the real E2B Filesystem over an
+    # in-memory transport so a change in the SDK's GET decoding or multipart
+    # encoding fails here, not only in production. The fake client above pins
+    # the adapter's arguments; this pins the bytes that reach the wire.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    original = b"binary\xff\xfepayload"
+    # A non-ASCII tail also pins the UTF-8 encoding of the appended chunk.
+    tail = " é"
+    uploads: list[tuple[httpx.Request, bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/files"
+        if request.method == "GET":
+            assert request.url.params["path"] == "/home/user/outputs/report.bin"
+            return httpx.Response(200, content=original)
+        assert request.method == "POST", request.method
+        uploads.append((request, request.read()))
+        return httpx.Response(
+            200,
+            json=[{"name": "report.bin", "type": "file", "path": "/home/user/outputs/report.bin"}],
+        )
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    # e2b >= 2.64 takes one envd client in the constructor and reads through a
+    # second one it builds itself; earlier releases create the client lazily.
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        sb = _make_sandbox(FakeClient(files=files))  # type: ignore[arg-type]
+
+        sb.write_file("/mnt/user-data/outputs/report.bin", tail, append=True)
+
+    assert len(uploads) == 1
+    request, body = uploads[0]
+    assert request.url.params["path"] == "/home/user/outputs/report.bin"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b'filename="/home/user/outputs/report.bin"' in body
+    assert original + tail.encode("utf-8") in body
+    assert b"\xef\xbf\xbd" not in body
+
+
+def test_read_file_raises_on_non_utf8_bytes():
+    # read_file used to fetch the text format (httpx r.text, errors="replace")
+    # and hand U+FFFD to the model as a successful read; str_replace then wrote
+    # it back. Both the full and the ranged read must request bytes and raise.
+    files = FakeFilesAPI(store={"/home/user/outputs/report.bin": b"binary\xff\xfepayload"})
+    sb = _make_sandbox(FakeClient(files=files))
+
+    for kwargs in ({}, {"start_line": 1, "end_line": 1}):
+        with pytest.raises(UnicodeDecodeError):
+            sb.read_file("/mnt/user-data/outputs/report.bin", **kwargs)
+
+    assert all(call == ("/home/user/outputs/report.bin", "bytes") for call in files.read_calls)
+
+
+def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK, as the append pre-image test above does:
+    # the real Filesystem must return raw bytes for format="bytes", and the
+    # adapter must reject them instead of decoding with U+FFFD.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["path"] == "/home/user/workspace/report.bin"
+        return httpx.Response(200, content=b"binary\xff\xfepayload")
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        with pytest.raises(UnicodeDecodeError):
+            _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/report.bin")  # type: ignore[arg-type]
 
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
 
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
+_RS_NON_LF_SEPARATORS = [
+    pytest.param("\r", id="carriage-return"),
+    pytest.param("\v", id="vertical-tab"),
+    pytest.param("\f", id="form-feed"),
+    pytest.param("\x1c", id="file-separator"),
+    pytest.param("\x1d", id="group-separator"),
+    pytest.param("\x1e", id="record-separator"),
+    pytest.param("\x85", id="next-line"),
+    pytest.param("\u2028", id="line-separator"),
+    pytest.param("\u2029", id="paragraph-separator"),
+]
 
 
 class _RsShellCommands:
@@ -5622,88 +6682,82 @@ class _RsShellCommands:
     def run(self, cmd: str, envs: dict[str, str] | None = None, **kwargs) -> SimpleNamespace:
         self.calls.append(cmd)
         # ``sh -c`` (not ``-lc``) keeps a login profile from overriding the fake PATH.
-        proc = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=self._env, check=False)
-        return SimpleNamespace(stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode)
+        # Decode bytes ourselves so text-mode universal newlines cannot alter CR in paths/content.
+        proc = subprocess.run(["sh", "-c", cmd], capture_output=True, env=self._env, check=False)
+        return SimpleNamespace(stdout=proc.stdout.decode("utf-8"), stderr=proc.stderr.decode("utf-8"), exit_code=proc.returncode)
 
 
 def _rs_sandbox(tmp_path, failing: str | None = None):
-    return _make_sandbox(FakeClient(commands=_RsShellCommands(_rs_env(tmp_path, failing))))
+    return _make_sandbox(FakeClient(commands=_RsShellCommands(remote_search_env(tmp_path, failing))))
 
 
-def _rs_search(sb, op: str, root: str):
-    return sb.grep(root, "needle") if op == "grep" else sb.glob(root, "**/*.py")
+@requires_search_tools
+@pytest.mark.parametrize("relative_path", ["plain.txt", "report:2026.txt", "report:2:2026.txt", "2026-10-09T13:45:00.txt", "reports:2026/result.txt"])
+@pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
+def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_scope):
+    target = tmp_path / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("header\nneedle: hello:world\n", encoding="utf-8")
+    root = target if search_scope == "single_file" else tmp_path
+    glob = "*.txt" if search_scope == "filtered_directory" else None
+
+    matches, truncated = _rs_sandbox(tmp_path).grep(str(root), "needle", glob=glob)
+
+    assert [(match.path, match.line_number, match.line) for match in matches] == [(str(target), 2, "needle: hello:world")]
+    assert truncated is False
 
 
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, op):
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_sandbox(tmp_path), op, str(tmp_path / "missing"))
+@requires_search_tools
+@pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
+@pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
+@pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
+def test_remote_grep_preserves_non_lf_separators_in_paths(tmp_path, separator, path_template, search_scope):
+    target = tmp_path / path_template.format(separator)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("header\nneedle: hello:world\n", encoding="utf-8")
+    root = target if search_scope == "single_file" else tmp_path
+    glob = "*.txt" if search_scope == "filtered_directory" else None
+
+    matches, truncated = _rs_sandbox(tmp_path).grep(str(root), "needle", glob=glob)
+
+    assert [(match.path, match.line_number, match.line) for match in matches] == [(str(target), 2, "needle: hello:world")]
+    assert truncated is False
 
 
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, op, binary):
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_sandbox(tmp_path, failing=binary), op, str(tmp_path))
+@requires_search_tools
+@pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
+def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator):
+    target = tmp_path / "plain.txt"
+    line = f"needle: before{separator}after"
+    target.write_bytes(f"header\n{line}\n".encode())
+
+    matches, truncated = _rs_sandbox(tmp_path).grep(str(tmp_path), "needle")
+
+    assert [(match.path, match.line_number, match.line) for match in matches] == [(str(target), 2, line)]
+    assert truncated is False
 
 
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path):
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
+@requires_search_tools
+@pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
+@pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
+def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, path_template):
+    target = tmp_path / path_template.format(separator)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("content\n", encoding="utf-8")
 
-    matches, _ = sb.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert sb.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = sb.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert sb.glob(str(tmp_path), "*.md") == ([], False)
+    matches, truncated = _rs_sandbox(tmp_path).glob(str(tmp_path), "*.txt")
 
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        result = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
+    assert matches == [str(target)]
+    assert truncated is False
 
 
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        matches, reported = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
+class TestRemoteSearch(RemoteSearchContract):
+    @staticmethod
+    def make_sandbox(tmp_path, monkeypatch, failing=None):
+        return _rs_sandbox(tmp_path, failing)
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize(("entries", "truncated"), [(50, False), (51, True)])
 def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) -> None:
     # The shell command must retain one more match per file than the caller's
@@ -5722,7 +6776,7 @@ def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) 
 def test_remote_search_raises_when_the_client_call_fails(op):
     sb = _make_sandbox(FakeClient(commands=FakeCommandsAPI([FakeCommandsAPI.GONE])))
     with pytest.raises(OSError):
-        _rs_search(sb, op, "/mnt/user-data/workspace")
+        run_search(sb, op, "/mnt/user-data/workspace")
 
 
 def _signal_lifecycle_wait(monkeypatch, provider, worker_name, reached):
@@ -5893,7 +6947,7 @@ def test_warm_sweep_cannot_delete_concurrent_discovery_lease(monkeypatch):
     provider = _make_provider(idle_timeout=30)
     sdk = _install_fake_sdk(monkeypatch, provider)
     sdk.list_return = [_info("sb-race", "u1", "t1")]
-    provider._warm_pool["sb-race"] = (provider._stable_seed("t1", "u1"), time.time() - 31)
+    provider._warm_pool["sb-race"] = (provider._stable_seed("t1", "u1"), time.monotonic() - 31)
     provider._ownership.take("sb-race")
     provider._owned_sandbox_ids.add("sb-race")
     cleanup_started, finish_cleanup, acquire_reached = threading.Event(), threading.Event(), threading.Event()
@@ -5939,7 +6993,7 @@ def test_warm_sweep_cannot_delete_concurrent_discovery_lease(monkeypatch):
 
 def test_warm_sweep_serializes_with_lapsed_lease_renewal(monkeypatch):
     provider = _make_provider(idle_timeout=30)
-    provider._warm_pool["sb-race"] = (provider._stable_seed("t1", "u1"), time.time() - 31)
+    provider._warm_pool["sb-race"] = (provider._stable_seed("t1", "u1"), time.monotonic() - 31)
     provider._owned_sandbox_ids.add("sb-race")
     renewal_started, finish_renewal, cleanup_reached = threading.Event(), threading.Event(), threading.Event()
     renew = provider._ownership.renew
@@ -6061,7 +7115,7 @@ def test_reconcile_does_not_readopt_a_release_in_progress(monkeypatch):
 def test_warm_sweep_leaves_shared_capacity_to_inventory(monkeypatch, inventory_complete):
     provider = _make_provider(idle_timeout=30)
     store = _install_shared_deployment_capacity(provider)
-    provider._warm_pool["sb-old"] = (provider._stable_seed("t1", "u1"), time.time() - 31)
+    provider._warm_pool["sb-old"] = (provider._stable_seed("t1", "u1"), time.monotonic() - 31)
     monkeypatch.setattr(provider, "_list_remote_entries", lambda _metadata: ([], False, inventory_complete))
 
     provider._reconcile_remote_sandboxes()
@@ -6149,7 +7203,7 @@ def test_warm_sweep_cannot_release_reacquired_ownership(monkeypatch, acquire_pat
     provider = _make_provider(idle_timeout=30)
     sdk = _install_fake_sdk(monkeypatch, provider)
     sdk.list_return = [_info("sb-race", "u1", "t1")]
-    provider._warm_pool["sb-race"] = (provider._stable_seed("t1", "u1"), time.time() - 31)
+    provider._warm_pool["sb-race"] = (provider._stable_seed("t1", "u1"), time.monotonic() - 31)
     provider._owned_sandbox_ids.add("sb-race")
     provider._ownership.take("sb-race")
     cleaning = threading.Event()
@@ -6200,7 +7254,7 @@ def test_warm_sweep_cannot_release_reacquired_ownership(monkeypatch, acquire_pat
 def test_warm_sweep_rechecks_snapshot_after_lifecycle_wait(monkeypatch, transition):
     provider = _make_provider(idle_timeout=30)
     sid = "sb-stale-snapshot"
-    old_entry = (provider._stable_seed("t1", "u1"), time.time() - 31)
+    old_entry = (provider._stable_seed("t1", "u1"), time.monotonic() - 31)
     provider._warm_pool[sid] = old_entry
     provider._owned_sandbox_ids.add(sid)
     provider._ownership.take(sid)
@@ -6217,7 +7271,7 @@ def test_warm_sweep_rechecks_snapshot_after_lifecycle_wait(monkeypatch, transiti
             # The sweep has already captured old_entry. A competing operation
             # completes before it acquires the lifecycle lock.
             if transition == "repark":
-                provider._warm_pool[sid] = (old_entry[0], time.time())
+                provider._warm_pool[sid] = (old_entry[0], time.monotonic())
             else:
                 provider._publish_ownership(sid)
         with lifecycle(sandbox_id):
@@ -6258,7 +7312,7 @@ def test_cleanup_lifecycle_remains_available_after_acquire_shutdown(monkeypatch)
 
 
 def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     provider = _make_provider()
     _install_fake_sdk(monkeypatch, provider)
@@ -6300,11 +7354,11 @@ def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
 
 
 def test_warm_sweep_cannot_race_lapsed_lease_reclaim(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership import RenewOutcome
+    from deerflow.sandbox.ownership import RenewOutcome
 
     provider = _make_provider(idle_timeout=30)
     sid = "sb-lapsed"
-    provider._warm_pool[sid] = (provider._stable_seed("t1", "u1"), time.time() - 31)
+    provider._warm_pool[sid] = (provider._stable_seed("t1", "u1"), time.monotonic() - 31)
     provider._owned_sandbox_ids.add(sid)
     renewing = threading.Event()
     finish_renewal = threading.Event()

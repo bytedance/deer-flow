@@ -114,8 +114,10 @@ jobs:
             context: .
             file: backend/Dockerfile
             # Bake the `postgres` extra so multi-replica (K8s/Helm) deployments
-            # can use shared Postgres. Matches container.yaml's release image.
-            build-args: "UV_EXTRAS=postgres"
+            # can use shared Postgres, and `opensandbox` so deployments of the
+            # published chart can use OpenSandboxProvider. Must match
+            # container.yaml's release image (backend/tests/test_helm_contracts.py).
+            build-args: "UV_EXTRAS=postgres,opensandbox"
           - component: frontend
             context: .
             file: frontend/Dockerfile

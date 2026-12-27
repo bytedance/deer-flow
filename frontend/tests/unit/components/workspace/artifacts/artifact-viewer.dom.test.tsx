@@ -28,7 +28,7 @@ function Wrapper({ children }: PropsWithChildren) {
   );
 }
 
-function renderViewer(props?: { isMock?: boolean }) {
+function renderViewer(props?: { filepath?: string; isMock?: boolean }) {
   return render(
     <Wrapper>
       <ArtifactViewer filepath={filepath} threadId={threadId} {...props} />
@@ -67,6 +67,7 @@ describe("ArtifactViewer", () => {
       threadId,
       isMock: false,
       full: false,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -79,8 +80,41 @@ describe("ArtifactViewer", () => {
         threadId,
         isMock: true,
         full: false,
+        signal: expect.any(AbortSignal),
       });
     });
+  });
+
+  it("resolves local report images without changing external images or links", async () => {
+    mockedLoadArtifactContent.mockResolvedValue({
+      content: [
+        "![Absolute](/mnt/user-data/outputs/chart.png)",
+        "![Relative](./chart.png)",
+        "![External](https://example.com/chart.png)",
+        "[External link](https://example.com/report)",
+      ].join("\n\n"),
+      url: urlOfArtifact({ filepath, threadId }),
+      truncated: false,
+      previewBytes: 200,
+      sha256: undefined,
+      totalBytes: 200,
+    });
+    renderViewer();
+    for (const alt of ["Absolute", "Relative"]) {
+      const image = await screen.findByAltText(alt);
+      expect(image.getAttribute("src")).toBe(
+        urlOfArtifact({
+          filepath: "/mnt/user-data/outputs/chart.png",
+          threadId,
+        }),
+      );
+    }
+    expect((await screen.findByAltText("External")).getAttribute("src")).toBe(
+      "https://example.com/chart.png",
+    );
+    expect(
+      screen.getByRole("link", { name: "External link" }).getAttribute("href"),
+    ).toBe("https://example.com/report");
   });
 
   it("fetches the whole file when a truncated preview is expanded", async () => {
@@ -107,18 +141,58 @@ describe("ArtifactViewer", () => {
       threadId,
       isMock: false,
       full: true,
+      signal: expect.any(AbortSignal),
     });
     expect(screen.queryByRole("button", { name: "Load full file" })).toBe(null);
   });
+
+  it.each([
+    ["html", "<h1>Report", "<h1>Report</h1>", "iframe"],
+    ["svg", '<svg xmlns="', '<svg xmlns="http://www.w3.org/2000/svg"/>', "img"],
+  ])(
+    "shows truncated .%s as text until the full file is loaded",
+    async (ext, prefix, fullContent, tag) => {
+      const path = `/mnt/user-data/outputs/report.${ext}`;
+      mockedLoadArtifactContent.mockImplementation(async ({ full }) => ({
+        content: full ? fullContent : prefix,
+        svgImageUrl:
+          ext === "svg" && full
+            ? `data:image/svg+xml;base64,${btoa(fullContent)}`
+            : undefined,
+        url: urlOfArtifact({ filepath: path, threadId }),
+        sha256: undefined,
+        truncated: !full,
+        previewBytes: full ? fullContent.length : prefix.length,
+        totalBytes: fullContent.length,
+      }));
+      const { container } = renderViewer({ filepath: path });
+      const loadFull = await screen.findByRole("button", {
+        name: "Load full file",
+      });
+      expect(container.querySelector("pre")?.textContent).toBe(prefix);
+      expect(container.querySelector(tag)).toBeNull();
+      expect(screen.queryByRole("link", { name: "View source" })).toBeNull();
+      expect(
+        screen.getByRole("button", { name: `Download report.${ext}` }),
+      ).toBeDefined();
+
+      loadFull.click();
+      await waitFor(() => expect(container.querySelector(tag)).not.toBeNull());
+      expect(container.querySelector("pre")).toBeNull();
+    },
+  );
 
   it("offers a download when the artifact cannot be loaded", async () => {
     mockedLoadArtifactContent.mockRejectedValue(new Error("boom"));
 
     renderViewer();
 
-    const download = await screen.findByRole("link", { name: /download/i });
-    expect(download.getAttribute("href")).toBe(
-      urlOfArtifact({ filepath, threadId, download: true }),
-    );
+    const downloads = await screen.findAllByRole("button", {
+      name: /download/i,
+    });
+    expect(downloads.length).toBeGreaterThan(0);
   });
 });
+rs.mock("@/core/auth/AuthProvider", () => ({
+  useAuth: () => ({ user: null }),
+}));

@@ -142,7 +142,7 @@ def _completion(run_id, launch_args, status, error=None):
 
 @pytest.mark.parametrize("interrupt_before_parent", [True, False], ids=["restart-after-revival", "late-completion-callback"])
 @pytest.mark.parametrize("newer_occurrence", [True, False], ids=["newer-failed-occurrence", "single-occurrence-control"])
-async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_databases, interrupt_before_parent, newer_occurrence):
+async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_databases, interrupt_before_parent, newer_occurrence, set_launch_db_time):
     factories, multi = occurrence_databases
     durable_a, durable_b, durable_recovery = [RunRepository(factory) for factory in factories]
     tasks_a, tasks_b, tasks_recovery = [ScheduledTaskRepository(factory, run_repository=durable) for factory, durable in zip(factories, (durable_a, durable_b, durable_recovery), strict=True)]
@@ -151,6 +151,7 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
     occurrences_b = ScheduledTaskRunRepository(factories[1], run_repository=durable_b)
     occurrences_recovery = ScheduledTaskRunRepository(factories[2], run_repository=durable_recovery)
     now = datetime.now(UTC)
+    set_launch_db_time(now)
     task_id, run_a, run_b = "task-order", "run-order-a", "run-order-b"
     launches = {}
 
@@ -182,6 +183,10 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
     service_b = _service(tasks_b, occurrences_b, launch_b, multi) if multi else service_a
     peer = _service(tasks_recovery, occurrences_recovery, unexpected_launch, multi) if multi else service_a
     scheduled_at = now - timedelta(seconds=1) if multi else now + timedelta(days=1)
+    # SQLite drives manual trials ahead of the run time so its poller cannot
+    # claim the task; such trials leave the once task enabled. Postgres
+    # launches the due run itself, so its outcome finalizes the task.
+    success_status, failure_status = ("completed", "failed") if multi else ("enabled", "enabled")
     await tasks_a.create(
         task_id=task_id,
         user_id="user-order",
@@ -206,9 +211,10 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
     try:
         await asyncio.wait_for(entered.wait(), 10)
         assert (await occurrences_b.list_by_task(task_id))[0]["status"] == "launching"
-        # Explicit scheduler time expires the launch claim and then the queue;
-        # no sleeps or direct terminal occurrence writes are needed.
-        await peer.run_once(now=now + timedelta(seconds=30))
+        # Advance both clocks so the launch lease and queue timeout have elapsed.
+        poll_time = now + timedelta(seconds=30)
+        set_launch_db_time(poll_time)
+        await peer.run_once(now=poll_time)
         expired = (await occurrences_b.list_by_task(task_id))[0]
         assert expired["status"] == "failed"
         assert expired["run_id"] is None
@@ -219,7 +225,7 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
             await durable_b.update_status(run_b, "error", error="newer run failed")
             await service_b.handle_run_completion(_completion(run_b, launches["b"], RunStatus.error, "newer run failed"))
             expected = await _parent_projection(factories[1], task_id)
-            assert expected["status"] == "failed"
+            assert expected["status"] == failure_status
             assert expected["last_run_id"] == run_b
             assert expected["run_count"] == 1
             expected["run_count"] = 2
@@ -245,7 +251,7 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
         if newer_occurrence:
             assert after == expected
         else:
-            assert after["status"] == "completed"
+            assert after["status"] == success_status
             assert after["last_run_id"] == run_a
             assert after["run_count"] == 1
         async with factories[1]() as session:

@@ -40,6 +40,10 @@ class _FakeAgent:
 
 
 class _FakeRunManager:
+    async def record_assembly_evidence(self, run_id: str, evidence: dict) -> None:
+        assert evidence["run_id"] == run_id
+        self.assembly_evidence = evidence
+
     async def try_start(self, _run_id: str) -> RunStartOutcome:
         return RunStartOutcome.started
 
@@ -133,8 +137,7 @@ async def test_run_agent_injects_langfuse_metadata(monkeypatch):
     assert fake_agent.captured_config is not None, "astream was not invoked"
     metadata = fake_agent.captured_config.get("metadata") or {}
     assert metadata.get("langfuse_session_id") == "thread-xyz"
-    # conftest.py autouse fixture injects ``test-user-autouse`` into the
-    # contextvar — the worker should read it via ``get_effective_user_id``.
+    # The worker should use the request user supplied by the autouse fixture.
     user_id = metadata.get("langfuse_user_id")
     assert user_id == "test-user-autouse", f"expected test-user-autouse, got {user_id}"
     assert metadata.get("langfuse_trace_name") == "lead-agent"
@@ -206,6 +209,66 @@ async def test_run_agent_tags_the_effective_model(monkeypatch, requested_model):
     assert "model:missing-model" not in tags
 
 
+class _ModelNameRecordingRunManager(_FakeRunManager):
+    def __init__(self) -> None:
+        self.model_name_updates: list[tuple[str, str | None]] = []
+
+    async def update_model_name(self, run_id: str, model_name: str | None) -> None:
+        self.model_name_updates.append((run_id, model_name))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested_model", "expected_updates"),
+    [
+        (None, [("run-persist-model", "actual-model")]),
+        ("missing-model", [("run-persist-model", "actual-model")]),
+        ("actual-model", []),
+    ],
+)
+async def test_run_agent_persists_the_effective_model(monkeypatch, requested_model, expected_updates):
+    """The run record stores the model that ran, including when none was requested (#3109)."""
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    fake_agent = _FakeAgent()
+    app_config = AppConfig(
+        models=[ModelConfig(name="actual-model", model="actual-model", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+    )
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: fake_agent)
+
+    def agent_factory(config):
+        return lead_agent_module.assemble_lead_agent(config, app_config=app_config)
+
+    record = RunRecord(
+        run_id="run-persist-model",
+        thread_id="thread-persist-model",
+        assistant_id="lead-agent",
+        status=RunStatus.pending,
+        on_disconnect=DisconnectMode.cancel,
+        model_name=requested_model,
+    )
+    record.abort_event = asyncio.Event()
+    run_manager = _ModelNameRecordingRunManager()
+
+    await run_agent(
+        _FakeBridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, app_config=app_config),
+        agent_factory=agent_factory,
+        graph_input={"messages": []},
+        config={"configurable": {"thread_id": record.thread_id, "model_name": requested_model}},
+    )
+
+    assert fake_agent.captured_config is not None, "astream was not invoked"
+    assert run_manager.model_name_updates == expected_updates
+
+
 @pytest.mark.asyncio
 async def test_run_agent_uses_context_user_id_over_contextvar(monkeypatch):
     """A run carrying ``context.user_id`` traces to that user, not the contextvar.
@@ -256,30 +319,18 @@ async def test_run_agent_uses_context_user_id_over_contextvar(monkeypatch):
     assert metadata.get("langfuse_user_id") == "real-end-user"
 
 
+@pytest.mark.no_auto_user
 @pytest.mark.asyncio
 async def test_run_agent_falls_back_to_default_user_when_unset(monkeypatch):
-    """When no user is in the contextvar (and no context.user_id), langfuse_user_id
-    falls back to 'default'.
-
-    Uses ``monkeypatch.setattr`` to redirect ``get_effective_user_id`` to return
-    ``"default"`` rather than directly mutating the contextvar — direct contextvar
-    operations across pytest test boundaries have produced spooky cross-file
-    pollution when combined with the langfuse OTel global tracer provider.
-
-    The worker resolves the trace user via ``resolve_runtime_user_id(runtime)``;
-    with no ``context.user_id`` it falls back to ``get_effective_user_id()`` — so
-    we patch that fallback at its definition module (``user_context``), which is
-    the name ``resolve_runtime_user_id`` actually calls.
-    """
+    """An anonymous run still uses the default storage bucket for tracing."""
     monkeypatch.setenv("LANGFUSE_TRACING", "true")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
     from deerflow.config.tracing_config import reset_tracing_config
-    from deerflow.runtime import user_context as user_context_module
-    from deerflow.runtime.user_context import DEFAULT_USER_ID
+    from deerflow.runtime.user_context import get_current_user
 
     reset_tracing_config()
-    monkeypatch.setattr(user_context_module, "get_effective_user_id", lambda: DEFAULT_USER_ID)
+    assert get_current_user() is None
 
     fake_agent = _FakeAgent()
 

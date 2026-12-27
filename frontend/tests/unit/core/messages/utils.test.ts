@@ -1,27 +1,64 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { describe, expect, test } from "@rstest/core";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   areStreamMetadataSnapshotsEqual,
   extractContentFromMessage,
   extractTextFromMessage,
   extractReasoningContentFromMessage,
+  findToolCallResult,
   getBranchableAssistantGroupIds,
   getLatestEditableTurn,
   getMessageCopyData,
+  getMessageEditText,
   getAssistantTurnCopyData,
   getAssistantTurnUsageMessages,
   getMessageGroups,
   getStreamMetadataSnapshot,
   getStreamingMessageLookup,
   hasContent,
+  hasPresentFiles,
+  hasToolCalls,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   parseUploadedFiles,
+  SCHEDULED_ORIGIN_KEY,
+  scheduledOriginOf,
   stripInternalMarkers,
   stripUploadedFilesTag,
 } from "@/core/messages/utils";
+
+import {
+  loadScheduledThread,
+  SCHEDULED_GOAL_NOTES_CONTRACT,
+  withOrdinaryHumanTurn,
+} from "../../helpers/scheduled-fixtures";
+
+test.each(["current_uploads", "uploaded_files"])(
+  "the edit draft removes confirmed %s context and excludes legacy document text",
+  (tag) => {
+    const message = {
+      type: "human",
+      content: [
+        { type: "text", text: `<${tag}>report.txt</${tag}>\n\n` },
+        { type: "input_text", text: " caption " },
+        { type: "text-plain", text: "document text" },
+        { type: "text", text: "<uploaded_files>example</uploaded_files>\n" },
+      ],
+      additional_kwargs: {
+        original_user_content:
+          " caption \ndocument text\n<uploaded_files>example</uploaded_files>\n",
+      },
+    } as unknown as Message;
+
+    expect(getMessageEditText(message)).toBe(
+      " caption \n<uploaded_files>example</uploaded_files>\n",
+    );
+  },
+);
 
 function aiMessage(content: string): Message {
   return {
@@ -30,6 +67,82 @@ function aiMessage(content: string): Message {
     content,
   } as Message;
 }
+
+test.each(["OK", "Error: failed"])(
+  "selected unique calls resolve a leading result: %s",
+  (content) => {
+    const messages = [
+      { id: "result", type: "tool", tool_call_id: "call_0", content },
+      {
+        id: "owner",
+        type: "ai",
+        content: "",
+        tool_calls: [{ id: "call_0", name: "write_file", args: {} }],
+      },
+    ] as Message[];
+    expect(findToolCallResult("call_0", messages, "owner")).toBe(content);
+    expect(findToolCallResult("call_0", messages, "missing")).toBeUndefined();
+    expect(
+      findToolCallResult("call_0", messages.slice(1), "owner"),
+    ).toBeUndefined();
+    const nextTurn = [
+      messages[0]!,
+      { type: "human", content: "next" } as Message,
+      messages[1]!,
+    ];
+    expect(findToolCallResult("call_0", nextTurn, "owner")).toBeUndefined();
+  },
+);
+
+test("tool result lookup stays within the selected assistant occurrence", () => {
+  const assistant = (id: string): Message => ({
+    id,
+    type: "ai",
+    content: "",
+    tool_calls: [{ id: "call_0", name: "write_file", args: {} }],
+  });
+  const messages = [
+    assistant("a1"),
+    { id: "t1", type: "tool", tool_call_id: "call_0", content: "OK" },
+    assistant("a2"),
+    {
+      id: "t2",
+      type: "tool",
+      tool_call_id: "call_0",
+      content: "Error: failed",
+    },
+    assistant("a3"),
+  ] as Message[];
+  expect(findToolCallResult("call_0", messages, "a1")).toBe("OK");
+  expect(findToolCallResult("call_0", messages, "a2")).toBe("Error: failed");
+  expect(findToolCallResult("call_0", messages, "a3")).toBeUndefined();
+  expect(findToolCallResult("call_0", messages, "unloaded")).toBeUndefined();
+});
+
+test.each([false, true])(
+  "an unrelated assistant fences result lookup (leading=%s)",
+  (leading) => {
+    const owner = {
+      id: "owner",
+      type: "ai",
+      content: "",
+      tool_calls: [{ id: "call_0", name: "write_file", args: {} }],
+    } as Message;
+    const other = {
+      id: "other",
+      type: "ai",
+      content: "An unrelated answer",
+    } as Message;
+    const result = {
+      type: "tool",
+      tool_call_id: "call_0",
+      content: "OK",
+    } as Message;
+    const messages = leading ? [result, other, owner] : [owner, other, result];
+    expect(findToolCallResult("call_0", messages, "owner")).toBeUndefined();
+    expect(findToolCallResult("call_0", messages, "other")).toBeUndefined();
+  },
+);
 
 test("aggregates token usage messages once per assistant turn", () => {
   const messages = [
@@ -1984,5 +2097,570 @@ describe("clarification run boundaries", () => {
       isCurrentTurnLoading: true,
     });
     expect(groups[0]?.type).toBe("assistant");
+  });
+});
+
+describe("scheduled task cards and run prompts", () => {
+  const taskView = (id: string, title = "Release checklist") => ({
+    id,
+    title,
+    status: "enabled",
+    schedule_type: "cron",
+    schedule_spec: { cron: "0 9 * * 1-5" },
+    timezone: "Asia/Shanghai",
+  });
+  const call = (id: string, args: Record<string, unknown>) =>
+    ({
+      id: `ai-${id}`,
+      type: "ai",
+      content: "",
+      tool_calls: [{ id, name: "schedule_task", args }],
+    }) as Message;
+  const result = (id: string, payload: unknown) =>
+    ({
+      id: `tool-${id}`,
+      type: "tool",
+      name: "schedule_task",
+      tool_call_id: id,
+      content: typeof payload === "string" ? payload : JSON.stringify(payload),
+    }) as Message;
+  const human = { id: "human", type: "human", content: "Every weekday at 9" };
+  const reply = { id: "reply", type: "ai", content: "Done." };
+
+  test.each(["create", "update", "trial"])(
+    "a %s result yields a card group after its processing group",
+    (action) => {
+      const groups = getMessageGroups([
+        human,
+        call("c1", { action }),
+        result("c1", { action, display: "card", task: taskView("task-1") }),
+        reply,
+      ] as Message[]);
+      expect(groups.map((group) => group.type)).toEqual([
+        "human",
+        "assistant:processing",
+        "assistant:scheduled-task",
+        "assistant",
+      ]);
+      // The step stays in its processing group for the tool label.
+      expect(groups[1]?.messages.map((message) => message.id)).toContain(
+        "tool-c1",
+      );
+      const card = groups[2];
+      expect(
+        card?.type === "assistant:scheduled-task" &&
+          card.scheduleResult.task.id,
+      ).toBe("task-1");
+    },
+  );
+
+  test.each([
+    ["a list", { action: "list", display: "card", tasks: [] }],
+    [
+      "an error",
+      {
+        error: "Ask the user which timezone to use.",
+        code: "timezone_required",
+      },
+    ],
+    ["unparsable text", "Scheduled task task-1 created"],
+  ])("%s yields no card", (_name, payload) => {
+    const groups = getMessageGroups([
+      human,
+      call("c1", { action: "list" }),
+      result("c1", payload),
+      reply,
+    ] as Message[]);
+    expect(groups.map((group) => group.type)).not.toContain(
+      "assistant:scheduled-task",
+    );
+  });
+
+  test("two results for the same task in one turn keep only the last card", () => {
+    const groups = getMessageGroups([
+      human,
+      call("c1", { action: "create" }),
+      result("c1", {
+        action: "create",
+        display: "card",
+        task: taskView("task-1", "First"),
+      }),
+      call("c2", { action: "update" }),
+      result("c2", {
+        action: "update",
+        display: "card",
+        task: taskView("task-1", "Renamed"),
+      }),
+      call("c3", { action: "create" }),
+      result("c3", {
+        action: "create",
+        display: "card",
+        task: taskView("task-2", "Other"),
+      }),
+      reply,
+    ] as Message[]);
+    const cards = groups.flatMap((group) =>
+      group.type === "assistant:scheduled-task" ? [group.scheduleResult] : [],
+    );
+    expect(cards.map((card) => [card.task.id, card.task.title])).toEqual([
+      ["task-1", "Renamed"],
+      ["task-2", "Other"],
+    ]);
+  });
+
+  test("cards in different turns are kept", () => {
+    const groups = getMessageGroups([
+      human,
+      call("c1", { action: "create" }),
+      result("c1", { action: "create", display: "card", task: taskView("t") }),
+      reply,
+      { id: "human-2", type: "human", content: "Run it now" },
+      call("c2", { action: "trial" }),
+      result("c2", { action: "trial", display: "card", task: taskView("t") }),
+      { id: "reply-2", type: "ai", content: "Started." },
+    ] as Message[]);
+    expect(
+      groups.filter((group) => group.type === "assistant:scheduled-task"),
+    ).toHaveLength(2);
+  });
+
+  test("a sibling tool result after a card joins the processing group", () => {
+    const groups = getMessageGroups([
+      human,
+      {
+        id: "ai-both",
+        type: "ai",
+        content: "",
+        tool_calls: [
+          { id: "c1", name: "schedule_task", args: { action: "create" } },
+          { id: "c2", name: "web_search", args: { query: "x" } },
+        ],
+      },
+      result("c1", { action: "create", display: "card", task: taskView("t") }),
+      {
+        id: "tool-c2",
+        type: "tool",
+        name: "web_search",
+        tool_call_id: "c2",
+        content: "[]",
+      },
+      reply,
+    ] as Message[]);
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-both",
+      "tool-c1",
+      "tool-c2",
+    ]);
+    expect(groups[2]?.messages.map((message) => message.id)).toEqual([
+      "tool-c1",
+    ]);
+  });
+
+  test("a scheduled launch stays a human group with its origin and is not editable", () => {
+    const fixture = loadScheduledThread("minute-run");
+    const groups = getMessageGroups(fixture.messages);
+    const humans = groups.filter((group) => group.type === "human");
+    expect(humans).toHaveLength(1);
+    const origin = humans[0]?.type === "human" && humans[0].scheduledOrigin;
+    expect(origin).toMatchObject({
+      task_title: "发布清单未完成项提醒",
+      run_number: 2,
+      trigger: "scheduled",
+      stop_condition: "清单中所有条目都已完成（没有未勾选项）",
+    });
+    expect(getLatestEditableTurn(groups, false)).toBeNull();
+    // The same thread with an ordinary user message is editable.
+    expect(
+      getLatestEditableTurn(
+        getMessageGroups(withOrdinaryHumanTurn(fixture.messages)),
+        false,
+      )?.humanMessage.id,
+    ).toBe(humans[0]?.id);
+  });
+
+  test("scheduledOriginOf ignores ordinary and malformed messages", () => {
+    expect(scheduledOriginOf(human as Message)).toBeNull();
+    expect(
+      scheduledOriginOf({
+        ...human,
+        additional_kwargs: { [SCHEDULED_ORIGIN_KEY]: "task-1" },
+      } as Message),
+    ).toBeNull();
+    expect(
+      scheduledOriginOf({
+        ...reply,
+        additional_kwargs: { [SCHEDULED_ORIGIN_KEY]: { task_id: "t" } },
+      } as Message),
+    ).toBeNull();
+    expect(
+      scheduledOriginOf({
+        ...human,
+        additional_kwargs: {
+          [SCHEDULED_ORIGIN_KEY]: { task_id: "t", standing_notes: ["a", 1] },
+        },
+      } as Message),
+    ).toMatchObject({
+      task_id: "t",
+      trigger: "scheduled",
+      run_number: null,
+      stop_condition: null,
+      standing_notes: ["a"],
+    });
+  });
+
+  test("SCHEDULED_ORIGIN_KEY matches the backend contract", () => {
+    expect(SCHEDULED_ORIGIN_KEY).toBe(
+      SCHEDULED_GOAL_NOTES_CONTRACT.scheduled_origin_key,
+    );
+  });
+
+  test("a run thread's turn usage and branching match an ordinary turn", () => {
+    const fixture = loadScheduledThread("minute-run");
+    const scheduled = getMessageGroups(fixture.messages);
+    const ordinary = getMessageGroups(withOrdinaryHumanTurn(fixture.messages));
+    expect(scheduled.map((group) => group.type)).toEqual(
+      ordinary.map((group) => group.type),
+    );
+    const usageIds = (groups: typeof scheduled) =>
+      getAssistantTurnUsageMessages(groups).map((messages) =>
+        messages?.map((message) => message.id),
+      );
+    expect(usageIds(scheduled)).toEqual(usageIds(ordinary));
+    expect([...getBranchableAssistantGroupIds(scheduled, false)]).toEqual([
+      ...getBranchableAssistantGroupIds(ordinary, false),
+    ]);
+  });
+
+  test("a card group does not split the turn's usage or hide its final answer", () => {
+    // Live: create (after a read_file), trial, edit, pause and resume.
+    const fixture = loadScheduledThread("weekday-chat");
+    const groups = getMessageGroups(fixture.messages);
+    const turn = [
+      "human",
+      "assistant:processing",
+      "assistant:scheduled-task",
+      "assistant",
+    ];
+    expect(groups.map((group) => group.type)).toEqual(
+      Array.from({ length: 5 }, () => turn).flat(),
+    );
+    const usage = getAssistantTurnUsageMessages(groups);
+    expect(usage[2]).toBeNull();
+    // The create turn: the read_file call, the schedule_task call, the reply.
+    expect(usage[3]?.map((message) => message.id)).toEqual([
+      "lc_run--01a11061-400e-7982-8069-f72fa84b8751",
+      "lc_run--01a11061-4b2d-7c70-9d7a-22394f32b6c9",
+      "lc_run--01a11062-4f24-70a3-a118-57c8024d40bd",
+    ]);
+    // Every turn's final answer stays branchable, one per turn.
+    const replies = fixture.messages
+      .filter(
+        (message) =>
+          message.type === "ai" &&
+          !(message as { tool_calls?: unknown[] }).tool_calls?.length,
+      )
+      .map((message) => message.id);
+    expect(replies).toHaveLength(5);
+    expect([...getBranchableAssistantGroupIds(groups, false)]).toEqual(replies);
+    expect(getLatestEditableTurn(groups, false)?.humanMessage.id).toBe(
+      "local-human-5735ca25-a414-4b81-b042-4bf61c8eeaa8",
+    );
+  });
+});
+
+describe("serialized tool calls", () => {
+  test.each([
+    { tool_calls: [{ id: "read-call" }], complete: false },
+    { tool_calls: "invalid JSON", complete: false },
+    { tool_calls: "[]", complete: true },
+  ])("gates Branch and Edit for $tool_calls", ({ tool_calls, complete }) => {
+    const human: Message = { id: "user", type: "human", content: "Read it" };
+    const reply = {
+      id: "reply",
+      type: "ai",
+      content: "Reading the file",
+      tool_calls,
+    } as unknown as Message;
+    const groups = getMessageGroups([human, reply]);
+    expect(getToolCalls(reply)).toEqual([]);
+    expect(getBranchableAssistantGroupIds(groups, false).has("reply")).toBe(
+      complete,
+    );
+    expect(getLatestEditableTurn(groups, false)?.humanMessage).toBe(
+      complete ? human : undefined,
+    );
+  });
+
+  test("classifies serialized present_files and retains the matching result", () => {
+    const message = {
+      type: "ai",
+      id: "owner",
+      content: "Here are the files.",
+      tool_calls: JSON.stringify([
+        {
+          id: "call-1",
+          name: "present_files",
+          args: { filepaths: ["/mnt/user-data/outputs/report.md"] },
+        },
+      ]),
+    } as unknown as Message;
+    expect(hasToolCalls(message)).toBe(true);
+    expect(hasPresentFiles(message)).toBe(true);
+    const result: Message = {
+      type: "tool",
+      tool_call_id: "call-1",
+      content: "OK",
+    };
+    expect(findToolCallResult("call-1", [message, result], "owner")).toBe("OK");
+  });
+});
+
+describe("getToolCalls", () => {
+  const args = {
+    command: 'echo "hello"',
+    description: "执行压缩",
+    nested: { keep: true },
+  };
+  const call = { id: "call-1", name: "bash", type: "tool_call" as const, args };
+
+  test("preserves the original SDK array and extra fields on valid calls", () => {
+    const calls = [{ ...call, index: 0 }];
+    expect(getToolCalls({ type: "ai", tool_calls: calls })).toBe(calls);
+  });
+
+  test.each(["array", "string", "string args", "both strings"])(
+    "accepts %s without mutating the source",
+    (shape) => {
+      const calls = [
+        {
+          ...call,
+          args:
+            shape.includes("args") || shape === "both strings"
+              ? JSON.stringify(args)
+              : args,
+        },
+      ];
+      const message = {
+        type: "ai",
+        tool_calls:
+          shape === "string" || shape === "both strings"
+            ? JSON.stringify(calls)
+            : calls,
+      };
+      const before = JSON.stringify(message);
+      expect(getToolCalls(message)).toEqual([call]);
+      expect(JSON.stringify(message)).toBe(before);
+    },
+  );
+
+  test.each([
+    undefined,
+    null,
+    false,
+    1,
+    {},
+    "",
+    "not JSON",
+    '[{"name":"bash"',
+    '"text"',
+    "null",
+    "{}",
+  ])("ignores a non-list or malformed tool_calls value: %j", (tool_calls) =>
+    expect(getToolCalls({ type: "ai", tool_calls })).toEqual([]),
+  );
+
+  test.each(["human", "tool", "system", undefined])(
+    "ignores tool calls on a %s message",
+    (type) => expect(getToolCalls({ type, tool_calls: [call] })).toEqual([]),
+  );
+
+  test("filters malformed entries while retaining calls without optional IDs", () => {
+    expect(
+      getToolCalls({
+        type: "ai",
+        tool_calls: [
+          null,
+          42,
+          "x",
+          [],
+          {},
+          { name: 42 },
+          { name: " " },
+          { ...call, id: {} },
+          call,
+          { name: "bash", args },
+        ],
+      }),
+    ).toEqual([call, { name: "bash", args }]);
+  });
+
+  test.each([
+    undefined,
+    null,
+    [],
+    false,
+    42,
+    "not JSON",
+    "null",
+    "[]",
+    '"command"',
+    '{"command":"echo "hello""}',
+  ])(
+    "keeps call identity and its result when args are unavailable: %j",
+    (args) => {
+      const message = {
+        type: "ai",
+        id: "owner",
+        content: "",
+        tool_calls: [{ ...call, args }],
+      } as unknown as Message;
+      expect(getToolCalls(message)).toEqual([{ ...call, args: {} }]);
+      expect(
+        findToolCallResult(
+          "call-1",
+          [
+            message,
+            { type: "tool", tool_call_id: "call-1", content: "normal output" },
+          ],
+          "owner",
+        ),
+      ).toBe("normal output");
+    },
+  );
+
+  test("a nameless duplicate prevents guessing the owner of a leading result", () => {
+    const leading: Message = {
+      type: "tool",
+      tool_call_id: call.id,
+      content: "leading result",
+    };
+    const owner: Message = {
+      type: "ai",
+      id: "owner",
+      content: "",
+      tool_calls: [call],
+    };
+    const other = {
+      type: "ai",
+      content: "",
+      tool_calls: JSON.stringify([{ id: call.id }]),
+    } as unknown as Message;
+    expect(getToolCalls(other)).toEqual([]);
+    expect(
+      findToolCallResult(call.id, [leading, owner, other], "owner"),
+    ).toBeUndefined();
+    expect(findToolCallResult(call.id, [owner, leading, other], "owner")).toBe(
+      "leading result",
+    );
+  });
+
+  test("pairs serialized calls by occurrence when IDs repeat", () => {
+    const owner = (id: string): Message =>
+      ({
+        type: "ai",
+        id,
+        content: "",
+        tool_calls: JSON.stringify([call]),
+      }) as unknown as Message;
+    const messages: Message[] = [
+      owner("first"),
+      { type: "tool", tool_call_id: "call-1", content: "first result" },
+      owner("second"),
+      { type: "tool", tool_call_id: "call-1", content: "second result" },
+    ];
+    expect(findToolCallResult("call-1", messages, "first")).toBe(
+      "first result",
+    );
+    expect(findToolCallResult("call-1", messages, "second")).toBe(
+      "second result",
+    );
+  });
+});
+
+describe("background task receipt groups", () => {
+  const receiptMessage = (
+    id: string,
+    toolCallId: string,
+    taskId: string,
+    title: string,
+  ): Message =>
+    ({
+      id,
+      type: "tool",
+      name: "start_background_task",
+      tool_call_id: toolCallId,
+      content: JSON.stringify({ task_id: taskId }),
+      additional_kwargs: {
+        background_task_id: taskId,
+        background_task_title: title,
+        background_task_status: "running",
+      },
+    }) as Message;
+
+  test("coalesces consecutive background-task receipts into one group", () => {
+    const groups = getMessageGroups([
+      { id: "h1", type: "human", content: "Run both" },
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: [
+          { id: "c1", name: "start_background_task", args: {} },
+          { id: "c2", name: "start_background_task", args: {} },
+        ],
+      },
+      receiptMessage("t1", "c1", "task-1", "Worker A"),
+      receiptMessage("t2", "c2", "task-2", "Worker B"),
+      { id: "ai-2", type: "ai", content: "Started both workers." },
+    ] as Message[]);
+
+    expect(groups.map((group) => group.type)).toEqual([
+      "human",
+      "assistant:processing",
+      "assistant:background-task",
+      "assistant",
+    ]);
+    const receiptGroup = groups[2];
+    expect(receiptGroup?.type).toBe("assistant:background-task");
+    if (receiptGroup?.type === "assistant:background-task") {
+      expect(receiptGroup.receipts.map((item) => item.taskId)).toEqual([
+        "task-1",
+        "task-2",
+      ]);
+    }
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-1",
+      "t1",
+      "t2",
+    ]);
+  });
+
+  test("hasVisibleProcessingSteps detects when all calls are promoted receipts", () => {
+    const aiCall: Message = {
+      id: "ai-1",
+      type: "ai",
+      content: "",
+      tool_calls: [
+        { id: "c1", name: "start_background_task", args: {} },
+        { id: "c2", name: "start_background_task", args: {} },
+      ],
+    } as Message;
+    const t1 = receiptMessage("t1", "c1", "task-1", "Worker A");
+    const t2 = receiptMessage("t2", "c2", "task-2", "Worker B");
+
+    // Still running (no receipt result yet) -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall])).toBe(true);
+    // One receipt returned, one still pending -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall, t1])).toBe(true);
+    // All calls promoted to receipts with no text or reasoning -> nothing to show.
+    expect(hasVisibleProcessingSteps([aiCall, t1, t2])).toBe(false);
+    // Accompanying narration text keeps the processing group visible.
+    expect(
+      hasVisibleProcessingSteps([
+        { ...aiCall, content: "Starting..." },
+        t1,
+        t2,
+      ]),
+    ).toBe(true);
   });
 });

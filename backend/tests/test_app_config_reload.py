@@ -9,11 +9,18 @@ import yaml
 from pydantic import ValidationError
 
 import deerflow.config.app_config as app_config_module
-from deerflow.config.acp_config import load_acp_config_from_dict
+import deerflow.config.extensions_config as extensions_config_module
 from deerflow.config.agents_api_config import get_agents_api_config, load_agents_api_config_from_dict
 from deerflow.config.app_config import AppConfig, get_app_config, peek_loaded_app_config, reset_app_config
 from deerflow.config.checkpointer_config import get_checkpointer_config, load_checkpointer_config_from_dict
 from deerflow.config.database_config import DatabaseConfig
+from deerflow.config.extensions_config import (
+    ExtensionsConfig,
+    atomic_write_extensions_config,
+    reload_extensions_config,
+    reset_extensions_config,
+    set_extensions_config,
+)
 from deerflow.config.guardrails_config import get_guardrails_config, load_guardrails_config_from_dict
 from deerflow.config.memory_config import get_memory_config, load_memory_config_from_dict
 from deerflow.config.stream_bridge_config import get_stream_bridge_config, load_stream_bridge_config_from_dict
@@ -27,6 +34,7 @@ from deerflow.storage import BlobNotConfiguredError, get_blob_store, get_blob_st
 
 
 def _reset_config_singletons() -> None:
+    reset_extensions_config()
     load_title_config_from_dict({})
     load_summarization_config_from_dict({})
     load_memory_config_from_dict({})
@@ -36,7 +44,6 @@ def _reset_config_singletons() -> None:
     load_guardrails_config_from_dict({})
     load_checkpointer_config_from_dict(None)
     load_stream_bridge_config_from_dict(None)
-    load_acp_config_from_dict({})
     reset_checkpointer()
     reset_store()
     reset_app_config()
@@ -102,8 +109,28 @@ def _write_config_with_sections(path: Path, sections: dict | None = None) -> Non
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
 
-def _write_extensions_config(path: Path) -> None:
-    path.write_text(json.dumps({"mcpServers": {}, "skills": {}}), encoding="utf-8")
+def _write_extensions_config(path: Path, *, middlewares: list[str] | None = None) -> None:
+    payload: dict = {"mcpServers": {}, "skills": {}}
+    if middlewares is not None:
+        payload["middlewares"] = middlewares
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _stage_singleton_configs(tmp_path: Path, monkeypatch, *, middlewares: list[str]) -> Path:
+    """Stage config.yaml plus an extensions file and point the singletons at them."""
+    config_path = tmp_path / "config.yaml"
+    extensions_path = tmp_path / "extensions_config.json"
+    _write_extensions_config(extensions_path, middlewares=middlewares)
+    _write_config(config_path, model_name="model-a", supports_thinking=False)
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    _reset_config_singletons()
+    return extensions_path
+
+
+def _peer_writes_extensions(path: Path, *, middlewares: list[str], skills: dict | None = None) -> None:
+    """Another Gateway process rewrites the shared file without reloading this one."""
+    atomic_write_extensions_config(path, {"mcpServers": {}, "skills": skills or {}, "middlewares": middlewares})
 
 
 def test_checkpoint_channel_mode_defaults_to_full() -> None:
@@ -192,6 +219,12 @@ def test_config_example_does_not_enable_empty_extensions_block_by_default():
     assert "extensions" not in config_data
 
 
+def test_config_example_persists_chat_history():
+    example = yaml.safe_load((Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8"))
+    assert example["database"]["backend"] == "sqlite"
+    assert example["run_events"]["backend"] == "db"
+
+
 def test_app_config_defaults_missing_database_to_sqlite(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     extensions_path = tmp_path / "extensions_config.json"
@@ -204,6 +237,7 @@ def test_app_config_defaults_missing_database_to_sqlite(tmp_path, monkeypatch):
 
     assert config.database.backend == "sqlite"
     assert config.database.sqlite_dir == ".deer-flow/data"
+    assert config.run_events.backend == "db"
 
 
 def test_app_config_preserves_config_yaml_extension_middlewares(tmp_path, monkeypatch):
@@ -566,6 +600,34 @@ def test_get_app_config_reloads_when_config_path_changes(tmp_path, monkeypatch):
         reset_app_config()
 
 
+def test_live_sqlite_level_edit_keeps_a_held_legacy_checkpointer_open(tmp_path, monkeypatch):
+    # The legacy ``checkpointer`` section inherits ``database.sqlite_synchronous``,
+    # which needs a restart. A reload that reset only the checkpointer singletons
+    # would close the connection that a TUI session still holds.
+    config_path = tmp_path / "config.yaml"
+    extensions_path = tmp_path / "extensions_config.json"
+    _write_extensions_config(extensions_path)
+    sections = {
+        "database": {"backend": "sqlite", "sqlite_dir": str(tmp_path / "db")},
+        "checkpointer": {"type": "sqlite", "connection_string": str(tmp_path / "legacy.db")},
+    }
+    _write_config_with_sections(config_path, sections)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    _reset_config_singletons()
+
+    try:
+        held = get_checkpointer()
+        sections["database"]["sqlite_synchronous"] = "full"
+        _write_config_with_sections(config_path, sections)
+
+        assert get_app_config().checkpointer.sqlite_synchronous == "full"
+        assert get_checkpointer() is held
+        assert held.conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        _reset_config_singletons()
+
+
 def test_get_app_config_resets_agents_api_config_when_section_removed(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     extensions_path = tmp_path / "extensions_config.json"
@@ -608,6 +670,7 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     _write_config_with_sections(
         config_path,
         {
+            "acp_agents": {"codex": {"command": "codex-acp", "description": "Codex CLI"}},
             "title": {"enabled": False, "max_words": 3},
             "summarization": {"enabled": True},
             "memory": {"enabled": False, "max_facts": 50},
@@ -624,7 +687,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     reset_app_config()
 
     try:
-        get_app_config()
+        previous = get_app_config()
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is False
         assert get_summarization_config().enabled is True
         assert get_memory_config().enabled is False
@@ -638,7 +702,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
         next_mtime = config_path.stat().st_mtime + 5
         os.utime(config_path, (next_mtime, next_mtime))
 
-        get_app_config()
+        assert get_app_config().acp_agents == {}
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is True
         assert get_summarization_config().enabled is False
         assert get_memory_config().enabled is True
@@ -956,5 +1021,149 @@ def test_an_unquoted_off_mode_loads_and_rolls_back(tmp_path, monkeypatch):
 
         assert rolled_back.memory.prescreen.mode == "off"
         assert rolled_back.memory.signal_classification.mode == "off"
+    finally:
+        _reset_config_singletons()
+
+
+def test_get_app_config_refreshes_extensions_snapshot_after_peer_extensions_write(tmp_path, monkeypatch):
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=["pkg.first:FirstMiddleware"])
+
+    try:
+        initial = get_app_config()
+        loaded = peek_loaded_app_config()
+        yaml_signature = app_config_module._app_config_signature
+        assert initial.extensions.middlewares == ["pkg.first:FirstMiddleware"]
+
+        get_app_config()
+        assert peek_loaded_app_config() is loaded, "neither file changed: no reload"
+
+        _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"], skills={"demo": {"enabled": False}})
+
+        refreshed = get_app_config()
+        assert refreshed.extensions.middlewares == ["pkg.second:SecondMiddleware"]
+        assert refreshed.extensions.skills["demo"].enabled is False
+        assert peek_loaded_app_config() is not loaded
+        assert app_config_module._app_config_signature == yaml_signature, "config.yaml itself was not re-signed"
+    finally:
+        _reset_config_singletons()
+
+
+def test_get_app_config_keeps_extensions_snapshot_while_extensions_file_is_half_written(tmp_path, monkeypatch):
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=["pkg.first:FirstMiddleware"])
+
+    try:
+        get_app_config()
+        loaded = peek_loaded_app_config()
+
+        # The non-atomic overwrite fallback can expose a truncated document.
+        extensions_path.write_text('{"mcpServers": {', encoding="utf-8")
+
+        assert get_app_config().extensions.middlewares == ["pkg.first:FirstMiddleware"]
+        assert peek_loaded_app_config() is loaded
+
+        _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
+        assert get_app_config().extensions.middlewares == ["pkg.second:SecondMiddleware"]
+    finally:
+        _reset_config_singletons()
+
+
+def test_get_app_config_keeps_extensions_snapshot_when_search_file_disappears_during_reload(tmp_path, monkeypatch):
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=["pkg.first:FirstMiddleware"])
+    monkeypatch.delenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH")
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(extensions_config_module, "__file__", str(tmp_path / "isolated/backend/packages/harness/deerflow/config/extensions_config.py"))
+
+    try:
+        initial = get_app_config()
+        loaded = peek_loaded_app_config()
+        yaml_signature = app_config_module._app_config_signature
+        assert initial.extensions.middlewares == ["pkg.first:FirstMiddleware"]
+        _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
+        original_signature = extensions_config_module.get_config_signature
+
+        def signature_with_peer_deletion(path: Path):
+            assert path == extensions_path
+            signature = original_signature(path)
+            path.unlink()
+            return signature
+
+        with monkeypatch.context() as race:
+            race.setattr(extensions_config_module, "get_config_signature", signature_with_peer_deletion)
+            assert get_app_config().extensions.middlewares == ["pkg.first:FirstMiddleware"]
+
+        assert peek_loaded_app_config() is loaded
+        assert app_config_module._app_config_signature == yaml_signature
+        assert get_app_config().extensions.middlewares == ["pkg.first:FirstMiddleware"]
+
+        _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
+        assert get_app_config().extensions.middlewares == ["pkg.second:SecondMiddleware"]
+        assert peek_loaded_app_config() is not loaded
+        assert app_config_module._app_config_signature == yaml_signature
+    finally:
+        _reset_config_singletons()
+
+
+def test_get_app_config_follows_writer_reload_and_injected_extensions_config(tmp_path, monkeypatch):
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=["pkg.first:FirstMiddleware"])
+
+    try:
+        assert get_app_config().extensions.middlewares == ["pkg.first:FirstMiddleware"]
+
+        # A writer in this process reloads after its own write.
+        _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
+        reload_extensions_config()
+        assert get_app_config().extensions.middlewares == ["pkg.second:SecondMiddleware"]
+
+        # An injected instance is pinned, and the AppConfig snapshot follows it.
+        set_extensions_config(ExtensionsConfig(middlewares=["pkg.injected:InjectedMiddleware"]))
+        assert get_app_config().extensions.middlewares == ["pkg.injected:InjectedMiddleware"]
+    finally:
+        _reset_config_singletons()
+
+
+def test_get_app_config_keeps_config_yaml_extension_override_after_extensions_reload(tmp_path, monkeypatch):
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=["pkg.first:FirstMiddleware"])
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "models": [{"name": "model-a", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+                "extensions": {"middlewares": ["pkg.from_yaml:YamlMiddleware"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        assert get_app_config().extensions.middlewares == ["pkg.from_yaml:YamlMiddleware"]
+
+        _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
+
+        assert get_app_config().extensions.middlewares == ["pkg.from_yaml:YamlMiddleware"]
+    finally:
+        _reset_config_singletons()
+
+
+def test_middleware_scope_reloads_from_extensions_and_yaml_override(tmp_path, monkeypatch):
+    entry = {"class": "example:Observer", "kwargs": {"label": "observer"}, "apply_to": "lead"}
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=[entry])
+    try:
+        assert get_app_config().extensions.middlewares[0].apply_to == "lead"
+        _peer_writes_extensions(extensions_path, middlewares=[{**entry, "apply_to": "subagent"}])
+        assert get_app_config().extensions.middlewares[0].apply_to == "subagent"
+
+        config_path = tmp_path / "config.yaml"
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw["extensions"] = {"middlewares": [{**entry, "apply_to": "both"}]}
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        assert get_app_config().extensions.middlewares[0].apply_to == "both"
+
+        _peer_writes_extensions(extensions_path, middlewares=[entry])
+        assert get_app_config().extensions.middlewares[0].apply_to == "both"
+        raw["extensions"]["middlewares"][0]["apply_to"] = "invalid"
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        with pytest.raises(ValidationError, match="apply_to"):
+            AppConfig.from_file(str(config_path))
     finally:
         _reset_config_singletons()

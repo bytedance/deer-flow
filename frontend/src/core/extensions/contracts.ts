@@ -3,10 +3,16 @@ import type { Message } from "@langchain/langgraph-sdk";
 import type { Translations } from "@/core/i18n";
 import type { AgentThread } from "@/core/threads/types";
 
+import type { ExtensionDocumentation } from "./documentation";
+
 export type ExtensionSettings = Readonly<
   Record<string, boolean | number | string>
 >;
 export type SurfaceSlot = "page";
+export type ExtensionRequestOptions = Pick<
+  RequestInit,
+  "method" | "headers" | "body" | "signal"
+>;
 export type SurfaceContext = {
   namespace: string;
   locale: string;
@@ -14,6 +20,11 @@ export type SurfaceContext = {
   threadId?: string;
   signal: AbortSignal;
   callBackend: FrontendServices["callBackend"];
+  /** Authenticated HTTP to contributed /api/extensions/ routes. Routes own authorization. */
+  requestBackend?: (
+    path: string,
+    options?: ExtensionRequestOptions,
+  ) => Promise<Response>;
   /** Host resolves current thread ownership before navigating; unavailable on older hosts. */
   openConversation?: (threadId: string) => Promise<void>;
 };
@@ -40,6 +51,9 @@ export type FrontendContribution = {
   description: string;
   settings: ExtensionSettings;
   backend_actions?: string[];
+  model_tools?: string[];
+  documentation?: ExtensionDocumentation;
+  runtime_only?: boolean;
 };
 export type ConversationActionContext = {
   thread: AgentThread;
@@ -72,12 +86,54 @@ export type ConversationActionGroup = {
   actions: ConversationAction[];
 };
 
+export type ExtensionMention = {
+  namespace: string;
+  provider: string;
+  id: string;
+  label: string;
+};
+export type MentionContext = Pick<
+  SurfaceContext,
+  "namespace" | "locale" | "settings" | "threadId" | "signal" | "callBackend"
+>;
+export type MentionProvider = {
+  id: string;
+  label: string;
+  search: (
+    query: string,
+    context: MentionContext,
+  ) => Promise<readonly { id: string; label: string; description?: string }[]>;
+};
+
+/** Optional file renderer. The host owns the URL, authorization and byte limit. */
+export type ArtifactPreviewContext = {
+  filename: string;
+  locale: string;
+  signal: AbortSignal;
+  readFile: () => Promise<ArrayBuffer>;
+  onError: () => void;
+  /** Available after readFile; scoped to viewer, file bytes and renderer. In-memory only. */
+  getReadingState?: () => unknown;
+  saveReadingState?: (state: unknown) => void;
+};
+export type ArtifactPreviewRenderer = {
+  id: string;
+  /** Lowercase extensions without a dot; exact matches only. */
+  extensions: string[];
+  mount: (
+    root: HTMLElement,
+    context: ArtifactPreviewContext,
+  ) => { dispose: () => void };
+};
+
 /** Browser package API v1. Modules are installed by trusted deployment operators. */
 export interface FrontendExtension {
   apiVersion: 1;
   module: string;
   icon?: string;
   surfaces?: PluginSurface[];
+  mentionProviders?: MentionProvider[];
+  artifactPreviews?: ArtifactPreviewRenderer[];
   conversationActions?: (
     t: Translations,
     locale?: string,

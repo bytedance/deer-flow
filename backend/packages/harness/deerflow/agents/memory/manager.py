@@ -24,7 +24,7 @@ import os
 import sys
 import threading
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ClassVar, Literal
@@ -113,6 +113,10 @@ class MemoryManagerError(RuntimeError):
     """Backend-neutral base error exposed at the MemoryManager boundary."""
 
 
+class MemoryDuplicateFactIdError(ValueError):
+    """A memory import contains more than one record for the same fact ID."""
+
+
 class MemoryReadError(MemoryManagerError):
     """A required memory read failed, so callers must not continue without it."""
 
@@ -192,6 +196,14 @@ class MemoryManager(BaseModel):
     # that fails fast at instantiation rather than silently returning empty
     # results). Default False: a new backend must explicitly opt in to tool mode.
     supports_search: ClassVar[bool] = False
+    # Opt-in capability for Gateway management calls that name an agent scope.
+    # The HTTP layer rejects a scoped read/write unless the backend declares
+    # this flag, because accepting ``agent_name`` in a Python signature does
+    # not prove that an adapter actually binds storage and mutations to it.
+    # Backends that leave it False retain the unscoped management API and get
+    # an explicit 501 for scoped management instead of silently operating on
+    # the user's default/global bucket.
+    supports_agent_scoped_management: ClassVar[bool] = False
     # Backends that rely on conversation-level extraction instead of fact CRUD
     # can retain MemoryMiddleware writes while tool mode supplies query-aware
     # search. Most backends keep tool mode fully model-directed.
@@ -294,6 +306,14 @@ class MemoryManager(BaseModel):
         the returned string is injected verbatim by call sites. Format
         parameters are the backend's own private config (received via
         ``backend_config`` at construction), NOT a host config on this method.
+
+        The returned text lands in element-text position of the lead-agent
+        ``<memory>`` block, so implementations must HTML-escape ``<``, ``>`` and
+        ``&`` in any stored/remote value they render (e.g.
+        ``html.escape(value, quote=False)``); otherwise a value like
+        ``</memory>`` closes the block. DeerMem does this in
+        ``deermem/core/prompt.py`` (see #4097); the bundled remote backends do it
+        in their own formatters.
 
         Backends configured to tolerate read failures return an empty string.
         Backends configured to require memory context raise
@@ -417,7 +437,11 @@ class MemoryManager(BaseModel):
         agent_name: str | None = None,
     ) -> dict[str, Any]:
         """Import a memory document into the bucket; return the merged result.
-        Default: unsupported."""
+
+        An explicit ``agent_name`` replaces only that agent's facts. Shared
+        user/history summaries must remain unchanged even when the incoming
+        document contains summary fields. Default: unsupported.
+        """
         raise NotImplementedError(f"import_memory not supported by {type(self).__name__}")
 
     def export_memory(
@@ -977,9 +1001,13 @@ def _collect_host_hooks() -> dict[str, Any]:
     silently degrading on the first batch: it can decide whether a call happens,
     so a half-configured one must not run.
     """
+    from deerflow.projects.memory import prepare_project_extraction
+    from deerflow.projects.rule_proposals import merge_project_captures
     from deerflow.trace_context import ensure_trace_context
 
     return {
+        "project_memory": prepare_project_extraction,
+        "merge_queue_messages": merge_project_captures,
         "callbacks": LangfuseMemoryCallbacks(),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
@@ -1087,6 +1115,27 @@ def _refresh_judge_for_reloaded_config(manager: MemoryManager) -> None:
     logger.info("Memory judge refreshed after a memory judging-config change")
 
 
+def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
+    """Return the absolute DeerMem data root the host injects for ``backend_config``.
+
+    Zero-config UX: an empty ``storage_path`` is deer-flow's state dir (absolute,
+    CWD-independent), so memory lands at ``{runtime_home}/users/{user_id}/memory.json``
+    (deer-flow's base_dir, same as pre-abstraction). A relative value is resolved
+    against ``runtime_home()`` to preserve those semantics; left as-is it would be
+    CWD-relative and fragile. Resolved in host code so the portable ``paths.py``
+    stays free of any runtime_home dependency. The Gateway startup gate reuses it
+    to locate the derived retrieval index without constructing a backend.
+    """
+    from deerflow.config.runtime_paths import runtime_home
+
+    storage_path = str(backend_config.get("storage_path") or "")
+    if not storage_path:
+        return str(runtime_home())
+    if not Path(storage_path).is_absolute():
+        return str((Path(runtime_home()) / storage_path).resolve())
+    return storage_path
+
+
 # ── Singleton factory ─────────────────────────────────────────────────────
 def get_memory_manager() -> MemoryManager:
     """Return the singleton :class:`MemoryManager` for the active config.
@@ -1122,22 +1171,7 @@ def get_memory_manager() -> MemoryManager:
         manager_class = cfg.manager_class
         cls = _resolve_manager_class(manager_class)
         backend_config = dict(cfg.backend_config or {})
-        # Zero-config UX: default DeerMem storage to deer-flow's state dir
-        # (absolute, CWD-independent) so memory lands at
-        # {runtime_home}/users/{user_id}/memory.json (deer-flow's base_dir,
-        # same as pre-abstraction) unless the host explicitly sets storage_path.
-        if not backend_config.get("storage_path"):
-            from deerflow.config.runtime_paths import runtime_home
-
-            backend_config["storage_path"] = str(runtime_home())
-        elif not Path(backend_config.get("storage_path", "")).is_absolute():
-            # A relative storage_path is resolved against runtime_home() (base_dir-
-            # relative, CWD-independent) to preserve pre-abstraction semantics; left
-            # as-is it would be CWD-relative and fragile. (Resolved here in host code
-            # so the portable paths.py stays free of any runtime_home dependency.)
-            from deerflow.config.runtime_paths import runtime_home
-
-            backend_config["storage_path"] = str((Path(runtime_home()) / backend_config["storage_path"]).resolve())
+        backend_config["storage_path"] = resolve_deermem_storage_path(backend_config)
         # storage_path-is-a-file guard lives on DeerMemConfig.model_validator
         # now (DeerMem-private semantics; fires even when the factory bypassed).
         # Host hook providers: the factory supplies these as kwargs; each

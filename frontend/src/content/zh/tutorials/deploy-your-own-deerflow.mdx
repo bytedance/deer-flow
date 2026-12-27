@@ -9,7 +9,7 @@ description: 本教程引导你将 DeerFlow 部署到生产环境，使用 Docke
 
 ## 前置条件
 
-- 已安装 Docker 和 Docker Compose
+- 已安装 Docker、Docker Compose v2.24 或更新版本，以及 Make
 - 服务器或 VM（Linux 推荐）
 - LLM API Key
 
@@ -44,24 +44,33 @@ EOF
 ### 4. 启动服务
 
 ```bash
-docker compose -f docker/docker-compose-dev.yaml up -d
+make up
 ```
 
-### 5. 验证部署
+### 5. 配置公网 HTTPS 访问
+
+生产 Compose 默认通过 `127.0.0.1:2026` 提供 HTTP 服务。将 `BETTER_AUTH_URL` 中域名的 DNS 记录指向服务器。
+
+在服务器上配置反向代理，使用该域名的有效 TLS 证书监听 `443` 端口。先在代理层完成身份验证，再将请求转发到 `http://127.0.0.1:2026`。让 `2026` 端口继续仅绑定到回环地址。
+
+在代理层移除客户端传入的转发头，保留公网请求的 `Host`，并设置 `X-Forwarded-Proto: https`。允许 WebSocket 升级，直接转发流式响应，避免缓冲。
+
+### 6. 验证部署
+
+在服务器上运行以下命令，检查网关是否就绪并跟踪生产环境日志。
 
 ```bash
-# 检查所有服务健康状态
-curl http://localhost:2026/api/models
+# 通过 nginx 检查网关是否就绪
+curl -fsS http://localhost:2026/health/ready
 
-# 查看服务日志
-docker compose -f docker/docker-compose-dev.yaml logs -f
+# 跟踪生产环境日志
+make prod-logs
 ```
 
-访问 `http://your-server:2026` 开始使用。
+在另一台设备上打开 `https://your-domain.com/workspace`，将示例域名换成 `BETTER_AUTH_URL` 中的域名。通过代理登录，确认可以从公网访问。
 
 ## 生产注意事项
 
-- 为 nginx 配置 HTTPS/TLS 证书
 - 将 `BETTER_AUTH_SECRET` 设置为强随机字符串
 - 配置防火墙只允许必要端口
 - 定期备份 `backend/.deer-flow/` 目录

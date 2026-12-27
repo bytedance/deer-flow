@@ -19,29 +19,116 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import time
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import anthropic
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import BaseMessage
+from langchain_core.language_models import LanguageModelInput
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.runnables import Runnable
+from langchain_core.tools import BaseTool
 from pydantic import PrivateAttr
+
+from deerflow.models.credential_loader import OAUTH_ANTHROPIC_BETAS
+from deerflow.utils.retry_after import retry_after_hint_ms
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
 THINKING_BUDGET_RATIO = 0.8
+MIN_THINKING_BUDGET_TOKENS = 1024
+INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
+# Manual interleaving is supported by Sonnet 4/4.5/4.6 and Opus 4/4.1/4.5,
+# including the 4-0 aliases and dated model IDs. Haiku 4.5 and Opus 4.6
+# accept the beta header but do not interleave in manual thinking mode.
+_MANUAL_INTERLEAVED_MODEL = re.compile(r"claude-(?:sonnet-4(?:-[056])?|opus-4(?:-[015])?)(?:-\d{8})?")
 
 # Billing header required by Anthropic API for OAuth token access.
 # Must be the first system prompt block. Format mirrors Claude Code CLI.
 # Override with ANTHROPIC_BILLING_HEADER env var if the hardcoded version drifts.
 _DEFAULT_BILLING_HEADER = "x-anthropic-billing-header: cc_version=2.1.85.351; cc_entrypoint=cli; cch=6c6d5;"
 OAUTH_BILLING_HEADER = os.environ.get("ANTHROPIC_BILLING_HEADER", _DEFAULT_BILLING_HEADER)
+_UNSUPPORTED_ANTHROPIC_TOP_LEVEL_SCHEMA_KEYS = ("oneOf", "anyOf", "allOf", "not")
 
 
-class ClaudeChatModel(ChatAnthropic):
+def _sanitize_anthropic_tool(tool: Any) -> Any:
+    """Strip root-level schema combinators rejected by Anthropic's Messages API.
+
+    Anthropic rejects ``tools[].input_schema`` objects containing top-level
+    ``oneOf`` / ``anyOf`` / ``allOf`` / ``not`` (HTTP 400), while still
+    accepting those combinators inside nested property schemas. Copies are
+    returned so caller-owned tool dicts and Pydantic schemas remain untouched.
+    """
+    if not isinstance(tool, Mapping):
+        return tool
+    input_schema = tool.get("input_schema")
+    if not isinstance(input_schema, Mapping):
+        return tool
+    if input_schema.get("type") != "object" and "properties" not in input_schema:
+        return tool
+    if not any(key in input_schema for key in _UNSUPPORTED_ANTHROPIC_TOP_LEVEL_SCHEMA_KEYS):
+        return tool
+    cleaned_schema = {key: value for key, value in input_schema.items() if key not in _UNSUPPORTED_ANTHROPIC_TOP_LEVEL_SCHEMA_KEYS}
+    return {**tool, "input_schema": cleaned_schema}
+
+
+def _sanitize_anthropic_tools(tools: list[Any]) -> list[Any]:
+    changed = False
+    sanitized: list[Any] = []
+    for tool in tools:
+        cleaned = _sanitize_anthropic_tool(tool)
+        if cleaned is not tool:
+            changed = True
+        sanitized.append(cleaned)
+    return sanitized if changed else tools
+
+
+class GuardedChatAnthropic(ChatAnthropic):
+    """ChatAnthropic wrapper that normalizes root-level tool input schemas."""
+
+    def bind_tools(
+        self,
+        tools: Sequence[Mapping[str, Any] | type | Callable | BaseTool],
+        *,
+        tool_choice: dict[str, str] | str | None = None,
+        parallel_tool_calls: bool | None = None,
+        strict: bool | None = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, AIMessage]:
+        binding = super().bind_tools(
+            tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            strict=strict,
+            **kwargs,
+        )
+        bound_tools = binding.kwargs.get("tools")
+        if isinstance(bound_tools, list):
+            sanitized = _sanitize_anthropic_tools(bound_tools)
+            if sanitized is not bound_tools:
+                return binding.bind(tools=sanitized)
+        return binding
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        tools = payload.get("tools")
+        if isinstance(tools, list):
+            payload["tools"] = _sanitize_anthropic_tools(tools)
+        return payload
+
+
+class ClaudeChatModel(GuardedChatAnthropic):
     """ChatAnthropic with OAuth Bearer auth, prompt caching, and smart thinking.
 
     Config example:
@@ -57,6 +144,9 @@ class ClaudeChatModel(ChatAnthropic):
     prompt_cache_size: int = 3
     auto_thinking_budget: bool = True
     retry_max_attempts: int = MAX_RETRIES
+    # False pins the model to its configured api_key: an empty or placeholder key is an
+    # error instead of falling back to Claude Code CLI credentials (managed profiles).
+    allow_cli_credentials: bool = True
     _is_oauth: bool = PrivateAttr(default=False)
     _oauth_access_token: str = PrivateAttr(default="")
 
@@ -71,12 +161,18 @@ class ClaudeChatModel(ChatAnthropic):
         from pydantic import SecretStr
 
         from deerflow.models.credential_loader import (
-            OAUTH_ANTHROPIC_BETAS,
             is_oauth_token,
             load_claude_code_credential,
         )
+        from deerflow.models.request_admission import RequestAdmission
 
         self._validate_retry_config()
+        if isinstance(self.rate_limiter, RequestAdmission):
+            # These wrapper retries, like SDK retries, bypass BaseChatModel's
+            # admission hook. Leave paced retries to the LLM middleware.
+            if self.retry_max_attempts != 1:
+                logger.warning("Request admission enabled; ignoring configured retry_max_attempts=%d; provider retries are handled by middleware", self.retry_max_attempts)
+            self.retry_max_attempts = 1
 
         # Extract actual key value (SecretStr.str() returns '**********')
         current_key = ""
@@ -88,10 +184,12 @@ class ClaudeChatModel(ChatAnthropic):
 
         # Try the explicit Claude Code OAuth handoff sources if no valid key.
         if not current_key or current_key in ("your-anthropic-api-key",):
+            if not self.allow_cli_credentials:
+                raise ValueError("An Anthropic API key is required; Claude Code CLI credentials are not used for this model")
             cred = load_claude_code_credential()
             if cred:
                 current_key = cred.access_token
-                logger.info(f"Using Claude Code CLI credential (source: {cred.source})")
+                logger.warning(f"No usable Anthropic API key configured; using Claude Code CLI credential (source: {cred.source}), prompt caching is disabled")
             else:
                 logger.warning("No Anthropic API key or explicit Claude Code OAuth credential found.")
 
@@ -143,6 +241,7 @@ class ClaudeChatModel(ChatAnthropic):
 
         if self._is_oauth:
             self._apply_oauth_billing(payload)
+            self._apply_oauth_betas(payload)
 
         if self.enable_prompt_caching:
             self._apply_prompt_caching(payload)
@@ -194,6 +293,43 @@ class ClaudeChatModel(ChatAnthropic):
                 }
             )
 
+    @staticmethod
+    def _apply_oauth_betas(payload: dict) -> None:
+        """Keep the OAuth betas in a request that sends its own ``betas``.
+
+        ``model_post_init`` puts the OAuth betas in the client's default
+        ``anthropic-beta`` header, but the SDK sends a request's ``betas`` as
+        that header instead of the default. A request carries ``betas`` when
+        they are configured or passed per call, and langchain-anthropic adds
+        them for server tools, MCP servers and task budgets. Without
+        ``oauth-2025-04-20`` Anthropic rejects the Bearer token, so the OAuth
+        betas go first in any such list, including an empty one. Requests
+        without ``betas`` or a beta header keep the default header.
+
+        An ``anthropic-beta`` in the request's ``extra_headers`` replaces both
+        the default and the ``betas`` header, so it gets the same merge.
+
+        The list and the headers are rebuilt rather than changed in place: the
+        payload's ``betas`` can be ``self.betas`` itself, and its
+        ``extra_headers`` can be the dict in ``self.model_kwargs``.
+        """
+        oauth_betas = OAUTH_ANTHROPIC_BETAS.split(",")
+
+        def with_oauth_betas(betas: Any) -> list:
+            return [*oauth_betas, *(beta for beta in betas if beta not in oauth_betas)]
+
+        betas = payload.get("betas")
+        if betas is not None:
+            payload["betas"] = with_oauth_betas(betas)
+
+        extra_headers = payload.get("extra_headers")
+        if isinstance(extra_headers, dict):
+            headers = dict(extra_headers)
+            for key, value in extra_headers.items():
+                if key.lower() == "anthropic-beta" and isinstance(value, str):
+                    headers[key] = ",".join(with_oauth_betas(beta.strip() for beta in value.split(",") if beta.strip()))
+            payload["extra_headers"] = headers
+
     def _apply_prompt_caching(self, payload: dict) -> None:
         """Apply ephemeral cache_control to system, recent messages, and last tool definition.
 
@@ -201,6 +337,9 @@ class ClaudeChatModel(ChatAnthropic):
         enforced by both the Anthropic API and AWS Bedrock.  Breakpoints are
         placed on the *last* eligible blocks because later breakpoints cover a
         larger prefix and yield better cache hit rates.
+
+        Thinking and redacted-thinking blocks cannot carry cache_control.
+        Preserve them in the cached prefix, but exclude them as breakpoints.
 
         The budget covers the whole request, so markers already present are
         dropped first.  Checkpoints written before breakpoints were placed on
@@ -245,7 +384,7 @@ class ClaudeChatModel(ChatAnthropic):
             content = msg.get("content")
             if isinstance(content, list):
                 for index, block in enumerate(content):
-                    if isinstance(block, dict):
+                    if isinstance(block, dict) and block.get("type") not in ("thinking", "redacted_thinking"):
                         candidates.append((content, index))
             elif isinstance(content, str) and content:
                 msg["content"] = [{"type": "text", "text": content}]
@@ -261,18 +400,45 @@ class ClaudeChatModel(ChatAnthropic):
         for container, index in candidates[-MAX_CACHE_BREAKPOINTS:]:
             container[index] = {**container[index], "cache_control": {"type": "ephemeral"}}
 
+    def _uses_manual_interleaved_thinking(self, payload: dict) -> bool:
+        """Resolve the beta header with the Anthropic SDK's request precedence."""
+        if not payload.get("tools") or not _MANUAL_INTERLEAVED_MODEL.fullmatch(payload.get("model", self.model)):
+            return False
+
+        headers = dict(self.default_headers or {})
+        betas = payload.get("betas")
+        if isinstance(betas, (list, tuple)):
+            headers["anthropic-beta"] = ",".join(str(beta) for beta in betas)
+        headers.update(payload.get("extra_headers") or {})
+        return any(INTERLEAVED_THINKING_BETA in (beta.strip() for beta in value.split(",")) for key, value in headers.items() if key.lower() == "anthropic-beta" and isinstance(value, str))
+
     def _apply_thinking_budget(self, payload: dict) -> None:
-        """Auto-allocate thinking budget (80% of max_tokens)."""
+        """Validate manual thinking and allocate an unset budget (80% of max_tokens)."""
         thinking = payload.get("thinking")
         if not thinking or not isinstance(thinking, dict):
             return
         if thinking.get("type") != "enabled":
             return
-        if thinking.get("budget_tokens"):
+        interleaved = self._uses_manual_interleaved_thinking(payload)
+        max_tokens = payload.get("max_tokens", 8192)
+        minimum_max_tokens = 0 if interleaved else MIN_THINKING_BUDGET_TOKENS
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= minimum_max_tokens:
+            raise ValueError(f"Claude extended thinking requires integer max_tokens > {minimum_max_tokens}; got {max_tokens}")
+
+        budget_tokens = thinking.get("budget_tokens")
+        if budget_tokens is not None:
+            if not isinstance(budget_tokens, int) or isinstance(budget_tokens, bool) or budget_tokens < MIN_THINKING_BUDGET_TOKENS or (not interleaved and budget_tokens >= max_tokens):
+                upper_bound = "" if interleaved else f" and strictly less than max_tokens ({max_tokens})"
+                raise ValueError(f"Claude extended thinking requires budget_tokens to be an integer at least {MIN_THINKING_BUDGET_TOKENS}{upper_bound}; got {budget_tokens}")
             return
 
-        max_tokens = payload.get("max_tokens", 8192)
-        thinking["budget_tokens"] = int(max_tokens * THINKING_BUDGET_RATIO)
+        payload["thinking"] = {
+            **thinking,
+            "budget_tokens": max(
+                MIN_THINKING_BUDGET_TOKENS,
+                int(max_tokens * THINKING_BUDGET_RATIO),
+            ),
+        }
 
     @staticmethod
     def _strip_cache_control(payload: dict) -> None:
@@ -381,17 +547,11 @@ class ClaudeChatModel(ChatAnthropic):
 
     @staticmethod
     def _calc_backoff_ms(attempt: int, error: Exception) -> int:
-        """Exponential backoff with a fixed 20% buffer."""
+        """Prefer the server's retry hint, falling back to the local buffered schedule."""
+        hint_ms = retry_after_hint_ms(error, now=time.time())
+        if hint_ms is not None:
+            return hint_ms
+
         backoff_ms = 2000 * (1 << (attempt - 1))
         jitter_ms = int(backoff_ms * 0.2)
-        total_ms = backoff_ms + jitter_ms
-
-        if hasattr(error, "response") and error.response is not None:
-            retry_after = error.response.headers.get("Retry-After")
-            if retry_after:
-                try:
-                    total_ms = int(retry_after) * 1000
-                except (ValueError, TypeError):
-                    pass
-
-        return total_ms
+        return backoff_ms + jitter_ms

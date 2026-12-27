@@ -1,3 +1,4 @@
+import type { Message } from "@langchain/langgraph-sdk";
 import {
   CheckCircleIcon,
   ChevronUp,
@@ -17,6 +18,7 @@ import {
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Button } from "@/components/ui/button";
 import { ShineBorder } from "@/components/ui/shine-border";
+import { readKnowledgeSources } from "@/core/citations/sources";
 import { useI18n } from "@/core/i18n/hooks";
 import { hasToolCalls } from "@/core/messages/utils";
 import { useModels } from "@/core/models/hooks";
@@ -31,12 +33,14 @@ import {
 import type { Subtask } from "@/core/tasks";
 import { fetchSubtaskSteps } from "@/core/tasks/api";
 import { useSubtask, useUpdateSubtask } from "@/core/tasks/context";
+import { liveSubtaskKey } from "@/core/tasks/lifecycle";
 import {
   formatSubtaskTokenUsage,
   resolveSubtaskModelLabel,
 } from "@/core/tasks/presentation";
 import { stepsForDisplay } from "@/core/tasks/steps";
 import { resolveRenderedSubtask } from "@/core/tasks/subtask-render";
+import { isTerminalSubtaskStatus } from "@/core/tasks/subtask-update";
 import { explainLastToolCall } from "@/core/tools/utils";
 import { cn } from "@/lib/utils";
 
@@ -44,25 +48,73 @@ import { CitationLink } from "../citations/citation-link";
 import { FlipDisplay } from "../flip-display";
 
 import { MarkdownContent } from "./markdown-content";
+import { createMarkdownLinkComponent } from "./markdown-link";
 
 export function SubtaskCard({
   className,
   taskId,
+  allowLegacyLive = true,
+  allowLegacySteps = false,
+  dispatchMessageId,
   threadId,
   runId,
   isLoading,
   fallbackTask,
+  resultMessage,
 }: {
   className?: string;
   taskId: string;
+  allowLegacyLive?: boolean;
+  allowLegacySteps?: boolean;
+  dispatchMessageId?: string;
   threadId?: string;
   runId?: string;
   isLoading: boolean;
   fallbackTask: Subtask;
+  resultMessage?: Message;
 }) {
   const { t } = useI18n();
+  const reportSources = useMemo(
+    () =>
+      resultMessage?.type === "tool" &&
+      resultMessage.name === "task" &&
+      resultMessage.tool_call_id === taskId
+        ? readKnowledgeSources([resultMessage])
+        : [],
+    [resultMessage, taskId],
+  );
+  const reportComponents = useMemo(
+    () => ({
+      a: createMarkdownLinkComponent(threadId, reportSources),
+    }),
+    [reportSources, threadId],
+  );
   const [collapsed, setCollapsed] = useState(true);
-  const task = resolveRenderedSubtask(useSubtask(taskId), fallbackTask)!;
+  const [unavailableRun, setUnavailableRun] = useState<string>();
+  const taskKey = fallbackTask.id;
+  const history = useSubtask(taskKey);
+  const scoped = useSubtask(liveSubtaskKey(taskId, dispatchMessageId));
+  const legacy = useSubtask(liveSubtaskKey(taskId));
+  const live =
+    (dispatchMessageId ? scoped : undefined) ??
+    (allowLegacyLive ? legacy : undefined);
+  // A previously unique call can become ambiguous as history changes.
+  const cachedDispatch = history?.steps?.[0]?.dispatch_message_id;
+  const sameDispatch = cachedDispatch
+    ? cachedDispatch === dispatchMessageId
+    : allowLegacySteps;
+  const cached =
+    runId &&
+    (!history?.stepsRunId || (history.stepsRunId === runId && sameDispatch))
+      ? history
+      : undefined;
+  const task =
+    live || allowLegacyLive
+      ? resolveRenderedSubtask(
+          resolveRenderedSubtask(live, cached),
+          fallbackTask,
+        )!
+      : { ...fallbackTask, steps: cached?.steps };
   const { models, tokenUsageEnabled } = useModels();
   const updateSubtask = useUpdateSubtask();
   const modelLabel = resolveSubtaskModelLabel(task.modelName, models);
@@ -82,29 +134,76 @@ export function SubtaskCard({
   // for what is kept/dropped.
   const displaySteps = stepsForDisplay(task.steps, task.status);
 
-  // Backfill step history on expand for historical runs (#3779). Live runs
-  // already have steps from SSE, so the `steps.length` guard skips the fetch.
+  // Only an actual result confirms that a partial read can be refreshed.
+  const finalRead =
+    !allowLegacyLive &&
+    !!resultMessage &&
+    isTerminalSubtaskStatus(fallbackTask.status);
   const stepsCount = task.steps?.length ?? 0;
-  const backfilledRef = useRef(false);
+  const canFetch =
+    !!threadId && !!runId && (!!dispatchMessageId || allowLegacySteps);
+  const showUnavailable =
+    !stepsCount &&
+    (canFetch ? unavailableRun === runId : !!threadId && !!resultMessage);
+  // Rejoining can deliver a later step before the first expansion.
+  const missingSteps = (task.steps?.at(-1)?.message_index ?? 0) > stepsCount;
+  const backfillRef = useRef<ReturnType<typeof fetchSubtaskSteps> | null>(null);
+  useEffect(
+    () => () => {
+      backfillRef.current = null;
+    },
+    [threadId, runId, taskKey, finalRead, dispatchMessageId, allowLegacySteps],
+  );
+
   useEffect(() => {
-    if (collapsed || backfilledRef.current || stepsCount > 0) {
+    if (
+      collapsed ||
+      backfillRef.current ||
+      (stepsCount > 0 && !missingSteps && !finalRead)
+    ) {
       return;
     }
-    if (!threadId || !runId) {
+    if (!canFetch) {
       return;
     }
-    backfilledRef.current = true;
-    fetchSubtaskSteps(threadId, runId, taskId)
+    const request = fetchSubtaskSteps(threadId, runId, taskId, {
+      dispatchMessageId,
+      allowLegacy: allowLegacySteps,
+    });
+    backfillRef.current = request;
+    request
       .then((steps) => {
+        if (backfillRef.current !== request) return;
         if (steps.length > 0) {
-          updateSubtask({ id: taskId, steps });
+          updateSubtask(
+            { id: taskKey, steps, stepsRunId: runId },
+            { stepSource: "history" },
+          );
+        } else {
+          setUnavailableRun(runId);
         }
       })
       .catch(() => {
         // Allow a retry on the next expand if the fetch failed.
-        backfilledRef.current = false;
+        if (backfillRef.current === request) {
+          backfillRef.current = null;
+          setUnavailableRun(runId);
+        }
       });
-  }, [collapsed, stepsCount, threadId, runId, taskId, updateSubtask]);
+  }, [
+    collapsed,
+    canFetch,
+    stepsCount,
+    missingSteps,
+    finalRead,
+    threadId,
+    runId,
+    taskId,
+    dispatchMessageId,
+    allowLegacySteps,
+    taskKey,
+    updateSubtask,
+  ]);
   const icon = useMemo(() => {
     if (task.status === "completed") {
       return <CheckCircleIcon className="size-3" />;
@@ -220,6 +319,9 @@ export function SubtaskCard({
               }
             ></ChainOfThoughtStep>
           )}
+          {showUnavailable && (
+            <ChainOfThoughtStep label={t.subtasks.stepsUnavailable} />
+          )}
           {displaySteps.map((step, i) => {
             const isLastWhileRunning =
               task.status === "in_progress" && i === displaySteps.length - 1;
@@ -238,7 +340,11 @@ export function SubtaskCard({
                     (step.tool_name ?? t.subtasks[task.status])
                   ) : (
                     <div className="text-muted-foreground line-clamp-3 text-sm">
-                      <MarkdownContent content={step.text} isLoading={false} />
+                      <MarkdownContent
+                        content={step.text}
+                        isLoading={false}
+                        components={reportComponents}
+                      />
                     </div>
                   )
                 }
@@ -255,7 +361,14 @@ export function SubtaskCard({
               <ChainOfThoughtStep
                 label={
                   task.result ? (
-                    <MarkdownContent content={task.result} isLoading={false} />
+                    <MarkdownContent
+                      // Streamdown caches blocks by text. Re-resolve unchanged
+                      // report text when its validated evidence arrives/changes.
+                      key={reportSources.map((source) => source.id).join(",")}
+                      content={task.result}
+                      isLoading={false}
+                      components={reportComponents}
+                    />
                   ) : null
                 }
               ></ChainOfThoughtStep>

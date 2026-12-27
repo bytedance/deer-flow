@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, String, text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, String, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from deerflow.persistence.base import Base
@@ -37,6 +37,15 @@ class UserPreferenceRow(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     key: Mapped[str] = mapped_column(String(40), primary_key=True)
     value: Mapped[object] = mapped_column(JSON, nullable=True)
+
+
+class UserGroupRow(Base):
+    """A group the user's OIDC provider asserted at the user's last SSO login."""
+
+    __tablename__ = "user_groups"
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    group_name: Mapped[str] = mapped_column(String(255), primary_key=True)
 
 
 class UserRow(Base):
@@ -67,6 +76,12 @@ class UserRow(Base):
     # Auth lifecycle flags
     needs_setup: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     token_version: Mapped[int] = mapped_column(nullable=False, default=0)
+
+    # Account lifecycle (RFC #4063 / issue #3462 gap 3): an operator-disabled
+    # account is rejected at every authentication surface (password login,
+    # JWT session resolution, PAT, OAuth) — the row is retained with its
+    # credentials and role so re-enabling restores exactly what was suspended.
+    disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (
         # sqlite_where alone is a SQLAlchemy dialect-specific kwarg -- it

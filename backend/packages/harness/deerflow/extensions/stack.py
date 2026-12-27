@@ -55,10 +55,10 @@ def _anchors() -> dict[Placement, PlacementAnchor]:
         ),
         Placement.TOOL_VISIBLE: outermost(),
         # As close to the tool callable as the chain allows. Deliberately NOT
-        # inner_of(ToolErrorHandlingMiddleware): SkillToolPolicyMiddleware and
-        # ClarificationMiddleware are appended later and also wrap tool calls,
-        # so anchoring there left two wrappers inner of "raw" and the placement
-        # silently stopped meaning what it says.
+        # inner_of(ToolErrorHandlingMiddleware): later-appended middlewares such
+        # as ClarificationMiddleware also wrap tool calls, so anchoring there
+        # left wrappers inner of "raw" and the placement silently stopped
+        # meaning what it says.
         #
         # ClarificationMiddleware remains the one carve-out, the same shape as
         # MODEL_PHYSICAL's above: it must stay last (it short-circuits the tool
@@ -121,10 +121,12 @@ def _placement_anchors_for_scope(scope: AgentScope) -> dict[Placement, Placement
     if scope != AgentScope.SUBAGENT:
         return PLACEMENT_ANCHORS
 
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     anchors = PLACEMENT_ANCHORS.snapshot()
     anchors[Placement.MODEL_PHYSICAL] = PlacementAnchor.of(
+        inner_of_last(ContextBudgetMiddleware),
         inner_of_last(SystemMessageCoalescingMiddleware),
         PLACEMENT_ANCHORS[Placement.MODEL_PHYSICAL],
     )

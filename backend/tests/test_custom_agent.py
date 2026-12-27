@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
@@ -12,8 +14,9 @@ from fastapi.testclient import TestClient
 
 from app.gateway.routers.agents import AGENT_NAME_PATTERN as GATEWAY_AGENT_NAME_PATTERN
 from deerflow.agents.memory.backends.deermem.deermem.core.paths import AGENT_NAME_PATTERN as DEERMEM_AGENT_NAME_PATTERN
-from deerflow.agents.memory.backends.deermem.deermem.core.paths import DEFAULT_AGENT_BUCKET, validate_agent_name
+from deerflow.agents.memory.backends.deermem.deermem.core.paths import DEFAULT_AGENT_BUCKET, agent_facts_directory, validate_agent_name
 from deerflow.config.agents_api_config import AgentsApiConfig, get_agents_api_config, set_agents_api_config
+from deerflow.persistence.agents.file import FileAgentStore
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -24,6 +27,49 @@ def test_reserved_memory_bucket_stays_outside_both_public_agent_patterns() -> No
     assert GATEWAY_AGENT_NAME_PATTERN.fullmatch(DEFAULT_AGENT_BUCKET) is None
     assert DEERMEM_AGENT_NAME_PATTERN.fullmatch(DEFAULT_AGENT_BUCKET) is None
     validate_agent_name(DEFAULT_AGENT_BUCKET)  # Internal storage sentinel remains usable.
+
+
+@pytest.mark.parametrize("name", ["reviewer\n", "reviewer \n"])
+def test_agent_name_validation_rejects_trailing_newline(name: str) -> None:
+    """``$`` in ``^[A-Za-z0-9-]+$`` also matches before a final newline.
+
+    Only ``fullmatch`` anchors it, so DeerMem's inlined copy of the host's
+    agent-name grammar accepted ``"reviewer\\n"`` and used it as a directory
+    name — which the host's own strict validator then refuses forever.
+
+    ``"reviewer \\n"`` was already rejected by ``.match`` (the space falls
+    outside the class, so the match never reaches ``$``); it is parametrized
+    here to pin the grammar, not because it regressed.
+    """
+    with pytest.raises(ValueError, match="Invalid agent name"):
+        validate_agent_name(name)
+    with pytest.raises(ValueError, match="Invalid agent name"):
+        agent_facts_directory(Path("memory.json"), name)
+
+
+_RESERVED_AGENT_NAMES = ["NUL", "nul", "CON", "PRN", "AUX", "COM1", "LPT9"]
+
+
+@pytest.mark.parametrize("name", ["reviewer", "a1-b2", "COM10", "NULL"])
+def test_validate_agent_name_still_accepts_ordinary_names(name: str) -> None:
+    from deerflow.config.agents_config import validate_agent_name as validate_host_agent_name
+
+    assert validate_host_agent_name(name) == name
+    assert validate_host_agent_name(name, for_creation=True) == name
+
+
+@pytest.mark.parametrize("name", _RESERVED_AGENT_NAMES)
+def test_validate_agent_name_rejects_reserved_names_only_when_creating(name: str) -> None:
+    """``^[A-Za-z0-9-]+$`` admits Windows device names. Creation must refuse them.
+
+    A name an older POSIX release already stored stays readable, so the reserved
+    check is limited to ``for_creation``.
+    """
+    from deerflow.config.agents_config import validate_agent_name as validate_host_agent_name
+
+    assert validate_host_agent_name(name) == name
+    with pytest.raises(ValueError, match="reserved Windows device name"):
+        validate_host_agent_name(name, for_creation=True)
 
 
 def _make_paths(base_dir: Path):
@@ -302,6 +348,37 @@ class TestLoadAgentSoul:
 
             cfg = AgentConfig(name="code-reviewer")
             soul = load_agent_soul(cfg.name)
+
+        assert soul == expected_soul
+
+    def test_strips_a_leading_bom_from_named_agent_soul(self, tmp_path):
+        """A SOUL.md saved by a Windows editor keeps a UTF-8 BOM.
+
+        ``str.strip()`` does not remove U+FEFF, so without normalization the mark
+        becomes the first character of the text injected into the lead agent's
+        ``<soul>`` block. SOUL.md is edited outside DeerFlow (Notepad, PowerShell
+        5.1), which is exactly where a BOM comes from.
+        """
+        expected_soul = "You are a specialized code review expert."
+        _write_agent(tmp_path, "code-reviewer", {"name": "code-reviewer"}, soul="\ufeff" + expected_soul)
+
+        with patch("deerflow.config.agents_config.get_paths", return_value=_make_paths(tmp_path)):
+            from deerflow.config.agents_config import AgentConfig, load_agent_soul
+
+            cfg = AgentConfig(name="code-reviewer")
+            soul = load_agent_soul(cfg.name)
+
+        assert soul == expected_soul
+
+    def test_strips_a_leading_bom_from_the_default_agent_soul(self, tmp_path):
+        """The default agent reads ``{base_dir}/SOUL.md`` directly — a second read site."""
+        expected_soul = "You are the default agent."
+        (tmp_path / "SOUL.md").write_text("\ufeff" + expected_soul, encoding="utf-8")
+
+        with patch("deerflow.config.agents_config.get_paths", return_value=_make_paths(tmp_path)):
+            from deerflow.config.agents_config import load_agent_soul
+
+            soul = load_agent_soul(None)
 
         assert soul == expected_soul
 
@@ -587,6 +664,292 @@ def disabled_agent_client(tmp_path):
 
 
 class TestAgentsAPI:
+    def test_agent_package_round_trip_preserves_portable_behavior(self, agent_client):
+        payload = {
+            "name": "research-lead",
+            "display_name": "Research Lead",
+            "description": "Coordinates a research team",
+            "model": "deepseek-v3",
+            "tool_groups": ["web", "file:read"],
+            "mcp_plugins": ["papers"],
+            "skills": ["literature-review"],
+            "allowed_subagents": ["researcher", "reporter"],
+            "model_settings": {"temperature": 0.2, "max_tokens": 12000},
+            "thinking_enabled": True,
+            "reasoning_effort": "high",
+            "soul": "Delegate independent searches, then synthesize evidence.",
+        }
+        assert agent_client.post("/api/agents", json=payload).status_code == 201
+
+        exported = agent_client.get("/api/agents/research-lead/export")
+
+        assert exported.status_code == 200
+        assert exported.headers["content-disposition"] == 'attachment; filename="research-lead.deerflow-agent.json"'
+        package = exported.json()
+        assert package == {
+            "format": "deerflow.custom-agent",
+            "version": 1,
+            "agent": {**payload, "memory_enabled": True},
+        }
+
+        imported = agent_client.post(
+            "/api/agents/import",
+            params={"name": "research-lead-copy"},
+            json=package,
+        )
+        assert imported.status_code == 201
+        assert imported.json() == {**payload, "name": "research-lead-copy", "knowledge_scope": None, "shared": False}
+
+    def test_agent_package_excludes_runtime_state_and_operator_github_binding(self, agent_client, tmp_path):
+        assert agent_client.post("/api/agents", json={"name": "portable", "soul": "Portable soul"}).status_code == 201
+        agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / "portable"
+        config_file = agent_dir / "config.yaml"
+        config = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+        config["memory_enabled"] = False
+        config["github"] = {
+            "installation_id": 12345,
+            "bot_login": "private-bot",
+            "bindings": [{"repo": "private/repository"}],
+        }
+        config_file.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        (agent_dir / "memory.json").write_text('{"secret": "remembered"}', encoding="utf-8")
+
+        package = agent_client.get("/api/agents/portable/export").json()
+
+        assert package["agent"]["memory_enabled"] is False
+        assert "github" not in package["agent"]
+        assert "memory" not in package
+        assert "memory" not in package["agent"]
+        assert "secret" not in str(package)
+
+    @pytest.mark.parametrize(
+        "package",
+        [
+            {"agent": {"name": "bad", "soul": "x"}},
+            {"format": "deerflow.custom-agent", "agent": {"name": "bad", "soul": "x"}},
+            {"format": "deerflow.custom-agent", "version": 2, "agent": {"name": "bad", "soul": "x"}},
+            {"format": "unknown", "version": 1, "agent": {"name": "bad", "soul": "x"}},
+            {
+                "format": "deerflow.custom-agent",
+                "version": 1,
+                "agent": {"name": "bad", "soul": "x", "github": {"installation_id": 1}},
+            },
+            {"format": "deerflow.custom-agent", "version": 1, "agent": {"name": "bad name", "soul": "x"}},
+        ],
+    )
+    def test_agent_package_import_rejects_unsupported_or_unsafe_documents(self, agent_client, package):
+        response = agent_client.post("/api/agents/import", json=package)
+        assert response.status_code == 422
+        assert agent_client.get("/api/agents").json()["agents"] == []
+
+    def test_agent_package_import_conflicts_explicitly_and_never_overwrites(self, agent_client):
+        assert agent_client.post("/api/agents", json={"name": "reviewer", "soul": "original"}).status_code == 201
+        package = {
+            "format": "deerflow.custom-agent",
+            "version": 1,
+            "agent": {"name": "reviewer", "description": "incoming", "soul": "replacement"},
+        }
+
+        response = agent_client.post("/api/agents/import", json=package)
+
+        assert response.status_code == 409
+        assert agent_client.get("/api/agents/reviewer").json()["soul"] == "original"
+
+    def test_agent_package_import_is_scoped_to_current_user(self, agent_client, tmp_path):
+        import app.gateway.routers.agents as agents_router
+
+        package = {
+            "format": "deerflow.custom-agent",
+            "version": 1,
+            "agent": {"name": "shared-agent", "description": "shared definition", "soul": "shared soul"},
+        }
+
+        with patch.object(agents_router, "get_effective_user_id", return_value="alice"):
+            assert agent_client.post("/api/agents/import", json=package).status_code == 201
+        with patch.object(agents_router, "get_effective_user_id", return_value="bob"):
+            assert agent_client.post("/api/agents/import", json=package).status_code == 201
+
+        alice_dir = tmp_path / "users" / "alice" / "agents" / "shared-agent"
+        bob_dir = tmp_path / "users" / "bob" / "agents" / "shared-agent"
+        assert (alice_dir / "SOUL.md").read_text(encoding="utf-8") == "shared soul"
+        assert (bob_dir / "SOUL.md").read_text(encoding="utf-8") == "shared soul"
+        assert alice_dir != bob_dir
+
+    def test_agent_package_round_trip_uses_configured_store_abstraction(self, agent_client, tmp_path):
+        from sqlalchemy import create_engine
+
+        import app.gateway.routers.agents as agents_router
+        from deerflow.persistence.agents.model import AgentRow
+        from deerflow.persistence.agents.sql import SqlAgentStore
+        from deerflow.persistence.base import Base
+
+        url = f"sqlite:///{tmp_path}/agents.db"
+        engine = create_engine(url)
+        Base.metadata.create_all(engine, tables=[AgentRow.__table__])
+        engine.dispose()
+        store = SqlAgentStore(url)
+        package = {
+            "format": "deerflow.custom-agent",
+            "version": 1,
+            "agent": {"name": "database-agent", "description": "shared backend", "soul": "database soul"},
+        }
+
+        with (
+            patch.object(agents_router, "get_agent_store", return_value=store),
+            patch("deerflow.persistence.agents.get_agent_store", return_value=store),
+        ):
+            imported = agent_client.post("/api/agents/import", json=package)
+            exported = agent_client.get("/api/agents/database-agent/export")
+
+        assert imported.status_code == 201
+        assert exported.status_code == 200
+        assert exported.json()["agent"] == {
+            "name": "database-agent",
+            "description": "shared backend",
+            "memory_enabled": True,
+            "soul": "database soul",
+        }
+
+    @pytest.fixture()
+    def shared_agent(self, agent_client, tmp_path):
+        """The caller belongs to ``/team``, which gets ``reviewer`` from admin ``owner``."""
+        from sqlalchemy import create_engine
+
+        import app.gateway.routers.agents as agents_router
+        from deerflow.persistence.agents import AgentShare
+        from deerflow.persistence.agents.sql import SqlAgentStore
+        from deerflow.persistence.models import AgentRow, AgentShareRow, UserGroupRow, UserRow
+
+        url = f"sqlite:///{tmp_path}/shared.db"
+        engine = create_engine(url)
+        for table in (UserRow, UserGroupRow, AgentRow, AgentShareRow):
+            table.__table__.create(engine)
+        engine.dispose()
+        store = SqlAgentStore(url)
+        with store._Session.begin() as session:
+            session.add_all([UserRow(id="owner", email="o@example.com", system_role="admin"), UserRow(id="test-user-autouse", email="m@example.com")])
+            session.flush()
+            session.add(UserGroupRow(user_id="test-user-autouse", provider="keycloak", group_name="/team"))
+        store.create("reviewer", {"description": "shared"}, "Soul", user_id="owner")
+        store.set_shares("reviewer", [AgentShare("keycloak", "/team")], user_id="owner")
+        with patch.object(agents_router, "get_agent_store", return_value=store), patch("deerflow.persistence.agents.get_agent_store", return_value=store):
+            yield store
+
+    def test_shared_agent_is_readable_but_not_changeable(self, agent_client, shared_agent):
+        agent_client.post("/api/agents", json={"name": "own", "soul": ""})
+        listed = {agent["name"]: agent["shared"] for agent in agent_client.get("/api/agents").json()["agents"]}
+        assert listed == {"own": False, "reviewer": True}
+        assert agent_client.get("/api/agents/reviewer").json()["shared"] is True
+
+        assert agent_client.put("/api/agents/reviewer", json={"soul": "mine"}).status_code == 403
+        assert agent_client.delete("/api/agents/reviewer").status_code == 403
+        # Neither attempt changed the shared agent or forked a private copy.
+        assert shared_agent.get_soul("reviewer", user_id="owner") == "Soul"
+        assert not shared_agent.exists("reviewer", user_id="test-user-autouse")
+        assert agent_client.put("/api/agents/own", json={"soul": "mine"}).status_code == 200
+
+        # Creating one of the same name is a deliberate own agent, which wins.
+        assert agent_client.post("/api/agents", json={"name": "reviewer", "soul": "mine"}).status_code == 201
+        assert agent_client.get("/api/agents/reviewer").json()["shared"] is False
+
+    @pytest.mark.parametrize("path", ["/api/agents", "/api/agents/reviewer", "/api/agents/reviewer/export"])
+    def test_responses_describe_one_definition(self, agent_client, shared_agent, path):
+        from sqlalchemy import event
+
+        before = agent_client.get(path).json()
+        pending = [True]
+
+        # The owner stops sharing right after the first share query.
+        def unshare(_conn, _cursor, statement, *_):
+            if pending and "agent_shares" in statement:
+                pending.clear()
+                shared_agent.set_shares("reviewer", [], user_id="owner")
+
+        event.listen(shared_agent._Session.kw["bind"], "after_cursor_execute", unshare)
+        assert agent_client.get(path).json() == before
+        assert not pending
+
+    @pytest.mark.parametrize("through_tool", [False, True])
+    def test_a_share_during_an_edit_never_creates_a_private_copy(self, agent_client, shared_agent, through_tool):
+        from sqlalchemy import event
+
+        from deerflow.persistence.agents import AgentShare
+        from deerflow.tools.builtins import update_agent_tool
+
+        shared_agent.set_shares("reviewer", [], user_id="owner")
+        pending = [True]
+
+        # The owner shares right after the edit found no share.
+        def share(_conn, _cursor, statement, *_):
+            if pending and "agent_shares" in statement:
+                pending.clear()
+                shared_agent.set_shares("reviewer", [AgentShare("keycloak", "/team")], user_id="owner")
+
+        event.listen(shared_agent._Session.kw["bind"], "after_cursor_execute", share)
+        if through_tool:
+            with patch.object(update_agent_tool, "get_agent_store", return_value=shared_agent):
+                result = update_agent_tool.update_agent.func(runtime=SimpleNamespace(context={"agent_name": "reviewer"}, tool_call_id="call"), soul="mine")
+            assert "does not exist" in result.update["messages"][0].content
+            with patch.object(update_agent_tool, "get_agent_store", return_value=shared_agent):
+                result = update_agent_tool.update_agent.func(runtime=SimpleNamespace(context={"agent_name": "reviewer"}, tool_call_id="call"), soul="mine")
+            assert "only be changed by its owner" in result.update["messages"][0].content
+        else:
+            assert agent_client.put("/api/agents/reviewer", json={"soul": "mine"}).status_code == 404
+            assert agent_client.put("/api/agents/reviewer", json={"soul": "mine"}).status_code == 403
+        assert not pending
+        assert not shared_agent.exists("reviewer", user_id="test-user-autouse")
+
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    def test_update_does_not_recreate_an_agent_deleted_meanwhile(self, agent_client, request, backend):
+        import app.gateway.routers.agents as agents_router
+
+        if backend == "db":
+            request.getfixturevalue("shared_agent")
+        agent_client.post("/api/agents", json={"name": "own", "soul": ""})
+        store = agents_router.get_agent_store()
+        update = store.update
+
+        def delete_first(name, *args, **kwargs):
+            store.delete(name, user_id=kwargs["user_id"])
+            return update(name, *args, **kwargs)
+
+        with patch.object(agents_router, "get_agent_store", return_value=store), patch.object(store, "update", delete_first):
+            assert agent_client.put("/api/agents/own", json={"soul": "mine"}).status_code == 404
+        assert agent_client.get("/api/agents/own").status_code == 404
+
+    def test_only_admins_share_their_own_agents(self, agent_client, shared_agent):
+        import app.gateway.routers.agents as agents_router
+        from app.gateway.deps import get_config
+
+        providers = {"keycloak": SimpleNamespace(groups_claim="groups"), "plain": SimpleNamespace(groups_claim=None)}
+        agent_client.app.dependency_overrides[get_config] = lambda: SimpleNamespace(auth=SimpleNamespace(oidc=SimpleNamespace(providers=providers)))
+        agent_client.post("/api/agents", json={"name": "own", "soul": ""})
+        body = {"shares": [{"provider": "keycloak", "group": "/other"}]}
+
+        with patch("app.gateway.deps.is_admin_user", AsyncMock(return_value=False)):
+            assert agent_client.put("/api/agents/own/shares", json=body).status_code == 403
+            assert agent_client.get("/api/agents/own/shares").status_code == 403
+
+        with patch("app.gateway.deps.is_admin_user", AsyncMock(return_value=True)):
+            assert agent_client.put("/api/agents/own/shares", json=body).json() == body
+            assert agent_client.get("/api/agents/own/shares").json() == body
+            # An admin still shares only what they own.
+            assert agent_client.put("/api/agents/reviewer/shares", json=body).status_code == 404
+            for provider in ("plain", "unknown"):
+                rejected = agent_client.put("/api/agents/own/shares", json={"shares": [{"provider": provider, "group": "/other"}]})
+                assert rejected.status_code == 422
+            # A group no login can belong to is refused before the current shares are replaced.
+            for group in ("   ", "/te\x00am"):
+                assert agent_client.put("/api/agents/own/shares", json={"shares": [{"provider": "keycloak", "group": group}]}).status_code == 422
+            assert agent_client.get("/api/agents/own/shares").json() == body
+            padded = {"shares": [{"provider": "keycloak", "group": " /Other "}]}
+            assert agent_client.put("/api/agents/own/shares", json=padded).json() == padded
+            taken = agent_client.post("/api/agents", json={"name": "reviewer", "soul": ""}), agent_client.put("/api/agents/reviewer/shares", json={"shares": [{"provider": "keycloak", "group": "/team"}]})
+            assert [response.status_code for response in taken] == [201, 409]
+
+            with patch.object(agents_router, "get_agent_store", return_value=FileAgentStore()):
+                assert agent_client.put("/api/agents/own/shares", json=body).status_code == 409
+
     @pytest.mark.parametrize("display_name", ["x" * 150, 123, "\u200b" * 3])
     def test_invalid_stored_display_name_falls_back_in_api(self, agent_client, display_name):
         from deerflow.persistence.agents.file import FileAgentStore
@@ -608,6 +971,94 @@ class TestAgentsAPI:
         assert agent_client.post("/api/agents", json={"name": "reviewer", "display_name": "🦌" * 100}).status_code == 201
         assert agent_client.put("/api/agents/reviewer", json={"display_name": display_name}).status_code == 422
         assert agent_client.get("/api/agents/reviewer").json()["display_name"] == "🦌" * 100
+
+    @pytest.mark.parametrize("name", ["reviewer\n", "reviewer\n\n"])
+    def test_trailing_newline_in_agent_name_is_rejected(self, agent_client, name):
+        """The router's ``AGENT_NAME_PATTERN.match`` accepted ``"reviewer\\n"`` and the store 500'd.
+
+        ``$`` matches before a single trailing newline, so that one param reached
+        the file store, which validates the same grammar with ``fullmatch``.
+        ``"reviewer\\n\\n"`` was already rejected by ``.match`` on main; it is
+        parametrized to pin the grammar, not because it regressed.
+        """
+        assert agent_client.post("/api/agents", json={"name": name}).status_code == 422
+        assert agent_client.get("/api/agents").json()["agents"] == []
+
+    @pytest.mark.parametrize("name", ["NUL", "nul", "CON", "COM1", "LPT9"])
+    def test_reserved_agent_name_is_rejected_before_create(self, agent_client, tmp_path, name):
+        """Creating a Windows device name used to fail with a 500 on Windows hosts,
+        and to silently create a directory POSIX hosts can create but Windows cannot open.
+        """
+        created = agent_client.post("/api/agents", json={"name": name, "soul": "x"})
+        assert created.status_code == 422
+        assert "reserved Windows device name" in created.json()["detail"]
+
+        checked = agent_client.get("/api/agents/check", params={"name": name})
+        assert checked.status_code == 422
+
+        imported = agent_client.post(
+            "/api/agents/import",
+            json={"format": "deerflow.custom-agent", "version": 1, "agent": {"name": name, "soul": "x"}},
+        )
+        assert imported.status_code == 422
+
+        # PUT does not mint. A reserved name nobody owns is a missing agent,
+        # and the refused create must not have left a directory behind.
+        updated = agent_client.put(f"/api/agents/{name}", json={"description": "nope"})
+        assert updated.status_code == 404
+        assert agent_client.get("/api/agents").json()["agents"] == []
+        agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / name.lower()
+        assert not agent_dir.exists()
+
+    def test_ordinary_agent_names_are_still_accepted(self, agent_client):
+        for name in ("reviewer", "a1-b2"):
+            assert agent_client.get("/api/agents/check", params={"name": name}).json()["available"] is True
+            assert agent_client.post("/api/agents", json={"name": name, "soul": "x"}).status_code == 201
+
+    @pytest.mark.skipif(os.name == "nt", reason="A reserved device name can only have been stored as a directory on POSIX.")
+    def test_legacy_reserved_agent_stays_editable_and_deletable(self, agent_client, tmp_path):
+        agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / "nul"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "config.yaml").write_text("name: nul\ndescription: legacy\n", encoding="utf-8")
+        (agent_dir / "SOUL.md").write_text("old soul", encoding="utf-8")
+
+        loaded = agent_client.get("/api/agents/nul")
+        assert loaded.status_code == 200
+        assert loaded.json()["soul"] == "old soul"
+
+        updated = agent_client.put("/api/agents/nul", json={"soul": "new soul"})
+        assert updated.status_code == 200
+        assert agent_client.get("/api/agents/nul").json()["soul"] == "new soul"
+
+        assert agent_client.delete("/api/agents/nul").status_code == 204
+        assert not agent_dir.exists()
+
+    @pytest.mark.skipif(os.name == "nt", reason="A reserved device name can only have been stored as a directory on POSIX.")
+    def test_memory_only_reserved_bucket_is_not_minted(self, agent_client, tmp_path):
+        from deerflow.persistence.agents.file import FileAgentStore
+
+        bucket = tmp_path / "users" / "test-user-autouse" / "agents" / "nul"
+        bucket.mkdir(parents=True)
+        memory = bucket / "memory.json"
+        memory.write_text("{}", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="reserved Windows device name"):
+            FileAgentStore().update("nul", {"name": "nul", "description": "minted"}, "soul", user_id="test-user-autouse")
+
+        assert memory.read_text(encoding="utf-8") == "{}"
+        assert not (bucket / "config.yaml").exists()
+
+    def test_memory_only_ordinary_bucket_still_accepts_a_definition(self, agent_client, tmp_path):
+        from deerflow.persistence.agents.file import FileAgentStore
+
+        bucket = tmp_path / "users" / "test-user-autouse" / "agents" / "reviewer"
+        bucket.mkdir(parents=True)
+        (bucket / "memory.json").write_text("{}", encoding="utf-8")
+
+        FileAgentStore().update("reviewer", {"name": "reviewer", "description": "from memory"}, "soul", user_id="test-user-autouse")
+
+        assert (bucket / "config.yaml").is_file()
+        assert (bucket / "memory.json").read_text(encoding="utf-8") == "{}"
 
     def test_display_name_round_trip_keeps_stable_identity(self, agent_client):
         response = agent_client.post("/api/agents", json={"name": "code-reviewer", "display_name": "  代码审查助手  "})
@@ -708,6 +1159,40 @@ class TestAgentsAPI:
         response = agent_client.put("/api/agents/desc-agent", json={"description": "new desc"})
         assert response.status_code == 200
         assert response.json()["description"] == "new desc"
+
+    def test_update_agent_description_null_resets_to_empty(self, agent_client):
+        """An explicit null description stores the default, not a null the loader rejects.
+
+        ``AgentUpdateRequest.description`` accepts null but ``AgentConfig.description``
+        is a ``str``: the route used to persist ``description: null`` and then fail
+        to read it back, so the PUT, every later GET and repair PUT returned 500.
+        """
+        agent_client.post("/api/agents", json={"name": "desc-agent", "description": "old desc", "soul": "p"})
+
+        response = agent_client.put("/api/agents/desc-agent", json={"description": None})
+        assert response.status_code == 200, response.text
+        assert response.json()["description"] == ""
+
+        tmp_path: Path = agent_client._tmp_path  # type: ignore[attr-defined]
+        stored = yaml.safe_load((tmp_path / "users" / "test-user-autouse" / "agents" / "desc-agent" / "config.yaml").read_text(encoding="utf-8"))
+        assert stored["description"] == ""
+        assert agent_client.get("/api/agents/desc-agent").json()["description"] == ""
+        assert [agent["name"] for agent in agent_client.get("/api/agents").json()["agents"]] == ["desc-agent"]
+
+    def test_stored_null_description_loads_as_empty_and_can_be_repaired(self, agent_client):
+        """A null already in storage (this bug, or a bare ``description:`` in YAML) reads as empty."""
+        from deerflow.persistence.agents.file import FileAgentStore
+
+        FileAgentStore().create("reviewer", {"description": None}, "Soul")
+
+        response = agent_client.get("/api/agents/reviewer")
+        assert response.status_code == 200, response.text
+        assert response.json()["description"] == ""
+        assert [agent["name"] for agent in agent_client.get("/api/agents").json()["agents"]] == ["reviewer"]
+        response = agent_client.put("/api/agents/reviewer", json={"description": "repaired"})
+        assert response.status_code == 200, response.text
+        assert response.json()["description"] == "repaired"
+        assert response.json()["soul"] == "Soul"
 
     def test_update_agent_preserves_hand_authored_non_managed_fields(self, agent_client):
         """Hand-authored ``github:`` and ``memory_enabled`` fields must survive PATCH.
@@ -924,6 +1409,94 @@ class TestUserProfileAPI:
         assert response.json()["content"] is None
 
 
+class TestAgentsAPIErrorDetail:
+    """Unexpected-failure responses must not echo the exception text.
+
+    Agent config parse errors and filesystem ``OSError``s name absolute host
+    paths under ``users/<user_id>/``; they belong in the server log only.
+    """
+
+    def _user_dir(self, tmp_path: Path) -> Path:
+        return tmp_path / "users" / "test-user-autouse"
+
+    def _break_agent_config(self, agent_client, tmp_path: Path) -> Path:
+        assert agent_client.post("/api/agents", json={"name": "broken", "soul": "x"}).status_code == 201
+        config_file = self._user_dir(tmp_path) / "agents" / "broken" / "config.yaml"
+        config_file.write_text("name: broken\n  bad: [\n", encoding="utf-8")
+        return config_file
+
+    def test_get_agent_with_unparsable_config_returns_fixed_500(self, agent_client, tmp_path, caplog):
+        config_file = self._break_agent_config(agent_client, tmp_path)
+
+        response = agent_client.get("/api/agents/broken")
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Failed to get agent"}
+        assert str(config_file) in caplog.text
+
+    def test_update_agent_with_unparsable_config_returns_fixed_500(self, agent_client, tmp_path, caplog):
+        config_file = self._break_agent_config(agent_client, tmp_path)
+
+        response = agent_client.put("/api/agents/broken", json={"description": "new"})
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Failed to update agent"}
+        assert str(config_file) in caplog.text
+
+    def test_list_agents_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
+        agents_root = self._user_dir(tmp_path) / "agents"
+        agents_root.parent.mkdir(parents=True)
+        agents_root.write_text("not a directory", encoding="utf-8")
+
+        response = agent_client.get("/api/agents")
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Failed to list agents"}
+        assert str(agents_root) in caplog.text
+
+    def test_create_agent_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
+        agents_root = self._user_dir(tmp_path) / "agents"
+        agents_root.parent.mkdir(parents=True)
+        agents_root.write_text("not a directory", encoding="utf-8")
+
+        response = agent_client.post("/api/agents", json={"name": "fresh", "soul": "x"})
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Failed to create agent"}
+        assert str(agents_root) in caplog.text
+
+    def test_delete_agent_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
+        from deerflow.persistence.agents.file import FileAgentStore
+
+        assert agent_client.post("/api/agents", json={"name": "locked", "soul": "x"}).status_code == 201
+        agent_dir = self._user_dir(tmp_path) / "agents" / "locked"
+        denied = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(agent_dir))
+
+        with patch.object(FileAgentStore, "delete", side_effect=denied):
+            response = agent_client.delete("/api/agents/locked")
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Failed to delete agent"}
+        assert str(agent_dir) in caplog.text
+
+    @pytest.mark.parametrize(
+        ("method", "kwargs", "detail"),
+        [
+            ("get", {}, "Failed to read user profile"),
+            ("put", {"json": {"content": "hi"}}, "Failed to update user profile"),
+        ],
+    )
+    def test_user_profile_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog, method, kwargs, detail):
+        user_md = self._user_dir(tmp_path) / "USER.md"
+        user_md.mkdir(parents=True)
+
+        response = getattr(agent_client, method)("/api/user-profile", **kwargs)
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": detail}
+        assert str(user_md) in caplog.text
+
+
 class TestAgentsApiDisabled:
     def test_agents_list_returns_403(self, disabled_agent_client):
         response = disabled_agent_client.get("/api/agents")
@@ -941,6 +1514,15 @@ class TestAgentsApiDisabled:
     def test_agent_create_returns_403(self, disabled_agent_client):
         response = disabled_agent_client.post("/api/agents", json={"name": "example-agent", "soul": "blocked"})
         assert response.status_code == 403
+
+    def test_agent_portability_routes_return_403(self, disabled_agent_client):
+        package = {
+            "format": "deerflow.custom-agent",
+            "version": 1,
+            "agent": {"name": "example-agent", "soul": "blocked"},
+        }
+        assert disabled_agent_client.post("/api/agents/import", json=package).status_code == 403
+        assert disabled_agent_client.get("/api/agents/example-agent/export").status_code == 403
 
     def test_agent_update_returns_403(self, disabled_agent_client):
         response = disabled_agent_client.put("/api/agents/example-agent", json={"description": "blocked"})

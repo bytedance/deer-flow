@@ -7,6 +7,7 @@ import threading
 
 import pytest
 
+from deerflow.runtime.events.store.base import RunEventStoreNotCommittedError
 from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
 
 
@@ -39,6 +40,36 @@ async def _checkpoint():
     # is controlled by Events, not by elapsed time or a fixed sleep budget.
     await asyncio.sleep(0)
     await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+async def test_cancelled_watermark_publication_drains_before_thread_delete(tmp_path, monkeypatch):
+    store = JsonlRunEventStore(tmp_path)
+    await store.put(**_event(content="baseline"))
+    paused = _PausedIO(store._save_seq_watermark)
+    monkeypatch.setattr(store, "_save_seq_watermark", paused)
+    pending = asyncio.create_task(store.delete_by_run("t1", "r1"))
+    deletion = None
+    try:
+        await asyncio.wait_for(paused.entered.wait(), 5)
+        pending.cancel()
+        await _checkpoint()
+        pending.cancel()
+        deletion = asyncio.create_task(store.delete_by_thread("t1"))
+        await _checkpoint()
+        assert not pending.done()
+        assert not deletion.done()
+        paused.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert await deletion == 0
+        assert not (tmp_path / "threads" / "t1" / "runs" / ".seq-watermark").exists()
+        new = await JsonlRunEventStore(tmp_path).put(**_event("r2"))
+        assert new["seq"] == 1
+    finally:
+        paused.release.set()
+        await asyncio.gather(pending, *([deletion] if deletion is not None else []), return_exceptions=True)
+        await asyncio.wait_for(paused.finished.wait(), 5)
 
 
 @pytest.mark.anyio
@@ -106,10 +137,11 @@ async def test_old_batch_rollback_cannot_erase_later_acknowledged_write(tmp_path
         await _checkpoint()
         assert not writer.done(), "a new writer entered before rollback settled"
         paused.release.set()
-        with pytest.raises(asyncio.CancelledError if cancel else OSError) as caught:
+        with pytest.raises(asyncio.CancelledError if cancel else RunEventStoreNotCommittedError) as caught:
             await batch
         if cancel:
-            assert isinstance(caught.value.__cause__, OSError)
+            assert isinstance(caught.value.__cause__, RunEventStoreNotCommittedError)
+            assert isinstance(caught.value.__cause__.__cause__, OSError)
         saved = await writer
         assert saved["content"] == "acknowledged-later"
         assert [row["content"] for row in await store.list_messages("t1")] == ["baseline", "acknowledged-later"]
@@ -311,7 +343,8 @@ async def test_cancelled_multithread_batch_drains_current_group_without_starting
         with pytest.raises(asyncio.CancelledError) as caught:
             await pending
         if fail_first_thread:
-            assert isinstance(caught.value.__cause__, OSError)
+            assert isinstance(caught.value.__cause__, RunEventStoreNotCommittedError)
+            assert isinstance(caught.value.__cause__.__cause__, OSError)
             assert [row["content"] for row in await store.list_messages("t1")] == ["baseline"]
             assert await store.list_events("t1", "r2") == []
         else:

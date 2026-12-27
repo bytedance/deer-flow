@@ -1,12 +1,29 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
 
 from app.gateway.routers import input_polish
+from deerflow.config.app_config import AppConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.utils import oneshot_llm
+
+
+@pytest.fixture(autouse=True)
+def _bypass_route_model_auth_for_unit_tests(request, monkeypatch):
+    # Direct __wrapped__ unit tests pass request=None to focus on text cleaning
+    # and validation; TestInputPolishModelAuthorization exercises real HTTP auth.
+    if request.cls is TestInputPolishModelAuthorization:
+        return
+    monkeypatch.setattr(input_polish, "get_current_user_from_request", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(input_polish, "authorize_model_use", lambda *_args, **_kwargs: None)
 
 
 def _config(
@@ -88,6 +105,52 @@ def test_polish_input_uses_default_model_when_config_model_is_missing(monkeypatc
     assert result.rewritten_text == "Make this clearer."
     create_chat_model.assert_called_once()
     assert create_chat_model.call_args.kwargs["name"] is None
+
+
+def test_polish_input_preserves_unicode_separators_in_fenced_json():
+    draft = json.dumps({"text": "first\u0085second\u2028third\u2029last"}, ensure_ascii=False)
+    content = f"```json\n{draft}\n```"
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-polish",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "offline-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def polish():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            config = AppConfig(
+                models=[
+                    ModelConfig(
+                        name="offline-model",
+                        use="langchain_openai:ChatOpenAI",
+                        model="offline-model",
+                        base_url="https://model.invalid/v1",
+                        api_key="test-key",
+                        http_async_client=client,
+                        use_responses_api=False,
+                    )
+                ],
+                sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            )
+            return await input_polish.polish_input.__wrapped__(input_polish.InputPolishRequest(text=draft), request=None, config=config)
+
+    result = asyncio.run(polish())
+
+    assert len(requests) == 1
+    assert requests[0]["model"] == "offline-model"
+    assert draft in requests[0]["messages"][-1]["content"]
+    assert result.rewritten_text == draft
+    assert json.loads(result.rewritten_text) == json.loads(draft)
+    assert result.changed is False
 
 
 def test_polish_input_returns_404_when_disabled(monkeypatch):
@@ -193,3 +256,209 @@ def test_polish_input_validates_and_sends_normalized_text(monkeypatch):
     human_content = messages[-1].content
     assert "summarize report" in human_content
     assert "   summarize report   " not in human_content
+
+
+@pytest.mark.parametrize("block_type", [[], {}])
+def test_polish_input_ignores_invalid_block_types(monkeypatch, block_type: object) -> None:
+    response = AIMessage(
+        content=[
+            {"type": block_type, "text": "ignored"},
+            {"type": "text", "text": "Please summarize the report."},
+        ],
+    )
+    model = FakeMessagesListChatModel(responses=[response])
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: model)
+
+    result = asyncio.run(
+        input_polish.polish_input.__wrapped__(
+            input_polish.InputPolishRequest(text="summarize report"),
+            request=None,
+            config=_config(),
+        ),
+    )
+
+    assert result.rewritten_text == "Please summarize the report."
+    assert result.changed is True
+
+
+@pytest.mark.parametrize(
+    "response_metadata",
+    [
+        {"finish_reason": "length"},
+        {"stop_reason": "max_tokens"},
+        {"finish_reason": "MAX_TOKENS"},
+        {"done_reason": "length"},
+    ],
+)
+def test_polish_input_returns_503_when_response_is_length_capped(
+    monkeypatch,
+    response_metadata: dict[str, str],
+) -> None:
+    response = AIMessage(content="Partial cut-off rewrite", response_metadata=response_metadata)
+    model = FakeMessagesListChatModel(responses=[response])
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: model)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            input_polish.polish_input.__wrapped__(
+                input_polish.InputPolishRequest(text="Please rewrite this draft completely."),
+                request=None,
+                config=_config(),
+            ),
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Failed to polish input"
+
+
+def test_polish_input_rejects_length_capped_http_response() -> None:
+    def respond(_request):
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-polish-truncated",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "offline-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Cut-off rewrite"},
+                        "finish_reason": "length",
+                    }
+                ],
+            },
+        )
+
+    async def polish():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            config = AppConfig(
+                models=[
+                    ModelConfig(
+                        name="offline-model",
+                        use="langchain_openai:ChatOpenAI",
+                        model="offline-model",
+                        base_url="https://model.invalid/v1",
+                        api_key="test-key",
+                        http_async_client=client,
+                        use_responses_api=False,
+                    )
+                ],
+                sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            )
+            return await input_polish.polish_input.__wrapped__(
+                input_polish.InputPolishRequest(text="Please polish this long draft."),
+                request=None,
+                config=config,
+            )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(polish())
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Failed to polish input"
+
+
+class TestInputPolishModelAuthorization:
+    """POST /api/input-polish must enforce the shared model:use authorization policy."""
+
+    @pytest.fixture
+    def route_env(self, monkeypatch):
+        from fastapi import FastAPI, Request
+        from fastapi.testclient import TestClient
+
+        from app.gateway import authz
+        from app.gateway.deps import get_config
+        from app.gateway.routers import models
+        from deerflow.authz.rbac import RbacAuthorizationProvider
+        from deerflow.config.authorization_config import AuthorizationConfig
+
+        user = SimpleNamespace(id="user-123", system_role="user", oauth_provider=None, oauth_id=None)
+        config = AppConfig(
+            models=[ModelConfig(name=name, model=name, use="langchain_openai:ChatOpenAI") for name in ["restricted", "allowed"]],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            authorization=AuthorizationConfig(enabled=True, fail_closed=True),
+        )
+        provider = RbacAuthorizationProvider(roles={"user": {"models": {"allow": ["allowed"]}}})
+        monkeypatch.setattr(authz, "_get_route_authorization_config", lambda: config.authorization)
+        monkeypatch.setattr(authz, "_get_cached_route_provider", lambda _config: provider)
+        monkeypatch.setattr(models, "get_optional_user_from_request", AsyncMock(return_value=user))
+
+        invoked: list[str] = []
+        fake_model = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(content="Please summarize the report clearly.")))
+
+        def create_model(**kwargs):
+            invoked.append(kwargs["name"] if kwargs["name"] is not None else config.models[0].name)
+            return fake_model
+
+        monkeypatch.setattr(oneshot_llm, "create_chat_model", create_model)
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def authenticate(request: Request, call_next):
+            request.state.user = user
+            request.state.auth_source = "session"
+            request.state.auth = authz.AuthContext(user, ["runs:create"])
+            return await call_next(request)
+
+        app.dependency_overrides[get_config] = lambda: config
+        app.include_router(models.router)
+        app.include_router(input_polish.router)
+        with TestClient(app) as client:
+            yield SimpleNamespace(client=client, config=config, provider=provider, invoked=invoked, model=fake_model)
+
+    @pytest.mark.parametrize("configured_model", [None, "restricted"])
+    def test_denied_default_and_configured_models_return_403_without_invoking_llm(self, route_env, configured_model):
+        route_env.config.input_polish.model_name = configured_model
+        assert route_env.client.get("/api/models/restricted").status_code == 403
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 403
+        assert route_env.invoked == []
+        route_env.model.ainvoke.assert_not_awaited()
+
+    @pytest.mark.parametrize("configured_model", [None, "allowed"])
+    def test_allowed_default_and_configured_models_polish_successfully(self, route_env, configured_model):
+        if configured_model is None:
+            route_env.config.models.reverse()
+        route_env.config.input_polish.model_name = configured_model
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 200
+        assert response.json()["rewritten_text"] == "Please summarize the report clearly."
+        assert route_env.invoked == ["allowed"]
+        route_env.model.ainvoke.assert_awaited_once()
+
+    def test_disabled_authorization_preserves_existing_behavior(self, route_env):
+        route_env.config.authorization.enabled = False
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 200
+        assert route_env.invoked == ["restricted"]
+
+    @pytest.mark.parametrize("fail_closed", [False, True])
+    def test_provider_failure_honors_fail_closed_policy(self, route_env, monkeypatch, fail_closed):
+        route_env.config.authorization.fail_closed = fail_closed
+        route_env.config.input_polish.model_name = "allowed"
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("provider unavailable")
+
+        monkeypatch.setattr(route_env.provider, "authorize", broken)
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == (403 if fail_closed else 200)
+        assert route_env.invoked == ([] if fail_closed else ["allowed"])
+
+    def test_explicit_deny_is_not_bypassed_when_fail_open(self, route_env):
+        route_env.config.authorization.fail_closed = False
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 403
+        assert route_env.invoked == []

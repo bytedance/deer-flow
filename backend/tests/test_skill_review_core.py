@@ -1,6 +1,7 @@
 import io
 import json
 import stat
+import subprocess
 import tempfile
 import time
 import zipfile
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from support.symlinks import symlink_or_skip
 
 from deerflow.skills.review import LocalDirectoryReader, analyze_skill_package, stable_json_dumps
 from deerflow.skills.review.cli import main as review_cli_main
@@ -19,8 +21,31 @@ from deerflow.skills.review.resource_graph import _extract_references
 CONTRACTS_DIR = Path(__file__).resolve().parents[2] / "contracts" / "skill_review"
 
 
-def test_video_generation_runtime_credentials_pass_skill_review():
-    skill_dir = Path(__file__).resolve().parents[2] / "skills" / "public" / "video-generation"
+def test_video_generation_runtime_credentials_pass_skill_review(tmp_path):
+    """The committed video-generation skill passes the package review.
+
+    The review materializes the tracked skill tree instead of scanning the
+    live directory: local build residue (e.g. a scripts/__pycache__ directory
+    left behind when a test imports the skill script) is not part of the
+    committed package and must not fail the review.
+    """
+    repo_skill_dir = Path(__file__).resolve().parents[2] / "skills" / "public" / "video-generation"
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", "."],
+        cwd=repo_skill_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert tracked, "git ls-files returned no tracked files"
+
+    skill_dir = tmp_path / "video-generation"
+    for rel in tracked:
+        source = repo_skill_dir / rel
+        target = skill_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+
     facts = analyze_skill_package(LocalDirectoryReader(skill_dir).read())
 
     assert facts["summary"]["blockers"] == 0
@@ -326,9 +351,12 @@ def test_resource_graph_link_scan_stays_linear(make_payload):
 
 
 def _elapsed(fn, payload):
-    started = time.monotonic()
+    # perf_counter, not monotonic: on Windows monotonic ticks at ~15.6 ms, the
+    # linear scan finishes inside one tick, and small_elapsed can measure as
+    # exactly 0.0 — a zero divisor for the ratio assertion below.
+    started = time.perf_counter()
     fn(payload)
-    return time.monotonic() - started
+    return time.perf_counter() - started
 
 
 @pytest.mark.parametrize(
@@ -448,6 +476,20 @@ def test_skillscan_high_findings_are_review_errors(tmp_path):
     assert finding["skillscan_severity"] == "HIGH"
 
 
+@pytest.mark.parametrize("hardcoded", [False, True])
+def test_cli_mapping_credentials_gate_on_values(tmp_path, capsys, hardcoded):
+    _write(tmp_path / "SKILL.md", _valid_skill() + "\nRead [loader](scripts/load.py).\n")
+    value = '"9f8e7d6c5b4a3210ff"' if hardcoded else 'os.getenv("ACCESS_TOKEN")'
+    _write(tmp_path / "scripts" / "load.py", f'import os\ntokens = {{"access_token": {value}, "refresh_token": os.getenv("REFRESH_TOKEN")}}\n')
+
+    exit_code = review_cli_main([str(tmp_path), "--format", "json", "--fail-on", "error", "--fail-on-incomplete"])
+    report = json.loads(capsys.readouterr().out)
+
+    assert exit_code == (1 if hardcoded else 0)
+    assert any(finding["rule_id"] == "secret-env-assignment" for finding in report["findings"]) is hardcoded
+    assert "9f8e7d6c5b4a3210ff" not in repr(report)
+
+
 def test_skillscan_ignores_eval_fixture_skill_markdown(tmp_path):
     _write(tmp_path / "SKILL.md", _valid_skill())
     _write(
@@ -512,13 +554,21 @@ def test_skillscan_scans_eval_fixture_files_other_than_skill_markdown(tmp_path, 
     assert f"{fixture_dir}/SKILL.md" not in scanned_paths
 
 
+def test_case_sensitivity_probe_preserves_existing_files(tmp_path):
+    existing = tmp_path / "CaseProbe"
+    _write(existing, "keep this file")
+
+    _is_case_insensitive_directory(tmp_path)
+
+    assert existing.read_text(encoding="utf-8") == "keep this file"
+    assert list(tmp_path.iterdir()) == [existing]
+
+
 def _is_case_insensitive_directory(path: Path) -> bool:
-    probe = path / "CaseProbe"
-    probe.touch()
-    try:
-        return (path / "caseprobe").exists()
-    finally:
-        probe.unlink()
+    with tempfile.TemporaryDirectory(dir=path) as probe_dir:
+        directory = Path(probe_dir)
+        (directory / "CaseProbe").touch()
+        return (directory / "caseprobe").exists()
 
 
 @pytest.mark.parametrize(
@@ -606,6 +656,71 @@ def test_archive_reader_rejects_traversal_and_records_symlinks(tmp_path):
     assert symlink["kind"] == "symlink"
     assert symlink["size"] == 0
     assert symlink["target"] == "../outside"
+
+
+def test_archive_reader_does_not_count_directory_entries_toward_max_files(tmp_path):
+    archive = tmp_path / "demo.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for directory in ("nested/", "nested/sub/", "scripts/"):
+            zf.writestr(directory, "")
+        zf.writestr("SKILL.md", _valid_skill())
+        zf.writestr("scripts/helper.py", "print('ok')\n")
+
+    snapshot = ArchivePackageReader(archive, limits=PackageLimits(max_files=2)).read()
+
+    assert snapshot["truncated"] is False
+    assert snapshot["reader_errors"] == []
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/helper.py"]
+
+
+def test_archive_reader_enforces_max_files_only_on_non_directory_entries(tmp_path):
+    archive = tmp_path / "demo.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for directory in ("nested/", "nested/sub/", "scripts/"):
+            zf.writestr(directory, "")
+        zf.writestr("SKILL.md", _valid_skill())
+        zf.writestr("scripts/a.py", "print('a')\n")
+        zf.writestr("scripts/b.py", "print('b')\n")
+
+    snapshot = ArchivePackageReader(archive, limits=PackageLimits(max_files=2)).read()
+
+    assert snapshot["truncated"] is True
+    assert [error["code"] for error in snapshot["reader_errors"]] == ["too_many_files"]
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/a.py"]
+
+
+def test_local_directory_reader_stops_immediately_when_symlinks_exceed_max_files(tmp_path):
+    targets = tmp_path / "targets"
+    target_dir = targets / "dir"
+    target_dir.mkdir(parents=True)
+    target_file = targets / "file.txt"
+    _write(target_file, "target")
+
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    _write(mixed / "SKILL.md", _valid_skill())
+    for index in range(3):
+        symlink_or_skip(mixed / f"dir-link-{index}", target_dir, target_is_directory=True)
+    for index in range(3):
+        symlink_or_skip(mixed / f"file-link-{index}.txt", target_file)
+
+    mixed_snapshot = LocalDirectoryReader(mixed, limits=PackageLimits(max_files=2)).read()
+
+    assert mixed_snapshot["truncated"] is True
+    assert [error["code"] for error in mixed_snapshot["reader_errors"]] == ["too_many_files"]
+    assert len(mixed_snapshot["files"]) == 2
+
+    file_links = tmp_path / "file-links"
+    file_links.mkdir()
+    _write(file_links / "SKILL.md", _valid_skill())
+    for index in range(3):
+        symlink_or_skip(file_links / f"file-link-{index}.txt", target_file)
+
+    file_snapshot = LocalDirectoryReader(file_links, limits=PackageLimits(max_files=2)).read()
+
+    assert file_snapshot["truncated"] is True
+    assert [error["code"] for error in file_snapshot["reader_errors"]] == ["too_many_files"]
+    assert len(file_snapshot["files"]) == 2
 
 
 def test_archive_reader_caps_actual_decompressed_bytes(monkeypatch, tmp_path):
@@ -737,6 +852,36 @@ def test_cli_reports_non_string_frontmatter_key_without_crashing(tmp_path, capsy
     assert exit_code == 0
     assert "structure.unknown-frontmatter-field" in output
     assert "Unknown frontmatter field(s): 42, unexpected-field" in output
+
+
+@pytest.mark.parametrize(
+    "updated, valid",
+    [
+        ("2026-02-30", False),
+        ("2026-11-26T25:00:00Z", False),
+        ("!!timestamp 2026-11-26T13:45:00+08:0", False),
+        ("2026-11-26", True),
+        ("!!timestamp 2026-11-26T13:45:00+08:00", True),
+        ('"2026-02-30"', True),
+    ],
+)
+def test_cli_reports_invalid_yaml_timestamp_as_frontmatter_finding(tmp_path, capsys, updated, valid):
+    from deerflow.skills.validation import validate_skill_frontmatter_text
+
+    content = _valid_skill().replace("allowed-tools: []", f"metadata:\n  updated: {updated}")
+    _write(tmp_path / "SKILL.md", content)
+
+    exit_code = review_cli_main([str(tmp_path), "--format", "json", "--fail-on", "blocker"])
+    facts = json.loads(capsys.readouterr().out)
+
+    _validate_contract("review_facts.v1.schema.json", facts)
+    assert exit_code == (0 if valid else 1)
+    invalid_frontmatter = [finding for finding in facts["findings"] if finding["rule_id"] == "structure.invalid-frontmatter"]
+    assert bool(invalid_frontmatter) is not valid
+    if not valid:
+        assert invalid_frontmatter[0]["severity"] == "blocker"
+        assert invalid_frontmatter[0]["path"] == "SKILL.md"
+    assert validate_skill_frontmatter_text(content)[0] is valid
 
 
 def test_cli_fail_on_incomplete_package(tmp_path, capsys):
