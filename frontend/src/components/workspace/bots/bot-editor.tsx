@@ -161,11 +161,11 @@ function Profile({
     mutationFn: () =>
       saveBot(url, name.trim(), instructions.trim(), policy, bot),
     retry: false,
-    onError: (error) => {
-      const unenrolled = !bot && isDenied(url, error) && error.status === 403;
-      if (!unenrolled) hideIfDenied(client, url, error);
+    onError: (error) => hideIfDenied(client, url, error),
+    onSettled: (_result, error) => {
+      if (!bot && isDenied(url, error)) return;
+      return client.invalidateQueries({ queryKey: catalogKey(url) });
     },
-    onSettled: () => client.invalidateQueries({ queryKey: catalogKey(url) }),
   });
   const blocked = bot?.phase === "blocked";
   const locked =
@@ -315,11 +315,7 @@ function Profile({
         )}
         {save.isError && (
           <p role="alert" className="text-destructive text-sm">
-            {isDenied(url, save.error)
-              ? bots.notEnrolled
-              : bot
-                ? bots.saveFailed
-                : bots.failed}
+            {bot ? bots.saveFailed : bots.failed}
           </p>
         )}
         <Button

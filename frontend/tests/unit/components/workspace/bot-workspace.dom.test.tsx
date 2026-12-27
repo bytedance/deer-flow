@@ -56,14 +56,25 @@ afterEach(() => {
 });
 
 function workspace(query: string, desk = url) {
+  return navigableWorkspace(query, desk).client;
+}
+
+function navigableWorkspace(query: string, desk = url) {
   const client = new QueryClient();
-  navigation.params = new URLSearchParams(query);
-  render(
+  const page = () => (
     <QueryClientProvider client={client}>
       <BotWorkspace url={desk} />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return client;
+  navigation.params = new URLSearchParams(query);
+  const view = render(page());
+  return {
+    client,
+    navigate: (next: string) => {
+      navigation.params = new URLSearchParams(next);
+      view.rerender(page());
+    },
+  };
 }
 
 const ownerDesk = window.location.origin + "/bot-desk/alice";
@@ -286,7 +297,89 @@ test.each([
   },
 );
 
-test("creation explains an account that is not enrolled on the host", async () => {
+test.each([401, 403])(
+  "creation answering %i hides earlier Bots and the draft through an outage",
+  async (status) => {
+    let catalogAnswer = () => Promise.resolve(Response.json([bot]));
+    globalThis.fetch = async (input) => {
+      if (input === ownerDesk + "/options") return Response.json(catalog);
+      if (input === ownerDesk + "/create")
+        return new Response(null, { status });
+      return catalogAnswer();
+    };
+    const { client, navigate } = navigableWorkspace("", ownerDesk);
+    await screen.findByText(bot.display_name);
+    navigate("create=1");
+    fireEvent.change(await screen.findByLabelText(enUS.bots.name), {
+      target: { value: "private name" },
+    });
+    fireEvent.change(screen.getByLabelText(enUS.bots.instructions), {
+      target: { value: "private instructions" },
+    });
+    let answerStale!: (response: Response) => void;
+    catalogAnswer = () =>
+      new Promise((resolve) => {
+        answerStale = resolve;
+      });
+    void client.invalidateQueries({ queryKey: ["bots", ownerDesk] });
+    await waitFor(() => expect(answerStale).toBeTruthy());
+    const olderCatalog = answerStale;
+    const expectHidden = () => {
+      expect(screen.getByText(enUS.bots.denied)).toBeTruthy();
+      expect(screen.getByText(enUS.bots.notEnrolled)).toBeTruthy();
+      expect(screen.queryByText(bot.display_name)).toBeNull();
+      expect(screen.queryByDisplayValue(/private/)).toBeNull();
+    };
+    fireEvent.click(screen.getByRole("button", { name: enUS.bots.create }));
+    await screen.findByText(enUS.bots.denied);
+    expectHidden();
+    olderCatalog(Response.json([bot]));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expectHidden();
+    let outages = 0;
+    catalogAnswer = async () => {
+      outages += 1;
+      return new Response(null, { status: 503 });
+    };
+    navigate("");
+    expectHidden();
+    await act(() =>
+      client.invalidateQueries({ queryKey: ["bots", ownerDesk] }),
+    );
+    expect(outages).toBe(1);
+    expectHidden();
+    navigate("create=1");
+    expectHidden();
+    navigate("");
+    catalogAnswer = async () => Response.json([bot]);
+    fireEvent.click(screen.getByText(enUS.bots.retry));
+    await screen.findByText(bot.display_name);
+    expect(screen.queryByText(enUS.bots.denied)).toBeNull();
+    navigate("create=1");
+    const name = await screen.findByLabelText<HTMLInputElement>(enUS.bots.name);
+    expect(name.value).toBe("");
+  },
+);
+
+test("the local desk keeps the creation draft and Bots when creation answers 403", async () => {
+  globalThis.fetch = async (input) => {
+    if (input === url + "/options") return Response.json(catalog);
+    if (input === url + "/create") return new Response(null, { status: 403 });
+    return Response.json([bot]);
+  };
+  const { navigate } = navigableWorkspace("create=1");
+  fireEvent.change(await screen.findByLabelText(enUS.bots.name), {
+    target: { value: "Local draft" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: enUS.bots.create }));
+  await screen.findByText(enUS.bots.failed);
+  expect(screen.getByDisplayValue("Local draft")).toBeTruthy();
+  expect(screen.queryByText(enUS.bots.denied)).toBeNull();
+  navigate("");
+  expect(screen.getByText(bot.display_name)).toBeTruthy();
+});
+
+test("creation keeps the enrollment guidance while the catalog still answers", async () => {
   globalThis.fetch = async (input) => {
     if (input === ownerDesk + "/options") return Response.json(catalog);
     if (input === ownerDesk + "/create")
@@ -299,6 +392,9 @@ test("creation explains an account that is not enrolled on the host", async () =
   });
   fireEvent.click(screen.getByRole("button", { name: enUS.bots.create }));
   await screen.findByText(enUS.bots.notEnrolled);
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+  expect(screen.getByText(enUS.bots.notEnrolled)).toBeTruthy();
+  expect(screen.queryByLabelText(enUS.bots.name)).toBeNull();
   expect(navigation.replace).not.toHaveBeenCalled();
 });
 

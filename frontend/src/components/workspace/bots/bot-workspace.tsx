@@ -101,6 +101,7 @@ export function BotWorkspace({ url }: { url: string }) {
       ) : !catalog.data ? (
         <div role="alert" className="space-y-4 py-10 text-center text-sm">
           <p>{catalog.data === null ? bots.denied : bots.offline}</p>
+          {catalog.data === null && <p>{bots.notEnrolled}</p>}
           <Button variant="outline" onClick={() => void catalog.refetch()}>
             {bots.retry}
           </Button>

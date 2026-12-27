@@ -162,7 +162,7 @@ export const enUS: Translations = {
     denied:
       "Your session ended or your account changed. Reload the page and sign in again.",
     notEnrolled:
-      "Your account is not authorized on Bot Host, or your session ended. Reload the page, or ask the operator to enroll your account.",
+      "If you are signed in to the right account, ask the operator to enroll it on Bot Host.",
     held: "This Bot is paused because Bot Host cannot verify its owner. Your messages stay queued. Ask the operator to renew the authorization.",
     privacy:
       "Instructions are saved on the Bot Host and sent to the model. Do not include secrets.",

@@ -145,8 +145,7 @@ export const zhCN: Translations = {
     local: "本地 Bot Host · 单用户预览",
     ownerDesk: "Bot Host · 仅你的账号可见",
     denied: "登录已失效或账号已切换，请刷新页面并重新登录。",
-    notEnrolled:
-      "你的账号尚未在 Bot Host 获得授权，或登录已失效。请刷新页面，或联系管理员登记账号。",
+    notEnrolled: "如果当前登录的账号无误，请联系管理员在 Bot Host 登记此账号。",
     held: "Bot Host 无法验证此 Bot 的所有者，已暂停运行。消息会保留在队列中，请联系管理员更新授权。",
     privacy: "指令保存在 Bot Host，并会发送给模型。请勿填写密钥等敏感信息。",
     disabled: "此工作区未启用 Bot，请联系管理员接入 Bot Host。",
