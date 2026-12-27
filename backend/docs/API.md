@@ -2023,9 +2023,10 @@ skipped by a timezone clock change is rejected: `422 invalid_schedule` for
 `run_at`, or `422 invalid_request` for `end_at`, including an end-time renewal
 on Resume. This applies to REST and conversation scheduling. Ambiguous local
 times retain the earlier occurrence (`fold=0`); explicit offsets preserve the
-specified instant. Unchanged live once definitions keep their previously
-accepted execution time; a changed definition or a PATCH that rearms a terminal
-task is validated again. Ordinary Resume retains the admitted stored schedule
+specified instant. A PATCH that repeats a pending one-time task's `run_at`
+or timezone without changing either keeps the stored execution time, even
+after a timezone database update. A changed definition or a PATCH that rearms
+a terminal task is validated again. Ordinary Resume retains the admitted stored schedule
 without revalidating its wall time; a renewed `end_at` is still checked.
 Values outside the supported date-time range after UTC conversion return the
 same 422 codes, with the offending field named in the message.
