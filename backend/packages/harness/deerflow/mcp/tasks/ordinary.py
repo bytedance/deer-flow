@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from langchain_core.runnables.config import var_child_runnable_config
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from deerflow.constants import MCP_TASK_REMOTE_ID_MAX_LENGTH
@@ -14,6 +19,7 @@ from deerflow.mcp.tasks.models import (
     TaskSubmission,
     TaskSubmitRequest,
 )
+from deerflow.runtime.user_context import bind_embedded_user
 
 ORDINARY_MCP_TASK_DRIVER = "ordinary-tools"
 _MAX_TOOL_ERROR_DETAIL_CHARS = 500
@@ -43,7 +49,7 @@ class McpTaskToolCaller(Protocol):
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        user_id: str,
+        user_id: str | None,
         thread_id: str,
         thread_incarnation: str | None = None,
         request_scoped_headers: bool = False,
@@ -99,6 +105,14 @@ def _tool_name(data: dict[str, Any], role: str) -> str:
     if not isinstance(value, str) or not value:
         raise McpTaskProtocolError(f"Task driver_data is missing required {role!r}")
     return value
+
+
+def _execution_owner(task: TaskSubmitRequest | TaskReference) -> str | None:
+    # Older rows only recorded the storage ID. Never infer anonymity from "default".
+    anonymous = task.driver_data.get("anonymous", False)
+    if not isinstance(anonymous, bool):
+        raise McpTaskProtocolError("Task driver_data has an invalid anonymous flag")
+    return None if anonymous else task.user_id
 
 
 def _connection_scope(data: dict[str, Any]) -> Literal["deployment", "personal"]:
@@ -169,11 +183,36 @@ def _snapshot_from_status(payload: _StatusPayload | _CancelPayload) -> TaskSnaps
     )
 
 
+@dataclass(frozen=True)
+class TaskOwner:
+    """ID-only current user for a stored task, without profile or role data."""
+
+    id: str
+
+
+@contextmanager
+def task_control_context(owner: str | None) -> Iterator[None]:
+    """Keep the polling graph and its user out of status and cancellation."""
+    token = var_child_runnable_config.set({})
+    try:
+        with bind_embedded_user(TaskOwner(owner) if owner is not None else None, owner, None):
+            yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
 class OrdinaryMcpTaskDriver:
     """Bind a configured ordinary three-tool contract to normalized task state."""
 
     def __init__(self, caller: McpTaskToolCaller) -> None:
         self._caller = caller
+        # Only a declared keyword opts in. A **kwargs wrapper can forward
+        # directly to a legacy caller. Never retry a possibly submitted job.
+        try:
+            runtime = inspect.signature(caller.call_tool).parameters.get("submit_runtime")
+        except (TypeError, ValueError):
+            runtime = None
+        self._accepts_runtime = runtime is not None and runtime.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
     async def submit(self, request: TaskSubmitRequest) -> TaskSubmission:
         tool_name = _tool_name(request.driver_data, "submit_tool")
@@ -181,13 +220,14 @@ class OrdinaryMcpTaskDriver:
             server_name=request.server_name,
             tool_name=tool_name,
             arguments=request.arguments,
-            user_id=request.user_id,
+            user_id=_execution_owner(request),
             thread_id=request.thread_id,
             thread_incarnation=request.thread_incarnation,
             # Submit alone is awaited inside the Agent run, so it is the one
             # durable-task call that can carry the run's request-scoped
             # credentials; status and cancel run after that run ended.
             request_scoped_headers=True,
+            **({"submit_runtime": request.submit_runtime} if self._accepts_runtime and request.submit_runtime is not None else {}),
             connection_scope=_connection_scope(request.driver_data),
             **({"agent_auth": request.driver_data["agent_auth"]} if "agent_auth" in request.driver_data else {}),
         )
@@ -203,18 +243,25 @@ class OrdinaryMcpTaskDriver:
             driver_data=dict(request.driver_data),
         )
 
+    async def _call_control_tool(self, task: TaskReference, tool_name: str) -> Any:
+        # Custom callers and static transports can also consult implicit
+        # repository and filesystem scopes before any auth interceptor runs.
+        owner = _execution_owner(task)
+        with task_control_context(owner):
+            return await self._caller.call_tool(
+                server_name=task.server_name,
+                tool_name=tool_name,
+                arguments={"task_id": task.remote_task_id},
+                user_id=owner,
+                thread_id=task.thread_id,
+                thread_incarnation=task.thread_incarnation,
+                connection_scope=_connection_scope(task.driver_data),
+                **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
+            )
+
     async def get_status(self, task: TaskReference) -> TaskSnapshot:
         tool_name = _tool_name(task.driver_data, "status_tool")
-        result = await self._caller.call_tool(
-            server_name=task.server_name,
-            tool_name=tool_name,
-            arguments={"task_id": task.remote_task_id},
-            user_id=task.user_id,
-            thread_id=task.thread_id,
-            thread_incarnation=task.thread_incarnation,
-            connection_scope=_connection_scope(task.driver_data),
-            **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
-        )
+        result = await self._call_control_tool(task, tool_name)
         payload = _parse(
             _StatusPayload,
             _structured_content(result, tool_name=tool_name),
@@ -226,16 +273,7 @@ class OrdinaryMcpTaskDriver:
 
     async def cancel(self, task: TaskReference) -> TaskSnapshot:
         tool_name = _tool_name(task.driver_data, "cancel_tool")
-        result = await self._caller.call_tool(
-            server_name=task.server_name,
-            tool_name=tool_name,
-            arguments={"task_id": task.remote_task_id},
-            user_id=task.user_id,
-            thread_id=task.thread_id,
-            thread_incarnation=task.thread_incarnation,
-            connection_scope=_connection_scope(task.driver_data),
-            **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
-        )
+        result = await self._call_control_tool(task, tool_name)
         payload = _parse(
             _CancelPayload,
             _structured_content(result, tool_name=tool_name),

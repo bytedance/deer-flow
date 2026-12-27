@@ -94,6 +94,8 @@ class ViewedImageData(TypedDict):
     size: int
     actual_path: str
     sha256: str
+    # Last successful read, scoped to the genuine user message; older checkpoints omit it.
+    viewed_turn_id: NotRequired[str]
     source_sandbox_id: NotRequired[str]
     blob_ref: NotRequired[BlobRefData]
 

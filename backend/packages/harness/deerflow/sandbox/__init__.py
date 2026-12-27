@@ -7,20 +7,28 @@ from .catalog import (
     resolve_sandbox_descriptor,
     resolve_sandbox_factory_path,
 )
+from .config_validation import (
+    EffectiveSandboxBindingSpec,
+    SandboxConfigValidationError,
+    resolve_and_validate_sandbox_config,
+)
 from .recovery import SandboxFailureEvidence, SandboxInstanceRef
 from .sandbox import Sandbox
 from .sandbox_provider import SandboxProvider, get_sandbox_provider
 
 __all__ = [
+    "EffectiveSandboxBindingSpec",
     "LarkCliRuntimeMode",
     "Sandbox",
     "SandboxCapabilities",
+    "SandboxConfigValidationError",
     "SandboxFailureEvidence",
     "SandboxInstanceRef",
     "SandboxProvider",
     "SandboxProviderDescriptor",
     "get_builtin_sandbox_descriptors",
     "get_sandbox_provider",
+    "resolve_and_validate_sandbox_config",
     "resolve_sandbox_capabilities",
     "resolve_sandbox_descriptor",
     "resolve_sandbox_factory_path",

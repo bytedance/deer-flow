@@ -1,0 +1,46 @@
+name: Extension Compat Watch
+
+# Consumer side of the extension registry's compatibility report
+# (https://deer-flow.github.io/deer-flow-registry/compat-status.json). The
+# registry validates every released extension package daily against the latest
+# stable host and the main snapshot, and publishes the result; this workflow
+# validates that report and manages one tracking issue per confirmed host
+# regression. Red means the report itself could not be trusted (missing, stale,
+# partial, unknown schema or status) or the issue channel failed — regressions
+# are carried by issues labelled extension-compat-regression, not by the job
+# status. See scripts/validate_extension_compat.py for the full contract.
+
+on:
+  schedule:
+    # 05:00 UTC: after the registry's 01:37 check and 03:24 publication.
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      report_url:
+        description: "Compatibility report URL (empty = the registry publication)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: extension-compat-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Validate report and reconcile regression issues
+        run: python scripts/validate_extension_compat.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REPORT_URL: ${{ inputs.report_url || '' }}

@@ -8,13 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from langchain_core.messages import HumanMessage, ToolMessage
 from support.symlinks import symlink_or_skip
 
 from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
 from deerflow.config.paths import Paths
 from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches
+from deerflow.sandbox.search import DEFAULT_MAX_FILE_SIZE_BYTES, GrepMatch, find_glob_matches, find_grep_matches
 from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
 
 
@@ -108,6 +109,135 @@ def test_grep_tool_filters_by_glob_and_skips_binary_files(tmp_path, monkeypatch)
     assert "notes.txt" not in result
     assert "image.bin" not in result
     assert str(workspace) not in result
+
+
+@pytest.fixture
+def long_line_search(tmp_path, monkeypatch):
+    runtime = _make_runtime(tmp_path)
+    runtime.state["messages"] = []
+    sandbox = LocalSandbox(id="local")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda name: None))
+    workspace = tmp_path / "workspace"
+    (workspace / "data.txt").write_text("retry\r\n" + "x" * 2000 + "\r\n" + "retry " + "中" * 1995 + "\nretry\n", encoding="utf-8", newline="")
+    (workspace / "empty.txt").write_bytes(b"")
+
+    def search(pattern="retry", path="/mnt/user-data/workspace", **kwargs):
+        runtime.tool_call_id = f"search-{len(runtime.state['messages'])}"
+        result = grep_tool.func(runtime=runtime, path=path, pattern=pattern, **kwargs)
+        if isinstance(result, ToolMessage):
+            runtime.state["messages"].append(result)
+            return result.content
+        assert result.startswith(("Found ", "No matches found")), result
+        return result
+
+    return search, runtime
+
+
+def test_grep_partial_matches_and_literal_retry(long_line_search, tmp_path):
+    search, runtime = long_line_search
+    assert "Literal search finished" not in search(literal=True)
+    partial = search()
+    assert "Found 2 matches" in partial and "1 long line" in partial and "literal=true" in partial
+    message = runtime.state["messages"][-1]
+    assert message.tool_call_id == runtime.tool_call_id
+    assert message.artifact["grep_retry"] == {"path": "/mnt/user-data/workspace", "pattern": "retry", "glob": None, "case_sensitive": False}
+    result = search(literal=True)
+    assert "Found 3 matches" in result and "Literal search finished" in result
+    assert all(f"/mnt/user-data/workspace/data.txt:{line}: retry" in result for line in (1, 3, 4))
+    assert str(tmp_path) not in result
+
+
+def test_grep_zero_retry_is_scoped_to_query_and_turn(long_line_search):
+    search, runtime = long_line_search
+    assert "Incomplete" in search("missing")
+    runtime.state["messages"].append(HumanMessage(content="Tool reminder", additional_kwargs={"hide_from_ui": True}))
+    for changed in ({"case_sensitive": True}, {"glob": "*.txt"}, {"path": "/mnt/user-data/workspace/data.txt"}):
+        assert "Checked" not in search("missing", literal=True, **changed)
+    assert "Checked" not in search("absent", literal=True)
+    assert "Checked 2 file(s), 4 lines including 1 long" in search("missing", literal=True)
+    runtime.state["messages"].append(HumanMessage(content="Next question"))
+    assert "Checked" not in search("missing", literal=True)
+
+
+def test_grep_regex_hint_and_truncated_retry(long_line_search):
+    search, runtime = long_line_search
+    assert "fixed terms" in search("retry|failed")
+    assert "Checked" not in search("retry|failed", literal=True)
+    limited = search(max_results=2)
+    assert "Results truncated" in limited and "1 long line" in limited
+    assert not runtime.state["messages"]
+    search()
+    result = search(literal=True, max_results=2)
+    assert "Results truncated" in result and "Literal search finished" not in result
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_grep_skipped_files_prevent_zero_confirmation(long_line_search, tmp_path, binary):
+    search, _ = long_line_search
+    assert "Incomplete" in search("missing")
+    (tmp_path / "workspace" / "extra.txt").write_bytes(b"\0missing" if binary else b"missing" + b"x" * 1_000_000)
+    result = search("missing", literal=True)
+    assert "No matches found" in result and "skipped" in result and "Checked" not in result
+
+
+def test_grep_retry_reports_growing_file(long_line_search, tmp_path):
+    search, _ = long_line_search
+    log = tmp_path / "workspace" / "growing.txt"
+    log.write_bytes(b"FATAL".ljust(DEFAULT_MAX_FILE_SIZE_BYTES - 1, b"x") + b"\n")
+    assert "Incomplete" in search("FATAL", glob=log.name)
+    with log.open("ab") as handle:
+        handle.write(b"INFO\n")
+    result = search("FATAL", glob=log.name, literal=True)
+    assert "No matches found" in result and "skipped" in result and "Checked" not in result
+    assert "growing.txt:1: FATAL" in search("FATAL", path="/mnt/user-data/workspace/growing.txt", literal=True)
+
+
+def test_grep_retry_only_counts_symlinks_matching_glob(long_line_search, tmp_path):
+    search, _ = long_line_search
+    workspace = tmp_path / "workspace"
+    (workspace / "fresh.data").write_bytes(b"FATAL\n")
+    symlink_or_skip(workspace / "current.txt", workspace / "fresh.data")
+    assert "Incomplete" in search("FATAL", glob="*.txt")
+    result = search("FATAL", glob="*.txt", literal=True)
+    assert "No matches found" in result and "skipped" in result and "Checked" not in result
+    assert "Incomplete" in search("FATAL", glob="data*.txt")
+    assert "Checked 1 file" in search("FATAL", glob="data*.txt", literal=True)
+
+
+def test_grep_tool_preserves_local_override_signature(long_line_search, monkeypatch):
+    class LegacySandbox(LocalSandbox):
+        called = False
+
+        def grep(self, path, pattern, *, glob=None, literal=False, case_sensitive=False, max_results=100):
+            self.called = True
+            return super().grep(path, pattern, glob=glob, literal=literal, case_sensitive=case_sensitive, max_results=max_results)
+
+    search, _ = long_line_search
+    sandbox = LegacySandbox(id="local")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _: sandbox)
+    assert "Found 2 matches" in search()
+    assert sandbox.called
+
+
+def test_grep_interleaved_searches_keep_independent_retry_scopes(long_line_search):
+    search, _ = long_line_search
+    path = "/mnt/user-data/workspace/data.txt"
+    assert "Incomplete" in search("missing", path=path)
+    assert "Incomplete" in search("retry")
+    assert "Checked 1 file(s), 4 lines including 1 long" in search("missing", path=path, literal=True)
+    assert "Literal search finished" in search("retry", literal=True)
+
+
+def test_grep_zero_confirmation_only_covers_first_file(long_line_search, tmp_path):
+    search, _ = long_line_search
+    (tmp_path / "workspace" / "first.txt").write_bytes(b"x" * 2001)
+    first = "/mnt/user-data/workspace/first.txt"
+    assert "Incomplete" in search(path=first)
+    result = search(path=first, literal=True)
+    assert first in result and "Checked 1 file(s), 1 lines including 1 long" in result and "0 matches" in result
+    second = search(path="/mnt/user-data/workspace/data.txt", literal=True)
+    assert "Found 3 matches" in second and "Literal search finished" not in second
 
 
 def test_grep_tool_accepts_single_file_path(tmp_path, monkeypatch) -> None:
