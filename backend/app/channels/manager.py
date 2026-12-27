@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape
@@ -1790,6 +1790,8 @@ class ChannelManager:
         # per-thread with a hard cap instead of a global TTL (see
         # _buffer_followup / _enforce_followup_cap).
         self._followup_buffers: dict[str, OrderedDict[str, _FollowupEntry]] = {}
+        # Like the buffers, this coordinates only deliveries in this manager.
+        self._followup_locks = AsyncKeyedLockTable[str]()
         # Background watcher tasks spawned by _maybe_spawn_followup_watcher,
         # tracked so stop() can cancel+await them instead of leaving them as
         # orphaned fire-and-forget tasks that could still fire a follow-up
@@ -2064,8 +2066,10 @@ class ChannelManager:
             )
             return
 
-        client = self._get_client()
-        await self._drain_followups_for_thread(client, thread_id, carrier_msg)
+        # END can beat a busy response back from the Gateway. Let the in-flight
+        # submission buffer its comment before checking for work to drain.
+        async with self._followup_locks.hold(thread_id):
+            await self._drain_followups_for_thread(self._get_client(), thread_id, carrier_msg)
 
     async def _drain_followups_for_thread(
         self,
@@ -3497,14 +3501,18 @@ class ChannelManager:
                 thread_id,
                 len(msg.text or ""),
             )
-            _note_run_requested()
+            # Serialize only admission and buffering with the watcher, never
+            # the run itself or the outbound busy reply.
+            admission = self._followup_locks.hold(thread_id) if policy.buffer_followups_on_busy else nullcontext()
             try:
-                # Capturing the return value is new (issue #4121 Slice 2):
-                # it carries ``run_id``, which the follow-up watcher below
-                # needs to subscribe to this run's StreamBridge stream. When
-                # ``buffer_followups_on_busy`` is off this is otherwise
-                # behaviorally identical to the previous bare ``await``.
-                result = await client.runs.create(thread_id, assistant_id, **run_kwargs)
+                async with admission:
+                    _note_run_requested()
+                    try:
+                        result = await client.runs.create(thread_id, assistant_id, **run_kwargs)
+                    except Exception as exc:
+                        if policy.buffer_followups_on_busy and _is_thread_busy_error(exc):
+                            self._buffer_followup(thread_id, msg)
+                        raise
             except Exception as exc:
                 _note_run_error(exc)
                 if _is_admitted_run_conflict(exc):
@@ -3514,8 +3522,6 @@ class ChannelManager:
                     return
                 if _is_thread_busy_error(exc):
                     logger.warning("[Manager] thread busy (concurrent run rejected): thread_id=%s", thread_id)
-                    if policy.buffer_followups_on_busy:
-                        self._buffer_followup(thread_id, msg)
                     # Swallowed like the generic handler would not be: release the
                     # key so the provider's redelivery can retry once the thread
                     # frees, instead of being dropped for the dedupe TTL. A
