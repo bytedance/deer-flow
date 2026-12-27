@@ -5517,7 +5517,8 @@ class _SignallingExecutor(ThreadPoolExecutor):
 
 
 @pytest.mark.anyio
-async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(monkeypatch):
+@pytest.mark.parametrize("shared_holder", [False, True], ids=["one-owner", "two-owners"])
+async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(monkeypatch, shared_holder):
     """A waiting scope must not prevent the sole slot's owner from releasing it."""
     provider = _make_provider(replicas=1, overflow_policy="wait", acquire_timeout=15)
     _install_fake_sdk(monkeypatch, provider)
@@ -5532,8 +5533,12 @@ async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(
     monkeypatch.setattr(provider._capacity_cond, "wait", observe_wait)
     worker_busy = threading.Event()
     tasks = []
+    resume_release = threading.Event()
     try:
-        await manager.acquire_ref_async("holder", "a", user_id="u")
+        holder = await manager.acquire_ref_async("holder", "a", user_id="u")
+        if shared_holder:
+            other = await manager.acquire_ref_async("other-holder", "a", user_id="u")
+            assert other.sandbox is holder.sandbox
         tasks.append(asyncio.create_task(manager.acquire_ref_async("first", "b", user_id="u")))
         assert await asyncio.to_thread(waiting.wait, 5)
 
@@ -5543,12 +5548,45 @@ async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(
         tasks.append(asyncio.create_task(manager.acquire_ref_async("second", "b", user_id="u")))
         assert await asyncio.to_thread(worker_busy.wait, 5)
 
+        if shared_holder:
+            first_release_started = threading.Event()
+            release_command_scope = holder.sandbox.release_command_scope
+
+            def pause_first_release(owner_id):
+                if owner_id == "holder":
+                    first_release_started.set()
+                    assert resume_release.wait(10)
+                release_command_scope(owner_id)
+
+            monkeypatch.setattr(holder.sandbox, "release_command_scope", pause_first_release)
         tasks.append(asyncio.create_task(manager.release_async("holder")))
+
+        if shared_holder:
+            # Make the second release request A's lock while the first holds it.
+            assert await asyncio.to_thread(first_release_started.wait, 5)
+            loop = asyncio.get_running_loop()
+            second_release_waiting = asyncio.Event()
+            checkout = manager._serializer._checkout
+
+            def observe_second_release(key):
+                if key == ("u", "a"):
+                    loop.call_soon_threadsafe(second_release_waiting.set)
+                return checkout(key)
+
+            monkeypatch.setattr(manager._serializer, "_checkout", observe_second_release)
+            tasks.append(asyncio.create_task(manager.release_async("other-holder")))
+            await asyncio.wait_for(second_release_waiting.wait(), timeout=5)
+            resume_release.set()
+
         _, pending = await asyncio.wait(tasks, timeout=5)
-        assert not pending
-        first, second, _ = await asyncio.gather(*tasks)
-        assert first.sandbox_id == second.sandbox_id
+        assert not pending, "A's final release must make capacity available to both B callers"
+        results = await asyncio.gather(*tasks)
+        assert results[0].sandbox_id == results[1].sandbox_id
+        assert manager.binding_for("holder") is None
+        if shared_holder:
+            assert manager.binding_for("other-holder") is None
     finally:
+        resume_release.set()
         provider.shutdown()
         await asyncio.gather(*tasks, return_exceptions=True)
         manager.close()

@@ -38,10 +38,9 @@ run; portable string assertions do not replace it.
 - **Authorization comes first.** Every sandbox-backed tool call passes the
   `sandbox:execute` gate before it reuses a persisted sandbox ID or acquires a new
   one. A restored ID is not proof of permission.
-- **Leases.** Cross-instance ownership gates reaping. Release after the last
-  local user leaves. Async cleanup tries `try_hold` first so it can free capacity
-  despite busy lock workers. On contention, `hold_async` keeps the default
-  executor free for acquisition and rollback.
+- **Leases.** Cross-instance ownership decides who can reap. Release after the
+  last local user leaves. Async cleanup waits for the scope lock without using
+  either executor, so it can return capacity while acquisitions wait.
 - **`get()` and `get_scoped()` never block.** They run on the event loop and read
   process memory only. Store and network calls belong in the acquire path.
 - **Shutdown can be retried.** A provider whose shutdown failed stays registered so
