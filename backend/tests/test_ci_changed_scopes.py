@@ -406,7 +406,7 @@ def test_workflow_gates_heavy_jobs_on_the_shared_change_job(name: str) -> None:
     checkout_step = next(step for step in changes["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout_step["with"]["fetch-depth"] == "2"
     assert any("scripts/ci_changed_scopes.py --event" in step.get("run", "") and step.get("id") == "scopes" for step in changes["steps"])
-    assert set(changes["outputs"]) == set(scopes_module.SCOPES) | ({"docs_only"} if name == "backend-unit-tests.yml" else set())
+    assert set(changes["outputs"]) == set(scopes_module.SCOPES) | ({"docs_only", "impact_pilot_junit"} if name == "backend-unit-tests.yml" else set())
 
     for job, scope in GATED_JOBS[name].items():
         assert jobs[job]["needs"] == "changes", f"{name}:{job} must wait for the change job"

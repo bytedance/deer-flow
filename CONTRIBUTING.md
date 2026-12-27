@@ -433,6 +433,18 @@ candidate test files, historical test counts/timings and analysis duration.
 The ordinary `pull_request` workflow has read-only permissions, including
 for fork PRs; it does not post comments or run privileged workflows.
 
+For the same pilot paths (including the pilot tooling itself), the eight
+ordinary backend Unit Tests shards, when applicable, also upload
+`backend-unit-junit-<PR-head>-<tested-merge>-shard-<n>-attempt-<n>`
+artifacts containing JUnit XML with source paths and outcomes. The
+artifacts are retained for 30 days, even when pytest fails; upload failure
+is advisory. No captured stdout/stderr is requested. Other PRs and other
+workflows are unchanged. A missing/partial artifact, cancelled shard,
+different merge SHA or unmatched attempt is not a passing result.
+Later analysis can join these results with the impact JSON by exact PR
+head and tested merge commit to identify missed confirmed regressions;
+a fully green run alone cannot prove coverage.
+
 `pilot_candidate` means the changes fit the narrow experimental scope,
 not that the candidate set has been proven complete. Mixed/unvalidated
 paths, deleted or renamed pilot modules, unreadable test sources and

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -148,3 +152,96 @@ def test_report_workflow_is_read_only_and_independent():
     unit = yaml.load((ROOT / ".github/workflows/backend-unit-tests.yml").read_text(), Loader=yaml.BaseLoader)
     assert unit["jobs"]["backend-unit-tests"]["strategy"]["matrix"]["shard"] == [str(i) for i in range(1, 9)]
     assert unit["jobs"]["backend-unit-tests"]["needs"] == "changes"
+
+
+def unit_workflow():
+    return yaml.load((ROOT / ".github/workflows/backend-unit-tests.yml").read_text(), Loader=yaml.BaseLoader)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (ROUTE, "true"),
+        ("scripts/ci_test_impact_report.py", "true"),
+        ("backend/tests/test_ci_test_impact_report.py", "true"),
+        (".github/workflows/backend-test-impact-report.yml", "true"),
+        ("backend/app/gateway/routers/threads.py", "false"),
+        ("README.md", "false"),
+    ],
+)
+def test_junit_evidence_follows_pilot_scope(checkout, path, expected):
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash required to exercise the GitHub Actions step")
+    step = next(step for step in unit_workflow()["jobs"]["changes"]["steps"] if step.get("id") == "impact-pilot")
+    assert step["if"] == "github.event_name == 'pull_request'"
+    changed = checkout / path
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("changed\n", encoding="utf-8")
+    git(checkout, "add", "-A")
+    git(checkout, "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-qm", "change")
+    output = checkout / "github-output"
+    subprocess.run([bash, "-e", "-c", step["run"]], cwd=checkout, env={**os.environ, "GITHUB_OUTPUT": str(output)}, check=True)
+    assert output.read_text().strip() == f"junit={expected}"
+
+
+def test_junit_wiring_preserves_shards_and_failure_outcome(tmp_path):
+    jobs = unit_workflow()["jobs"]
+    workflow = jobs["backend-unit-tests"]
+    assert workflow["if"] == "needs.changes.outputs.backend == 'true' && needs.changes.outputs.docs_only != 'true'"
+    assert jobs["changes"]["outputs"]["impact_pilot_junit"] == "${{ steps.impact-pilot.outputs.junit }}"
+    assert workflow["strategy"]["matrix"]["shard"] == [str(i) for i in range(1, 9)]
+    run = next(step for step in workflow["steps"] if step["name"].startswith("Run unit tests of backend"))
+    assert run["run"] == "make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}"
+    assert run["env"]["TEST_SPLIT"] == "${{ inputs.file_shards && 'files' || 'cases' }}"
+    assert run["env"]["TEST_JUNIT_PATH"] == "${{ needs.changes.outputs.impact_pilot_junit == 'true' && format('{0}/backend-unit-junit.xml', runner.temp) || '' }}"
+    assert "PYTEST_ADDOPTS" not in run["env"]
+    upload = next(step for step in workflow["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert "always()" in upload["if"] and "!cancelled()" in upload["if"]
+    assert "needs.changes.outputs.impact_pilot_junit == 'true'" in upload["if"]
+    assert upload["continue-on-error"] == "true"
+    assert upload["with"]["retention-days"] == "30"
+    assert upload["with"]["if-no-files-found"] == "warn"
+    for field in ["github.event.pull_request.head.sha", "github.sha", "matrix.shard", "github.run_attempt"]:
+        assert field in upload["with"]["name"]
+    assert upload["with"]["path"] == "${{ runner.temp }}/backend-unit-junit.xml"
+
+    # Exercise pytest with the actual artifact options from the workflow. A
+    # failure must remain a failure and the XML must carry an exact file path.
+    make = shutil.which("make")
+    if not make or os.name == "nt":
+        pytest.skip("POSIX make required to exercise the shard command")
+    report_path = tmp_path / "backend-unit-junit.xml"
+    command = [make, "-n", "test-shard", "SPLITS=8", "GROUP=2"]
+    ordinary = subprocess.check_output(command + ["TEST_JUNIT_PATH="], cwd=ROOT / "backend", text=True)
+    pilot = subprocess.check_output(command + [f"TEST_JUNIT_PATH={report_path}"], cwd=ROOT / "backend", text=True)
+    ordinary_args = shlex.split(next(line for line in ordinary.splitlines() if "uv run pytest" in line))
+    pilot_args = shlex.split(next(line for line in pilot.splitlines() if "uv run pytest" in line))
+    assert not any(arg.startswith("--junitxml") for arg in ordinary_args)
+    start = pilot_args.index(f"--junitxml={report_path}")
+    options = pilot_args[start : start + 7]
+    assert pilot_args[:start] + pilot_args[start + 7 :] == ordinary_args
+    # Pass the evidence options directly; PYTEST_ADDOPTS would also modify
+    # any nested pytest invocations.
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_example.py").write_text(
+        "def test_pass():\n    print('passing output')\n    assert True\ndef test_fail():\n    print('failing output')\n    assert False\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--noconftest", "-c", os.devnull, "--rootdir", ".", *options, "tests"],
+        cwd=tmp_path,
+        env={key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = ET.parse(tmp_path / "backend-unit-junit.xml")
+    cases = {case.attrib["name"]: case for case in report.iter("testcase")}
+    assert set(cases) == {"test_pass", "test_fail"}
+    assert all(case.attrib["file"] == "tests/test_example.py" for case in cases.values())
+    assert cases["test_pass"].find("failure") is None
+    assert cases["test_fail"].find("failure") is not None
+    assert not list(report.iter("system-out")) and not list(report.iter("system-err"))
