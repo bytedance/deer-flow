@@ -142,7 +142,7 @@ def _completion(run_id, launch_args, status, error=None):
 
 @pytest.mark.parametrize("interrupt_before_parent", [True, False], ids=["restart-after-revival", "late-completion-callback"])
 @pytest.mark.parametrize("newer_occurrence", [True, False], ids=["newer-failed-occurrence", "single-occurrence-control"])
-async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_databases, interrupt_before_parent, newer_occurrence):
+async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_databases, interrupt_before_parent, newer_occurrence, set_launch_db_time):
     factories, multi = occurrence_databases
     durable_a, durable_b, durable_recovery = [RunRepository(factory) for factory in factories]
     tasks_a, tasks_b, tasks_recovery = [ScheduledTaskRepository(factory, run_repository=durable) for factory, durable in zip(factories, (durable_a, durable_b, durable_recovery), strict=True)]
@@ -151,6 +151,7 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
     occurrences_b = ScheduledTaskRunRepository(factories[1], run_repository=durable_b)
     occurrences_recovery = ScheduledTaskRunRepository(factories[2], run_repository=durable_recovery)
     now = datetime.now(UTC)
+    set_launch_db_time(now)
     task_id, run_a, run_b = "task-order", "run-order-a", "run-order-b"
     launches = {}
 
@@ -210,9 +211,10 @@ async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_dat
     try:
         await asyncio.wait_for(entered.wait(), 10)
         assert (await occurrences_b.list_by_task(task_id))[0]["status"] == "launching"
-        # Explicit scheduler time expires the launch claim and then the queue;
-        # no sleeps or direct terminal occurrence writes are needed.
-        await peer.run_once(now=now + timedelta(seconds=30))
+        # Advance both clocks so the launch lease and queue timeout have elapsed.
+        poll_time = now + timedelta(seconds=30)
+        set_launch_db_time(poll_time)
+        await peer.run_once(now=poll_time)
         expired = (await occurrences_b.list_by_task(task_id))[0]
         assert expired["status"] == "failed"
         assert expired["run_id"] is None

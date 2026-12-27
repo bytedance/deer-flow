@@ -106,6 +106,23 @@ batch_task(
 | 重试                           | 每条最多 3 次尝试（`max_attempts`）                         |
 | 结果                           | 完整结果最多 100,000 字符，预览 2,000 字符                  |
 
+如果各条目只有编号不同，可以用 `item_template` 代替 `items`。其 `key`（默认 `item-{n}`）、`prompt` 和 `acceptance_criteria` 中的每个 `{n}` 都会替换为条目编号，从 `first`（默认 1）到 `first + count - 1`。工具在提交前生成这些条目，因此无论条目多少，调用的大小都不变：
+
+```
+batch_task(
+  title="补全 150 个 CSV 分块",
+  subagent_type="general-purpose",
+  item_template={
+    "key": "chunk-{n}",
+    "prompt": "按 /mnt/user-data/workspace/instructions.md 的说明补全 /mnt/user-data/workspace/chunks/chunk-{n}.csv，并写入 /mnt/user-data/outputs/result-{n}.csv",
+    "acceptance_criteria": ["file:/mnt/user-data/outputs/result-{n}.csv non-empty"],
+    "count": 150,
+  },
+)
+```
+
+一次调用只能给出 `items` 或 `item_template` 之一。条目多于一个时，`key` 和 `prompt` 必须包含 `{n}`。提交之前，`count` 会按 `max_items_per_batch` 检查，生成的条目会按上表的条目限制检查。`count` 乘以最大生成条目的长度（key、prompt 与 criteria 之和）不得超过 10,000,000 字符，在 100,000 条的上限下约为每条 100 字符，所以模板 prompt 应保持简短，较长的共用说明放进文件。`first` 最大为 1,000,000,000。模板条目不支持 `depends_on`。
+
 提交成功的工具结果形如 `Batch <id> accepted with <n> items. It is running independently and survives Gateway restarts.`，并提醒 Lead Agent 用 `batch_status` 查看进度、不要再为这些条目发起普通 `task`。同一次 run 里重复提交相同的 `tool_call_id` 会返回已有批次而不是新建。
 
 配套工具：`batch_status(batch_id)` 返回批次状态和各状态条目计数；`cancel_batch(batch_id)` 取消批次。两者都只能操作当前用户拥有的批次。

@@ -115,6 +115,8 @@ def _sibling_script_invocations() -> list[tuple[str, int, str]]:
                     continue
                 if _MESSAGE_COMMAND.search(before):  # a hint printed to the user
                     continue
+                if before.strip() in {"source", "."}:  # Loaded into the current shell; only read permission is needed.
+                    continue
                 if not re.search(r"\bbash\s+$", before):
                     found.append((script.name, number, line))
                     break

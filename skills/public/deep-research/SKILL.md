@@ -159,6 +159,20 @@ Use `web_fetch` to read full content when:
 - The source contains data, case studies, or expert analysis
 - You want to understand the full context of a finding
 
+### Escalation to Interactive Browser or Computer Use
+
+Keep broad multi-source discovery on fast parallel `web_search` and `web_fetch` calls (Tier 1) — static articles, documentation, papers, and news do not need browser automation.
+
+Escalate selectively to an available interactive browser tool (for example `browser_navigate` and `browser_snapshot`) or computer-use tool **only when**:
+- `web_fetch` reports dynamic-page escalation signals (`js_required_shell`, `spa_empty_root`, `low_text_heavy_script`, `interactive_chart_or_canvas`, or `embedded_iframes`), **and** the current research question actually depends on those JS-rendered tables, charts, embedded frames, or interactive filters;
+- A source requires clicking tabs, filtering/sorting controls, scrolling virtualized lists, or visually verifying a plotted chart or dashboard;
+- A `web_fetch` result is truncated before the target data and no alternative static source or direct data file is available.
+
+When escalating:
+- Limit escalations to the high-value URLs that genuinely need interaction rather than routing every page through a browser.
+- Prefer narrow text/semantic queries first and request screenshots only at visual verification checkpoints (charts, dashboards, or ambiguous table layouts).
+- If a target is behind authentication or a bot/CAPTCHA check, pause and ask the user to take over or supply the source rather than attempting to bypass access controls.
+
 ### Iterative Refinement
 
 Research is iterative. After initial searches:

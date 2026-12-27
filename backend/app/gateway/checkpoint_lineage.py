@@ -2,8 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Sequence
+from itertools import count
 from typing import Any
+
+from fastapi import HTTPException
+
+from app.gateway.utils import sanitize_log_param
+from deerflow.runtime.checkpoint_classification import _snapshot_versions, has_duration_stamps_without_marker, is_duration_only_checkpoint
+from deerflow.runtime.checkpoint_classification import channel_versions_match as channel_versions_match
+from deerflow.runtime.checkpoint_state import CheckpointStateUnavailable
+
+logger = logging.getLogger(__name__)
+
+_REPLAY_LINEAGE_LOOKUP_TIMEOUT_SECONDS = 30
+_REPLAY_LINEAGE_TIMEOUT_DETAIL = "Timed out resolving the checkpoint before the target user message"
 
 
 def task_interrupts_by_id(snapshot: Any) -> dict[str, list[Any]]:
@@ -31,11 +46,21 @@ class CheckpointLineageError(RuntimeError):
 
 
 class CheckpointParentMissingError(CheckpointLineageError):
-    """Raised when a legacy checkpoint does not record its parent link."""
+    """Raised when a legacy checkpoint head does not record a parent link."""
 
 
 class CheckpointLineageIntegrityError(CheckpointLineageError):
     """Raised when recorded checkpoint lineage is present but unsafe to use."""
+
+
+class CheckpointLineageTimeoutError(CheckpointLineageError):
+    """Raised when the replay lineage lookup exceeds its own deadline."""
+
+
+def replay_lineage_timeout_http_error(thread_id: str, exc: CheckpointLineageTimeoutError) -> HTTPException:
+    """Log a replay lookup deadline expiry and return its fixed client error."""
+    logger.warning("Replay checkpoint lookup timed out for thread %s", sanitize_log_param(thread_id), exc_info=exc)
+    return HTTPException(status_code=504, detail=_REPLAY_LINEAGE_TIMEOUT_DETAIL)
 
 
 def checkpoint_messages(checkpoint_tuple: Any) -> list[Any]:
@@ -58,124 +83,6 @@ def checkpoint_configurable(checkpoint_tuple: Any) -> dict[str, Any]:
 def checkpoint_metadata(checkpoint_tuple: Any) -> dict[str, Any]:
     metadata = getattr(checkpoint_tuple, "metadata", None) or {}
     return dict(metadata) if isinstance(metadata, dict) else {}
-
-
-def _has_postgres_stamps(metadata: dict[str, Any]) -> bool:
-    """The stamp-fallback gate shared by the classifier and the walk probe.
-
-    One gate, two consumers: if the classifier's fallback tier is ever
-    widened, this predicate widens with it and the lineage walk keeps
-    fetching the grandparent that the fallback will require. Re-encoding the
-    gate in the probe would silently break that pairing — the walk would stop
-    prefetching, every Postgres duration leaf would fall back to
-    ``parent=None``, and the refusal tier would return the original bug.
-    """
-
-    if metadata.get("source") != "update":
-        return False
-    return "run_durations" in metadata or "run_message_ids" in metadata
-
-
-def channel_versions_match(
-    versions: dict[str, Any] | None,
-    parent_versions: dict[str, Any] | None,
-) -> bool:
-    """Whether two checkpoint version maps match channel-for-channel.
-
-    LangGraph versions are scoped to their channels, not globally unique.
-    Comparing only the values can mistake a state-changing checkpoint for a
-    metadata-only copy when two channels exchange their versions.
-    """
-
-    # Empty maps are equal too; markerless inference applies its own non-empty guard.
-    return isinstance(versions, dict) and isinstance(parent_versions, dict) and versions == parent_versions
-
-
-def is_duration_only_checkpoint(checkpoint_tuple: Any, *, parent: Any | None = None, stamp_fallback: bool = True, versions: dict[str, Any] | None = None, parent_versions: dict[str, Any] | None = None) -> bool:
-    """Return whether the tuple is a metadata-only run-duration checkpoint.
-
-    ``persist_run_history_metadata`` (``deerflow.runtime.runs.worker``) is the
-    only writer of these checkpoints. It stamps
-    ``metadata["writes"]["runtime_run_duration"]``, and the memory and SQLite
-    savers round-trip that marker unchanged — so whenever ``writes`` is
-    present it is authoritative: its per-writer key classifies the leaf
-    exactly (a title or goal leaf carries ``runtime_interrupt_title`` /
-    ``goal``, a graph step carries its channel writes, and none of them is a
-    duration checkpoint).
-
-    The Postgres savers instead funnel metadata through langgraph's
-    ``get_serializable_checkpoint_metadata``, which pops ``writes`` before
-    the row lands (``langgraph/checkpoint/postgres/aio.py``; no other saver
-    calls it) — so on Postgres the marker never comes back and every duration
-    checkpoint would look like an addressable state to the replay and history
-    paths. The writer's index keys (``run_durations`` and
-    ``run_message_ids``) and ``source == "update"`` do survive that round
-    trip, but they are not proof on their own: ``_ensure_interrupted_title``
-    and ``write_thread_goal`` copy the head's metadata and thereby inherit
-    the stamps while changing a real channel. The fallback therefore also
-    requires the duration writer's shape — it clones the parent's
-    ``channel_versions`` verbatim (``id``/``ts`` only), while a state-changing
-    leaf bumps at least one version — which is what passing ``parent``
-    enables. Without a resolvable parent the stamps are refused: the cost of
-    scanning one metadata-only copy is a state-equivalent base, the cost of
-    skipping a goal leaf is the goal itself.
-
-    Langgraph's ``update_state`` paths (rollback restore, compaction, manual
-    updates) cannot inherit the stamps at all: they persist metadata built
-    from scratch (``{"source": "update", "step", "parents", ...}``), and
-    ``get_checkpoint_metadata`` merges only scalar values from config
-    metadata, so dict-valued stamps never leak in either.
-
-    Destructive callers must not rely on the fallback — pass
-    ``stamp_fallback=False`` and confirm by shape instead, as
-    ``checkpoint_retention._mark_duration_leaves_without_the_marker`` does.
-    """
-
-    metadata = checkpoint_metadata(checkpoint_tuple)
-    writes = metadata.get("writes")
-    if isinstance(writes, dict):
-        return "runtime_run_duration" in writes
-    if not stamp_fallback or parent is None:
-        return False
-    if not _has_postgres_stamps(metadata):
-        return False
-    return _copies_parent_verbatim(checkpoint_tuple, parent, versions=versions, parent_versions=parent_versions)
-
-
-def has_duration_stamps_without_marker(checkpoint_tuple: Any) -> bool:
-    """Whether the tuple reaches the Postgres stamp-fallback tier.
-
-    Reaching the tier makes the tuple a duration-copy *candidate*, not a
-    verdict: title and goal leaves inherit the same stamps. Callers that can
-    resolve the parent tuple pass it to :func:`is_duration_only_checkpoint`
-    for the shape check; this predicate exists so the lineage walk only pays
-    the extra grandparent read when the marker tier could not decide.
-    """
-
-    metadata = checkpoint_metadata(checkpoint_tuple)
-    if isinstance(metadata.get("writes"), dict):
-        return False
-    return _has_postgres_stamps(metadata)
-
-
-def _snapshot_versions(obj: Any) -> dict[str, Any] | None:
-    """Channel versions persisted on a tuple or snapshot, when exposed.
-
-    Raw checkpoint tuples carry ``checkpoint.channel_versions``; the degraded
-    ``_RawCheckpointSnapshot`` exposes the same map as ``channel_versions``;
-    langgraph's materialized ``StateSnapshot`` exposes neither, so the walk
-    falls back to the persisted raw tuple.
-    """
-
-    checkpoint = getattr(obj, "checkpoint", None)
-    if isinstance(checkpoint, dict):
-        versions = checkpoint.get("channel_versions")
-        if isinstance(versions, dict):
-            return versions
-    versions = getattr(obj, "channel_versions", None)
-    if isinstance(versions, dict):
-        return versions
-    return None
 
 
 def _history_identity(checkpoint_tuple: Any) -> tuple[str, str, str] | None:
@@ -271,21 +178,6 @@ async def resolve_stamp_candidate_versions(
     return versions, parent_versions
 
 
-def _copies_parent_verbatim(checkpoint_tuple: Any, parent: Any, *, versions: dict[str, Any] | None = None, parent_versions: dict[str, Any] | None = None) -> bool:
-    """Whether the leaf cloned its parent's ``channel_versions`` unchanged.
-
-    Same rule as ``checkpoint_retention``'s shape check: the duration writer
-    replaces only ``id``/``ts``, while any state-changing writer bumps at
-    least one channel version.
-    """
-
-    versions = versions if isinstance(versions, dict) else _snapshot_versions(checkpoint_tuple)
-    parent_versions = parent_versions if isinstance(parent_versions, dict) else _snapshot_versions(parent)
-    if not isinstance(versions, dict) or not isinstance(parent_versions, dict) or not versions:
-        return False
-    return channel_versions_match(versions, parent_versions)
-
-
 def history_parent_index(checkpoints: Sequence[Any]) -> dict[tuple[str, str], Any]:
     """Index a checkpoint window by ``(namespace, id)`` for parent lookups."""
 
@@ -342,6 +234,8 @@ def _message_id(message: Any) -> str | None:
 
 def _config_identity(config: dict[str, Any]) -> tuple[str, str, str] | None:
     configurable = config.get("configurable", {})
+    if not isinstance(configurable, dict):
+        return None
     thread_id = configurable.get("thread_id")
     checkpoint_ns = configurable.get("checkpoint_ns", "")
     checkpoint_id = configurable.get("checkpoint_id")
@@ -354,7 +248,7 @@ def _checkpoint_identity(checkpoint_tuple: Any) -> tuple[str, str, str] | None:
     return _config_identity(getattr(checkpoint_tuple, "config", {}) or {})
 
 
-def _checkpoint_exists(checkpoint_tuple: Any) -> bool:
+def checkpoint_exists(checkpoint_tuple: Any) -> bool:
     """Distinguish a persisted empty checkpoint from an accessor miss.
 
     LangGraph represents a missing explicit ``checkpoint_id`` as an empty
@@ -372,12 +266,28 @@ def _checkpoint_exists(checkpoint_tuple: Any) -> bool:
     return isinstance(getattr(checkpoint_tuple, "checkpoint", None), dict)
 
 
+async def find_replay_checkpoint_before_message(
+    accessor: Any,
+    head_checkpoint: Any,
+    message_id: str,
+) -> Any:
+    """Resolve the replay base for branching, regeneration, or edit replay."""
+    deadline = asyncio.timeout(_REPLAY_LINEAGE_LOOKUP_TIMEOUT_SECONDS)
+    try:
+        async with deadline:
+            return await find_checkpoint_before_message(accessor, head_checkpoint, message_id, max_depth=None)
+    except TimeoutError as exc:
+        if not deadline.expired():
+            raise  # The checkpoint store raised its own timeout.
+        raise CheckpointLineageTimeoutError(_REPLAY_LINEAGE_TIMEOUT_DETAIL) from exc
+
+
 async def find_checkpoint_before_message(
     accessor: Any,
     head_checkpoint: Any,
     message_id: str,
     *,
-    max_depth: int,
+    max_depth: int | None,
 ) -> Any:
     """Walk one parent lineage and return the first checkpoint before ``message_id``.
 
@@ -386,6 +296,7 @@ async def find_checkpoint_before_message(
     a checkpoint from the wrong branch. Duration-only metadata checkpoints do not
     represent an addressable conversation state and are skipped, and so are
     checkpoints that still have pending tasks (see :func:`has_pending_tasks`).
+    With ``max_depth=None``, the caller must bound the lookup with a deadline.
     """
 
     if message_id not in {_message_id(message) for message in checkpoint_messages(head_checkpoint)}:
@@ -397,13 +308,9 @@ async def find_checkpoint_before_message(
     if current_identity is not None:
         visited.add(current_identity)
 
-    # Each distinct ancestor is read once: a Postgres stamp candidate also
-    # needs its grandparent for the shape check, and a candidate the shape
-    # check refuses re-reads that grandparent as the next iteration's parent,
-    # so reads are memoized by config identity instead of carried by hand.
-    # Normal branch/regenerate histories cross the target boundary within
-    # 1–3 reads. Keep max_depth as a conservative safety cap for valid
-    # histories with many intermediate or duration-only checkpoints.
+    # A Postgres stamp candidate may read its grandparent for the shape
+    # check. That snapshot is the next iteration's parent, so keep the last
+    # read only. A long walk does not need to retain every materialized state.
     read_cache: dict[tuple[str, str, str], Any] = {}
 
     async def read(config: dict[str, Any]) -> Any:
@@ -412,23 +319,32 @@ async def find_checkpoint_before_message(
             return read_cache[identity]
         checkpoint_tuple = await accessor.aget(config)
         if identity is not None:
+            read_cache.clear()
             read_cache[identity] = checkpoint_tuple
         return checkpoint_tuple
 
-    for _ in range(max_depth):
+    depths = count() if max_depth is None else range(max_depth)
+    for depth in depths:
+        if max_depth is None and depth % 64 == 0:
+            # In-memory reads can finish inline. Yield so the deadline can fire.
+            await asyncio.sleep(0)
         parent_config = getattr(current, "parent_config", None)
-        if not isinstance(parent_config, dict):
-            raise CheckpointParentMissingError("Checkpoint lineage ended before the target message")
+        if parent_config is None:
+            if depth == 0:
+                raise CheckpointParentMissingError("Checkpoint head has no recorded parent link")
+            raise CheckpointLineageIntegrityError("Checkpoint lineage ended before the target message")
 
-        parent = await read(parent_config)
-        parent_identity = _checkpoint_identity(parent)
-        requested_parent_identity = _config_identity(parent_config)
-        if parent_identity is None or not _checkpoint_exists(parent) or (requested_parent_identity is not None and parent_identity != requested_parent_identity):
+        if not isinstance(parent_config, dict) or (parent_identity := _config_identity(parent_config)) is None:
             raise CheckpointLineageIntegrityError("Checkpoint parent link is not addressable")
-        if parent_identity is not None:
-            if parent_identity in visited:
-                raise CheckpointLineageIntegrityError("Checkpoint lineage contains a cycle")
-            visited.add(parent_identity)
+        try:
+            parent = await read(parent_config)
+        except CheckpointStateUnavailable as exc:
+            raise CheckpointLineageIntegrityError("Checkpoint parent link is not addressable") from exc
+        if _checkpoint_identity(parent) != parent_identity or not checkpoint_exists(parent):
+            raise CheckpointLineageIntegrityError("Checkpoint parent link is not addressable")
+        if parent_identity in visited:
+            raise CheckpointLineageIntegrityError("Checkpoint lineage contains a cycle")
+        visited.add(parent_identity)
 
         grandparent = None
         versions = None
@@ -442,8 +358,11 @@ async def find_checkpoint_before_message(
             # branch: the marker tier and the stamp gate decide without them.
             gp_config = getattr(parent, "parent_config", None)
             if isinstance(gp_config, dict):
-                candidate = await read(gp_config)
-                if _checkpoint_exists(candidate):
+                try:
+                    candidate = await read(gp_config)
+                except CheckpointStateUnavailable:
+                    candidate = None
+                if checkpoint_exists(candidate):
                     grandparent = candidate
             versions = await resolve_channel_versions(accessor, parent)
             if grandparent is not None:

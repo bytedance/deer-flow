@@ -17,6 +17,8 @@ from contextlib import ExitStack, closing
 from itertools import chain, islice
 from pathlib import Path
 
+import regex
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
 
@@ -62,8 +64,13 @@ def records(messages, cap: int = 16000) -> list[dict]:
         if not isinstance(message, (HumanMessage, AIMessage, ToolMessage)):
             continue
         # Framework injections are data for the current call, not source history.
+        # A skill-file read is a real tool result even though it carries
+        # SKILL_BODY provenance for context attribution, so its text stays
+        # searchable after it leaves the active list.
+        provenance = read_provenance(message)
+        skill_read_result = isinstance(message, ToolMessage) and provenance is not None and provenance.content_kind == ContentKind.SKILL_BODY
         hidden_injection = message.additional_kwargs.get("hide_from_ui") and not (isinstance(message, HumanMessage) and read_human_input_response(message.additional_kwargs) is not None)
-        if hidden_injection or any(message.additional_kwargs.get(key) for key in ("deerflow_content_kind", "dynamic_context_reminder")) or (message.name or "").startswith("__"):
+        if hidden_injection or (not skill_read_result and any(message.additional_kwargs.get(key) for key in ("deerflow_content_kind", "dynamic_context_reminder"))) or (message.name or "").startswith("__"):
             continue
         content = message.content
         # Mixed LangChain content may contain plain strings. Filter typed blocks
@@ -75,12 +82,16 @@ def records(messages, cap: int = 16000) -> list[dict]:
         calls = getattr(message, "tool_calls", None)
         if calls:
             text += "\nTool calls: " + json.dumps([{k: c.get(k) for k in ("name", "args", "id")} for c in calls], ensure_ascii=False, default=str)
-        if not text:
+        if not text.strip():
             continue
         source = {"role": message.type, "message_id": message.id, "name": message.name, "text": text}
         source_id = "r" + digest(source)[:32]
         result.append({**source, "id": source_id, "text": text[:cap], "truncated": len(text) > cap})
     return result
+
+
+# Use the Unicode script property to cover Han characters outside ideograph blocks.
+_SINGLE_HAN_CHAR = regex.compile(r"\p{Script=Han}")
 
 
 def _token_spans(folded: str):
@@ -151,8 +162,11 @@ def capture(state: dict, runtime, messages, config) -> dict:
     history = normalize_task_history(state.get("task_history"))
     try:
         path, owner = scope(runtime)
-        old = reachable(state, owner)
         sources = records(messages, config.max_record_chars)
+        if not sources:
+            # An empty capture has nothing to retain and must not displace sources.
+            return history
+        old = reachable(state, owner)
         omitted = max(0, len(sources) - config.max_records_per_batch)
         sources = sources[-config.max_records_per_batch :]
         batch = digest([owner, sources])
@@ -283,6 +297,7 @@ def _search(state: dict, runtime: Runtime, query: str, role: str | None, excerpt
     keywords = terms(query)
     if not keywords:
         return stale_cursor if cursor is not None else {"results": [], "status": "empty_query"}
+    single_han = len(keywords) == 1 and len(keywords[0]) == 1 and bool(_SINGLE_HAN_CHAR.fullmatch(keywords[0]))
     # Search calls append their own messages. Keep the original prefix so
     # following a cursor neither invalidates it nor ranks the previous page.
     active_rows = records(messages[:message_count], 64000)
@@ -309,16 +324,19 @@ def _search(state: dict, runtime: Runtime, query: str, role: str | None, excerpt
             rows = ()
             if db is not None:
                 placeholders = ",".join("?" for _ in batches)
-                match = " OR ".join('"' + term.replace('"', '""') + '"' for term in keywords)
+                match = keywords[0] if single_han else " OR ".join('"' + term.replace('"', '""') + '"' for term in keywords)
+                # Single Han characters can occur only inside an indexed bigram; keep existing archives searchable.
+                predicate = "instr(words, ?) > 0" if single_han else "sources MATCH ?"
                 role_filter = " AND json_extract(payload, '$.role') = ?" if role is not None else ""
                 parameters = [match, *batches, *([role] if role is not None else [])]
-                order_by = "rank"
+                # Approximate single-term relevance by indexed document length (terms are deduplicated).
+                order_by = "length(words) - length(replace(words, ' ', '')), rowid" if single_han else "rank"
                 if latest_first:
                     # Recapture changes checkpoint batch order without rewriting row IDs.
                     batch_positions = " ".join(f"WHEN ? THEN {position}" for position in range(len(batches)))
                     order_by = f"CASE batch {batch_positions} END DESC, rowid DESC"
                     parameters.extend(batches)
-                rows = db.execute(f"SELECT id, rowid FROM sources WHERE sources MATCH ? AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}", parameters)
+                rows = db.execute(f"SELECT id, rowid FROM sources WHERE {predicate} AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}", parameters)
             ordered = _ordered_search_sources(rows, active_matches, latest_first=latest_first)
             # A rebuilt index can change unseen hits while leaving the first
             # page intact. Fingerprint every ranked ID in the read transaction.
@@ -354,7 +372,7 @@ def _search(state: dict, runtime: Runtime, query: str, role: str | None, excerpt
         excerpts_result = []
         for record in results:
             row = dict(record)
-            row.update(_search_excerpt(row.pop("text"), keywords, substring=row["id"] in active))
+            row.update(_search_excerpt(row.pop("text"), keywords, substring=single_han or row["id"] in active))
             excerpts_result.append(row)
         results = excerpts_result
     result = {"results": results, "status": status}

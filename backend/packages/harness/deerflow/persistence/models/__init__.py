@@ -14,7 +14,7 @@ its storage implementation lives in ``deerflow.runtime.events.store.db`` and
 there is no matching entity directory.
 """
 
-from deerflow.persistence.agents.model import AgentRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.channel_connections.model import (
     ChannelConnectionRow,
     ChannelConversationRow,
@@ -29,6 +29,7 @@ from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseR
 from deerflow.persistence.feedback.model import FeedbackRow
 from deerflow.persistence.login_throttle.model import LoginThrottleRow
 from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
+from deerflow.persistence.mcp_agent_grants.model import McpAgentGrantRow
 from deerflow.persistence.mcp_oauth_tokens.model import McpOAuthTokenRow
 from deerflow.persistence.mcp_tasks.model import McpTaskRow
 from deerflow.persistence.models.run_event import RunEventRow, RunEventThreadSeqRow
@@ -46,7 +47,7 @@ from deerflow.persistence.thread_reads.model import ThreadReadMarkerRow, ThreadR
 from deerflow.persistence.thread_shares.model import ShareArtifactRow, ThreadShareRow
 from deerflow.persistence.tool_approvals.model import ToolApprovalRow
 from deerflow.persistence.user.im_notifications import ImNotificationPreferenceRow
-from deerflow.persistence.user.model import UserPreferenceRow, UserRow
+from deerflow.persistence.user.model import UserGroupRow, UserPreferenceRow, UserRow
 from deerflow.persistence.webhook_delivery.model import WebhookDeliveryRow
 
 __all__ = [
@@ -55,6 +56,7 @@ __all__ = [
     "ToolApprovalRow",
     "ExtensionExecutionLeaseRow",
     "AgentRow",
+    "AgentShareRow",
     "ChannelConnectionRow",
     "ChannelConversationRow",
     "ChannelCredentialRow",
@@ -70,6 +72,7 @@ __all__ = [
     "CoordinationTaskRow",
     "FeedbackRow",
     "LoginThrottleRow",
+    "McpAgentGrantRow",
     "McpOAuthTokenRow",
     "McpTaskRow",
     "ManagedSubagentRow",
@@ -93,6 +96,7 @@ __all__ = [
     "ThreadMetaRow",
     "ThreadReadMarkerRow",
     "ThreadReadVersionRow",
+    "UserGroupRow",
     "UserPreferenceRow",
     "ImNotificationPreferenceRow",
     "UserRow",

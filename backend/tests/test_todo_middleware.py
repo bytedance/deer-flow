@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import create_agent
 from langchain.agents.middleware import TodoListMiddleware
 from langchain.agents.middleware.types import ModelRequest
@@ -29,6 +30,7 @@ from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFi
 from deerflow.agents.middlewares.todo_middleware import (
     TODO_REMINDER_MESSAGE_NAME,
     TodoMiddleware,
+    _build_todo_cleared_notice,
     _build_todo_reminder,
     _format_completion_reminder,
     _format_todos,
@@ -36,6 +38,7 @@ from deerflow.agents.middlewares.todo_middleware import (
     _reminder_in_messages,
     _rendered_todo_section,
     _todos_in_messages,
+    is_todo_reminder_message,
 )
 from deerflow.agents.thread_state import ThreadState
 
@@ -139,6 +142,28 @@ class TestReminderInMessages:
     def test_false_for_human_without_name(self):
         msgs = [HumanMessage(content="todo_reminder")]
         assert _reminder_in_messages(msgs) is False
+
+    def test_predicate_rejects_other_middleware_producer_stamp(self):
+        other = HumanMessage(
+            content="other middleware context",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            additional_kwargs={
+                "hide_from_ui": True,
+                **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dynamic_context"),
+            },
+        )
+        assert is_todo_reminder_message(other) is False
+
+    def test_predicate_rejects_list_content_legacy_lookalike(self):
+        legacy = _legacy_reminder_msg("- [pending] Old task")
+        lookalike = HumanMessage(
+            id="list-lookalike",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            additional_kwargs={"hide_from_ui": True},
+            content=[{"type": "text", "text": legacy.content}],
+        )
+        assert is_todo_reminder_message(legacy) is True
+        assert is_todo_reminder_message(lookalike) is False
 
 
 class TestFormatTodos:
@@ -517,6 +542,81 @@ class TestBeforeModelLegacyAndCleared:
         assert msgs[0].id != "user-msg-1"
         assert "Set up project" in msgs[0].content
 
+    def test_migrates_pre_2907_reminder_without_hidden_flag_in_place(self):
+        pre_2907 = _legacy_reminder_msg("- [pending] Deploy", message_id="legacy-pre-2907")
+        pre_2907 = pre_2907.model_copy(update={"additional_kwargs": {}})
+        assert is_todo_reminder_message(pre_2907) is True
+        mw = TodoMiddleware()
+        state = {
+            "messages": [HumanMessage(content="hi"), pre_2907],
+            "todos": [{"content": "Deploy", "status": "pending"}],
+        }
+        result = mw.before_model(state, _make_runtime())
+        assert result is not None
+        msgs = result["messages"]
+        assert len(msgs) == 1
+        assert msgs[0].id == "legacy-pre-2907"
+        assert _reminder_in_messages(msgs) is True
+
+    def test_human_input_response_is_not_reused_as_legacy_reminder(self):
+        caller_msg = _legacy_reminder_msg("- [pending] Old task", message_id="human-answer")
+        caller_msg = caller_msg.model_copy(
+            update={
+                "additional_kwargs": {
+                    "hide_from_ui": True,
+                    "human_input_response": {
+                        "version": 1,
+                        "kind": "human_input_response",
+                        "source": "ask_clarification",
+                        "request_id": "clarification:call-1",
+                        "response_kind": "text",
+                        "value": "Use Postgres",
+                    },
+                }
+            }
+        )
+        assert is_todo_reminder_message(caller_msg) is False
+        mw = TodoMiddleware()
+        state = {
+            "messages": [HumanMessage(content="hi"), caller_msg],
+            "todos": [{"content": "Set up project", "status": "pending"}],
+        }
+        result = mw.before_model(state, _make_runtime())
+        assert result is not None
+        msgs = result["messages"]
+        assert len(msgs) == 1
+        assert msgs[0].id != "human-answer"
+        assert "Set up project" in msgs[0].content
+
+    def test_explicit_false_hide_flag_is_not_pre_2907_reminder(self):
+        caller_msg = _legacy_reminder_msg("- [pending] Old task", message_id="visible-caller")
+        caller_msg = caller_msg.model_copy(update={"additional_kwargs": {"hide_from_ui": False}})
+        assert is_todo_reminder_message(caller_msg) is False
+        for todos in ([], [{"content": "Set up project", "status": "pending"}]):
+            mw = TodoMiddleware()
+            state = {"messages": [HumanMessage(content="hi"), caller_msg], "todos": todos}
+            result = mw.before_model(state, _make_runtime())
+            if not todos:
+                assert result is None
+            else:
+                assert result is not None
+                msgs = result["messages"]
+                assert len(msgs) == 1
+                assert msgs[0].id != "visible-caller"
+                assert "Set up project" in msgs[0].content
+
+    def test_cleared_notice_content_without_hide_flag_is_not_pre_2907_reminder(self):
+        cleared = _build_todo_cleared_notice().content.strip()
+        caller_msg = HumanMessage(
+            id="cleared-lookalike",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            content=cleared,
+        )
+        assert is_todo_reminder_message(caller_msg) is False
+        mw = TodoMiddleware()
+        state = {"messages": [HumanMessage(content="hi"), caller_msg], "todos": []}
+        assert mw.before_model(state, _make_runtime()) is None
+
     def test_injects_clear_notice_when_plan_cleared_and_write_still_visible(self):
         # Codex P2 on #8171 (follow-up): clearing the plan while the last
         # write_todos call is still visible leaves the model staring at
@@ -889,7 +989,7 @@ def _ai_no_tool_calls():
 
 def _ai_stopped_by(stop_reason):
     """The response a guard leaves behind: provider stops also mark the message."""
-    marker = {"safety_capped": "safety_termination", "model_length_capped": "model_length_termination"}.get(stop_reason)
+    marker = {"safety_capped": "safety_termination", "model_length_capped": "model_length_termination", "model_stream_interrupted": "model_length_termination"}.get(stop_reason)
     return AIMessage(content="I'm done!", additional_kwargs={marker: {"suppressed_tool_call_count": 0}} if marker else {})
 
 
@@ -1263,7 +1363,7 @@ class TestAfterModel:
         assert mw._pending_completion_reminders == {}
 
     @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
-    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped"])
+    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped", "model_stream_interrupted"])
     def test_recognized_stop_reason_suppresses_completion_reminders(self, invoke_async, stop_reason):
         mw = TodoMiddleware()
         runtime = _make_runtime()
@@ -1278,7 +1378,7 @@ class TestAfterModel:
         assert state["todos"] == _incomplete_todos()
 
     @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
-    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped"])
+    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped", "model_stream_interrupted"])
     def test_hard_stop_takes_precedence_over_base_jump(self, monkeypatch, invoke_async, stop_reason):
         base_hook = MagicMock(return_value={"jump_to": "model"})
         monkeypatch.setattr(TodoListMiddleware, "after_model", base_hook)
@@ -1299,7 +1399,7 @@ class TestAfterModel:
         base_hook.assert_not_called()
 
     @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
-    @pytest.mark.parametrize("stop_reason", ["safety_capped", "model_length_capped"])
+    @pytest.mark.parametrize("stop_reason", ["safety_capped", "model_length_capped", "model_stream_interrupted"])
     def test_earlier_provider_stop_in_context_keeps_completion_reminders(self, invoke_async, stop_reason):
         # Goal continuation turns share the run's context, which keeps the first
         # cap for the run record. A complete later response is not capped.
@@ -2126,6 +2226,68 @@ class TestRunScopedReminderCleanup:
         assert mw._drain_completion_reminders(stale_runtime) == []
         assert mw._completion_reminder_count_for_runtime(stale_runtime) == 0
         assert mw._completion_reminder_count_for_runtime(current_runtime) == 1
+
+    def test_embedded_runs_scope_reminders_by_config_thread_and_execution_run(self, monkeypatch):
+        """An SDK run supplies only configurable.thread_id; reminders must not cross threads or runs."""
+        import deerflow.agents.middlewares.todo_middleware as todo_module
+
+        mw = TodoMiddleware()
+        config = {"configurable": {"thread_id": "thread-a"}}
+        monkeypatch.setattr(todo_module, "get_config", lambda: config)
+        first = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
+        # Same run id, so only the resolved thread differs from ``first``.
+        same_run_other_thread = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
+        # Same thread, so only the resolved run differs from ``first``.
+        same_thread_next_run = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a2"))
+
+        state = {"messages": [_ai_no_tool_calls()], "todos": _incomplete_todos()}
+        assert mw.after_model(state, first) is not None
+
+        # The thread fallback alone must keep another SDK thread from draining it.
+        config["configurable"]["thread_id"] = "thread-b"
+        assert mw._drain_completion_reminders(same_run_other_thread) == []
+
+        # The run fallback alone must keep another run of the thread from draining it.
+        config["configurable"]["thread_id"] = "thread-a"
+        assert mw._drain_completion_reminders(same_thread_next_run) == []
+
+        assert mw._drain_completion_reminders(first)
+
+    @pytest.mark.parametrize(
+        "context",
+        [{}, {"run_id": None}, {"run_id": ""}],
+        ids=["omitted-run-id", "null-run-id", "empty-run-id"],
+    )
+    def test_compiled_graph_scopes_direct_runs_by_config_thread_and_invocation(self, context):
+        """A direct graph supplies configurable.thread_id; each invoke gets its own run anchor."""
+        seen: list[tuple[str, str]] = []
+
+        class _CapturingTodoMiddleware(TodoMiddleware):
+            def wrap_model_call(self, request, handler):
+                seen.append(self._pending_key(request.runtime))
+                return super().wrap_model_call(request, handler)
+
+        middleware = _CapturingTodoMiddleware()
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="first"), AIMessage(content="second")])
+        graph = create_agent(
+            model=model,
+            tools=[],
+            middleware=[middleware],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
+        config = {"configurable": {"thread_id": "sdk-thread"}}
+
+        graph.invoke({"messages": [("user", "hi")]}, config=config, context=context)
+        assert not middleware._fallback_run_ids
+        graph.invoke({"messages": [("user", "again")]}, config=config, context=context)
+
+        assert [thread_id for thread_id, _ in seen] == ["sdk-thread", "sdk-thread"]
+        # A direct create_agent graph has no execution_info.run_id, so the
+        # invocation anchor must isolate the two runs of this one thread.
+        assert seen[0][1].startswith("__invocation__:")
+        assert seen[0][1] != seen[1][1]
+        assert middleware._fallback_run_ids == {}
 
 
 class TestAwrapModelCall:

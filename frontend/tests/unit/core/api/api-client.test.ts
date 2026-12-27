@@ -9,6 +9,7 @@ import {
   StreamReplayGapError,
 } from "@/core/api/api-client";
 import { getMessageGroups } from "@/core/messages/utils";
+import { withRecoveredInputSeq } from "@/core/threads/message-order";
 
 function makeSessionStorage() {
   const values = new Map<string, string>();
@@ -445,7 +446,12 @@ test("hydrates the active run input before replaying an incremental stream", asy
           values: {
             messages: [
               { id: "human-1", type: "human", content: "First question" },
-              { id: "human-2", type: "human", content: "Second question" },
+              {
+                id: "human-2",
+                type: "system",
+                content: "Hidden context",
+                additional_kwargs: { hide_from_ui: true },
+              },
             ],
           },
         }),
@@ -1009,7 +1015,7 @@ test.each([
   },
 );
 
-test("recovers a gap emitted by the initial run stream", async () => {
+async function recoverInitialStream(submitted: Message, checkpoint: Message[]) {
   const sessionStorage = makeSessionStorage();
   const gap = {
     code: "stream_replay_gap",
@@ -1030,7 +1036,7 @@ test("recovers a gap emitted by the initial run stream", async () => {
     if (path.includes("/threads/thread-2/state")) {
       return new Response(
         JSON.stringify({
-          values: { messages: [{ type: "ai", content: "checkpoint" }] },
+          values: { messages: checkpoint },
         }),
         { status: 200 },
       );
@@ -1055,13 +1061,7 @@ test("recovers a gap emitted by the initial run stream", async () => {
     "lead_agent",
     {
       input: {
-        messages: [
-          {
-            id: "human-2",
-            type: "human",
-            content: "Question awaiting checkpoint",
-          },
-        ],
+        messages: [submitted],
       },
       streamResumable: true,
     },
@@ -1069,28 +1069,87 @@ test("recovers a gap emitted by the initial run stream", async () => {
     received.push(entry);
   }
 
-  expect(received).toEqual([
-    {
-      event: "custom",
-      data: { type: "stream_replay_gap", ...gap },
-    },
-    {
-      event: "values",
-      data: {
-        messages: [
-          { type: "ai", content: "checkpoint" },
-          {
-            id: "human-2",
-            type: "human",
-            content: "Question awaiting checkpoint",
-          },
-        ],
-      },
-    },
-    { event: "end", data: null },
+  expect(received.map((entry) => entry.event)).toEqual([
+    "custom",
+    "values",
+    "end",
   ]);
+  expect(received[0]?.data).toEqual({ type: "stream_replay_gap", ...gap });
+  expect(fetchFn).toHaveBeenCalledTimes(3);
   expect(recoveryHeaders[0]?.get("Last-Event-ID")).toBe("5-0");
   expect(sessionStorage.getItem("lg:stream:thread-2")).toBe("run-2");
+  return received[1]?.data;
+}
+
+const gapQuestion = {
+  id: "human-2",
+  type: "human",
+  content: "Second question",
+} satisfies Message;
+const gapControl = {
+  id: gapQuestion.id,
+  type: "system",
+  content: "Hidden context",
+  additional_kwargs: { hide_from_ui: true, deerflow_seq: 2 },
+} satisfies Message;
+const gapEcho = {
+  ...gapQuestion,
+  id: "human-2__user",
+  additional_kwargs: { deerflow_seq: 3 },
+};
+const previousAnswer = {
+  id: "prior",
+  type: "ai",
+  content: "Previous answer",
+} satisfies Message;
+const restoredAnswer = {
+  id: "current",
+  type: "ai",
+  content: "Current answer",
+} satisfies Message;
+
+test.each([
+  {
+    name: "missing echo",
+    checkpoint: [previousAnswer],
+    expected: [previousAnswer, gapQuestion],
+  },
+  {
+    name: "hidden copy",
+    checkpoint: [previousAnswer, gapControl, restoredAnswer],
+    expected: [
+      previousAnswer,
+      withRecoveredInputSeq(gapQuestion, 2),
+      restoredAnswer,
+    ],
+  },
+  {
+    name: "visible echo with the original ID",
+    checkpoint: [previousAnswer, gapQuestion, restoredAnswer],
+    expected: [previousAnswer, gapQuestion, restoredAnswer],
+  },
+  {
+    name: "visible rekeyed echo",
+    checkpoint: [previousAnswer, gapEcho, restoredAnswer],
+    expected: [previousAnswer, gapEcho, restoredAnswer],
+  },
+])(
+  "recovers a gap emitted by the initial run stream ($name)",
+  async ({ checkpoint, expected }) => {
+    expect(await recoverInitialStream(gapQuestion, checkpoint)).toEqual({
+      messages: expected,
+    });
+  },
+);
+
+test("keeps a hidden submitted input hidden during gap recovery", async () => {
+  const hiddenInput = {
+    ...gapQuestion,
+    additional_kwargs: { hide_from_ui: true },
+  };
+  expect(await recoverInitialStream(hiddenInput, [gapControl])).toEqual({
+    messages: [gapControl],
+  });
 });
 
 test("recovers from stream replay gap with null retained bounds", async () => {
@@ -1495,3 +1554,93 @@ test.each(["initial", "join"] as const)(
     expect(sessionStorage.setItem).not.toHaveBeenCalled();
   },
 );
+
+test("sends the Gateway session with every LangGraph request", async () => {
+  // A direct Gateway URL is cross-origin, and the browser drops the session
+  // cookie unless the request asks for credentials. The SDK never does, so
+  // every request (including stream recovery GETs) must get it from the hook.
+  const encoder = new TextEncoder();
+  let interruptStream: (() => void) | undefined;
+  const interruptedBody = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(
+        encoder.encode("id: 1-0\nevent: custom\ndata: {}\n\n"),
+      );
+      interruptStream = () => {
+        controller.error(new TypeError("connection interrupted"));
+      };
+    },
+  });
+  const requests: Array<{
+    method: string;
+    path: string;
+    credentials: RequestCredentials | undefined;
+    csrf: string | null;
+  }> = [];
+  const fetchFn = rs.fn(async (url: string | URL, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const path = new URL(url).pathname.replace("/mock/api", "");
+    requests.push({
+      method,
+      path,
+      credentials: init?.credentials,
+      csrf: new Headers(init?.headers).get("X-CSRF-Token"),
+    });
+    if (path === "/threads/t-session/runs/stream") {
+      return new Response(interruptedBody, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": "/threads/t-session/runs/r-session",
+          Location: "/threads/t-session/runs/r-session/stream",
+        },
+      });
+    }
+    if (path.endsWith("/stream")) {
+      return makeSSEResponse("id: 2-0\nevent: end\ndata: null\n\n");
+    }
+    if (path === "/threads/t-session/runs/r-session") {
+      return Response.json({ run_id: "r-session", status: "running" });
+    }
+    return Response.json([]);
+  });
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage: makeSessionStorage(),
+  });
+  rs.stubGlobal("document", { cookie: "csrf_token=csrf-session" });
+  rs.stubGlobal("fetch", fetchFn);
+  rs.stubGlobal("setTimeout", (callback: () => void) => {
+    callback();
+    return 0;
+  });
+
+  const client = getAPIClient(true);
+  await client.threads.search({ limit: 1 });
+  await client.threads.getHistory("t-session");
+  for await (const entry of client.runs.stream("t-session", "lead_agent", {
+    input: { messages: [] },
+  })) {
+    if ("id" in entry && entry.id === "1-0") {
+      interruptStream?.();
+    }
+  }
+  for await (const entry of client.runs.joinStream("t-session", "r-session")) {
+    void entry;
+  }
+  await client.runs.cancel("t-session", "r-session");
+
+  expect(requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    "POST /threads/search",
+    "POST /threads/t-session/history",
+    "POST /threads/t-session/runs/stream",
+    "GET /threads/t-session/runs/r-session/stream",
+    "GET /threads/t-session/runs/r-session",
+    "GET /threads/t-session/runs/r-session/stream",
+    "POST /threads/t-session/runs/r-session/cancel",
+  ]);
+  for (const request of requests) {
+    expect(request.credentials).toBe("include");
+    expect(request.csrf).toBe(request.method === "GET" ? null : "csrf-session");
+  }
+});

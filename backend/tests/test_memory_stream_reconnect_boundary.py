@@ -63,6 +63,35 @@ async def test_reconnect_reports_gap_when_a_successor_was_evicted():
 
 
 @pytest.mark.asyncio
+async def test_reconnect_after_cleanup_reports_gap_without_recreating_stream():
+    bridge = MemoryStreamBridge()
+    run_id = "retired-reconnect"
+    await bridge.publish(run_id, "messages", {"index": 0})
+    initial = bridge.subscribe(run_id)
+    try:
+        cursor = await anext(initial)
+    finally:
+        await initial.aclose()
+    await bridge.cleanup(run_id)
+
+    reconnect = bridge.subscribe(run_id, last_event_id=cursor.id)
+    try:
+        assert await asyncio.wait_for(anext(reconnect), timeout=1) == StreamGap(cursor.id, None, None)
+        with pytest.raises(StopAsyncIteration):
+            await anext(reconnect)
+        assert not await bridge.stream_exists(run_id)
+
+        await bridge.publish(run_id, "messages", {"index": 1})
+        await bridge.publish_end(run_id)
+        replay = [entry async for entry in bridge.subscribe(run_id)]
+        assert replay[0].data == {"index": 1}
+        assert replay[1:] == [END_SENTINEL]
+    finally:
+        await reconnect.aclose()
+        await bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_foreign_cursor_with_same_evicted_sequence_still_reports_gap():
     bridge = MemoryStreamBridge(queue_maxsize=1)
     run_id = "foreign-reconnect"

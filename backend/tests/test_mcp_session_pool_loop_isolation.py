@@ -233,10 +233,13 @@ def test_parallel_sync_wrappers_complete_real_stdio_calls(tmp_path):
         return result.content[0].text
 
     wrapper = make_sync_tool_wrapper(echo, "echo")
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        try:
             futures = [executor.submit(wrapper, text) for text in ("A", "B")]
             assert [future.result(timeout=30) for future in futures] == ["A", "B"]
-        assert not pool._entries and not pool._inflight
-    finally:
-        pool.close_all_sync()
+            assert not pool._entries and not pool._inflight
+        finally:
+            # Close owners before the executor joins its workers: a timed-out
+            # stdio call otherwise keeps a wrapper blocked and prevents this
+            # cleanup from ever running.
+            pool.close_all_sync()

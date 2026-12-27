@@ -24,6 +24,7 @@ export function UsageRuns({
   const statusLabels: Record<string, string> = {
     pending: text.pending,
     running: text.running,
+    waiting_for_input: text.waitingForInput,
     success: text.success,
     error: text.error,
     timeout: text.timeout,

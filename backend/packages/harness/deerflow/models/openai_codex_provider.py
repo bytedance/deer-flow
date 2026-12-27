@@ -25,7 +25,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from deerflow.models.credential_loader import CodexCliCredential, load_codex_cli_credential
 from deerflow.utils.file_io import await_drained
-from deerflow.utils.retry_after import bounded_retry_after_ms, parse_retry_after_date_ms
+from deerflow.utils.retry_after import retry_after_hint_ms
 
 logger = logging.getLogger(__name__)
 
@@ -39,29 +39,7 @@ def _is_valid_call_id(call_id: Any) -> bool:
 
 def _retry_after_ms(error: Exception) -> int | None:
     """Read a bounded retry hint from the error's response headers, if there is one."""
-    response = getattr(error, "response", None)
-    if response is None:
-        return None
-    headers = getattr(response, "headers", None)
-    if not headers:
-        return None
-
-    for header in ("retry-after-ms", "Retry-After-Ms", "retry-after", "Retry-After"):
-        raw = headers.get(header)
-        if not raw:
-            continue
-        try:
-            milliseconds = float(raw) * 1000 if "ms" not in (header.lower()) else float(raw)
-        except (TypeError, ValueError, OverflowError):
-            if "ms" in header.lower():
-                continue
-            milliseconds = parse_retry_after_date_ms(str(raw), now=time.time())
-            if milliseconds is None:
-                continue
-        bounded = bounded_retry_after_ms(milliseconds)
-        if bounded is not None:
-            return bounded
-    return None
+    return retry_after_hint_ms(error, now=time.time())
 
 
 def _calc_backoff_ms(attempt: int, error: Exception | None = None) -> int:
@@ -503,6 +481,7 @@ class CodexChatModel(BaseChatModel):
         tool_calls = []
         invalid_tool_calls = []
         reasoning_content = ""
+        refusal_parts = []
 
         for output_item in response.get("output", []):
             if output_item.get("type") == "reasoning":
@@ -516,6 +495,13 @@ class CodexChatModel(BaseChatModel):
                 for part in output_item.get("content", []):
                     if part.get("type") == "output_text":
                         content += part.get("text", "")
+                    elif part.get("type") == "refusal":
+                        refusal = part.get("refusal")
+                        if isinstance(refusal, str) and refusal.strip():
+                            # A completed refusal is visible response text, not an
+                            # empty completion for the error middleware to retry.
+                            content += refusal
+                            refusal_parts.append(refusal)
             elif output_item.get("type") == "function_call":
                 parsed_arguments, invalid_tool_call = self._parse_tool_call_arguments(output_item)
                 if invalid_tool_call:
@@ -536,6 +522,15 @@ class CodexChatModel(BaseChatModel):
         additional_kwargs = {}
         if reasoning_content:
             additional_kwargs["reasoning_content"] = reasoning_content
+        if refusal_parts:
+            additional_kwargs["refusal"] = "".join(refusal_parts)
+
+        response_metadata = {
+            "model": response.get("model", self.model),
+            "usage": usage,
+        }
+        if refusal_parts:
+            response_metadata["finish_reason"] = "refusal"
 
         message = AIMessage(
             content=content,
@@ -543,10 +538,7 @@ class CodexChatModel(BaseChatModel):
             invalid_tool_calls=invalid_tool_calls,
             additional_kwargs=additional_kwargs,
             usage_metadata=usage_metadata,
-            response_metadata={
-                "model": response.get("model", self.model),
-                "usage": usage,
-            },
+            response_metadata=response_metadata,
         )
 
         return ChatResult(

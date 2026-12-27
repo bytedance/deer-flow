@@ -123,6 +123,7 @@ export function useStandaloneArtifactContent({
   return {
     content: data?.content,
     url: data?.url,
+    svgImageUrl: data?.svgImageUrl,
     truncated: data?.truncated ?? false,
     previewBytes: data?.previewBytes,
     totalBytes: data?.totalBytes,

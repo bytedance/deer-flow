@@ -22,7 +22,8 @@ suppress reminders in later Goal continuation turns of the same run.
 """
 
 import threading
-from collections import defaultdict, deque
+import uuid
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, Literal, override
 
@@ -32,17 +33,19 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langgraph.config import get_config
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.middlewares.input_sanitization_middleware import (
     _USER_INPUT_BEGIN,
     _USER_INPUT_END,
     neutralize_untrusted_tags,
 )
-from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_CAPPED_STOP_REASON, MODEL_LENGTH_TERMINATION_MARKER
+from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_CAPPED_STOP_REASON, MODEL_LENGTH_TERMINATION_MARKER, MODEL_STREAM_INTERRUPTED_STOP_REASON
 from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.safety_finish_reason_middleware import SAFETY_CAPPED_STOP_REASON, SAFETY_TERMINATION_MARKER
 from deerflow.agents.thread_state import ThreadState
@@ -77,7 +80,7 @@ _COMPLETION_REMINDER_RUN_STOP_REASONS = ("loop_capped", "token_capped")
 # runtime.context keeps the first cap across hidden Goal turns, and a Goal
 # continues after these, so the context alone does not mean the current
 # response was capped.
-_COMPLETION_REMINDER_RESPONSE_STOP_MARKERS = {SAFETY_CAPPED_STOP_REASON: SAFETY_TERMINATION_MARKER, MODEL_LENGTH_CAPPED_STOP_REASON: MODEL_LENGTH_TERMINATION_MARKER}
+_COMPLETION_REMINDER_RESPONSE_STOP_MARKERS = {SAFETY_CAPPED_STOP_REASON: SAFETY_TERMINATION_MARKER, MODEL_LENGTH_CAPPED_STOP_REASON: MODEL_LENGTH_TERMINATION_MARKER, MODEL_STREAM_INTERRUPTED_STOP_REASON: MODEL_LENGTH_TERMINATION_MARKER}
 
 _TODO_TERMINAL_STATUSES = frozenset({"completed", "blocked", "waiting"})
 _TODO_STATUSES = _TODO_TERMINAL_STATUSES | {"pending", "in_progress"}
@@ -216,13 +219,17 @@ def _looks_like_todo_reminder(content: str) -> bool:
 def _find_legacy_todo_reminder(messages: list[Any]) -> HumanMessage | None:
     """Return a todo reminder persisted before provenance stamps existed.
 
-    The pre-stamp implementation wrote the same name, the same hidden flag
-    and the same framework rendering, but no stamp, so `_find_todo_reminder`
-    cannot claim it — and a fresh reminder would stack next to it, leaving
-    two contradicting lists in the same model request. The exact rendering
-    is what separates a genuine legacy reminder from a caller-supplied
-    message that merely reuses the name: plain caller text is never treated
-    as a reminder, and the stamp check for stamped reminders is unchanged.
+    The pre-stamp implementation wrote the same name and framework rendering,
+    eventually with the same hidden flag, but no stamp, so
+    `_find_todo_reminder` cannot claim it — and a fresh reminder would stack
+    next to it, leaving two contradicting lists in the same model request.
+    The exact rendering is what separates a genuine legacy reminder from a
+    caller-supplied message that merely reuses the name: plain caller text is
+    never treated as a reminder, and the stamp check for stamped reminders is
+    unchanged. Pre-#2907 snapshots used the truncated-list inside-block
+    rendering and omitted `hide_from_ui`; that exact layout is recognized only
+    when the key is absent. Valid human-input replies remain user answers even
+    when they reuse the name, hidden flag and template content.
     """
     for msg in messages:
         if not isinstance(msg, HumanMessage):
@@ -231,17 +238,42 @@ def _find_legacy_todo_reminder(messages: list[Any]) -> HumanMessage | None:
             continue
         if read_provenance(msg) is not None:
             continue
-        if not (msg.additional_kwargs or {}).get("hide_from_ui"):
+        additional_kwargs = msg.additional_kwargs or {}
+        if read_human_input_response(additional_kwargs) is not None:
+            continue
+        content = msg.content
+        if not isinstance(content, str):
+            continue
+        if "hide_from_ui" not in additional_kwargs:
+            if not _looks_like_pre_2907_todo_reminder(content):
+                continue
+        elif not additional_kwargs.get("hide_from_ui"):
+            # An explicit false marks a visible caller message; pre-#2907
+            # snapshots omitted hide_from_ui instead of setting it false.
             continue
         # The Gateway marks a hidden caller message untrusted_input: such a
         # message only looks like a reminder because its sender reused the
         # name and the hidden flag, and reusing its id would replace the
         # caller's own request with a hidden reminder.
-        if (msg.additional_kwargs or {}).get(UNTRUSTED_INPUT_KEY):
+        if additional_kwargs.get(UNTRUSTED_INPUT_KEY):
             continue
-        if isinstance(msg.content, str) and _looks_like_todo_reminder(msg.content):
+        if _looks_like_todo_reminder(content):
             return msg
     return None
+
+
+def is_todo_reminder_message(message: object) -> bool:
+    """Return True only for a todo reminder this middleware rendered.
+
+    Recognizes the provenance-stamped current format and the pre-stamp legacy
+    rendering. Caller-supplied messages that merely reuse the name or the
+    hidden flag are conversation history, not snapshots of ``state["todos"]``.
+    """
+    if not isinstance(message, HumanMessage):
+        return False
+    if getattr(message, "name", None) != TODO_REMINDER_MESSAGE_NAME:
+        return False
+    return _find_todo_reminder([message]) is not None or _find_legacy_todo_reminder([message]) is not None
 
 
 def _usable_todos(state: ThreadState) -> list[Mapping[str, Any]]:
@@ -341,6 +373,28 @@ def _strip_user_input_frame(section: str) -> str:
     return section
 
 
+def _legacy_inside_block_todo_section(content: str, *, intro: str | None = None) -> str | None:
+    """Return the section for the pre-stamp inside-block reminder layout."""
+    if not content.startswith("<system_reminder>\n") or not content.endswith("\n</system_reminder>"):
+        return None
+    text = content[len("<system_reminder>\n") : -len("\n</system_reminder>")]
+    intros = (intro,) if intro is not None else _TODO_REMINDER_INTROS
+    for candidate_intro in intros:
+        if text.startswith(candidate_intro + "\n\n"):
+            text = text[len(candidate_intro) + 2 :]
+            break
+    else:
+        return None
+    if not text.endswith("\n\n" + _TODO_REMINDER_FOOTER):
+        return None
+    return text[: -len(_TODO_REMINDER_FOOTER) - 2]
+
+
+def _looks_like_pre_2907_todo_reminder(content: str) -> bool:
+    """Return True when *content* is the historical truncated inside-block rendering written before #2907."""
+    return _legacy_inside_block_todo_section(content, intro=_TODO_REMINDER_INTRO_TRUNCATED) is not None
+
+
 def _rendered_todo_section(content: str) -> str:
     """Return the todo list rendered by a todo reminder.
 
@@ -368,23 +422,8 @@ def _rendered_todo_section(content: str) -> str:
             return _strip_user_input_frame(suffix)
         # A pre-stamp todo could contain this delimiter in its item text.
         # Validate the legacy wrapper against the end of the whole message.
-    text = content
-    if not text.startswith("<system_reminder>\n"):
-        return content
-    text = text[len("<system_reminder>\n") :]
-    if not text.endswith("\n</system_reminder>"):
-        return content
-    text = text[: -len("\n</system_reminder>")]
-    for intro in _TODO_REMINDER_INTROS:
-        if text.startswith(intro + "\n\n"):
-            text = text[len(intro) + 2 :]
-            break
-    else:
-        return content
-    if not text.endswith("\n\n" + _TODO_REMINDER_FOOTER):
-        return content
-    text = text[: -len(_TODO_REMINDER_FOOTER) - 2]
-    return text
+    legacy_section = _legacy_inside_block_todo_section(content)
+    return legacy_section if legacy_section is not None else content
 
 
 def _format_completion_reminder(todos: Iterable[Mapping[str, Any]]) -> str:
@@ -753,18 +792,76 @@ class TodoMiddleware(TodoListMiddleware):
         self._completion_reminder_counts: dict[tuple[str, str], int] = {}
         self._completion_reminder_touch_order: dict[tuple[str, str], int] = {}
         self._completion_reminder_next_order = 0
+        # LangGraph replaces Runtime per graph node but keeps one RunControl for
+        # the invocation. A direct embedded graph has no run_id there, so map
+        # that stable anchor to an opaque token; after_agent releases it.
+        self._fallback_run_ids: OrderedDict[int, tuple[object, str]] = OrderedDict()
+        self._max_fallback_run_ids = max(1, self._MAX_COMPLETION_REMINDER_KEYS * 2)
 
     @staticmethod
     def _get_thread_id(runtime: Runtime) -> str:
+        """Resolve the current thread from runtime context or LangGraph config.
+
+        An embedded graph can supply only ``configurable.thread_id``; a shared
+        ``default`` key would let one SDK thread drain another's reminder.
+        """
         context = getattr(runtime, "context", None)
         thread_id = context.get("thread_id") if context else None
+        if not thread_id:
+            try:
+                thread_id = get_config().get("configurable", {}).get("thread_id")
+            except RuntimeError:
+                thread_id = None
         return str(thread_id) if thread_id else "default"
 
     @staticmethod
-    def _get_run_id(runtime: Runtime) -> str:
+    def _explicit_run_id(runtime: Runtime) -> str | None:
         context = getattr(runtime, "context", None)
         run_id = context.get("run_id") if context else None
-        return str(run_id) if run_id else "default"
+        if run_id:
+            return str(run_id)
+        execution_info = getattr(runtime, "execution_info", None)
+        run_id = getattr(execution_info, "run_id", None)
+        return str(run_id) if run_id is not None else None
+
+    def _get_run_id(self, runtime: Runtime) -> str:
+        """Resolve the run from context, execution info, or the invocation anchor."""
+        run_id = self._explicit_run_id(runtime)
+        if run_id is None:
+            return self._fallback_run_id(runtime)
+        return run_id
+
+    def _fallback_run_id(self, runtime: Runtime) -> str:
+        """Return an opaque per-invocation id for a direct graph with no run id.
+
+        The anchor is kept strongly referenced while mapped, so CPython cannot
+        reuse its address for another invocation's Runtime.
+        """
+        control = getattr(runtime, "control", None)
+        anchor = control if control is not None else runtime
+        anchor_id = id(anchor)
+        with self._lock:
+            existing = self._fallback_run_ids.get(anchor_id)
+            if existing is not None and existing[0] is anchor:
+                self._fallback_run_ids.move_to_end(anchor_id)
+                return existing[1]
+            fallback_run_id = f"__invocation__:{uuid.uuid4().hex}"
+            self._fallback_run_ids[anchor_id] = (anchor, fallback_run_id)
+            self._fallback_run_ids.move_to_end(anchor_id)
+            while len(self._fallback_run_ids) > self._max_fallback_run_ids:
+                self._fallback_run_ids.popitem(last=False)
+            return fallback_run_id
+
+    def _release_fallback_run_id(self, runtime: Runtime) -> None:
+        if self._explicit_run_id(runtime) is not None:
+            return
+        control = getattr(runtime, "control", None)
+        anchor = control if control is not None else runtime
+        anchor_id = id(anchor)
+        with self._lock:
+            existing = self._fallback_run_ids.get(anchor_id)
+            if existing is not None and existing[0] is anchor:
+                self._fallback_run_ids.pop(anchor_id, None)
 
     def _pending_key(self, runtime: Runtime) -> tuple[str, str]:
         return self._get_thread_id(runtime), self._get_run_id(runtime)
@@ -1013,9 +1110,11 @@ class TodoMiddleware(TodoListMiddleware):
     @override
     def after_agent(self, state: ThreadState, runtime: Runtime) -> dict[str, Any] | None:
         self._clear_current_run_completion_reminders(runtime)
+        self._release_fallback_run_id(runtime)
         return None
 
     @override
     async def aafter_agent(self, state: ThreadState, runtime: Runtime) -> dict[str, Any] | None:
         self._clear_current_run_completion_reminders(runtime)
+        self._release_fallback_run_id(runtime)
         return None

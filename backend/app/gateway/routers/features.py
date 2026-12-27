@@ -108,6 +108,7 @@ class FeaturesResponse(BaseModel):
     scheduled_tasks: ScheduledTasksFeature
     thread_activity: ThreadActivityFeature
     run_inputs: bool = False
+    sidebar_run_status: bool = False
     voice_input: VoiceInputFeature = Field(default_factory=VoiceInputFeature)
     tool_approval: ToolApprovalFeature = Field(default_factory=ToolApprovalFeature)
 
@@ -128,6 +129,7 @@ async def list_features(request: Request, config: AppConfig = Depends(get_config
         voice_input=VoiceInputFeature(enabled=True, max_audio_bytes=voice.max_audio_bytes, max_duration_seconds=voice.max_duration_seconds) if voice is not None else VoiceInputFeature(),
         tool_approval=ToolApprovalFeature(enabled=approval.enabled, default_mode=approval.default_mode, allowed_modes=approval.allowed_modes) if approval is not None else ToolApprovalFeature(),
         run_inputs=getattr(getattr(request.app.state, "run_manager", None), "input_store", None) is not None,
+        sidebar_run_status=getattr(config, "sidebar_run_status", False),
         agents_api=AgentsApiFeature(enabled=config.agents_api.enabled),
         browser_control=BrowserControlFeature(enabled=browser.available),
         # MCP task bindings and the submitter are startup-scoped. Report the

@@ -1,0 +1,74 @@
+---
+title: "在 DeerFlow 里预览 Jupyter 笔记本，无需启动内核"
+description: "第 4 轮和第 6 轮该选哪一个？在 DeerFlow 里打开训练曲线，再清空输出，看看同一段代码下方的图去了哪里。"
+date: 2026-12-24
+tags:
+  - Extensions
+  - Jupyter
+authors:
+  - name: Jabrail (Dzhabrail) Khalilov
+    url: https://github.com/jabrailkhalil
+---
+
+## 在 DeerFlow 里预览 Jupyter 笔记本，无需启动内核
+
+第 4 轮和第 6 轮，你会保留哪一轮的模型？
+
+我把六轮示例数据放进了[这个笔记本](/examples/notebook-preview/loss.ipynb)。蓝线一路向下。只看训练损失，我会选最后一轮。再看橙线，验证损失在第 4 轮降到最低点 0.31，到了第 6 轮又升到了 0.44。我会留下第 4 轮。
+
+![第 2 个单元格保存的曲线图。验证损失在第 4 轮最低，训练损失一直降到第 6 轮。](/images/blog/notebook-validation-loss.png)
+
+看完图，我还想知道作者是用哪行代码选出这一轮的。别人发来的截图里往往没有这行代码。我做了 [Notebook Preview](https://github.com/deer-flow/deerflow-extension-notebook-preview)，这样即使电脑上没装 Jupyter，我也能在图的上方直接读到生成它的代码。
+
+## 打开两个文件试一试
+
+我用的是 Notebook Preview 0.1.0、[DeerFlow 2.3.0-dev 的 `8466bb9e` 版本](https://github.com/bytedance/deer-flow/commit/8466bb9ec06b518a254625ec0c9268ad8aea7ceb) 和 Extension API 0.2.16。如果已经配置好这个版本的 DeerFlow，在仓库根目录执行下面的命令，然后重启 Gateway。
+
+```sh
+make extension-install SOURCE="deerflow-extension-notebook-preview==0.1.0"
+make extension-list
+```
+
+刷新浏览器。下载 [loss.ipynb](/examples/notebook-preview/loss.ipynb) 和 [cleared.ipynb](/examples/notebook-preview/cleared.ipynb)，把它们上传到 DeerFlow 的同一个会话里，分别在文件预览面板中打开。
+
+先打开 `loss.ipynb`，在第 2 个单元格里找到这行代码。
+
+```python
+best = valid.index(min(valid))
+```
+
+列表下标从 0 开始。下一行用 `epoch[best]` 查出轮次，所以第 4 个值对应的是第 4 轮。代码下方会显示 `Best epoch 4 (validation loss 0.31)` 和曲线图。
+
+再打开 `cleared.ipynb`。最后一行明明还是 `plt.show()`，图去哪了？
+
+![清空输出后，第 2 个单元格到 plt.show() 就结束了，下方没有输出。](/images/blog/notebook-cleared.png)
+
+## 文件里少了什么
+
+我先在 Jupyter 里运行了一次这个单元格。保存第二份文件时，我清空了单元格的输出和执行计数。在下载目录里运行下面这段 Python 就能看到区别，只需要标准库。
+
+```python
+import json
+from pathlib import Path
+
+def cell(name):
+    return json.loads(Path(name).read_text(encoding="utf-8"))["cells"][1]
+
+saved = cell("loss.ipynb")
+cleared = cell("cleared.ipynb")
+assert saved["source"] == cleared["source"]
+print([entry["output_type"] for entry in saved["outputs"]])
+print(cleared["outputs"])
+```
+
+第一个列表是 `['stream', 'display_data']`。`stream` 保存了打印出来的文字，第二项的 `data["image/png"]` 保存了曲线图。清空后的列表是空的。
+
+DeerFlow 通过 `artifactPreviews` 把文件交给扩展。浏览器里的 Worker 解析笔记本，预览器再把每个单元格保存的输出放回对应的代码下方。打开文件时不会执行 `plt.show()`。如果有人运行之后改了 `valid`，新数据下方就可能还留着旧图。遇到需要核实的结果，我会请对方在原来的环境里重新跑一遍。
+
+## 如果连代码都看不到
+
+我测试 [DeerFlow 2.2.0](https://github.com/deer-flow/deerflow-extension-notebook-preview/actions/runs/51085525467/job/157741593555) 时，笔记本能下载，预览面板却是空白的。那一版前端还没有 `artifactPreviews`。只检查下载是否成功，发现不了这个问题。
+
+现在我会[用 Chromium 检查预览结果](https://github.com/deer-flow/deerflow-extension-notebook-preview/actions/runs/51613399013)。两个文件都经过 Gateway 上传，打开后都要能看到源代码。我还会把第一份文件显示的图片和笔记本里保存的 PNG 做逐字节比对。第二份文件里应该一张图也没有。
+
+[Registry 记录](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/notebook-preview.json)列出了已在注册流程中验证过的版本。如果想试试自己的笔记本，请使用 UTF-8 编码的 nbformat 4 文件，大小不超过 8 MiB。0.1.0 版支持静态 PNG 和文本。如果图表依赖 JavaScript、SVG 或交互式组件，分享前记得再存一份 PNG。

@@ -73,3 +73,4 @@ immediately after starting any deployment that is not loopback-only.
 - **Authentication gateway**: Configure a reverse proxy (e.g., nginx) and **enable strong pre-authentication**, blocking any unauthenticated access.
 - **Network isolation**: Where possible, place the agent and trusted devices in the **same dedicated VLAN**, isolated from other network devices.
 - **Stay updated**: Continue to follow DeerFlow's security feature updates.
+- **Computer Use isolation**: If you enable optional desktop automation, follow the consent lease, single-process, and remote-runtime isolation requirements in [Computer Use](computer-use.md).
