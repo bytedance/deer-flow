@@ -92,16 +92,18 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
 
     def _start_idle_checker(self) -> None:
         """Start the daemon thread that periodically cleans idle warm entries."""
-        if self._idle_checker_thread is not None and self._idle_checker_thread.is_alive():
-            return
+        with self._lock:
+            if self._idle_checker_thread is not None and self._idle_checker_thread.is_alive():
+                return
 
-        self._idle_checker_stop.clear()
-        self._idle_checker_thread = threading.Thread(
-            target=self._idle_checker_loop,
-            name=self._idle_checker_thread_name,
-            daemon=True,
-        )
-        self._idle_checker_thread.start()
+            self._idle_checker_stop.clear()
+            thread = threading.Thread(
+                target=self._idle_checker_loop,
+                name=self._idle_checker_thread_name,
+                daemon=True,
+            )
+            self._idle_checker_thread = thread
+            thread.start()
         logger.info("Started warm-pool idle checker thread (timeout: %ss)", self._config.get("idle_timeout", DEFAULT_IDLE_TIMEOUT))
 
     def _stop_idle_checker(self) -> None:
