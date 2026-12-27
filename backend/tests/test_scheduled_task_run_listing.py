@@ -3,10 +3,12 @@
 import pytest
 import pytest_asyncio
 from _scheduled_rows import create_task, durable_run, occurrence
+from sqlalchemy import event, func
 
 from deerflow.config.database_config import DatabaseConfig
-from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
+from deerflow.persistence.scheduled_task_runs import sql as run_sql
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 
 
@@ -44,6 +46,37 @@ async def test_run_numbers_match_the_safety_cap_count_and_skip_unlaunched_rows(r
     assert await runs.run_number("third") == 3
     assert await runs.run_number("trial") is None
     assert await runs.run_number("skipped") is None
+
+
+@pytest.mark.asyncio
+async def test_history_only_computes_run_numbers_for_the_requested_page(repos, monkeypatch):
+    sf, tasks, runs = repos
+    await create_task(tasks)
+    async with sf() as session:
+        session.add_all([occurrence(f"row-{n}", seq=n, status="failed" if n % 2 == 0 else "success") for n in range(1, 21)])
+        await session.commit()
+
+    # Count actual SQLite projection evaluations without relying on query text or timing.
+    observed = []
+
+    def observe(number):
+        observed.append(number)
+        return number
+
+    def install_probe(connection, *_):
+        connection.create_function("observe_number", 1, observe)
+
+    original = run_sql.run_number_expression
+    monkeypatch.setattr(run_sql, "run_number_expression", lambda row: func.observe_number(original(row)))
+    engine = get_engine().sync_engine
+    event.listen(engine, "checkout", install_probe)
+    try:
+        rows = await runs.list_by_task("task-1", status="failed", limit=2, offset=1)
+    finally:
+        event.remove(engine, "checkout", install_probe)
+
+    assert [row["run_number"] for row in rows] == [18, 16]  # count all launches, not just failures
+    assert sorted(observed) == [16, 18]
 
 
 @pytest.mark.asyncio

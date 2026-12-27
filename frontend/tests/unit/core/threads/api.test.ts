@@ -36,10 +36,25 @@ test("fetchThreadTokenUsage uses shared auth fetch without JSON GET headers", as
   });
 
   expect(fetchWithAuth).toHaveBeenCalledWith(
-    expect.stringContaining("/api/threads/thread-1/token-usage"),
+    expect.stringMatching(/\/api\/threads\/thread-1\/token-usage$/),
     {
       method: "GET",
     },
+  );
+});
+
+test("fetchThreadTokenUsage opts into active totals and forwards cancellation", async () => {
+  fetchWithAuth.mockResolvedValue({ ok: false, status: 403 });
+  const { fetchThreadTokenUsage } = await import("@/core/threads/api");
+  const { signal } = new AbortController();
+  await expect(
+    fetchThreadTokenUsage("a/b", { includeActive: true, signal }),
+  ).resolves.toBeNull();
+  expect(fetchWithAuth).toHaveBeenCalledWith(
+    expect.stringContaining(
+      "/api/threads/a%2Fb/token-usage?include_active=true",
+    ),
+    { method: "GET", signal },
   );
 });
 

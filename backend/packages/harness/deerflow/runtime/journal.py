@@ -10,6 +10,9 @@ Key design decisions:
   the first eligible user prompt. A worker paused before its first model call
   records that prompt from the admitted input during finalization.
 - on_chain_start with parent_run_id=None emits a run.start trace marking root invocation.
+- on_chain_end with parent_run_id=None captures the latest root output; the owning
+  worker publishes the single authoritative run.end after the durable terminal
+  commit, because a root invocation finishing does not prove the run succeeded.
 - on_llm_end emits llm.ai.response in checkpoint-aligned AIMessage.model_dump() format
 - Token usage accumulated in memory, written to RunRow on run completion
 - Caller identification via tags injection (lead_agent / subagent:{name} / middleware:{name})
@@ -35,6 +38,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.types import Command, StateSnapshot
 
 from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.skill_usage import MAX_SKILL_SNAPSHOT_CHARS, SKILL_USAGES_KEY
 from deerflow.runtime.events.catalog import (
     LLM_AI_RESPONSE_EVENT,
@@ -43,7 +47,6 @@ from deerflow.runtime.events.catalog import (
     LLM_TOOL_RESULT_EVENT,
     MEMORY_CONTEXT_EVENT,
     MIDDLEWARE_EVENT_PATTERN,
-    RUN_END_EVENT,
     RUN_ERROR_EVENT,
     RUN_START_EVENT,
 )
@@ -133,6 +136,12 @@ def _first_str(mapping: Any, *keys: str) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingLlmUsage:
+    model: str | None
+    reported_zero: bool
 
 
 @dataclass
@@ -415,8 +424,10 @@ class RunJournal(BaseCallbackHandler):
         # Per-model token accumulator
         self._tokens_by_model: dict[str, dict[str, int]] = {}
 
-        # Dedup: LangChain may fire on_llm_end multiple times for the same run_id
+        # Only the first positive token report for a LangChain run_id is final.
         self._counted_llm_run_ids: set[str] = set()
+        # Already counted calls that can still receive tokens on replay.
+        self._pending_llm_usage: dict[str, _PendingLlmUsage] = {}
         self._counted_external_source_ids: set[str] = set()
         self._counted_message_llm_run_ids: set[str] = set()
         self._llm_response_callers: dict[str, str] = {}
@@ -429,6 +440,11 @@ class RunJournal(BaseCallbackHandler):
         self._skill_usages: dict[str, dict[str, Any]] = {}
 
         # Convenience fields
+        # Latest root graph output. The worker publishes the authoritative
+        # ``run.end`` from this after the durable RunRow reaches a terminal
+        # status; a goal continuation can invoke the root graph again, so the
+        # last capture wins.
+        self._latest_root_outputs: Any = None
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
         self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
@@ -522,17 +538,25 @@ class RunJournal(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         # Nested chain ends fire for internal graph nodes; only the root chain
-        # represents the user-visible run lifecycle.
+        # represents the root invocation whose output becomes ``run.end``.
         if parent_run_id is not None:
             return
         self._reconcile_final_tool_messages(outputs)
-        self._put(
-            event_type=RUN_END_EVENT.event_type,
-            category=RUN_END_EVENT.category,
-            content=outputs,
-            metadata={"status": "success"},
-        )
+        # Capture only. A root invocation finishing is not proof that the
+        # Gateway run succeeded: goal continuation, delivery verification or a
+        # later finalization failure can settle the RunRow differently. The
+        # owning worker publishes the single authoritative ``run.end`` after
+        # the durable terminal commit.
+        self._latest_root_outputs = outputs
         self._flush_sync()
+
+    def latest_root_outputs(self) -> Any:
+        """Latest root graph output captured for this Gateway run.
+
+        Later root invocations under the same run (a goal continuation) replace
+        the previous value, so the worker publishes the final output.
+        """
+        return self._latest_root_outputs
 
     def record_step_limit_outcome(self, error: GraphRecursionError, completed: StateSnapshot | None) -> None:
         """Record the worker's resolved outcome using the usual root callback."""
@@ -659,6 +683,9 @@ class RunJournal(BaseCallbackHandler):
         response_events: list[dict] = []
         should_schedule_progress = False
         rid = str(run_id)
+        pending = self._pending_llm_usage.get(rid)
+        known_model = pending.model if pending else None
+        reported_zero = pending.reported_zero if pending else False
         callback_caller = self._identify_caller(tags)
         is_canonical_callback = rid not in self._counted_message_llm_run_ids
         caller = self._llm_response_callers.get(rid, callback_caller)
@@ -684,7 +711,8 @@ class RunJournal(BaseCallbackHandler):
             # callback returns, including nested token-detail mappings.
             usage_dict = deepcopy(dict(usage)) if usage else {}
             additional_kwargs = getattr(message, "additional_kwargs", None) or {}
-            if is_canonical_callback and isinstance(additional_kwargs, dict) and additional_kwargs.get("deerflow_error_fallback"):
+            is_fallback = isinstance(additional_kwargs, Mapping) and bool(additional_kwargs.get("deerflow_error_fallback"))
+            if is_canonical_callback and is_fallback:
                 self._had_llm_error_fallback = True
                 detail = additional_kwargs.get("error_detail")
                 reason = additional_kwargs.get("error_reason")
@@ -726,20 +754,34 @@ class RunJournal(BaseCallbackHandler):
                 )
             )
 
-            # Token accumulation (dedup by langchain run_id to avoid double-counting
-            # when the callback fires more than once for the same response)
-            if self._track_tokens:
+            # A call may have several generations or receive usage on a later callback.
+            if self._track_tokens and rid not in self._counted_llm_run_ids:
                 input_tk = usage_dict.get("input_tokens", 0) or 0
                 output_tk = usage_dict.get("output_tokens", 0) or 0
                 total_tk = usage_dict.get("total_tokens", 0) or 0
                 if total_tk == 0:
                     total_tk = input_tk + output_tk
-                if total_tk > 0 and rid not in self._counted_llm_run_ids:
+                per_call_model = _first_str(getattr(message, "response_metadata", None), "model_name", "model")
+                if total_tk == 0 and not is_fallback:
+                    # Model, usage and answer may arrive on different generations.
+                    known_model = known_model or per_call_model
+                    reported_zero = reported_zero or bool(usage_dict)
+                    if pending is None:
+                        if is_empty_stop_response(message):
+                            continue
+                        self._llm_call_count += 1
+                    updated = _PendingLlmUsage(known_model, reported_zero)
+                    if updated != pending:
+                        pending = updated
+                        self._pending_llm_usage[rid] = pending
+                        should_schedule_progress = True
+                elif total_tk > 0:
+                    if self._pending_llm_usage.pop(rid, None) is None:
+                        self._llm_call_count += 1
                     self._counted_llm_run_ids.add(rid)
                     self._total_input_tokens += input_tk
                     self._total_output_tokens += output_tk
                     self._total_tokens += total_tk
-                    self._llm_call_count += 1
 
                     if caller.startswith("subagent:"):
                         self._subagent_tokens += total_tk
@@ -748,12 +790,8 @@ class RunJournal(BaseCallbackHandler):
                     else:
                         self._lead_agent_tokens += total_tk
 
-                    # Per-model bucket
-                    response_metadata = getattr(message, "response_metadata", None) or {}
-                    per_call_model: str | None = None
-                    if isinstance(response_metadata, Mapping):
-                        per_call_model = response_metadata.get("model_name") or response_metadata.get("model")
-                    self._record_model_usage(per_call_model, input_tk, output_tk, total_tk, self._extract_cache_read(usage_dict))
+                    # A usage-only replay may omit the original model name.
+                    self._record_model_usage(per_call_model or known_model, input_tk, output_tk, total_tk, self._extract_cache_read(usage_dict))
 
                     should_schedule_progress = True
 
@@ -1558,6 +1596,11 @@ class RunJournal(BaseCallbackHandler):
             bucket["cache_read_tokens"] = bucket.get("cache_read_tokens", 0) + cache_read_tokens
 
     @staticmethod
+    def _add_missing_usage(by_model: dict[str, dict[str, int]], model: str) -> None:
+        bucket = by_model.setdefault(model, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+        bucket["missing_usage_calls"] = bucket.get("missing_usage_calls", 0) + 1
+
+    @staticmethod
     def _extract_cache_read(usage_dict: dict) -> int:
         """Prompt-cache-hit input tokens from LangChain's normalized usage."""
         details = usage_dict.get("input_token_details") or {}
@@ -1615,8 +1658,7 @@ class RunJournal(BaseCallbackHandler):
             if count_call:
                 self._llm_call_count += 1
             if usage_missing:
-                bucket = self._tokens_by_model.setdefault(record.get("model_name") or "unknown", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
-                bucket["missing_usage_calls"] = bucket.get("missing_usage_calls", 0) + 1
+                self._add_missing_usage(self._tokens_by_model, record.get("model_name") or "unknown")
             self._total_input_tokens += input_tk
             self._total_output_tokens += output_tk
             self._total_tokens += total_tk
@@ -1940,6 +1982,7 @@ class RunJournal(BaseCallbackHandler):
         self._progress_dirty = False
         self._tokens_by_model.clear()
         self._counted_llm_run_ids.clear()
+        self._pending_llm_usage.clear()
         self._counted_external_source_ids.clear()
         self._counted_message_llm_run_ids.clear()
         self._llm_response_callers.clear()
@@ -1952,6 +1995,7 @@ class RunJournal(BaseCallbackHandler):
         self._produced_artifacts.clear()
         self._produced_artifact_keys.clear()
         self._last_ai_msg = None
+        self._latest_root_outputs = None
         self._first_human_msg = None
         self._llm_error_fallback_message = None
 
@@ -2066,6 +2110,12 @@ class RunJournal(BaseCallbackHandler):
 
     def get_completion_data(self) -> dict:
         """Return accumulated token and message data for run completion."""
+        by_model = {model: dict(usage) for model, usage in self._tokens_by_model.items()}
+        # A late report can resolve a missing call, even under a different
+        # model name. Apply pending markers only to this snapshot.
+        for pending in self._pending_llm_usage.values():
+            if not pending.reported_zero:
+                self._add_missing_usage(by_model, pending.model or "unknown")
         return {
             "total_input_tokens": self._total_input_tokens,
             "total_output_tokens": self._total_output_tokens,
@@ -2074,7 +2124,7 @@ class RunJournal(BaseCallbackHandler):
             "lead_agent_tokens": self._lead_agent_tokens,
             "subagent_tokens": self._subagent_tokens,
             "middleware_tokens": self._middleware_tokens,
-            "token_usage_by_model": {model: dict(usage) for model, usage in self._tokens_by_model.items()},
+            "token_usage_by_model": by_model,
             "message_count": self._msg_count,
             "last_ai_message": self._last_ai_msg,
             "first_human_message": self._first_human_msg,

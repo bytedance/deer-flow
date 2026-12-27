@@ -193,6 +193,35 @@ async def test_generic_tool_uses_run_snapshot_and_validates_source_artifact(monk
 
 
 @pytest.mark.asyncio
+async def test_knowledge_proof_requires_a_matching_caller():
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.knowledge.tools import knowledge_search_tool
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id
+
+    provider = install_provider({"search"})
+    config = AppConfig(
+        tools=[ToolConfig(name="knowledge_search", group="knowledge", use=GENERIC_KNOWLEDGE_TOOL, provider="test")],
+        sandbox={"use": "example.remote:Sandbox"},
+    )
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([knowledge_search_tool], handle_tool_errors=False))
+    graph.add_edge(START, "tools")
+    compiled = graph.compile()
+    message = AIMessage(content="", tool_calls=[{"name": "knowledge_search", "args": {"query": "lookup"}, "id": "lookup", "type": "tool_call"}])
+    with bind_authenticated_user("default"):
+        for owner in ("default", None, "alice"):
+            await compiled.ainvoke({"messages": [message]}, context={"app_config": config, "user_id": owner})
+            assert get_authenticated_user_id() == "default"
+    contexts = [call.kwargs["context"] for call in provider.search_scoped.await_args_list]
+    assert [(ctx.user_id, ctx.authenticated_user_id) for ctx in contexts] == [("default", "default"), ("default", None), ("alice", None)]
+
+
+@pytest.mark.asyncio
 async def test_generic_tool_keeps_run_config_and_authenticated_identity(monkeypatch):
     from deerflow.config.app_config import AppConfig
     from deerflow.config.sandbox_config import SandboxConfig
@@ -363,33 +392,6 @@ def test_lightrag_accepts_only_nonfiltering_scopes(mode):
     config.get_tool_config = lambda _: SimpleNamespace(use="deerflow.community.lightrag.tools:knowledge_search_tool")
     graph_input = {"messages": [HumanMessage(content="q", additional_kwargs={"knowledge_scope": {"version": 1, "mode": mode}})]}
     assert admit_message_knowledge_scope(graph_input, assistant_id="lead_agent", app_config=config, agent_config=None) == {"version": 1, "mode": mode}
-
-
-@pytest.mark.asyncio
-async def test_packaged_provider_catalog_scope_and_sources(monkeypatch):
-    from pathlib import Path
-
-    from deerflow.extensions import load_extensions
-    from deerflow.extensions.loader import ExtensionSpec
-    from deerflow.knowledge import KnowledgeRequestContext, format_result, sources_from_messages
-    from deerflow.knowledge.providers import resolve_knowledge_provider
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/deerflow-extension-knowledge"))
-    loaded, diagnostics = load_extensions([ExtensionSpec(use="deerflow_extension_knowledge:install")])
-    assert diagnostics == []
-    provider = resolve_knowledge_provider(provider_config("synthetic-example"), extensions=loaded)
-    context = KnowledgeRequestContext(user_id="alice", agent_name="lead_agent")
-    catalog = await provider.catalog(context=context, page=1, page_size=20, search="")
-    dataset = catalog.items[0]
-    documents = await provider.documents(dataset.id, context=context, page=1, page_size=20, search="")
-    scope = {"version": 1, "mode": "selected", "dataset_ids": [dataset.id], "document_filters": [{"dataset_id": dataset.id, "document_ids": [documents.items[0].id]}]}
-    result = await search_provider(provider, "Cedar", scope=scope, user_id="alice", agent_name="lead_agent")
-    content, artifact = format_result(result)
-    sources = sources_from_messages([{"type": "tool", "content": content, "artifact": artifact}])
-    assert len(sources) == 1 and sources[0].provider == "synthetic-example"
-    assert sources[0].page is None and sources[0].url is None
-    with pytest.raises(PermissionError):
-        await search_provider(provider, "Cedar", scope={"version": 1, "mode": "selected", "dataset_ids": ["missing"]}, user_id="alice", agent_name="lead_agent")
 
 
 @pytest.mark.asyncio

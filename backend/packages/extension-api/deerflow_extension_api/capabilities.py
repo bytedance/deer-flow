@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from deerflow_extension_api.contracts import RunEventStoreFactory
@@ -24,6 +26,28 @@ class RunEventStoreRegistry(Protocol):
     def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
         """Supporting hosts return True or raise ValueError explaining a rejected name."""
         return False
+
+
+#: Returns one document as Markdown text and raises when it cannot.
+#:
+#: Synchronous on purpose: the host calls it from a worker thread, and from a
+#: new event loop on some paths, so state shared between calls must not belong
+#: to one loop. Calls can overlap. The host cannot stop a running conversion,
+#: so the converter limits its own time and memory.
+DocumentConverter = Callable[[Path], str]
+
+
+@runtime_checkable
+class DocumentConverterRegistry(Protocol):
+    """Register converters for upload formats the host does not read itself."""
+
+    def document_converter(self, name: str, suffixes: Sequence[str], convert: DocumentConverter) -> None:
+        """Convert files with these lowercase suffixes (``".hwp"``) to Markdown.
+
+        A supporting host raises ``ValueError`` for a malformed name or suffix,
+        a suffix it converts itself, or a name or suffix already registered.
+        """
+        return None
 
 
 class CapabilityUnavailableError(HostCapabilityError):

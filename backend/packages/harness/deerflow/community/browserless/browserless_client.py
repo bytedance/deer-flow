@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote, quote_plus
 
 import httpx
@@ -9,6 +9,20 @@ import httpx
 from deerflow.community.provider_credentials import redact_secret
 
 logger = logging.getLogger(__name__)
+
+
+class BrowserlessHTTPFailure(str):
+    """Keep the client string contract while carrying the Browserless response status."""
+
+    status_code: int
+
+    def __new__(cls, message: str, status_code: int) -> Self:
+        failure = super().__new__(cls, message)
+        failure.status_code = status_code
+        return failure
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.status_code
 
 
 @dataclass(frozen=True)
@@ -107,6 +121,10 @@ class BrowserlessClient:
                 if encoded != self.token:
                     text = redact_secret(text, encoded)
         return text
+
+    def _http_failure(self, response: httpx.Response) -> BrowserlessHTTPFailure:
+        message = f"Error: Browserless HTTP {response.status_code}: {self.redact(response.text)[:200]}"
+        return BrowserlessHTTPFailure(message, response.status_code)
 
     def _target_status_headers(self, headers: Any) -> tuple[str, str]:
         """Validate ``X-Response-Code`` and redact ``X-Response-Status`` at the client boundary."""
@@ -233,7 +251,7 @@ class BrowserlessClient:
                 )
 
                 if code != 200:
-                    return f"Error: Browserless HTTP {code}: {self.redact(resp.text)[:200]}"
+                    return self._http_failure(resp)
 
                 html = resp.text
                 if not html or not html.strip():
@@ -330,7 +348,7 @@ class BrowserlessClient:
                 )
 
                 if code != 200:
-                    return f"Error: Browserless HTTP {code}: {self.redact(resp.text)[:200]}"
+                    return self._http_failure(resp)
 
                 content = resp.content
                 if not content:

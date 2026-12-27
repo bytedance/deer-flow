@@ -68,6 +68,11 @@ dev = [
     "blockbuster>=1.5.26,<1.6",
     "hypothesis>=6.100,<7",
     "jsonschema>=4.26.0",
+    # Only docker/provisioner/app.py and the provisioner tests import the
+    # Kubernetes client; the provisioner image installs it directly. Keeping it
+    # in the dev group lets those tests run without forcing it onto every
+    # deerflow-harness install.
+    "kubernetes>=30.0.0",
     "prompt-toolkit>=3.0.0",
     "pytest>=9.0.3",
     "pytest-asyncio>=1.3.0",

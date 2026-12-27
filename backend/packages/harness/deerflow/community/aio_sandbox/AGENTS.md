@@ -1,9 +1,7 @@
 # AIO sandbox provider (`deerflow/community/aio_sandbox/`)
 
-The container sandbox provider: local Docker and Apple Container, and remote Pods
-through the provisioner. It creates, reuses, quarantines and destroys sandboxes,
-and runs commands in them. General sandbox rules are in the
-[sandbox guide](../../sandbox/AGENTS.md).
+AIO manages sandbox lifecycles and commands on local Docker and Apple Container
+or remote Pods via the provisioner. See the [sandbox guide](../../sandbox/AGENTS.md).
 
 ## Verify
 
@@ -15,42 +13,37 @@ make test-blocking-io
 
 ## Ownership across Gateways
 
-- **The ownership lease answers "who reaps this sandbox", not "who may use it".**
-  Authorization is a separate check.
-- **The store fails closed in both directions.** An unreadable owner is not
-  adopted, and an unconfirmed release is not treated as released.
-- **A delete marker is held for the whole stop**, so that a peer cannot adopt a
-  sandbox that is being destroyed. Adoption is a promotion of an existing record,
-  and a sandbox is active or warm, never both.
-- **The lease excludes peers, not this process.** Exclusion inside one process
-  comes from the local teardown reservation and the acquire epoch. Check again
-  after every round trip to the store.
-- **Renewal does not depend on `idle_timeout`.** A lapsed lease and a lost lease
-  are different results of `renew()`; keep them apart.
-- **The `memory` store is for a single instance.** Gateways that share containers
-  share the store and `DEER_FLOW_HOME`, which holds the quarantine records.
-- **`get()` never performs storage I/O.** It runs on hot paths.
+- **Ownership controls reaping.** Check authorization separately.
+- **Fail closed** if the store cannot confirm ownership or release.
+- **Hold the delete marker throughout teardown** to block peer adoption.
+  Promote the existing record on adoption. Keep active and warm states exclusive.
+- **Leases exclude peers.** Within a process, recheck the teardown reservation
+  and acquire epoch after every store call.
+- **Renew independently of `idle_timeout`.** Distinguish lapsed leases from
+  leases lost to peers.
+- **Use `memory` only for one instance.** Gateways sharing containers must
+  share both the ownership store and `DEER_FLOW_HOME` for quarantine records.
+- **Keep `get()` free of storage I/O.** It runs on hot paths.
 
 ## Absence, quarantine and reuse
 
-- **Only a confirmed absence retires a record.** An accepted DELETE, a discovery
-  that returns nothing, a stopped container or a failed probe proves nothing. A
-  probe failure raises. The remote proof inspects the Pod, because the status
-  route returns 404 when only the Service is missing.
-- **An unknown generation is fenced.** A quarantine record is bound to the
-  container ID or Pod UID, and a failed stop, a lease expiry or a Gateway restart
-  never clears it.
-- **An implicit-shell fence lasts for the container's lifetime**, also after a
-  successful recovery session. The container is recycled once no execution
-  holds it.
-- **A port reservation is returned only when creation definitely did not
-  happen.** In restricted mode the proxy can already own the port, so a failed
-  sandbox CLI call does not prove that. Compare the reservation token before you
-  release, so a late failure cannot free a successor's port.
-- **A broker capability failure is unknown, not a negative.** Cache successful
-  observations only. An attested mode of a running Pod outranks a failed
-  deployment-level probe, and a policy change never stops a live peer's Pod.
-- **Locks never cover network I/O or slow cleanup.**
+- **For remote cold adoption**, probe the endpoint, take ownership, then
+  recheck Pod UID, readiness and Service binding before publishing the client.
+- **Discovery and enumeration stay read-only** even on policy or network mismatch.
+- **Retire records only on confirmed absence.** An accepted DELETE, empty
+  discovery or stopped container is insufficient. Raise on probe failure.
+  Check Pod presence separately because a missing Service also returns 404.
+- **Fence unknown generations.** Bind quarantine to the container ID or Pod UID.
+  Keep it across failed stops, lease expiry and Gateway restarts.
+- **Implicit-shell fences last for the container's lifetime**, even after a
+  successful recovery session. Recycle it once all executions release it.
+- **Release a port only after ruling out creation and matching the reservation
+  token.** The restricted-mode proxy may own it despite CLI failure. A stale
+  token could free a successor's port.
+- **Cache only successful broker probes.** A failed deployment probe leaves
+  capability unknown. Trust a running Pod's attested mode and preserve a live
+  peer's Pod on policy changes.
+- **Keep network I/O and slow cleanup outside locks.**
 
 ## Commands
 
@@ -59,8 +52,8 @@ make test-blocking-io
   `exec < /dev/null` to give the command an immediate EOF. Do not wrap the command
   in a brace group or `eval`: that changes top-level parsing, `PIPESTATUS` and
   `ERR` traps.
-- **Execution is never retried.** A command may have had effects. Missing command
-  state or a missing cleanup receipt quarantines the sandbox.
+- **Never replay commands.** Recycle if polling loses command status or if
+  neither termination nor cleanup is confirmed. A terminal result permits reuse.
 - **Cleanup markers support cooperative cleanup.** They do not isolate hostile
   code.
 - **Cleanup interrupts the marked process groups before it terminates them.**
@@ -93,10 +86,8 @@ make test-blocking-io
   room for pending approvals. A surfaced undecided row is a card the user is
   looking at and survives pruning, and a policy-database failure still returns
   a denial rather than closing the connection.
-- **Discovery and enumeration are read-only**, also when the policy or network
-  mode does not match. Only the provider replaces a sandbox, under the teardown
-  reservation and the cross-instance lease. The sandbox, its sidecar and both
-  networks are destroyed together.
+- **Only the provider replaces runtimes**, under local teardown reservations and
+  the cross-instance lease. Destroy the sandbox, sidecar and both networks together.
 
 ## Shutdown
 

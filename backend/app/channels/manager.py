@@ -1048,33 +1048,24 @@ def _thread_channel_metadata(msg: InboundMessage) -> dict[str, Any]:
 
 
 def _extract_text_content(content: Any) -> str:
-    """Extract text from a streaming payload content field."""
+    """Read visible assistant text. Reasoning blocks can also carry a text field."""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, Mapping):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-                else:
-                    nested = block.get("content")
-                    if isinstance(nested, str):
-                        parts.append(nested)
-        return "".join(parts)
-    if isinstance(content, Mapping):
-        for key in ("text", "content"):
-            value = content.get(key)
-            if isinstance(value, str):
-                return value
-    return ""
+    parts: list[str] = []
+    for block in content if isinstance(content, list) else (content,):
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, Mapping) and block.get("type") in (None, "text", "output_text"):
+            for key in ("text", "content"):
+                value = block.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+                    break
+    return "".join(parts)
 
 
 def _merge_stream_text(existing: str, chunk: str) -> str:
-    """Merge either delta text or cumulative text into a single snapshot."""
+    """Handle assistant payloads that may contain cumulative text."""
     if not chunk:
         return existing
     if not existing:
@@ -1082,12 +1073,7 @@ def _merge_stream_text(existing: str, chunk: str) -> str:
     # Cumulative re-delivery: strictly longer and starts with existing.
     if len(chunk) > len(existing) and chunk.startswith(existing):
         return chunk
-    # Everything else is a delta — always append, even when the delta
-    # happens to match the buffer suffix (e.g. 'hel' + 'l') or equals
-    # the buffer (CJK reduplication: '谢' + '谢' = '谢谢'). Channels feed
-    # only delta ('messages-tuple') events to this function; 'values'
-    # snapshots are consumed via a separate branch, so a same-content
-    # delta (chunk == existing) still represents a fresh token to keep.
+    # Equal or suffix-matching text can still be a new token, e.g. '谢' + '谢'.
     return existing + chunk
 
 
@@ -1205,7 +1191,8 @@ def _accumulate_stream_text(
     if not isinstance(payload, Mapping):
         return None, current_message_id
 
-    if not _is_assistant_stream_type(_stream_payload_type(payload)):
+    payload_type = _stream_payload_type(payload)
+    if not _is_assistant_stream_type(payload_type):
         return None, current_message_id
 
     text = _extract_text_content(payload.get("content"))
@@ -1215,7 +1202,13 @@ def _accumulate_stream_text(
         return None, current_message_id
 
     message_id = _extract_stream_message_id(payload, metadata) or current_message_id or "__default__"
-    buffers[message_id] = _merge_stream_text(buffers.get(message_id, ""), text)
+    existing = buffers.get(message_id, "")
+    # AIMessageChunk is a delta even when it starts with the entire buffer ("1" + "12" = "112").
+    buffers[message_id] = existing + text if payload_type == "AIMessageChunk" else _merge_stream_text(existing, text)
+    # Keep formatting for the next token. Whitespace alone must not revive
+    # an earlier buffer after a values frame corrected that same message.
+    if text.isspace():
+        return None, message_id
     return buffers[message_id], message_id
 
 
@@ -3659,6 +3652,8 @@ class ChannelManager:
         streamed_buffers: dict[str, str] = {}
         current_message_id: str | None = None
         latest_text = ""
+        text_after_values = False
+        stream_ended = False
         last_published_text = ""
         last_published_len = 0
         last_publish_at = 0.0
@@ -3696,6 +3691,9 @@ class ChannelManager:
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
                     if accumulated_text:
                         latest_text = accumulated_text
+                        text_after_values = True
+                elif event == "end":
+                    stream_ended = True
                 elif event == "error":
                     error_data = data if isinstance(data, dict) else {}
                     logger.warning(
@@ -3713,6 +3711,7 @@ class ChannelManager:
                     replay_gap = True
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
+                    text_after_values = False
                     # Clarification text is only in the values snapshot;
                     # publish it so the user sees the question mid-stream.
                     if _has_current_turn_clarification(data):
@@ -3767,9 +3766,14 @@ class ChannelManager:
                 _note_run_error(stream_error)
             if replay_gap and last_values is None and not latest_text and stream_error is None:
                 last_values = await self._admitted_turn(client, msg, thread_id)
-            result = last_values if last_values is not None else {"messages": [{"type": "ai", "content": latest_text}]}
-            response_text = _extract_response_text(result, thread_id=thread_id)
+            result = last_values if last_values is not None else {}
             pending_clarification = _has_current_turn_clarification(result)
+            # Only the Gateway's end frame confirms completion. Cancellation
+            # and early EOF can both reach this point without a stream error.
+            if last_values is None or (stream_ended and text_after_values and not pending_clarification and stream_error is None and not replay_gap):
+                response_text = latest_text
+            else:
+                response_text = _extract_response_text(result, thread_id=thread_id)
             artifacts = _extract_artifacts(result, thread_id=thread_id)
             # Reuse the storage owner resolved by _handle_chat so artifact delivery
             # matches the upload bucket and we avoid re-running _safe_user_id_for_run

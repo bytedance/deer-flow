@@ -23,6 +23,7 @@ from deerflow_extension_api import (
     AgentScope,
     CapabilityLookup,
     CapabilityUnavailableError,
+    DocumentConverterRegistry,
     ExtensionData,
     ExtensionInstall,
     ExtensionRegistry,
@@ -213,6 +214,7 @@ def _assert_protocol_has_defaults(protocol: type, *, expects_not_implemented: bo
     "protocol",
     [
         CapabilityLookup,
+        DocumentConverterRegistry,
         ExtensionRegistry,
         ExtensionService,
         MiddlewareContributor,
@@ -326,6 +328,8 @@ def test_gateway_contribution_points_are_part_of_the_public_surface():
     for name in (
         "CapabilityLookup",
         "CapabilityUnavailableError",
+        "DocumentConverter",
+        "DocumentConverterRegistry",
         "RunEventStoreRegistry",
         "TestRegistry",
         "lookup_capability",
@@ -455,7 +459,7 @@ def test_runtime_api_version_matches_the_installed_contract_package():
     """Every additive contract slice bumps both gates together."""
     from importlib.metadata import version
 
-    assert API_VERSION == "0.2.15"
+    assert API_VERSION == "0.2.16"
     assert API_VERSION == version("deerflow-extension-api")
 
 
@@ -563,6 +567,24 @@ def test_registry_double_can_supply_a_custom_capability():
     assert registry.run_event_store_factories == {}
 
 
+def test_registry_double_records_document_converters_only_when_asked():
+    assert lookup_capability(TestRegistry(), DocumentConverterRegistry) is None
+    assert lookup_capability(TestRegistry(run_event_stores=True), DocumentConverterRegistry) is None
+
+    registry = TestRegistry(document_converters=True)
+    converters = require_capability(registry, DocumentConverterRegistry)
+    assert converters.document_converter("demo", [".hwp", ".hwpx"], str) is None
+    assert registry.document_converters == {"demo": ((".hwp", ".hwpx"), str)}
+    with pytest.raises(ValueError, match="Duplicate.*demo"):
+        converters.document_converter("demo", [".rtf"], str)
+    with pytest.raises(ValueError, match=r"\.hwpx.*already"):
+        converters.document_converter("other", [".odt", ".hwpx"], str)
+    # As the host does: an install test must not pass what loading refuses.
+    with pytest.raises(ValueError, match="'twice' lists a suffix twice"):
+        converters.document_converter("twice", [".odt", ".odt"], str)
+    assert list(registry.document_converters) == ["demo"]
+
+
 def test_registry_double_works_with_only_the_contract_package_and_stdlib():
     import subprocess
     import sys
@@ -572,9 +594,10 @@ def test_registry_double_works_with_only_the_contract_package_and_stdlib():
     script = """
 import sys
 sys.path.insert(0, sys.argv[1])
-from deerflow_extension_api import RunEventStoreRegistry, TestRegistry, require_capability
-stores = require_capability(TestRegistry(run_event_stores=True), RunEventStoreRegistry)
-stores.run_event_store("demo", str)
+from deerflow_extension_api import DocumentConverterRegistry, RunEventStoreRegistry, TestRegistry, require_capability
+registry = TestRegistry(run_event_stores=True, document_converters=True)
+require_capability(registry, RunEventStoreRegistry).run_event_store("demo", str)
+require_capability(registry, DocumentConverterRegistry).document_converter("demo", [".hwp"], str)
 """
     subprocess.run([sys.executable, "-I", "-S", "-c", script, str(package)], check=True)
 

@@ -27,6 +27,7 @@ from deerflow.runtime.events.terminal import (
     RecoveryTerminalTargetConsumed,
     TerminalEventConfirmation,
     confirm_terminal_event,
+    publish_run_end,
 )
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.user_context import AUTO
@@ -482,3 +483,32 @@ async def test_recovery_target_propagates_cancellation_after_consumption(monkeyp
         await publisher.publish(target)
     with pytest.raises(RecoveryTerminalTargetConsumed):
         await publisher.publish(target)
+
+
+@pytest.mark.asyncio
+async def test_publish_run_end_is_an_idempotent_singleton(stores):
+    """Rewriting the terminal frame keeps the first content, not the retry."""
+    first = await publish_run_end(stores.first, thread_id="thread", run_id="run", user_id="alice", status="success", content={"invocation": 1})
+    second = await publish_run_end(stores.first, thread_id="thread", run_id="run", user_id="alice", status="success", content={"invocation": 2})
+    events = await stores.first.list_events("thread", "run", user_id="alice")
+    assert first is not None
+    assert second is not None and second["seq"] == first["seq"]
+    assert len(events) == 1
+    assert events[0]["content"] == {"invocation": 1}
+    assert events[0]["metadata"]["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_publish_run_end_skips_a_paused_run(stores):
+    """``waiting_for_input`` continues later, so no end is published for it."""
+    assert await publish_run_end(stores.first, thread_id="thread", run_id="run", user_id="alice", status="waiting_for_input") is None
+    assert await stores.first.list_events("thread", "run", user_id="alice") == []
+
+
+@pytest.mark.asyncio
+async def test_publish_run_end_defaults_to_an_empty_content_payload(stores):
+    await publish_run_end(stores.first, thread_id="thread", run_id="run", user_id="alice", status="interrupted")
+    events = await stores.first.list_events("thread", "run", user_id="alice")
+    assert len(events) == 1
+    assert events[0]["content"] == {}
+    assert events[0]["metadata"]["status"] == "interrupted"

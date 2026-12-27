@@ -218,7 +218,7 @@ async def revoke_worker_task(task_id: str, request: Request):
 
 @router.get("/{task_id}/artifacts")
 @require_permission("threads", "read")
-async def list_worker_artifacts(task_id: str, request: Request, limit: int = Query(100, ge=1, le=100), offset: int = Query(0, ge=0)):
+async def list_worker_artifacts(task_id: str, request: Request, limit: int = Query(100, ge=1, le=100), offset: int = Query(0, ge=0, le=2**63 - 1)):
     service, owner, _runs = worker_context(request)
     try:
         return await service.repo.list_artifacts(owner, task_id, limit=limit, offset=offset)

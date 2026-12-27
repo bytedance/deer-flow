@@ -5,24 +5,38 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 ORIGINAL_USER_CONTENT_KEY = "original_user_content"
 _UPLOAD_PREAMBLE = re.compile(r"<(current_uploads|uploaded_files)>[\s\S]*?</\1>\s*")
 SUMMARY_MESSAGE_NAME = "summary"
 SUBAGENT_RESULT_MESSAGE_NAME = "subagent-result"
 
+
+def find_tool_dispatch_message_id(state: object, tool_call_id: str) -> str | None:
+    """Find the issuing message in the tool invocation's state snapshot."""
+    if not tool_call_id:
+        return None
+    messages = state.get("messages") if isinstance(state, Mapping) else getattr(state, "messages", None)
+    for message in reversed(messages or ()):
+        if isinstance(message, AIMessage) and any(isinstance(call, dict) and call.get("id") == tool_call_id for call in message.tool_calls or ()):
+            return message.id if isinstance(message.id, str) and message.id else None
+    return None
+
+
 #: Names of transient HumanMessages a middleware appends to one model request
-#: (progress, loop and budget hints). They never enter graph state, so helpers
+#: (progress, loop, budget and final-turn hints). They never enter graph state, so helpers
 #: that also inspect request copies must not mistake them for caller input.
 PROGRESS_HINT_MESSAGE_NAME = "progress_hint"
 LOOP_WARNING_MESSAGE_NAME = "loop_warning"
 BUDGET_WARNING_MESSAGE_NAME = "budget_warning"
+FINAL_TURN_MESSAGE_NAME = "final_turn_notice"
 SYNTHETIC_HINT_MESSAGE_NAMES = frozenset(
     {
         PROGRESS_HINT_MESSAGE_NAME,
         LOOP_WARNING_MESSAGE_NAME,
         BUDGET_WARNING_MESSAGE_NAME,
+        FINAL_TURN_MESSAGE_NAME,
     }
 )
 

@@ -2159,6 +2159,12 @@ class LocalContainerBackend(SandboxBackend):
         Containers without a usable port mapping are still included with an
         empty sandbox URL and ``requires_replacement=True`` so startup
         reconciliation can remove them only after ownership fencing.
+
+        Returns an empty list only after an enumeration that succeeded and
+        found no matching sandbox. Raises ``RuntimeError`` when the runtime
+        cannot be enumerated, and when restricted mode cannot verify a
+        sandbox's persisted network policy; callers never mistake either
+        failure for an empty fleet.
         """
         # Step 1: enumerate container names via docker ps
         try:
@@ -2179,18 +2185,11 @@ class LocalContainerBackend(SandboxBackend):
             )
             if result.returncode != 0:
                 stderr = (result.stderr or "").strip()
-                logger.warning(
-                    "Failed to list running containers with %s ps (returncode=%s, stderr=%s)",
-                    self._runtime,
-                    result.returncode,
-                    stderr or "<empty>",
-                )
-                return []
+                raise RuntimeError(f"Failed to list running containers with {self._runtime} ps (returncode={result.returncode}, stderr={stderr or '<empty>'})")
             if not result.stdout.strip():
                 return []
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
-            logger.warning(f"Failed to list running containers: {e}")
-            return []
+            raise RuntimeError(f"Failed to list running containers: {e}") from e
 
         # Filter to names matching our exact prefix (docker filter is substring-based)
         container_names = [name.strip() for name in result.stdout.strip().splitlines() if name.strip().startswith(self._container_prefix + "-")]
@@ -2204,8 +2203,7 @@ class LocalContainerBackend(SandboxBackend):
         try:
             inspections = self._batch_inspect(container_names, strict=True)
         except RuntimeError as e:
-            logger.warning("Failed to inspect running sandbox resources: %s", e)
-            return []
+            raise RuntimeError(f"Failed to inspect running sandbox resources: {e}") from e
 
         persisted_modes: dict[str, str | None] = {}
         for container_name in container_names:
@@ -2221,15 +2219,15 @@ class LocalContainerBackend(SandboxBackend):
                 try:
                     inspections.update(self._batch_inspect(proxy_names, strict=True))
                 except RuntimeError as e:
-                    logger.warning("Failed to inspect running sandbox proxy resources: %s", e)
-                    return []
+                    raise RuntimeError(f"Failed to inspect running sandbox proxy resources: {e}") from e
 
         infos: list[SandboxInfo] = []
         sandbox_host = _normalize_sandbox_host_for_url(os.environ.get("DEER_FLOW_SANDBOX_HOST", "localhost"))
         for container_name in container_names:
             data = inspections.get(container_name)
             if data is None:
-                # Container disappeared between ps and inspect, or inspect failed
+                # The container disappeared between ps and inspect. A strict
+                # inspect that failed raised above; this is a confirmed absence.
                 continue
             sandbox_id = container_name[len(self._container_prefix) + 1 :]
             persisted_mode = persisted_modes.get(container_name)
@@ -2248,8 +2246,10 @@ class LocalContainerBackend(SandboxBackend):
                 try:
                     resource_status = self._restricted_resources_status(sandbox_id, inspections=inspections)
                 except RuntimeError as e:
-                    logger.warning("Could not verify persisted network policy for sandbox %s during reconciliation: %s", sandbox_id, e)
-                    continue
+                    # A probe failure proves nothing about the sandbox, so the
+                    # enumeration cannot be reported as complete. Omitting it
+                    # would let reconciliation drain its grace timer.
+                    raise RuntimeError(f"Failed to verify persisted network policy for sandbox {sandbox_id} during enumeration: {e}") from e
                 if resource_status != "compatible":
                     requires_replacement = True
                     host_port = None
