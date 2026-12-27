@@ -45,13 +45,10 @@ make test-blocking-io
   via `clock_timestamp()`. Hold the source saver lock on single connections.
 - Keep runs active through duration writes. Rollback after `interrupted` needs a matching request and live lease.
   Fence post-commit goal cleanup and interrupted titles by the new `checkpoint_write` reservation's run identity.
-- Only top-level Gateway `task` writers in the app's SQLite file can close.
-  Register before writing. On clean stream exit, seal and drain calls and commits while registered.
-  Check acknowledged counts. Keep [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
-  and inventory digest. Block peers until rollback succeeds.
-  Both closure and the standalone inventory must compare complete decoded
-  identity keys and values in Python, preserving duplicate top-level keys.
-  Clones share a writer. Scope delta keys by allowlist and keep the thread prefix.
+- Only top-level Gateway `task` writers in the app's SQLite file can close. Register before writing.
+  On clean exit, seal and drain calls and commits. Check write counts. Match full ID keys and values in Python.
+  Keep [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards) and inventory digest.
+  Block peers until rollback succeeds. Clones share a writer. Allowlist delta keys and retain the thread prefix.
 
 ## Admission and terminal commit
 
