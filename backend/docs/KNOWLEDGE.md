@@ -269,9 +269,10 @@ Oversized dependency-aware history is projected off the async event loop.
 Other results use the existing citation pruning.
 Subagents accumulate at most 100 validated sources across values frames before
 terminal publication, surviving compaction. Ordinary `task` forwards only
-sources whose handles appear in the child report, with a bounded evidence
-appendix. Existing native RAGFlow durable batch forwarding is retained;
-shared-contract durable batch forwarding is outside this phase.
+sources with complete citation links in the child report. Incomplete links
+consume no space in the bounded evidence appendix. Existing native RAGFlow
+durable batch forwarding is retained; shared-contract durable batch forwarding
+is outside this phase.
 The accumulator scans only the changed history suffix, restarting at changed
 prefixes after compaction; null messages are treated as empty frames. The
 frontend caches validation by immutable message object in a WeakMap, so repeated

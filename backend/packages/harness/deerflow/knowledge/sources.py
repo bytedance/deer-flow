@@ -374,12 +374,13 @@ def forward_sources(report: str, raw_sources: Iterable[Any], *, max_total_chars:
     hits = []
     from .contract import RetrievalHit
 
+    cited_ids = {match[2] for match in _CITATION_PATTERN.finditer(report)}
     for raw in raw_sources:
         try:
             source = KnowledgeSource.model_validate(raw)
         except (ValidationError, TypeError):
             continue
-        if isinstance(raw, Mapping) and raw.get("id") == source.id and f"#knowledge-source-{source.id}" in report:
+        if isinstance(raw, Mapping) and raw.get("id") == source.id and source.id in cited_ids:
             hits.append(RetrievalHit(content=source.excerpt, source=source))
     if not hits:
         return prune_sources(report, source_artifact([]))

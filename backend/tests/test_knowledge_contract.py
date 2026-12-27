@@ -916,6 +916,45 @@ def test_global_budget_prunes_hidden_evidence_and_orphan_citations() -> None:
     assert patched.artifact["knowledge_sources"] == []
 
 
+@pytest.mark.parametrize(("titles", "size"), [("AB", 4000), ("ABCDEFGHIJ", 800)])
+def test_task_truncated_citation_does_not_displace_complete_sources(titles, size):
+    from deerflow.knowledge.sources import citation
+    from deerflow.tools.builtins.task_tool import _task_result_command
+
+    sources = [KnowledgeSource(provider="lightrag", title=title, excerpt=title * size) for title in titles]
+    raw = [source.model_dump(mode="json", exclude_none=True) for source in sources]
+    report = "\n".join(citation(source) for source in sources[1:])
+    for suffix in ("", "\n" + citation(sources[0])[:-1]):
+        command = _task_result_command(tool_call_id="task", status="completed", result=report + suffix, knowledge_sources=raw)
+        message = command.update["messages"][0]
+        assert report + suffix in message.content
+        assert message.artifact["knowledge_sources"] == raw[1:]
+        assert sources_from_messages([message]) == sources[1:]
+        evidence = message.content.split("Knowledge evidence:\n", 1)[1]
+        assert len(evidence) <= 8000
+        assert sources[0].excerpt not in evidence
+
+
+def test_forward_sources_counts_only_complete_citations_before_budgeting():
+    from deerflow.knowledge.sources import citation, forward_sources
+
+    source = KnowledgeSource(provider="lightrag", title="Guide [B]", excerpt="B evidence")
+    unused = KnowledgeSource(provider="lightrag", title="Unused", excerpt="Unused evidence")
+    raw = [item.model_dump(mode="json", exclude_none=True) for item in (unused, source)]
+    link = citation(source)
+    report = f"{link}\n{link}\n{link[:-1]}"
+    entry = f"[1] {link}\n{source.excerpt}"
+    content, artifact = forward_sources(report, raw, max_total_chars=len(entry))
+    assert content == f"{report}\n\nKnowledge evidence:\n{entry}"
+    assert artifact["knowledge_sources"] == raw[1:]
+    content, artifact = forward_sources(report, raw, max_total_chars=len(entry) - 1)
+    assert link not in content
+    assert artifact["knowledge_sources"] == []
+    content, artifact = forward_sources(link[:-1], raw)
+    assert content == link[:-1]
+    assert artifact["knowledge_sources"] == []
+
+
 def test_mixed_delegation_preserves_both_source_contracts() -> None:
     from deerflow.knowledge.sources import prune_sources, strip_source_artifact
     from deerflow.tools.builtins.task_tool import _task_result_command
