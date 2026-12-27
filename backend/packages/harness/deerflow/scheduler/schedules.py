@@ -112,6 +112,13 @@ def next_run_at(
 
 
 def _next_cron_run(cron_expr: str, zone: ZoneInfo, now: datetime, consumed_at: datetime | None) -> datetime:
+    # During recovery the gateway's launch timestamp can precede the
+    # scheduler's cursor. The durable run already consumed that slot.
+    if consumed_at is not None:
+        if consumed_at.tzinfo is None:
+            consumed_at = consumed_at.replace(tzinfo=UTC)
+        now = max(now, consumed_at)
+
     # croniter samples random fields when parsing the expression. Keep the
     # same selection when checking a pending run and advancing past it.
     it = croniter(cron_expr, now.astimezone(zone))
@@ -138,11 +145,10 @@ def _next_cron_run(cron_expr: str, zone: ZoneInfo, now: datetime, consumed_at: d
     # The cursor stores UTC only. Match the nearest nominal day across
     # small timezone changes, even when the local date crosses midnight.
     # A late poll can consume yesterday's run, so use the saved due time.
-    due = consumed_at if consumed_at.tzinfo is not None else consumed_at.replace(tzinfo=UTC)
-    if due <= now and timedelta(0) < candidate - due < timedelta(hours=12):
+    if timedelta(0) < candidate - consumed_at < timedelta(hours=12):
         # A skipped local date can put two valid runs minutes apart.
         # Keep both if the saved instant still matches the rule.
-        if next_after(due - timedelta(seconds=1)) == candidate:
+        if next_after(consumed_at - timedelta(seconds=1)) == candidate:
             return next_after(candidate)
     return candidate
 

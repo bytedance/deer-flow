@@ -117,6 +117,36 @@ async def test_scheduled_launch_consumes_stored_occurrence_after_timezone_rule_c
     assert datetime.fromisoformat(task["next_run_at"]) == expected
 
 
+@pytest.mark.parametrize("hour", [8, 9])
+async def test_recovered_cron_does_not_repeat_when_the_launch_clock_lags(repos, set_launch_db_time, hour):
+    tasks, runs, run_store, _ = repos
+    # The saved slot may still match the cron or have moved an hour later.
+    due = datetime(2027, 7, 15, 8, 30, tzinfo=UTC)
+    await _create_task(tasks, "report", next_run_at=due, schedule_type="cron", schedule_spec={"cron": f"30 {hour} * * *"})
+    set_launch_db_time(due)
+    await runs.create(run_record_id="occ", task_id="report", thread_id="thread-report", scheduled_for=due, trigger="scheduled", status="queued")
+    assert await runs.claim_queued_run("occ", lease_owner="worker", now=due, lease_seconds=5, global_max_concurrent_runs=1)
+    await run_store.put(
+        "completed",
+        thread_id="thread-report",
+        user_id="user-1",
+        status="success",
+        metadata={"scheduled_task_id": "report", "scheduled_task_run_id": "occ", "scheduled_trigger": "scheduled"},
+        created_at=(due - timedelta(seconds=1)).isoformat(),
+    )
+
+    poll = due + timedelta(hours=1)
+    set_launch_db_time(poll)
+    launched = []
+    await _service(tasks, runs, _gateway_launcher(run_store, launched)).run_once(now=poll)
+
+    task = await tasks.get("report", user_id="user-1")
+    assert task["run_count"] == 1
+    assert launched == []
+    assert datetime.fromisoformat(task["last_run_at"]) == due - timedelta(seconds=1)
+    assert datetime.fromisoformat(task["next_run_at"]) == datetime(2027, 7, 16, hour, 30, tzinfo=UTC)
+
+
 @pytest.mark.parametrize("context_mode", ["reuse_thread", "fresh_thread_per_run"])
 async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(repos, context_mode, set_launch_db_time):
     tasks, runs, run_store, factory = repos
