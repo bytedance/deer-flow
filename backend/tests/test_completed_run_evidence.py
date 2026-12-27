@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from deerflow_extension_api import EvidenceLimits
+from langchain_core.messages import ToolMessage
 from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -40,6 +42,10 @@ async def put_run(runs, run_id="r", *, owner="alice", status="success", **kwargs
 
 async def put_event(events, run_id="r", content="hello", owner="alice"):
     return await events.put_batch([dict(thread_id=f"t-{run_id}", run_id=run_id, user_id=owner, event_type="test", category="message", content=content)])
+
+
+def page_bytes(page):
+    return len(json.dumps(asdict(page), ensure_ascii=False, separators=(",", ":")).encode())
 
 
 @pytest.mark.asyncio
@@ -102,6 +108,27 @@ async def test_legacy_digest_budget_is_cumulative_and_never_trusts_metadata(evid
 
 
 @pytest.mark.asyncio
+async def test_deferred_legacy_event_uses_next_pages_digest_budget(evidence):
+    sf, _, runs, reader = evidence
+    await put_run(runs)
+    bodies = ["a" * (600 * 1024), "b" * (600 * 1024)]
+    async with sf() as session:
+        session.add_all([RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content=body, seq=i) for i, body in enumerate(bodies, 1)])
+        await session.commit()
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    limits = EvidenceLimits(max_bytes=1024 * 1024)
+    first = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=limits)
+    assert first.has_more and first.next_cursor
+    second = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=limits)
+    assert not second.has_more
+    for page, body in zip((first, second), bodies, strict=True):
+        (item,) = page.items
+        assert not item.truncated and json.loads(item.content_json) == body
+        assert item.content_sha256 == hashlib.sha256(body.encode()).hexdigest()
+        assert page_bytes(page) <= limits.max_bytes
+
+
+@pytest.mark.asyncio
 async def test_legacy_digest_within_budget_is_exact(evidence):
     sf, events, runs, reader = evidence
     await put_run(runs)
@@ -110,8 +137,6 @@ async def test_legacy_digest_within_budget_is_exact(evidence):
         session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content=content, seq=1))
         await session.commit()
     snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
-    from deerflow_extension_api.completed_run_evidence import EvidenceLimits
-
     page = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=EvidenceLimits(max_bytes=1024))
     assert page.items[0].content_sha256 == hashlib.sha256(content.encode()).hexdigest()
 
@@ -128,7 +153,7 @@ async def test_legacy_digest_deadline_interrupts_query_wait(evidence, monkeypatc
     sf, events, runs, reader = evidence
     await put_run(runs)
     async with sf() as session:
-        session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content="x" * 200000, seq=1))
+        session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content="x" * (300 * 1024), seq=1))
         await session.commit()
     snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
     clock = iter([0, 1.999])
@@ -327,22 +352,99 @@ async def test_internal_resolver_rechecks_current_retention_without_reading_even
         await reader.resolve_snapshot(snap.snapshot_ref)
 
 
-@pytest.mark.asyncio
-async def test_giant_event_preview_fits_envelope_and_advances(evidence):
-    from deerflow_extension_api.completed_run_evidence import EvidenceLimits
+async def seal_tool_results(evidence, messages):
+    _, events, runs, reader = evidence
+    await put_run(runs, owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    journal = RunJournal("r", "t-r", events, user_id="alice")
+    try:
+        for message in messages:
+            journal.on_tool_end(message, run_id=message.tool_call_id)
+        assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=await journal.finish_evidence())
+    finally:
+        await journal.close()
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    assert snap.seal_state == "sealed"
+    return reader, snap.snapshot_ref
 
+
+@pytest.mark.asyncio
+async def test_structured_tool_result_fits_after_json_compaction(evidence):
+    message = ToolMessage(content="failed", status="error", tool_call_id="call", artifact={"data": [0] * 90000})
+    reader, ref = await seal_tool_results(evidence, [message])
+    page = await reader.read_events(snapshot_ref=ref)
+    larger = await reader.read_events(snapshot_ref=ref, limits=EvidenceLimits(max_bytes=512 * 1024))
+    (item,) = page.items
+    assert page_bytes(page) <= EvidenceLimits().max_bytes < item.content_bytes
+    assert not item.truncated and not page.has_more
+    assert page == larger
+    result = json.loads(item.content_json)
+    assert result["status"] == "error" and result["artifact"] == message.artifact
+
+
+@pytest.mark.asyncio
+async def test_sealed_tool_results_match_single_event_reads(evidence):
+    statuses = ["success", "error"] * 3
+    reader, ref = await seal_tool_results(evidence, [ToolMessage(content="x" * 96000, status=status, tool_call_id=str(i)) for i, status in enumerate(statuses)])
+
+    async def read_all(limits):
+        cursor, items = None, []
+        for _ in statuses:
+            page = await reader.read_events(snapshot_ref=ref, cursor=cursor, limits=limits)
+            assert page.items and page_bytes(page) <= limits.max_bytes
+            items.extend(page.items)
+            if not page.has_more:
+                return items
+            assert page.next_cursor and page.next_cursor != cursor
+            cursor = page.next_cursor
+        pytest.fail("reader did not finish within one page per event")
+
+    results = await read_all(EvidenceLimits())
+    assert results == await read_all(EvidenceLimits(max_events=1))
+    assert [json.loads(item.content_json)["status"] for item in results] == statuses
+
+
+@pytest.mark.asyncio
+async def test_event_pages_preserve_structured_results_across_byte_boundary(evidence):
+    _, events, runs, reader = evidence
+    await put_run(runs)
+    results = [{"status": status, "content": "x" * size} for status, size in (("success", 1000), ("success", 1400), ("error", 2400))]
+    for result in results:
+        await put_event(events, content=result)
+    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    limits = EvidenceLimits(max_bytes=4096)
+    first = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=limits)
+    assert first.has_more and first.next_cursor
+    second = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=limits)
+    assert not second.has_more
+    assert [[item.seq for item in page.items] for page in (first, second)] == [[1, 2], [3]]
+    assert max(page_bytes(first), page_bytes(second)) <= limits.max_bytes
+    items = first.items + second.items
+    assert not any(item.truncated for item in items)
+    assert [json.loads(item.content_json) for item in items] == results
+
+    # The final page encodes has_more as false, one byte longer than true.
+    tight = EvidenceLimits(max_bytes=page_bytes(second) - 1)
+    preview = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=tight)
+    assert preview.items[0].truncated and not preview.has_more
+    assert page_bytes(preview) <= tight.max_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["巨大" * 100000, '"' * 1500], ids=["giant", "json-escaping"])
+async def test_giant_event_preview_fits_envelope_and_advances(evidence, content):
     sf, events, runs, reader = evidence
     await put_run(runs)
-    await put_event(events, content="巨大" * 100000)
+    await put_event(events, content=content)
     await put_event(events, content="last")
     snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
     limits = EvidenceLimits(max_events=1, max_bytes=4096)
     first = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=None, limits=limits)
     assert first.has_more
     assert first.items[0].truncated
-    assert first.items[0].content_bytes == 600000
+    assert json.loads(first.items[0].content_json) == content.encode()[:128].decode(errors="ignore")
+    assert first.items[0].content_bytes == len(content.encode())
     assert len(first.items[0].content_sha256) == 64
-    assert len(json.dumps(asdict(first), ensure_ascii=False, separators=(",", ":")).encode()) <= 4096
+    assert page_bytes(first) <= limits.max_bytes
     second = await reader.read_events(snapshot_ref=snap.snapshot_ref, cursor=first.next_cursor, limits=limits)
     assert json.loads(second.items[0].content_json) == "last"
     assert not second.has_more

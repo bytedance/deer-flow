@@ -8,11 +8,13 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from deerflow.agents.lead_agent.agent import build_middlewares
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+from deerflow.agents.middlewares.todo_middleware import TodoMiddleware, is_todo_reminder_message
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
 from deerflow.agents.middlewares.token_usage_middleware import TOKEN_USAGE_ATTRIBUTION_KEY, CompletedSubagentUsageMiddleware, TokenUsageMiddleware
 from deerflow.agents.thread_state import ThreadState
@@ -116,6 +118,70 @@ async def test_lead_budget_counts_last_subagent_batch_across_same_run_continuati
     await invoke("Start another user run.", "run-2")
     assert budget._cumulative_usage["run-2"].total == 100
     assert budget.consume_stop_reason("run-2") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_graph", [False, True], ids=["sync", "async"])
+async def test_lead_budget_counts_subagent_batch_across_todo_reminder(async_graph):
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=False),
+        summarization=SummarizationConfig(enabled=False),
+        token_budget=TokenBudgetConfig(enabled=True, max_tokens=1000),
+        token_usage=TokenUsageConfig(enabled=True),
+    )
+    assembled = build_middlewares(
+        {"configurable": {"subagent_enabled": True, "is_plan_mode": True}},
+        model_name=None,
+        app_config=app_config,
+        memory_enabled=False,
+        available_skills=set(),
+    )
+    accounting = [middleware for middleware in assembled if isinstance(middleware, (DurableContextMiddleware, TodoMiddleware, *_ACCOUNTING_MIDDLEWARE_TYPES))]
+    assert any(isinstance(middleware, TodoMiddleware) for middleware in accounting)
+    budget = next(middleware for middleware in accounting if isinstance(middleware, TokenBudgetMiddleware))
+
+    @tool("task")
+    def completed_task(tool_call_id: Annotated[str, InjectedToolCallId]):
+        """Return controlled terminal usage alongside an updated todo list."""
+        cmd = _task_result_command(
+            tool_call_id=tool_call_id,
+            status="completed",
+            result="Completed synthetic task.",
+            usage={"input_tokens": 900, "output_tokens": 0, "total_tokens": 900},
+        )
+        return Command(update={**cmd.update, "todos": [{"content": "Review report", "status": "completed"}]})
+
+    def response(message_id, content="", tool_calls=None):
+        return AIMessage(
+            id=message_id,
+            content=content,
+            tool_calls=tool_calls or [],
+            usage_metadata={"input_tokens": 100, "output_tokens": 0, "total_tokens": 100},
+        )
+
+    graph = create_agent(
+        model=_ToolCallingModel(
+            responses=[
+                response("dispatch", tool_calls=[{"name": "task", "id": "child-0", "args": {}}]),
+                response("final", "Completed answer."),
+            ]
+        ),
+        tools=[completed_task],
+        middleware=accounting,
+        state_schema=ThreadState,
+        context_schema=dict,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "todo-budget-thread"}}
+    arguments = {"config": config, "context": {"thread_id": "todo-budget-thread", "run_id": "run-1"}}
+    inputs = {"messages": [HumanMessage(content="Complete the task.")]}
+    result = await graph.ainvoke(inputs, **arguments) if async_graph else graph.invoke(inputs, **arguments)
+
+    assert any(is_todo_reminder_message(msg) for msg in result["messages"])
+    assert budget._cumulative_usage["run-1"].total == 1100
+    assert "TOKEN BUDGET EXCEEDED" in result["messages"][-1].content
+    assert budget.consume_stop_reason("run-1") == "token_capped"
 
 
 def test_disabled_budget_preserves_attribution_after_subagent_call_limit():

@@ -1,7 +1,8 @@
 import ipaddress
 import logging
 import math
-from typing import Literal
+from collections.abc import Mapping
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
@@ -9,6 +10,7 @@ from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.redis_config import RedisTopologyConfig
 from deerflow.config.redis_config import parse_cluster_node as parse_cluster_node
 from deerflow.config.redis_config import validate_cluster_redis_url as validate_cluster_redis_url
+from deerflow.config.reload_boundary import format_field_description
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,8 @@ def normalize_container_path(value: str) -> str:
 class SandboxNetworkConfig(BaseModel):
     """Outbound network policy for locally managed AIO sandboxes."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     mode: SandboxNetworkMode = Field(
         default="open",
         description="open keeps the current Docker networking behavior; isolated denies all egress; allowlist permits configured domains and optional runtime approval.",
@@ -89,29 +93,33 @@ class SandboxNetworkConfig(BaseModel):
     def _normalize_allow_domains(cls, values: list[str]) -> list[str]:
         normalized: list[str] = []
         seen: set[str] = set()
-        for raw in values:
+        for idx, raw in enumerate(values):
             value = raw.strip().lower().rstrip(".")
             suffix = value[2:] if value.startswith("*.") else value
             if not value or value == "*" or not suffix or "://" in value or "/" in value or ":" in value or "*" in suffix or suffix.startswith(".") or suffix.endswith("."):
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
+            ascii_suffix: str | None = None
             try:
-                suffix.encode("idna")
-            except UnicodeError as exc:
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}") from exc
+                ascii_suffix = suffix.encode("idna").decode("ascii")
+            except UnicodeError:
+                ascii_suffix = None
+            if ascii_suffix is None:
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
+            is_ip = False
             try:
                 ipaddress.ip_address(suffix)
+                is_ip = True
             except ValueError:
-                pass
-            else:
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
-            ascii_suffix = suffix.encode("idna").decode("ascii")
+                is_ip = False
+            if is_ip:
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
             labels = ascii_suffix.split(".")
             if (
                 len(labels) < 2
                 or len(ascii_suffix) > 253
                 or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") or any(not (char.isascii() and (char.isalnum() or char == "-")) for char in label) for label in labels)
             ):
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
             canonical = ("*." if value.startswith("*.") else "") + ascii_suffix
             if canonical not in seen:
                 seen.add(canonical)
@@ -127,6 +135,8 @@ class SandboxOwnershipConfig(RedisTopologyConfig):
     adopts another's live container and later idle-destroys it. This selects
     where that ownership state lives.
     """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     type: SandboxOwnershipType = Field(
         default="memory",
@@ -183,6 +193,8 @@ class SandboxOwnershipConfig(RedisTopologyConfig):
 class VolumeMountConfig(BaseModel):
     """Configuration for a volume mount."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     host_path: str = Field(
         ...,
         description=(
@@ -213,6 +225,8 @@ class SandboxConfig(BaseModel):
 
     Common options:
         use: Class path of the sandbox provider (required)
+        options: Startup-only provider-specific configuration namespace for
+            new, external, and migrated sandbox providers (default: {}).
 
     AioSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, and
     LocalSandboxProvider shared options:
@@ -448,5 +462,33 @@ class SandboxConfig(BaseModel):
             "string as provisioner mode."
         ),
     )
+    options: dict[str, Any] = Field(
+        default_factory=dict,
+        description=format_field_description(
+            "sandbox.options",
+            field_doc="Provider-specific startup configuration namespace for new, external, and migrated sandbox providers.",
+        ),
+    )
 
-    model_config = ConfigDict(extra="allow")
+    @field_validator("options", mode="before")
+    @classmethod
+    def _validate_options(cls, value: object) -> dict[str, Any]:
+        # Keep key rules in sync with ``deerflow.sandbox.config_validation._validate_raw_options``.
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("sandbox.options must be a mapping")
+        for key in value:
+            if not isinstance(key, str) or not key or key != key.strip():
+                raise ValueError("sandbox.options keys must be non-empty strings without surrounding whitespace")
+            valid_utf8 = True
+            try:
+                key.encode("utf-8")
+            except UnicodeEncodeError:
+                valid_utf8 = False
+            if not valid_utf8:
+                raise ValueError("sandbox.options keys must be valid UTF-8 strings")
+        return dict(value)
+
+    # Validation errors may be logged at startup or reload; resolved inputs can contain secrets.
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)

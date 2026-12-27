@@ -160,7 +160,10 @@ class StreamBridge(abc.ABC):
         return StreamProducerLeaseState.untracked
 
     async def cleanup_expired_producer(self, run_id: str) -> bool:
-        """Delete an expired producer marker without touching an active owner."""
+        """Clear expired tracking only after retained readers can observe END.
+
+        Return False if a producer is active. Never recreate a missing stream.
+        """
         return False
 
     async def close(self) -> None:

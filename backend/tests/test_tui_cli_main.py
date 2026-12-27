@@ -1,5 +1,6 @@
 """Integration tests for ``main`` dispatch (headless paths), with a fake session."""
 
+import errno
 import io
 import json
 import os
@@ -256,6 +257,31 @@ def test_main_json_broken_pipe_error_record_fails_silently(monkeypatch):
     monkeypatch.setattr(cli.sys, "stdout", _BrokenStdout())
     rc = cli.main(["--json", "hello"])
     assert rc == 1
+
+
+class _EinvalStdout(_BrokenStdout):
+    """Windows can report a closed pipe as EINVAL."""
+
+    def write(self, *_args, **_kwargs):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+
+def test_main_print_einval_is_a_closed_pipe_on_windows(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    assert cli.main(["--print", "hello"]) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_main_print_einval_still_raises_elsewhere(monkeypatch):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    with pytest.raises(OSError, match="Invalid argument"):
+        cli.main(["--print", "hello"])
 
 
 # --------------------------------------------------------------------------- #

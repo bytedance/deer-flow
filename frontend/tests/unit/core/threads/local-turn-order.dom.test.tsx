@@ -94,9 +94,16 @@ function historyRow(seq: number, runId: string, content: Message): RunMessage {
   } as RunMessage;
 }
 
-function historyPageResponse(rows: RunMessage[]): Response {
+function historyPageResponse(
+  rows: RunMessage[],
+  cursor: number | null = null,
+): Response {
   return new Response(
-    JSON.stringify({ data: rows, has_more: false, next_before_seq: null }),
+    JSON.stringify({
+      data: rows,
+      has_more: cursor !== null,
+      next_before_seq: cursor,
+    }),
     { status: 200, headers: { "Content-Type": "application/json" } },
   );
 }
@@ -819,6 +826,45 @@ test("hidden human-input reply never borrows an older visible human as its turn 
     "recent-answer",
     "reply-step",
   ]);
+});
+
+test("keeps the older page retry available after a failed history fetch", async () => {
+  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const rows = seededHistoryRows();
+  const fetchPage = rs
+    .fn()
+    .mockResolvedValueOnce(historyPageResponse(rows.slice(2), 3))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(historyPageResponse(rows.slice(0, 2)));
+  rs.stubGlobal("fetch", fetchPage);
+  const { useThreadHistory } = await import("@/core/threads/hooks");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const { result, unmount } = renderHook(() => useThreadHistory("thread-1"), {
+    wrapper: createWrapper(client),
+  });
+  try {
+    expect(result.current.hasMore).toBeUndefined();
+    await flushFrames();
+    expect(result.current.hasMore).toBe(true);
+    const loadOlder = async () => {
+      await act(async () => {
+        await result.current.loadMore();
+      });
+      await flushFrames();
+    };
+    await loadOlder();
+    expect(result.current.messages).toHaveLength(2);
+    expect(result.current.hasMore).toBe(true);
+    await loadOlder();
+    expect(fetchPage.mock.calls[2]?.[0]).toBe(fetchPage.mock.calls[1]?.[0]);
+    expect(result.current.messages).toHaveLength(4);
+    expect(result.current.hasMore).toBe(false);
+  } finally {
+    unmount();
+    client.clear();
+  }
 });
 
 test("keeps the new turn in place when the history page resolves after submit", async () => {
