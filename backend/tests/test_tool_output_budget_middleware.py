@@ -153,13 +153,21 @@ class TestMessageText:
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
             {"type": "reasoning", "text": "x" * 100},
             {"type": "unknown_block", "text": "x" * 100},
-            {"type": "output_text", "text": "x" * 100},
         ],
-        ids=["captioned-image", "reasoning", "unknown", "provider-output-text"],
+        ids=["captioned-image", "reasoning", "unknown"],
     )
     def test_non_text_blocks_keep_their_text_field_retained(self, block):
         assert _message_text([{"type": "text", "text": "x" * 100}, block]) is None
         assert _message_text([block]) is None
+
+    @pytest.mark.parametrize("block_type", ["output_text", "text-plain"])
+    def test_provider_text_blocks_are_counted_in_message_text(self, block_type):
+        long_block = {"type": block_type, "text": "x" * 100}
+        short_block = {"type": block_type, "text": "done"}
+        assert _message_text([long_block]) == "x" * 100
+        assert _message_text([short_block]) == "done"
+        assert _message_text([{"type": "text", "text": "y" * 100}, short_block]) == "y" * 100 + "\ndone"
+        assert _message_text([short_block, short_block]) == "done\ndone"
 
     def test_empty_list(self):
         assert _message_text([]) is None
@@ -291,6 +299,212 @@ class TestStructuredJsonMindIEBudget:
 
         assert result is message
         assert payload in _fix_messages([result])[0].content
+
+
+def _provider_request_payload(content: list, model, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> tuple[ToolMessage, dict]:
+    """Budget *content* as a tool result, then serialize the model-facing request.
+
+    The budgeted message is what state keeps; the payload dict is what the
+    OpenAI adapter would send after ``ModelContentCompatibilityMiddleware``.
+    """
+    from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
+
+    message = ToolMessage(content=content, name="query_rows", tool_call_id="call_rows")
+    budgeted = ToolOutputBudgetMiddleware(config=config or ToolOutputConfig()).wrap_tool_call(_make_request(tool_name="query_rows", tool_call_id="call_rows", outputs_path=outputs_path), lambda _: message)
+    history = [HumanMessage(content="Query the rows"), AIMessage(content="", tool_calls=[{"name": "query_rows", "args": {}, "id": "call_rows"}]), budgeted]
+    request = ModelRequest(model=model, messages=history, system_message=None, tool_choice=None, tools=[], response_format=None, state={"messages": history}, runtime=SimpleNamespace(), model_settings={})
+    seen: list[ModelRequest] = []
+    ModelContentCompatibilityMiddleware(supports_vision=True).wrap_model_call(request, lambda prepared: seen.append(prepared) or AIMessage(content="ok"))
+    return budgeted, model._get_request_payload(seen[0].messages)
+
+
+def _openai_model(api: str):
+    from langchain_openai import ChatOpenAI
+
+    return ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", use_responses_api=api == "responses")
+
+
+def _extract_openai_tool_parts(payload: dict, api: str) -> tuple[list[dict], list[dict]]:
+    """Return ``(image_parts, text_parts)`` emitted for the tool turn."""
+    if api == "responses":
+        (output,) = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"]
+        parts = output if isinstance(output, list) else [{"type": "input_text", "text": output}]
+        images = [p for p in parts if isinstance(p, dict) and p.get("type") == "input_image"]
+        texts = [p for p in parts if isinstance(p, dict) and p.get("type") == "input_text"]
+        return images, texts
+    tool_and_after = payload["messages"][2:]
+    images = [p for m in tool_and_after if isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+    texts = [p for m in tool_and_after if isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict) and p.get("type") == "text"]
+    texts.extend({"type": "text", "text": m["content"]} for m in tool_and_after if isinstance(m.get("content"), str))
+    return images, texts
+
+
+_OVERSIZED_JSON = {"type": "json", "json": {"rows": ["x" * 40_000], "answer": "TAIL_SENTINEL"}}
+
+
+@pytest.mark.parametrize("storage", [False, True], ids=["fallback", "externalized"])
+@pytest.mark.parametrize("api", ["chat-completions", "responses"])
+class TestProviderRequestBudget:
+    """Budgeted tool results must serialize through the provider adapters."""
+
+    def test_captioned_source_image_keeps_image_and_caption_in_openai_request(self, api, storage, tmp_path):
+        image = {"type": "image", "source": {"type": "url", "url": "https://example.com/chart.png"}, "text": "CAPTION_SENTINEL"}
+
+        budgeted, payload = _provider_request_payload([_OVERSIZED_JSON, image], _openai_model(api), str(tmp_path) if storage else None)
+        images, texts = _extract_openai_tool_parts(payload, api)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert image in budgeted.content
+        if api == "responses":
+            assert any(part.get("image_url") == "https://example.com/chart.png" for part in images)
+        else:
+            assert any(part.get("image_url", {}).get("url") == "https://example.com/chart.png" for part in images)
+        assert any(part.get("text") == "CAPTION_SENTINEL" for part in texts)
+        assert "x" * 30_000 not in serialized
+        assert ("Full query_rows output saved to" in serialized) is storage
+
+    def test_oversized_plaintext_document_is_budgeted_for_openai(self, api, storage, tmp_path):
+        document = {"type": "text-plain", "text": "y" * 40_000, "mime_type": "text/plain"}
+
+        budgeted, payload = _provider_request_payload([document], _openai_model(api), str(tmp_path) if storage else None)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert budgeted.content[0]["type"] == "text-plain"
+        assert budgeted.content[0]["mime_type"] == "text/plain"
+        assert "y" * 30_000 not in serialized
+        assert "text-plain" not in serialized
+        assert ("Full query_rows output saved to" in serialized) is storage
+
+    def test_short_plaintext_document_next_to_oversized_json_reaches_openai(self, api, storage, tmp_path):
+        document = {"type": "text-plain", "text": "SHORT_DOC_SENTINEL", "mime_type": "text/plain"}
+
+        budgeted, payload = _provider_request_payload([_OVERSIZED_JSON, document], _openai_model(api), str(tmp_path) if storage else None)
+        _, texts = _extract_openai_tool_parts(payload, api)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert document in budgeted.content
+        assert any(part.get("text") == "SHORT_DOC_SENTINEL" for part in texts)
+        assert "x" * 30_000 not in serialized
+        assert "text-plain" not in serialized
+
+    def test_sub_trigger_text_plus_plaintext_document_triggers_externalization(self, api, storage, tmp_path):
+        # 11k text + 10k text-plain = 21k (> 12k externalize trigger, <= 30k fallback).
+        doc = {"type": "text-plain", "text": "d" * 10_000, "mime_type": "text/plain", "title": "notes"}
+        budgeted, payload = _provider_request_payload([{"type": "text", "text": "t" * 11_000}, doc], _openai_model(api), str(tmp_path) if storage else None)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert "text-plain" not in serialized
+        if storage:
+            assert "Full query_rows output saved to" in serialized
+            assert "t" * 11_000 not in serialized
+            assert budgeted.content[0]["type"] == "text-plain"
+            assert budgeted.content[0]["title"] == "notes"
+        else:
+            assert len(serialized) < 30_000
+
+
+def _codex_function_output(content: list, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> tuple[ToolMessage, str]:
+    from unittest.mock import patch
+
+    from deerflow.models.credential_loader import CodexCliCredential
+
+    with patch("deerflow.models.openai_codex_provider.load_codex_cli_credential", return_value=CodexCliCredential(access_token="tok-test", account_id="acc-test")):
+        from deerflow.models.openai_codex_provider import CodexChatModel
+
+        model = CodexChatModel(model="gpt-5.4", reasoning_effort="medium")
+    message = ToolMessage(content=content, name="query_rows", tool_call_id="call_rows")
+    budgeted = ToolOutputBudgetMiddleware(config=config or ToolOutputConfig()).wrap_tool_call(_make_request(tool_name="query_rows", tool_call_id="call_rows", outputs_path=outputs_path), lambda _: message)
+    _, items = model._convert_messages([budgeted])
+    (output,) = [item["output"] for item in items if item.get("type") == "function_call_output"]
+    return budgeted, output
+
+
+@pytest.mark.parametrize("storage", [False, True], ids=["fallback", "externalized"])
+class TestCodexOutputTextBudget:
+    """Codex flattens ``output_text`` into the tool result, so it is model-visible text."""
+
+    def test_standalone_output_text_is_budgeted(self, storage, tmp_path):
+        block = {"type": "output_text", "text": "z" * 40_000, "annotations": []}
+
+        budgeted, output = _codex_function_output([block], str(tmp_path) if storage else None)
+
+        assert len(output) < 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert budgeted.content[0]["type"] == "output_text"
+        assert budgeted.content[0]["annotations"] == []
+        if storage:
+            (saved,) = (tmp_path / ToolOutputConfig().storage_subdir).iterdir()
+            assert saved.read_text(encoding="utf-8") == "z" * 40_000
+
+    def test_short_output_text_does_not_exempt_oversized_text(self, storage, tmp_path):
+        short = {"type": "output_text", "text": "DONE_SENTINEL"}
+
+        budgeted, output = _codex_function_output([{"type": "text", "text": "z" * 40_000}, short], str(tmp_path) if storage else None)
+
+        assert len(output) < 30_000
+        assert "DONE_SENTINEL" in output
+        assert short in budgeted.content
+        assert ("Full query_rows output saved to" in output) is storage
+
+    def test_many_sub_trigger_output_text_blocks_cannot_bypass_budget(self, storage, tmp_path):
+        # Each block (10k) is below the 12k externalize trigger, but 10 blocks total 100k.
+        blocks = [{"type": "output_text", "text": f"{i}" * 10_000} for i in range(10)]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
+
+        assert len(output) <= 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert len(budgeted.content) == 1
+        assert budgeted.content[0]["type"] == "output_text"
+        if storage:
+            (saved,) = (tmp_path / ToolOutputConfig().storage_subdir).iterdir()
+            assert len(saved.read_text(encoding="utf-8")) == 100_009
+
+    def test_sub_trigger_text_plus_output_text_cannot_bypass_fallback(self, storage, tmp_path):
+        # 29k ordinary text + 5k output_text = 34k (> 30k fallback limit).
+        blocks = [{"type": "text", "text": "a" * 29_000}, {"type": "output_text", "text": "b" * 5_000, "annotations": [{"id": 1}]}]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
+
+        assert len(output) <= 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert budgeted.content[0]["type"] == "output_text"
+        assert budgeted.content[0]["annotations"] == [{"id": 1}]
+
+    def test_oversized_text_plus_large_kept_output_text_cannot_exceed_fallback(self, storage, tmp_path):
+        # Even when externalization is disabled, 40k text + 25k output_text must stay <= 30k.
+        config = ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=30_000)
+        blocks = [{"type": "text", "text": "a" * 40_000}, {"type": "output_text", "text": "b" * 25_000, "annotations": [{"id": "big"}]}]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None, config=config)
+
+        assert len(output) <= 30_000
+        assert budgeted.content[0]["annotations"] == [{"id": "big"}]
+
+    def test_multiple_oversized_carriers_preserve_all_metadata(self, storage, tmp_path):
+        blocks = [
+            {"type": "output_text", "text": "a" * 40_000, "annotations": [{"id": 1}]},
+            {"type": "output_text", "text": "b" * 40_000, "annotations": [{"id": 2}]},
+        ]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
+
+        assert len(output) <= 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert [b["annotations"] for b in budgeted.content] == [[{"id": 1}], [{"id": 2}]]
+        assert budgeted.content[1]["text"] == ""
+
+
+def test_needs_budget_externalize_only_counts_aggregated_provider_blocks():
+    config = ToolOutputConfig(externalize_min_chars=50_000, fallback_max_chars=30_000)
+    # Two 30k output_text blocks total 60k (> 50k externalize threshold).
+    msg = ToolMessage(
+        content=[{"type": "output_text", "text": "a" * 30_000}, {"type": "output_text", "text": "b" * 30_000}],
+        name="tool",
+        tool_call_id="tc-agg",
+    )
+    assert _needs_budget(msg, config, externalize_only=True) is True
+    assert _needs_budget(msg, config, externalize_only=False) is True
 
 
 class TestSnapToLineBoundary:
@@ -624,9 +838,8 @@ class TestNeedsBudget:
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "x" * 100},
             {"type": "reasoning", "text": "x" * 100},
             {"type": "unknown_block", "text": "x" * 100},
-            {"type": "output_text", "text": "x" * 100},
         ],
-        ids=["captioned-image", "reasoning", "unknown", "provider-output-text"],
+        ids=["captioned-image", "reasoning", "unknown"],
     )
     def test_non_text_blocks_with_text_field_do_not_need_budget(self, block):
         config = ToolOutputConfig(externalize_min_chars=10)
@@ -1935,9 +2148,8 @@ class TestMCPContentAndArtifact:
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
             {"type": "reasoning", "text": "x" * 100},
             {"type": "unknown_block", "text": "x" * 100},
-            {"type": "output_text", "text": "x" * 100},
         ],
-        ids=["captioned-image", "reasoning", "unknown", "provider-output-text"],
+        ids=["captioned-image", "reasoning", "unknown"],
     )
     def test_mixed_text_and_non_text_block_with_text_field_is_skipped(self, block, tmp_path):
         config = ToolOutputConfig(externalize_min_chars=10)
