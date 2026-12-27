@@ -866,6 +866,64 @@ async def test_edit_replay_tracks_confirmed_reply_run_ownership_for_controls(cas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("worker_report", [False, True])
+async def test_edit_clarified_journal_checks_the_latest_confirmed_prompt(worker_report):
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "original"})
+    reply = HumanMessage(id="choice", content="yes", additional_kwargs={"hide_from_ui": True, "human_input_response": _human_input_response("yes", request_id="confirm"), "run_id": "clarified"})
+    ai = AIMessage(id="ai-1", content="answer v1")
+    events, manager = _answer_run_fixtures()
+    events.rows[:0] = [{"run_id": m.additional_kwargs["run_id"], "event_type": "llm.human.input", "content": m.model_dump()} for m in (human, reply)]
+    if not worker_report:
+        events.rows[-1]["run_id"] = manager.records[0].run_id = "clarified"
+    request = _request(FakeCheckpointer([_checkpoint("head", [human, reply, ai]), _checkpoint("base", [])]), events, run_manager=manager)
+    if worker_report:
+        with pytest.raises(HTTPException) as exc:
+            await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+        assert exc.value.detail == thread_runs._CROSS_RUN_REPLAY_DETAIL
+    else:
+        result = await thread_runs._prepare_edit_regenerate_payload("thread-1", human.id, "edited", request)
+        assert result.target_run_id == "clarified"
+        assert result.metadata["edit_from_message_id"] == human.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("seeded", [False, True])
+@pytest.mark.parametrize("pairs", [99, 100])
+async def test_target_ownership_after_long_retry(edit, seeded, pairs):
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.journal import build_branch_history_seed_events
+
+    human = HumanMessage(id="h", content="question", additional_kwargs={"run_id": "source"})
+    wake = HumanMessage(id="wake", content="update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "worker"})
+    answer = AIMessage(id="a", content="report")
+
+    def row(run, kind, message):
+        return {"run_id": run, "event_type": kind, "category": "message", "content": message.model_dump(), "metadata": {"caller": "lead_agent"}}
+
+    messages = [human, wake, answer] if seeded else [human, answer]
+    if seeded:
+        rows = build_branch_history_seed_events(messages, thread_id="thread-1", run_id_prefix="branch", parent_thread_id="parent")
+    else:
+        rows = [row("source", "llm.human.input", human), row("worker", "llm.ai.response", answer)]
+    rows.append(row("retry", "llm.human.input", human))
+    for i in range(pairs):
+        rows.append(row("retry", "llm.ai.response", AIMessage(id=f"call-{i}", content="", tool_calls=[{"name": "bash", "id": str(i), "args": {}}])))
+        rows.append(row("retry", "llm.tool.result", ToolMessage(id=f"result-{i}", content="ok", tool_call_id=str(i))))
+    manager = FakeRunManager([SimpleNamespace(run_id=run, status=RunStatus.success, metadata={}) for run in ("branch-1", "source", "worker")])
+    request = _request(FakeCheckpointer([_checkpoint("head", messages), _checkpoint("base", [])]), FakeEventStore(rows), run_manager=manager)
+    prepare = thread_runs._prepare_edit_regenerate_payload("thread-1", "h", "edited", request) if edit else thread_runs._prepare_regenerate_payload("thread-1", "a", request)
+    if seeded:
+        assert (await prepare).target_run_id == "branch-1"
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await prepare
+        assert exc.value.detail == thread_runs._CROSS_RUN_REPLAY_DETAIL
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("new_branch_wakeup", [False, True], ids=["seeded-wakeup-only", "new-wakeup-after-branch"])
 async def test_branch_seed_allows_inherited_wakeup_regenerate_until_new_cross_run_update(new_branch_wakeup):
     from app.gateway.routers import thread_runs
@@ -938,7 +996,7 @@ async def test_branch_seed_exempts_inherited_hidden_tail_until_post_branch_wakeu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["inherited", "renamed", "appended", "replaced", "reused-id", "clean-then-woken"])
+@pytest.mark.parametrize("case", ["inherited", "renamed", "appended", "replaced", "reused-id", "clean-then-woken", "deep", "deep-woken"])
 async def test_checkpoint_backfill_only_exempts_the_inherited_wakeup_tail(case: str):
     from app.gateway.routers import thread_runs
     from app.gateway.services import ensure_checkpoint_history_seeded
@@ -956,11 +1014,14 @@ async def test_checkpoint_backfill_only_exempts_the_inherited_wakeup_tail(case: 
     rows = await events.list_messages("thread-1", user_id=None)
     assert [row["content"]["id"] for row in rows] == ["h", "a"]
 
+    if case.startswith("deep"):
+        for step in range(2, 403):
+            seed = await _put_memory_checkpoint(saver, "thread-1", inherited, step=step, parent_config=seed, metadata={"source": "update"})
     if case == "renamed":
         await _put_memory_checkpoint(saver, "thread-1", inherited, step=2, parent_config=seed, metadata={"source": "update"})
-    elif case != "inherited":
+    elif case not in ("inherited", "deep"):
         current = [*turn, new] if case in {"replaced", "reused-id"} else [*inherited, new]
-        await _put_memory_checkpoint(saver, "thread-1", current, step=2, parent_config=seed)
+        await _put_memory_checkpoint(saver, "thread-1", current, step=403 if case == "deep-woken" else 2, parent_config=seed)
         with pytest.raises(HTTPException) as exc:
             await thread_runs._prepare_regenerate_payload("thread-1", "a", request)
         assert exc.value.status_code == 409
@@ -2590,7 +2651,8 @@ def test_prepare_edit_regenerate_payload_allows_unchanged_text():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["edit-regenerate", "regenerate"])
-async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind):
+@pytest.mark.parametrize("advance_at_admission", [False, True])
+async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind, advance_at_admission):
     from langgraph.store.memory import InMemoryStore
 
     from app.gateway import services
@@ -2675,8 +2737,23 @@ async def test_replay_submits_and_persists_message_without_old_conversation_refe
         assert prepared.status_code == 200, prepared.text
         prepared_run = prepared.json()
         assert prepared_run["target_run_id"] == failed.run_id
+        if advance_at_admission:
+            # Simulate a peer finishing between validation and the durable slot.
+            original_admit = manager.create_or_reject
+
+            async def advance_then_admit(*args, **kwargs):
+                await graph.aupdate_state(config, {"messages": [AIMessage(id="late", content="Worker report")]}, as_node="respond")
+                return await original_admit(*args, **kwargs)
+
+            monkeypatch.setattr(manager, "create_or_reject", advance_then_admit)
         payload = {key: prepared_run[key] for key in ("input", "checkpoint", "metadata")}
         submitted = await client.post("/api/threads/thread-1/runs", json=payload)
+        if advance_at_admission:
+            assert submitted.status_code == 409, submitted.text
+            assert (await accessor.aget(config)).values["messages"][-1].id == "late"
+            worker.assert_not_awaited()
+            assert not await manager.has_inflight("thread-1")
+            return
         assert submitted.status_code == 200, submitted.text
 
     replay = await manager.get(submitted.json()["run_id"], user_id=user.id)

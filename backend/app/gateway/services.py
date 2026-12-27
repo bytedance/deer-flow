@@ -3394,6 +3394,14 @@ async def start_run_reporting_reuse(
 
         try:
             async with goal_thread_lock(thread_id):
+                # A first journal backfill gives a legacy turn a synthetic
+                # owner. Verify the prepared source before that migration.
+                replay_head = None
+                if admitted_run is None and "regenerate_from_run_id" in run_metadata:
+                    from app.gateway.routers.thread_runs import validate_prepared_replay
+
+                    replay_head = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+
                 await ensure_checkpoint_history_seeded(
                     request,
                     thread_id=thread_id,
@@ -3526,10 +3534,16 @@ async def start_run_reporting_reuse(
                             return RunStart(record, created=False, reused=True)
                     else:
                         return RunStart(record, created=False, reused=True)
-                if check_queue := getattr(request.state, "check_queued_run", None):
+                check_queue = getattr(request.state, "check_queued_run", None)
+                if replay_head is not None or check_queue:
                     # The durable slot now excludes competing turns, including on other Gateway workers.
                     try:
-                        await check_queue(record.run_id)
+                        if replay_head is not None:
+                            current = await get_checkpointer(request).aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+                            if current is None or current.checkpoint["id"] != replay_head:
+                                raise HTTPException(409, "Replay target changed. Prepare the replay again.")
+                        if check_queue:
+                            await check_queue(record.run_id)
                     except BaseException:
                         await await_drained(run_mgr.cancel(record.run_id))
                         raise

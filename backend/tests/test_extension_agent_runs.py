@@ -4220,8 +4220,14 @@ async def completed_background_worker(worker_gateway):
     assert finished["task"]["status"] == "succeeded"
     assert finished["result_summary"] == "Report is ready"
     source_run = await state.run_manager.get(source.run_id, user_id=owner)
+    # Give the answer a real journal entry so it can be replayed before
+    # the worker report arrives.
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    state.chat_model = FakeListChatModel(responses=["answer:wait"])
     state.release_worker.set()
     await asyncio.wait_for(asyncio.shield(source_run.task), 30)
+    del state.chat_model
     return parent, source.run_id, finished
 
 
@@ -4242,6 +4248,38 @@ async def test_worker_wakeup_does_not_rejournal_the_parent_prompt(worker_gateway
     assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.ai.response", "Report finished")]
     record = await state.run_store.get(update.run_id, user_id=owner)
     assert record["first_human_message"] is None and record["message_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["regenerate", "edit-regenerate"])
+async def test_stale_prepared_replay_cannot_rewind_past_a_worker_report(worker_gateway, completed_background_worker, edit):
+    import asyncio
+
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    from deerflow.persistence.feedback import FeedbackRepository
+
+    client, runs, state, _, owner = worker_gateway
+    parent, _, _ = completed_background_worker
+    state.feedback_repo = FeedbackRepository(state.coordination_workers.repo._sessions)
+    url = f"/api/threads/{parent}"
+    human, answer = (await runs.get_state(thread_id=parent))["values"]["messages"]
+    if edit:
+        response = await client.post(f"{url}/runs/edit-regenerate/prepare", json={"human_message_id": human["id"], "replacement_text": "Edited"})
+    else:
+        response = await client.post(f"{url}/runs/regenerate/prepare", json={"message_id": answer["id"]})
+    prepared = response.raise_for_status().json()
+    state.chat_model = FakeListChatModel(responses=["Report finished", "Unexpected replay"])
+    await state.coordination_workers.recover_wakeups()
+    update, _ = await state.run_manager.list_by_thread(parent, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(update.task), 10)
+    payload = {key: prepared[key] for key in ("input", "checkpoint", "metadata")}
+    submitted = await client.post(f"{url}/runs", json=payload)
+    assert submitted.status_code == 409, submitted.text
+    messages = (await runs.get_state(thread_id=parent))["values"]["messages"]
+    assert messages[-1]["content"] == "Report finished"
+    history = (await client.get(f"{url}/messages")).raise_for_status().json()
+    assert history[-1]["content"]["id"] == messages[-1]["id"]
 
 
 @pytest.mark.asyncio

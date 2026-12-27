@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import count
 from typing import Any
 
@@ -270,12 +270,14 @@ async def find_replay_checkpoint_before_message(
     accessor: Any,
     head_checkpoint: Any,
     message_id: str,
+    *,
+    visit_parent: Callable[[Any], None] | None = None,
 ) -> Any:
     """Resolve the replay base for branching, regeneration, or edit replay."""
     deadline = asyncio.timeout(_REPLAY_LINEAGE_LOOKUP_TIMEOUT_SECONDS)
     try:
         async with deadline:
-            return await find_checkpoint_before_message(accessor, head_checkpoint, message_id, max_depth=None)
+            return await find_checkpoint_before_message(accessor, head_checkpoint, message_id, max_depth=None, visit_parent=visit_parent)
     except TimeoutError as exc:
         if not deadline.expired():
             raise  # The checkpoint store raised its own timeout.
@@ -288,6 +290,7 @@ async def find_checkpoint_before_message(
     message_id: str,
     *,
     max_depth: int | None,
+    visit_parent: Callable[[Any], None] | None = None,
 ) -> Any:
     """Walk one parent lineage and return the first checkpoint before ``message_id``.
 
@@ -345,6 +348,8 @@ async def find_checkpoint_before_message(
         if parent_identity in visited:
             raise CheckpointLineageIntegrityError("Checkpoint lineage contains a cycle")
         visited.add(parent_identity)
+        if visit_parent is not None:
+            visit_parent(parent)
 
         grandparent = None
         versions = None

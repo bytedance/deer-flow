@@ -80,7 +80,14 @@ replayable. When a branch or checkpoint-seeded thread groups an inherited turn
 cross-run update arrives on that thread. Checkpoint history backfills record
 the source checkpoint ID so hidden controls after the last answer are covered
 only while they match the inherited snapshot. If an older backfill has no
-source ID, the exemption ends at the answer.
+source ID, the exemption ends at the answer. The seed boundary follows the
+same linked checkpoint walk as the replay base. Journal lookups page back to
+the target answer and the latest confirmed input before it, including when
+a rolled-back retry left more recent events.
+Submitting a prepared replay rechecks the answer, owning Run and base checkpoint
+under the thread lock. A report that arrives between preparation and submission
+can invalidate either replay mode. The Gateway returns HTTP 409 before rewinding
+and the client must prepare again against the updated conversation.
 When the prompt changed, the edited message copies its uploaded files and
 quoted-message context from the source message. Its @ selections,
 `skill_references` and `extension_mentions`, are copied only while their

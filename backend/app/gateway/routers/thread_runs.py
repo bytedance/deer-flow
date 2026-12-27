@@ -18,10 +18,10 @@ import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -36,7 +36,6 @@ from app.gateway.checkpoint_lineage import (
     CheckpointLineageTimeoutError,
     CheckpointParentMissingError,
     checkpoint_configurable,
-    checkpoint_exists,
     checkpoint_messages,
     find_checkpoint_before_message_chronologically,
     find_replay_checkpoint_before_message,
@@ -687,62 +686,38 @@ def _seed_prefix_matches(seed_messages: list[Any], current_messages: list[Any]) 
     return True
 
 
-async def _seeded_replay_boundary(
-    accessor: Any,
-    thread_id: str,
-    latest_checkpoint: Any,
-    messages: list[Any],
-    target_index: int,
-    seed_metadata: Mapping[str, Any],
-) -> int:
-    """Exempt only the prefix inherited from this journal seed's snapshot."""
-    if target_index >= len(messages) - 1:
-        return target_index
+async def _checked_replay_base(thread_id: str, request: Request, head: Any, messages: list[Any], source: Any, target_index: int | None, seed_metadata: Mapping[str, Any] | None) -> Any:
+    """Identify the inherited prefix on the same pinned walk as the replay base."""
+    source_id = _message_id(source)
+    if not source_id:
+        raise HTTPException(status_code=409, detail="The source user message is missing an id")
+    if seed_metadata is None or target_index is None:
+        _check_replay_turn(messages, source)
+        return await _find_base_checkpoint_before_human(thread_id, source_id, request, head_checkpoint=head)
+
+    seeded_until = target_index
     seed_id = seed_metadata.get("history_seed_checkpoint_id")
     branch = seed_metadata.get("branch_seed") is True
-    if not branch and not (isinstance(seed_id, str) and seed_id):
-        # Older backfills have no evidence about controls after the answer.
-        return target_index
+    found = target_index == len(messages) - 1
 
-    def is_seed(snapshot: Any) -> bool:
+    def observe(snapshot: Any) -> None:
+        nonlocal found, seeded_until
+        if found:
+            return
         if branch:
             metadata = getattr(snapshot, "metadata", None)
-            return isinstance(metadata, Mapping) and metadata.get("deerflow_branch") is True
-        return _checkpoint_configurable(snapshot).get("checkpoint_id") == seed_id
+            found = isinstance(metadata, Mapping) and metadata.get("deerflow_branch") is True
+        elif isinstance(seed_id, str) and seed_id:
+            found = _checkpoint_configurable(snapshot).get("checkpoint_id") == seed_id
+        if found:
+            inherited = _checkpoint_messages(snapshot)
+            if len(inherited) > target_index and _seed_prefix_matches(inherited, messages):
+                seeded_until = len(inherited) - 1
 
-    if is_seed(latest_checkpoint):
-        return len(messages) - 1
-
-    current = latest_checkpoint
-    visited: set[str] = set()
-    head_id = _checkpoint_configurable(current).get("checkpoint_id")
-    if isinstance(head_id, str) and head_id:
-        visited.add(head_id)
-
-    for _ in range(REGENERATE_HISTORY_RAW_SCAN_LIMIT):
-        parent_config = getattr(current, "parent_config", None)
-        if not isinstance(parent_config, dict):
-            break
-        parent_configurable = parent_config.get("configurable")
-        parent_id = parent_configurable.get("checkpoint_id") if isinstance(parent_configurable, dict) else None
-        if not isinstance(parent_id, str) or not parent_id or parent_id in visited:
-            break
-        visited.add(parent_id)
-        try:
-            parent = await accessor.aget(parent_config)
-        except _CHECKPOINT_MODE_ERRORS as exc:
-            raise _checkpoint_mode_http_error(exc, thread_id) from exc
-        if parent is None or not checkpoint_exists(parent) or not _checkpoint_configurable(parent).get("checkpoint_id"):
-            break
-        if is_seed(parent):
-            seed_messages = _checkpoint_messages(parent)
-            if len(seed_messages) > target_index and _seed_prefix_matches(seed_messages, messages):
-                return len(seed_messages) - 1
-            break
-        if len(_checkpoint_messages(parent)) <= target_index:
-            break
-        current = parent
-    return target_index
+    observe(head)
+    base = await _find_base_checkpoint_before_human(thread_id, source_id, request, head_checkpoint=head, visit_parent=observe)
+    _check_replay_turn(messages, source, seeded_until=seeded_until)
+    return base
 
 
 def _checkpoint_messages(snapshot: Any) -> list[Any]:
@@ -1020,52 +995,38 @@ async def _resolve_target_run(
     run_mgr = get_run_manager(request)
     hidden_run_ids = await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
     event_store = get_run_event_store(request)
-    rows, _ = await _scan_visible_thread_messages(
-        thread_id,
-        limit=REGENERATE_HISTORY_SCAN_LIMIT,
-        before_seq=None,
-        after_seq=None,
-        event_store=event_store,
-        user_id=user_id,
-        hidden_run_ids=hidden_run_ids,
-        include_middleware=False,
-        include_extra=False,
-        batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
-    )
-    for index in range(len(rows) - 1, -1, -1):
-        row = rows[index]
-        if row.get("event_type") not in {"ai_message", "llm.ai.response"}:
-            continue
-        if _event_message_id(row) == message_id:
-            run_id = row.get("run_id")
-            if isinstance(run_id, str) and run_id and run_id not in hidden_run_ids:
-                # A control input can be absent from the checkpoint. Check the
-                # latest journaled prompt before this answer, including
-                # confirmed card replies, ignoring later rolled-back retries.
-                prompt = next((item for item in reversed(rows[:index]) if _is_regenerate_human_message(item.get("content"))), None)
-                human_id = strip_injected_user_message_id_suffix(_message_id(source_human))
-                if prompt is None and human_id and len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
-                    older_prompts, _ = await _scan_visible_thread_messages(
-                        thread_id,
-                        limit=1,
-                        before_seq=rows[0]["seq"],
-                        after_seq=None,
-                        event_store=event_store,
-                        user_id=user_id,
-                        hidden_run_ids=hidden_run_ids,
-                        include_middleware=False,
-                        include_extra=False,
-                        batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
-                        message_filter=lambda item: _is_regenerate_human_message(item.get("content")),
-                    )
-                    prompt = older_prompts[-1] if older_prompts else None
-                if prompt and human_id and strip_injected_user_message_id_suffix(_event_message_id(prompt)) == human_id:
-                    if prompt.get("run_id") != run_id:
-                        raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
-                    metadata = row.get("metadata")
-                    if isinstance(metadata, Mapping) and (metadata.get("branch_seed") is True or metadata.get("checkpoint_history_seed") is True):
-                        return run_id, metadata
-                return run_id, None
+
+    async def latest_matching(predicate, *, before_seq=None):
+        rows, _ = await _scan_visible_thread_messages(
+            thread_id,
+            limit=1,
+            before_seq=before_seq,
+            after_seq=None,
+            event_store=event_store,
+            user_id=user_id,
+            hidden_run_ids=hidden_run_ids,
+            include_middleware=False,
+            include_extra=False,
+            batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
+            message_filter=predicate,
+        )
+        return rows[-1] if rows else None
+
+    # Both lookups page through the journal. A rolled-back retry can leave
+    # arbitrarily many tool calls and a duplicate prompt after this answer.
+    row = await latest_matching(lambda item: item.get("event_type") in {"ai_message", "llm.ai.response"} and _event_message_id(item) == message_id)
+    if row is not None:
+        run_id = row.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            human_id = strip_injected_user_message_id_suffix(_message_id(source_human))
+            prompt = await latest_matching(lambda item: _is_regenerate_human_message(item.get("content")), before_seq=row["seq"]) if human_id else None
+            if prompt and strip_injected_user_message_id_suffix(_event_message_id(prompt)) == human_id:
+                if prompt.get("run_id") != run_id:
+                    raise HTTPException(409, _CROSS_RUN_REPLAY_DETAIL)
+                metadata = row.get("metadata")
+                if isinstance(metadata, Mapping) and (metadata.get("branch_seed") is True or metadata.get("checkpoint_history_seed") is True):
+                    return run_id, metadata
+            return run_id, None
 
     source_run_id = _message_additional_kwargs(source_human).get("run_id")
     if isinstance(source_run_id, str) and source_run_id and source_run_id not in hidden_run_ids:
@@ -1078,13 +1039,7 @@ async def _resolve_target_run(
     )
     if fallback_record is not None:
         return fallback_record.run_id, None
-    if len(rows) >= REGENERATE_HISTORY_SCAN_LIMIT:
-        logger.warning(
-            "Could not find source run for regenerate message %s in recent run events for thread %s (limit=%s)",
-            sanitize_log_param(message_id),
-            sanitize_log_param(thread_id),
-            REGENERATE_HISTORY_SCAN_LIMIT,
-        )
+    logger.warning("Could not find source run for regenerate message %s in recent run events or earlier pages for thread %s", sanitize_log_param(message_id), sanitize_log_param(thread_id))
     raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
 
 
@@ -1105,6 +1060,7 @@ async def _find_base_checkpoint_before_human(
     request: Request,
     *,
     head_checkpoint: Any | None = None,
+    visit_parent: Callable[[Any], None] | None = None,
 ) -> Any:
     try:
         accessor, base_config = await build_thread_checkpoint_state_accessor(request, thread_id=thread_id)
@@ -1112,7 +1068,7 @@ async def _find_base_checkpoint_before_human(
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
     if head_checkpoint is not None:
         try:
-            return await find_replay_checkpoint_before_message(accessor, head_checkpoint, human_message_id)
+            return await find_replay_checkpoint_before_message(accessor, head_checkpoint, human_message_id, visit_parent=visit_parent)
         except CheckpointLineageTimeoutError as exc:
             raise replay_lineage_timeout_http_error(thread_id, exc) from exc
         except CheckpointParentMissingError:
@@ -1271,7 +1227,7 @@ async def _find_interrupted_edit_response(thread_id: str, source_human: Any, req
     return None
 
 
-async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: Request) -> RegeneratePrepareResponse:
+async def _replay_head(thread_id: str, request: Request) -> Any:
     try:
         accessor, latest_config = await build_thread_checkpoint_state_accessor(request, thread_id=thread_id)
         latest_checkpoint = await accessor.aget(latest_config)
@@ -1287,9 +1243,14 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
     if not latest_checkpoint_id:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} has no checkpoint")
 
+    return latest_checkpoint
+
+
+async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: Request, *, head: Any = None) -> RegeneratePrepareResponse:
+    latest_checkpoint = head if head is not None else await _replay_head(thread_id, request)
     messages = _checkpoint_messages(latest_checkpoint)
     target_index = next((i for i, message in enumerate(messages) if _message_id(message) == message_id), None)
-    seeded_until: int | None = None
+    seed_metadata = None
     if target_index is None:
         # A response interrupted during an LLM call can be visible in the live
         # stream without ever reaching a checkpoint. The server-stamped run ID
@@ -1319,26 +1280,14 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
                 previous_human,
                 request,
             )
-            if seed_metadata is not None:
-                seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, target_index, seed_metadata)
         else:
             target_run_id = None
     if previous_human is None:
         raise HTTPException(status_code=409, detail="Could not find the user message for this assistant response")
     if target_run_id is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
-    _check_replay_turn(messages, previous_human, seeded_until=seeded_until)
+    base_checkpoint_tuple = await _checked_replay_base(thread_id, request, latest_checkpoint, messages, previous_human, target_index, seed_metadata)
     await _reject_multi_input_replay(target_run_id, request, user_id=await _run_scope_user_id(request, thread_id))
-    previous_human_id = _message_id(previous_human)
-    if not previous_human_id:
-        raise HTTPException(status_code=409, detail="The source user message is missing an id")
-
-    base_checkpoint_tuple = await _find_base_checkpoint_before_human(
-        thread_id,
-        previous_human_id,
-        request,
-        head_checkpoint=latest_checkpoint,
-    )
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
     metadata = {
         "regenerate_from_message_id": message_id,
@@ -1362,33 +1311,16 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
     )
 
 
-async def _prepare_edit_regenerate_payload(
-    thread_id: str,
-    human_message_id: str,
-    replacement_text: str,
-    request: Request,
-    *,
-    worker_references: list[EditWorkerReference] | None = None,
-) -> EditRegeneratePrepareResponse:
-    normalized_text = replacement_text.strip()
-    if not normalized_text:
-        raise HTTPException(status_code=409, detail="Edited message cannot be empty")
+class _EditSource(NamedTuple):
+    human: Any
+    answer_id: str
+    message_ids: list[str]
+    run_id: str
+    record: RunRecord
+    base: Any
 
-    try:
-        accessor, latest_config = await build_thread_checkpoint_state_accessor(request, thread_id=thread_id)
-        latest_checkpoint = await accessor.aget(latest_config)
-    except _CHECKPOINT_MODE_ERRORS as exc:
-        raise _checkpoint_mode_http_error(exc, thread_id) from exc
-    except HTTPException:
-        # Config-loading and other route-level errors keep their status/detail.
-        raise
-    except Exception as exc:
-        logger.exception("Failed to read latest checkpoint for edit replay thread %s", thread_id)
-        raise HTTPException(status_code=500, detail="Failed to read latest checkpoint") from exc
-    latest_checkpoint_id = _checkpoint_configurable(latest_checkpoint).get("checkpoint_id")
-    if not latest_checkpoint_id:
-        raise HTTPException(status_code=404, detail=f"Thread {thread_id} has no checkpoint")
 
+async def _edit_source(thread_id: str, human_message_id: str, request: Request, latest_checkpoint: Any) -> _EditSource:
     messages = _checkpoint_messages(latest_checkpoint)
     if _has_active_goal(latest_checkpoint):
         raise HTTPException(status_code=409, detail="Cannot edit while a goal is active")
@@ -1414,6 +1346,31 @@ async def _prepare_edit_regenerate_payload(
         checkpoint_message_ids = [message_id for message in messages[latest_human_index:] if (message_id := _message_id(message))]
         source_message_ids = list(dict.fromkeys([*checkpoint_message_ids, source_ai_id]))
 
+    seed_metadata = None
+    if target_run_id is None:
+        # A clarification reply owns the subsequent answer, but the visible
+        # question is still the edit/rewind base.
+        prompt = next((item for item in reversed(messages[latest_human_index:last_ai_index]) if _is_regenerate_human_message(item)), source_human)
+        target_run_id, seed_metadata = await _resolve_target_run(thread_id, source_ai_id, source_ai, prompt, request)
+    base_checkpoint_tuple = await _checked_replay_base(thread_id, request, latest_checkpoint, messages, source_human, last_ai_index, seed_metadata)
+    source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
+    return _EditSource(source_human, source_ai_id, source_message_ids, target_run_id, source_record, base_checkpoint_tuple)
+
+
+async def _prepare_edit_regenerate_payload(
+    thread_id: str,
+    human_message_id: str,
+    replacement_text: str,
+    request: Request,
+    *,
+    worker_references: list[EditWorkerReference] | None = None,
+) -> EditRegeneratePrepareResponse:
+    normalized_text = replacement_text.strip()
+    if not normalized_text:
+        raise HTTPException(status_code=409, detail="Edited message cannot be empty")
+
+    latest_checkpoint = await _replay_head(thread_id, request)
+    source_human, source_ai_id, source_message_ids, target_run_id, source_record, base_checkpoint_tuple = await _edit_source(thread_id, human_message_id, request, latest_checkpoint)
     replacement_human_message_id = str(uuid.uuid4())
     source_content, original_text = _replay_source(source_human)
     is_unchanged_text = original_text.strip() == normalized_text
@@ -1428,19 +1385,6 @@ async def _prepare_edit_regenerate_payload(
         worker_references=worker_references,
     )
 
-    base_checkpoint_tuple = await _find_base_checkpoint_before_human(
-        thread_id,
-        human_message_id,
-        request,
-        head_checkpoint=latest_checkpoint,
-    )
-    seeded_until: int | None = None
-    if target_run_id is None:
-        target_run_id, seed_metadata = await _resolve_target_run(thread_id, source_ai_id, source_ai, source_human, request)
-        if seed_metadata is not None:
-            seeded_until = await _seeded_replay_boundary(accessor, thread_id, latest_checkpoint, messages, last_ai_index, seed_metadata)
-    _check_replay_turn(messages, source_human, seeded_until=seeded_until)
-    source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
     source_metadata = getattr(source_record, "metadata", None) or {}
     existing_group_id = source_metadata.get("edit_version_group_id") if isinstance(source_metadata, dict) else None
@@ -1473,6 +1417,37 @@ async def _prepare_edit_regenerate_payload(
         replacement_human_message_id=replacement_human_message_id,
         source_message_ids=source_message_ids,
     )
+
+
+async def validate_prepared_replay(thread_id: str, request: Request, metadata: Mapping[str, Any], configurable: Mapping[str, Any]) -> str:
+    """Re-resolve the target under the admission lock before the edit can hide its source."""
+    stale = "Replay target changed. Prepare the replay again."
+    answer_id = metadata.get("regenerate_from_message_id")
+    if not isinstance(answer_id, str) or not answer_id:
+        raise HTTPException(409, stale)
+    try:
+        head = await _replay_head(thread_id, request)
+        if metadata.get("replay_kind") == "edit":
+            human_id = metadata.get("edit_from_message_id")
+            if not isinstance(human_id, str) or not human_id:
+                raise HTTPException(409, stale)
+            source = await _edit_source(thread_id, human_id, request, head)
+            if source.answer_id != answer_id:
+                raise HTTPException(409, stale)
+            run_id = source.run_id
+            base = _checkpoint_response(source.base)
+        else:
+            prepared = await _prepare_regenerate_payload(thread_id, answer_id, request, head=head)
+            run_id, base = prepared.target_run_id, prepared.checkpoint
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(409, stale) from exc
+        raise
+    if run_id != metadata.get("regenerate_from_run_id") or base["checkpoint_id"] != metadata.get("regenerate_checkpoint_id"):
+        raise HTTPException(409, stale)
+    if base["checkpoint_id"] != configurable.get("checkpoint_id") or base["checkpoint_ns"] != configurable.get("checkpoint_ns", ""):
+        raise HTTPException(409, stale)
+    return _checkpoint_configurable(head)["checkpoint_id"]
 
 
 # ---------------------------------------------------------------------------
