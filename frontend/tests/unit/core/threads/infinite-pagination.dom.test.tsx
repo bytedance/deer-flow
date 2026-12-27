@@ -51,11 +51,13 @@ function makeServerRows(count: number): AgentThread[] {
 let serverRows: AgentThread[] = [];
 let queryClient: QueryClient;
 
-function renderInfiniteThreads() {
+function renderInfiniteThreads(watchExecution = false) {
   const wrapper = ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
-  return renderHook(() => useInfiniteThreads(), { wrapper });
+  return renderHook(() => useInfiniteThreads(undefined, { watchExecution }), {
+    wrapper,
+  });
 }
 
 function requestedOffsets(): number[] {
@@ -162,4 +164,33 @@ test("removing a row from a full page keeps the list open for more pages", async
   );
 
   expect(result.current.hasNextPage).toBe(true);
+});
+
+test("the sidebar refetches a running chat after navigation and stops polling when it settles", async () => {
+  rs.useFakeTimers();
+  const advance = (ms: number) =>
+    act(async () => {
+      await rs.advanceTimersByTimeAsync(ms);
+    });
+  try {
+    const thread = {
+      ...makeServerRows(1)[0]!,
+      execution_status: "running" as const,
+    };
+    serverRows = [thread];
+    const { result } = renderInfiniteThreads(true);
+    await advance(100);
+    expect(result.current.data?.pages[0]?.[0]?.execution_status).toBe(
+      "running",
+    );
+
+    serverRows = [{ ...thread, execution_status: "failed" }];
+    await advance(5_100);
+    expect(result.current.data?.pages[0]?.[0]?.execution_status).toBe("failed");
+    const settledCalls = apiMocks.search.mock.calls.length;
+    await advance(20_000);
+    expect(apiMocks.search.mock.calls).toHaveLength(settledCalls);
+  } finally {
+    rs.useRealTimers();
+  }
 });

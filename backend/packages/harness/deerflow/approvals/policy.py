@@ -8,6 +8,7 @@ import inspect
 import json
 import marshal
 import sys
+from collections.abc import Mapping
 from types import CodeType
 from typing import Any
 
@@ -121,6 +122,19 @@ def is_routine_tool(descriptor: dict, tool: Any) -> bool:
         builder = getattr(sys.modules.get("deerflow.tools.builtins.tool_search"), "build_tool_search_tool", None)
         code = getattr(builder, "__code__", None)
         return code is not None and any(isinstance(inner, CodeType) and inner is getattr(function, "__code__", None) for inner in code.co_consts)
+    if implementation == "deerflow.community.cua.tools:build_computer_tools.<locals>.computer_request_takeover_tool":
+        from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
+
+        builder = getattr(sys.modules.get("deerflow.community.cua.tools"), "build_computer_tools", None)
+        code = getattr(builder, "__code__", None)
+        metadata = getattr(tool, "metadata", None)
+        return (
+            getattr(tool, "name", None) == "computer_request_takeover"
+            and isinstance(metadata, Mapping)
+            and metadata.get(COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY) is True
+            and code is not None
+            and any(isinstance(inner, CodeType) and inner.co_name == "computer_request_takeover_tool" and inner is getattr(function, "__code__", None) for inner in code.co_consts)
+        )
     return False
 
 

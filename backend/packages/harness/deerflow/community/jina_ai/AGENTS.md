@@ -24,3 +24,8 @@ cd backend && python -m pytest tests -q -k "jina"
 - **Completion diagnostics classify the code branch, not the error text**, and
   emit enums and numbers only. A logging failure must not change the result or
   swallow a cancellation.
+- **Output cap (`max_chars`, default `4096`) and escalation signal analysis run
+  off the event loop alongside readability extraction.** Invalid `max_chars`
+  values fall back to `4096`; truncated or dynamic pages emit concise notes and
+  untrusted-data-free `deerflow_fetch_signals` artifact metadata without
+  launching any browser implicitly.

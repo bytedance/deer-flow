@@ -7,16 +7,20 @@ must keep following that file instead of ambient default resolution.
 
 from __future__ import annotations
 
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 import pytest
 import yaml
+from langchain.agents import create_agent
+from langgraph.checkpoint.memory import InMemorySaver
 
 import deerflow.config.app_config as app_config_module
 from deerflow.client import DeerFlowClient
-from deerflow.config.acp_config import load_acp_config_from_dict
 from deerflow.config.agents_api_config import load_agents_api_config_from_dict
 from deerflow.config.app_config import (
     AppConfig,
@@ -29,6 +33,7 @@ from deerflow.config.checkpointer_config import load_checkpointer_config_from_di
 from deerflow.config.extensions_config import reset_extensions_config
 from deerflow.config.guardrails_config import load_guardrails_config_from_dict
 from deerflow.config.memory_config import load_memory_config_from_dict
+from deerflow.config.paths import Paths
 from deerflow.config.stream_bridge_config import load_stream_bridge_config_from_dict
 from deerflow.config.subagents_config import load_subagents_config_from_dict
 from deerflow.config.summarization_config import load_summarization_config_from_dict
@@ -50,14 +55,13 @@ def _reset_singletons() -> None:
     load_guardrails_config_from_dict({})
     load_checkpointer_config_from_dict(None)
     load_stream_bridge_config_from_dict(None)
-    load_acp_config_from_dict({})
     reset_checkpointer()
     reset_store()
     reset_blob_store()
     reset_app_config()
 
 
-def _write_config(path: Path, *, model_name: str) -> None:
+def _write_config(path: Path, *, model_name: str, model: str = "gpt-test", supports_vision: bool = False, **sections) -> None:
     path.write_text(
         yaml.safe_dump(
             {
@@ -66,9 +70,11 @@ def _write_config(path: Path, *, model_name: str) -> None:
                     {
                         "name": model_name,
                         "use": "langchain_openai:ChatOpenAI",
-                        "model": "gpt-test",
+                        "model": model,
+                        "supports_vision": supports_vision,
                     }
                 ],
+                **sections,
             }
         ),
         encoding="utf-8",
@@ -122,6 +128,64 @@ def test_client_config_path_works_with_no_default_config(isolated_project: Path)
     client = DeerFlowClient(config_path=str(custom))
     assert _model_names(client._app_config) == ["custom-model"]
     assert _model_names(get_app_config()) == ["custom-model"]
+
+
+@pytest.fixture
+def client_config_path(isolated_project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(isolated_project))
+    monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(isolated_project / "skills"))
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+    extensions = isolated_project / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    return isolated_project / "config.yaml"
+
+
+def test_client_keeps_model_and_vision_tool_together_after_reload(client_config_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = []
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        chunk = {"id": "chatcmpl-vision", "choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": "stop"}]}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    settings = {"memory": {"enabled": False}, "title": {"enabled": False}}
+    _write_config(client_config_path, model_name="offline", model="vision", supports_vision=True, **settings)
+    client = DeerFlowClient(config_path=str(client_config_path), checkpointer=InMemorySaver())
+    _write_config(client_config_path, model_name="offline", model="text-only", **settings)
+    assert get_app_config().models[0].model == "text-only"
+
+    client.chat("Hello", thread_id="first")
+    client.reset_agent()
+    client.chat("Hello", thread_id="reset")
+    assert [request["model"] for request in requests] == ["vision", "vision"]
+    for request in requests:
+        assert "view_image" in {tool["function"]["name"] for tool in request["tools"]}
+
+
+@pytest.mark.parametrize(("initial", "replacement"), [("alpha", None), (None, "beta"), ("alpha", "beta")])
+def test_client_acp_tool_and_prompt_use_the_same_snapshot(client_config_path: Path, initial: str | None, replacement: str | None) -> None:
+    def write_agents(name: str | None) -> None:
+        agents = {name: {"command": "unused", "description": "Offline agent"}} if name else {}
+        _write_config(client_config_path, model_name="offline", acp_agents=agents)
+
+    write_agents(initial)
+    client = DeerFlowClient(config_path=str(client_config_path), checkpointer=InMemorySaver())
+    # Force a real reload before the client builds its graph for the first time.
+    write_agents(replacement)
+    assert list(get_app_config().acp_agents) == ([replacement] if replacement else [])
+    with patch("deerflow.client.create_agent", wraps=create_agent) as assemble:
+        client._ensure_agent(client._get_runnable_config("acp"))
+
+    args = assemble.call_args.kwargs
+    tool = next((tool for tool in args["tools"] if tool.name == "invoke_acp_agent"), None)
+    assert ("invoke_acp_agent" in args["system_prompt"]) == bool(initial)
+    if initial is None:
+        assert tool is None
+    else:
+        assert tool is not None
+        assert initial in tool.description
 
 
 def test_explicit_pin_revalidates_edits_and_clears_on_reset(isolated_project: Path) -> None:

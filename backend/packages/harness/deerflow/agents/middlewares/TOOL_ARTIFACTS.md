@@ -25,12 +25,18 @@ through capture, checkpoint persistence and subsequent handle resolution.
 
 ## Durable projection
 
-Artifact handles are projected with working notes and summary history in the hidden HumanMessage data block when `tool_artifacts.enabled` and `inject_model_context` are enabled. Every model-visible artifact label (display name, type, tool name, MIME type) is redacted with the configured PII policy before HTML escaping. Generated handles remain usable and internal `real_ref` values remain unchanged for resolution. Values remain untrusted data. Artifact capture precedes compaction; task continuity and PII redaction retain independent configuration. `inject_tool_artifacts` participates in the middleware release policy fingerprint.
+Artifact handles are projected with working notes and summary history in the hidden HumanMessage data block when `tool_artifacts.enabled` and `inject_model_context` are enabled. Every model-visible artifact label (display name, type, tool name, MIME type) is redacted with the configured PII policy before HTML escaping. Generated handles remain usable and internal `real_ref` values remain unchanged for resolution. Values remain untrusted data. Artifact capture precedes compaction; task continuity and PII redaction retain independent configuration. `inject_tool_artifacts` participates in the middleware release policy fingerprint. Disabling model injection also removes the renderer-owned artifact section from frozen snapshots and retained updates on checkpoint replay; it never rewrites the stored registry, snapshot, update history or handle-resolution references.
 
 ## Delegation scope (MVP)
 
 Registries and processed-occurrence ledgers are agent-local. `SubagentExecutor._build_initial_state` does not copy either channel from the parent, and the terminal `task` Command does not merge child registry channels back into the lead. Lead handles in `task` arguments resolve to concrete references before delegation. A subagent must return concrete references in its report; a child-local handle echoed in a report is not a valid lead handle and is rejected at resolution. No bidirectional registry transfer or durable MCP task/result integration is claimed by this MVP. The model-visible registry header states this boundary.
 
 ## Projection and async verification
+
+The model-facing projection copies labels only from object rows. It renders rows
+with non-empty string handles and string types, display names, and tool names
+when those labels are present. The character budget and omission count apply
+to usable rows in their existing order. The checkpoint registry and resolution
+references retain their original values.
 
 Registry projection retains the newest entries and reserves space for an explicit `N more artifact handles not shown` marker within its character budget. Omitted entries remain resolvable while retained in state; omission is different from expiration. `tests/blocking_io/test_artifact_middlewares.py` drives a real async capture → projection → resolution cycle and exercises unknown-handle errors and oversized structured payload rejection under `detect_blocking_io_strict`.

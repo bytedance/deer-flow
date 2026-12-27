@@ -19,7 +19,7 @@ from langchain_deepseek import ChatDeepSeek
 
 from deerflow.config.managed_model_providers import MOONSHOT_K31_MODELS
 from deerflow.models.assistant_payload_replay import restore_assistant_payloads, restore_reasoning_content
-from deerflow.models.openai_response import OpenAIEmptyChoicesMixin
+from deerflow.models.openai_response import OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin
 
 
 def _is_moonshot_k31_request(api_base: str | None, payload: dict[str, Any]) -> bool:
@@ -95,8 +95,13 @@ def _native_cache_read(usage: Any) -> int | None:
     return None
 
 
-class GuardedChatDeepSeek(OpenAIEmptyChoicesMixin, ChatDeepSeek):
-    """DeepSeek response guards and native prompt-cache usage normalization."""
+class GuardedChatDeepSeek(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, ChatDeepSeek):
+    """DeepSeek response guards and native prompt-cache usage normalization.
+
+    Carries the same guards as ``GuardedChatOpenAI``, including the marker for a
+    stream cut mid tool call, because ``ChatDeepSeek`` is a separate
+    ``BaseChatOpenAI`` subclass, not a ``ChatOpenAI`` one.
+    """
 
     def _create_chat_result(self, response: dict | openai.BaseModel, generation_info: dict | None = None) -> ChatResult:
         result = super()._create_chat_result(response, generation_info)

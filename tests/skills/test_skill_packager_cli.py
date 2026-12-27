@@ -1,6 +1,7 @@
 """Exercise the public skill creation and packaging commands."""
 
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 SKILL_CREATOR = Path(__file__).resolve().parents[2] / "skills/public/skill-creator"
 
@@ -80,8 +82,8 @@ def test_packager_reports_input_errors_on_stderr(tmp_path, source, diagnostic):
     assert diagnostic not in result.stdout
 
 
-def test_init_creates_skill_under_requested_root(tmp_path):
-    name = "example-" + "2" * 32
+@pytest.mark.parametrize("name", ["example-" + "2" * 32, "com0", "nul-report"])
+def test_init_creates_skill_under_requested_root(tmp_path, name):
     root = tmp_path / "skills"
     result = run_cli("init_skill", name, "--path", root, cwd=tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -98,6 +100,24 @@ def test_init_creates_skill_under_requested_root(tmp_path):
     result = run_cli("init_skill", name, "--path", root, cwd=tmp_path)
     assert result.returncode == 1
     assert manifest.read_text(encoding="utf-8") == "Edited by the author.\n"
+
+
+@pytest.mark.parametrize("name", ["on", "2026", "null", "demo"])
+def test_init_preserves_skill_name_when_packaging(tmp_path, name):
+    result = run_cli("init_skill", name, "--path", tmp_path, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    skill = tmp_path / name
+    manifest = skill / "SKILL.md"
+    content = manifest.read_text(encoding="utf-8-sig")
+    assert yaml.safe_load(content.split("---", 2)[1])["name"] == name
+
+    content = re.sub(r"(?m)^description: .*", "description: Example skill.", content, count=1)
+    manifest.write_text(content, encoding="utf-8")
+    result = run_cli("package_skill", skill, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(tmp_path / f"{name}.skill") as package:
+        assert package.read(f"{name}/SKILL.md") == manifest.read_bytes()
 
 
 @pytest.mark.parametrize(("filename", "diagnostic"), [
@@ -141,6 +161,15 @@ def test_init_rejects_invalid_name_before_creating_directories(tmp_path, name):
     result = run_cli("init_skill", name, "--path", tmp_path / "skills", cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("name", ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"])
+def test_init_rejects_windows_device_names_before_creating_directories(tmp_path, name):
+    root = tmp_path / "skills"
+    result = run_cli("init_skill", name, "--path", root, cwd=tmp_path)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"Skill name {name!r} is a reserved Windows device name" in result.stderr
+    assert not root.exists()
 
 
 def test_init_rejects_existing_directory_link(tmp_path):

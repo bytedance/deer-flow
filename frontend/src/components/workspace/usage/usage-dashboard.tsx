@@ -16,6 +16,14 @@ import { UsageQueryError } from "./query-error";
 import { UsageOverview } from "./usage-overview";
 import { UsageRuns } from "./usage-runs";
 
+function browserTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
+
 export function UsageDashboard() {
   const { user } = useAuth();
   const { t, locale } = useI18n();
@@ -23,15 +31,13 @@ export function UsageDashboard() {
   const [period, setPeriod] = useState<UsagePeriod>(7);
   const [page, setPage] = useState(0);
   const [status, setStatus] = useState<UsageRunFilter>("all");
-  const timezoneOffsetMinutes = -new Date().getTimezoneOffset();
+  const timezone = {
+    name: browserTimeZone(),
+    offsetMinutes: -new Date().getTimezoneOffset(),
+  };
   const allowed = !!user && hasPermission(user, PERMISSIONS.RUNS_READ);
   const staticMode = isStaticWebsiteOnly();
-  const usage = useUsage(
-    user?.id,
-    period,
-    timezoneOffsetMinutes,
-    allowed && !staticMode,
-  );
+  const usage = useUsage(user?.id, period, timezone, allowed && !staticMode);
   const runs = useUsageRuns(user?.id, page, status, allowed && !staticMode);
   const busy = usage.isFetching || runs.isFetching;
 

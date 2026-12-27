@@ -30,7 +30,7 @@ def _calls_run_launcher(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     for child in ast.walk(node):
         if not isinstance(child, ast.Call):
             continue
-        if isinstance(child.func, ast.Name) and child.func.id == "start_run":
+        if isinstance(child.func, ast.Name) and child.func.id in ("start_run", "start_run_reporting_reuse"):
             return True
         if isinstance(child.func, ast.Attribute) and child.func.attr == "dispatch_task":
             return True

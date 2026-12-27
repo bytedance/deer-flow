@@ -46,6 +46,7 @@ import {
   onceRunAtInstant,
   parseCron,
   serializeCron,
+  storedScheduleSpec,
   utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
 import { browserTimeZone } from "@/core/scheduled-tasks/format";
@@ -94,19 +95,9 @@ const DEFAULT_SCHEDULE: ScheduleValue = {
 };
 
 function scheduleOf(task: ScheduledTask): ScheduleValue {
-  const spec = task.schedule_spec as {
-    cron?: unknown;
-    run_at?: unknown;
-    every_seconds?: unknown;
-  };
   return {
     schedule_type: task.schedule_type,
-    schedule_spec: {
-      cron: typeof spec.cron === "string" ? spec.cron : undefined,
-      run_at: typeof spec.run_at === "string" ? spec.run_at : undefined,
-      every_seconds:
-        typeof spec.every_seconds === "number" ? spec.every_seconds : undefined,
-    },
+    schedule_spec: storedScheduleSpec(task),
     timezone: task.timezone || browserTimeZone(),
   };
 }
@@ -173,7 +164,8 @@ export function initialFormState(
 function sameSchedule(task: ScheduledTask, value: ScheduleValue): boolean {
   if (task.schedule_type !== value.schedule_type) return false;
   if ((task.timezone || "UTC") !== (value.timezone || "UTC")) return false;
-  const spec = task.schedule_spec;
+  const spec = storedScheduleSpec(task);
+  if (!hasScheduleSpec(spec)) return false;
   const next = value.schedule_spec;
   switch (value.schedule_type) {
     case "once":

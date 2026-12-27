@@ -15,6 +15,7 @@ from langgraph.store.base import BaseStore
 from deerflow.persistence.json_compat import json_value_matches
 from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError, _ProjectFilterUnset
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
+from deerflow.runtime.run_origin import is_coordination_worker_thread
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
 from deerflow.utils.time import coerce_iso, now_iso
 
@@ -110,6 +111,7 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         status: str | None = None,
         archived: bool | None = None,
         project_id: str | None | _ProjectFilterUnset = PROJECT_FILTER_UNSET,
+        exclude_managed_workers: bool = False,
         limit: int = 100,
         offset: int = 0,
         user_id: str | None | _AutoSentinel = AUTO,
@@ -147,6 +149,8 @@ class MemoryThreadMetaStore(ThreadMetaStore):
             search_offset += len(page)
 
         records = [self._item_to_dict(item) for item in items]
+        if exclude_managed_workers:
+            records = [record for record in records if not is_coordination_worker_thread(record["thread_id"], record.get("metadata"))]
         if metadata:
             records = [record for record in records if isinstance(record.get("metadata"), dict) and all(json_value_matches(record["metadata"], key, value) for key, value in metadata.items())]
         if archived is not None:

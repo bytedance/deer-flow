@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from deerflow.config.paths import Paths
 from deerflow.uploads.manager import normalize_filename
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
-from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
+from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown, is_convertible_suffix
 from deerflow.utils.file_io import await_drained, run_file_io
 from deerflow.utils.text_detection import is_text_file_by_content
 
@@ -243,8 +243,7 @@ async def add_staged_document(
     A failure removes this document's namespace only when the row PROVABLY
     does not exist: a post-commit failure (e.g. the insert's trailing
     refresh) leaves the live row serving its placed bytes and is reported as
-    success, and an indeterminate liveness check leaves the namespace for
-    the reference-aware sweep (§8.3).
+    success, and an indeterminate liveness check preserves the namespace (§8.3).
     """
     document_id = uuid.uuid4().hex
     relpath = shelf_relpath(project_id, staged.sha256, document_id)
@@ -274,9 +273,7 @@ async def add_staged_document(
         # is removed only when the row PROVABLY does not exist. When the row
         # is live the insert effectively succeeded — the shelf already serves
         # these bytes — so return it instead of raising; when liveness cannot
-        # be determined, leave the namespace for the reference-aware
-        # retention sweep (§8.3), which only collects unreferenced files and
-        # protects any row's namespace. The probe includes TRASHED rows: a
+        # be determined, preserve the namespace. The probe includes TRASHED rows: a
         # row raced into trash (or a trashing project deletion) before the
         # re-check still owns the placed bytes — trash is recoverable, so
         # deleting the namespace would destroy a recoverable document.
@@ -288,7 +285,7 @@ async def add_staged_document(
             committed = None
             row_provably_absent = False
             logger.warning(
-                "Shelf insert of %s failed and the liveness re-check failed too; leaving the namespace for the retention sweep",
+                "Shelf insert of %s failed and the liveness re-check failed too; preserving its namespace",
                 document_id,
                 exc_info=True,
             )
@@ -422,7 +419,7 @@ async def ensure_converted_markdown(repo: ProjectDocumentRepository, paths: Path
     if not auto_convert:
         return None, "conversion_disabled"
     original, derived = await run_file_io(resolve_document_paths, paths, user_id=user_id, relpath=row["stored_relpath"], name=row["name"])
-    if original.suffix.lower() not in CONVERTIBLE_EXTENSIONS:
+    if not is_convertible_suffix(original.suffix):
         return None, "binary"
     if await run_file_io(derived.is_file):
         return derived, None
@@ -480,6 +477,8 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
     (``CONVERTIBLE_EXTENSIONS``) takes the conversion path — or the
     ``conversion_disabled`` decline — BEFORE the text heuristic: a
     null-free head (e.g. an ASCII85 PDF) must never be raw-served as text.
+    A suffix converted by an extension takes the conversion path too, and
+    falls back to the text heuristic when that yields no companion.
     Genuine text extensions keep the sampled-head heuristic (no
     ``mime``/``is_text`` columns exist by design, §6.1).
     """
@@ -488,11 +487,17 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
     original, derived = await run_file_io(resolve_document_paths, paths, user_id=user_id, relpath=row["stored_relpath"], name=row["name"])
     if await run_file_io(derived.is_file):
         return derived, None
-    if original.suffix.lower() in CONVERTIBLE_EXTENSIONS:
-        return await ensure_converted_markdown(repo, paths, user_id=user_id, row=row, auto_convert=auto_convert)
+    reason = "binary"
+    if is_convertible_suffix(original.suffix):
+        converted, reason = await ensure_converted_markdown(repo, paths, user_id=user_id, row=row, auto_convert=auto_convert)
+        # A suffix an extension converts (.rtf, .eml) was served by the text
+        # heuristic before the extension was installed. It keeps that when
+        # conversion is off or fails; a built-in suffix never falls through.
+        if converted is not None or reason == "content_missing" or original.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+            return converted, reason
     if await run_file_io(is_text_file_by_content, original):
         return original, None
-    return None, "binary"
+    return None, reason
 
 
 #: Bounded decode window: reads stop once the requested character page is full.

@@ -4,6 +4,10 @@
 cd backend && python -m pytest tests -q -k "browser"
 ```
 
+- **Page text is untrusted remote content.** Tool-result sanitization matches
+  tools by name, so a new tool that returns page text joins
+  `_REMOTE_CONTENT_TOOL_NAMES`. The sanitization suite fails until the tool is
+  listed there or exempted as fixed-text only.
 - **SOCKS DNS runs on a dedicated bounded executor.** The lookups belong to the
   private Playwright loop, and a timed-out lookup must not starve that loop's
   request guard. Keep a permit until its thread exits, reject at capacity and

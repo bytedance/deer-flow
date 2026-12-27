@@ -308,6 +308,7 @@ class DeerMemConfig(BaseModel):
     )
     # ── Extraction quality callback (post-invoke observability) ─────────
     project_memory: Any = Field(default=None, exclude=True, description="Optional host hook preparing a separate project fact pool for the same extraction call.")
+    merge_queue_messages: Any = Field(default=None, exclude=True, description="Optional host hook carrying trusted per-message annotations into a coalesced conversation.")
 
     extraction_callback: Any = Field(
         default=None,

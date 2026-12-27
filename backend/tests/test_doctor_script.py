@@ -20,6 +20,9 @@ def doctor_checkout(tmp_path: Path) -> Path:
     scripts_dir.mkdir(parents=True)
     (checkout / "frontend").mkdir()
     shutil.copyfile(REPO_ROOT / "scripts" / "doctor.py", scripts_dir / "doctor.py")
+    # doctor imports `dotenv_exports` from its own directory to read `.env` the
+    # way `serve.sh` exports it, so the disposable checkout needs that sibling.
+    shutil.copyfile(REPO_ROOT / "scripts" / "dotenv_exports.py", scripts_dir / "dotenv_exports.py")
     (checkout / "config.yaml").write_text("config_version: 5\nmodels: []\n", encoding="utf-8")
     return checkout
 
@@ -96,6 +99,33 @@ def test_no_arguments_ignores_inherited_runtime_configuration(doctor_checkout: P
     assert not external_home.exists()
 
 
+def test_doctor_expands_the_launchers_pwd_in_the_dotenv_selector(doctor_checkout: Path):
+    (doctor_checkout / ".env").write_text("DEER_FLOW_CONFIG_PATH=$PWD/active.yaml\n", encoding="utf-8")
+    (doctor_checkout / "active.yaml").write_text("config_version: 5\nmodels: []\n", encoding="utf-8")
+    # `serve.sh` expands `$PWD` in the checkout `.env`, so the Gateway reads
+    # `active.yaml`. A doctor that keeps the literal `$PWD` reports a file that
+    # does not exist and conflicts with the archive's own config summary.
+    result = _run_doctor(doctor_checkout)
+
+    assert "config.yaml found" in result.stdout
+    assert "$PWD/active.yaml" not in result.stdout
+
+
+def test_doctor_resolves_a_relative_runtime_root_from_backend(doctor_checkout: Path):
+    (doctor_checkout / ".env").write_text("DEER_FLOW_PROJECT_ROOT=profile\n", encoding="utf-8")
+    (doctor_checkout / "profile").mkdir()
+    (doctor_checkout / "profile" / "config.yaml").write_text("config_version: 5\nmodels:\n  - name: checkout\n", encoding="utf-8")
+    (doctor_checkout / "backend" / "profile").mkdir(parents=True)
+    (doctor_checkout / "backend" / "profile" / "config.yaml").write_text("config_version: 5\nmodels: []\n", encoding="utf-8")
+    # The Gateway resolves a relative runtime root from its working directory,
+    # `backend/`, so it reads `backend/profile/config.yaml`; the doctor must
+    # report that file rather than the checkout's `profile/config.yaml`.
+    result = _run_doctor(doctor_checkout)
+
+    assert "no models found" in result.stdout
+    assert "1 model(s)" not in result.stdout
+
+
 class TestMemoryBackendConfigCheck:
     """check_memory_backend_config validates the selected backend statically."""
 
@@ -169,6 +199,71 @@ class TestMemoryBackendConfigCheck:
         assert result.status == "fail"
         assert "USER API key is missing" in result.detail
         assert result.fix == "Add OPENVIKING_API_KEY=<your-key> to your .env file"
+
+    def test_multi_user_valid_config_passes(self, doctor, monkeypatch):
+        monkeypatch.setenv("ALICE_OV_KEY", "alice-secret")
+        monkeypatch.setenv("BOB_OV_KEY", "bob-secret")
+        static_cfg = self._config(
+            "openviking",
+            {
+                "base_url": "http://127.0.0.1:1933",
+                "user_credentials": {
+                    "alice": {"api_key_env": "ALICE_OV_KEY", "tenant_id": "acme"},
+                    "bob": {"api_key_env": "BOB_OV_KEY", "tenant_id": "globex"},
+                },
+                "client_pool": {"max_clients": 16, "idle_ttl_seconds": None},
+            },
+        )
+        assert doctor._check_memory_backend_config(static_cfg).status == "ok"
+
+        provider_cfg = self._config(
+            "openviking",
+            {
+                "base_url": "http://127.0.0.1:1933",
+                "credential_provider": "nonexistent_doctor_mod.auth:VaultProvider",
+                "credential_provider_config": {"endpoint": "https://vault.internal"},
+            },
+        )
+        assert doctor._check_memory_backend_config(provider_cfg).status == "ok"
+
+    def test_multi_user_missing_api_key_advises_dotenv(self, doctor, monkeypatch):
+        monkeypatch.setenv("ALICE_OV_KEY", "alice-secret")
+        monkeypatch.delenv("BOB_OV_KEY", raising=False)
+        config = self._config(
+            "openviking",
+            {
+                "base_url": "http://127.0.0.1:1933",
+                "user_credentials": {
+                    "alice": {"api_key_env": "ALICE_OV_KEY"},
+                    "bob": {"api_key_env": "BOB_OV_KEY"},
+                },
+            },
+        )
+
+        result = doctor._check_memory_backend_config(config)
+
+        assert result.status == "fail"
+        assert "USER API key is missing" in result.detail
+        assert "bob" in result.detail
+        assert result.fix == "Add BOB_OV_KEY=<your-key> to your .env file"
+
+    def test_conflicting_owner_user_id_and_user_credentials_fails(self, doctor, monkeypatch):
+        monkeypatch.setenv("ALICE_OV_KEY", "alice-secret")
+        config = self._config(
+            "openviking",
+            {
+                "base_url": "http://127.0.0.1:1933",
+                "owner_user_id": "alice",
+                "user_credentials": {
+                    "alice": {"api_key_env": "ALICE_OV_KEY"},
+                },
+            },
+        )
+
+        result = doctor._check_memory_backend_config(config)
+
+        assert result.status == "fail"
+        assert "owner_user_id" in result.detail
 
 
 def test_memory_backend_config_failure_is_reported_end_to_end(doctor_checkout: Path):

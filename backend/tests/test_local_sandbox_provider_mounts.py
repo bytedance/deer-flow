@@ -1,10 +1,14 @@
 import errno
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from deerflow.sandbox.local import local_sandbox
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
 
@@ -989,31 +993,26 @@ class TestLocalSandboxProviderMounts:
             def __exit__(self, exc_type, exc, tb):
                 return self._wrapped.__exit__(exc_type, exc, tb)
 
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                return next(self._wrapped)
-
             def read(self, *args, **kwargs):
                 raise AssertionError("full read() should not be used for ranged reads")
 
             def __getattr__(self, name):
                 return getattr(self._wrapped, name)
 
-        import builtins
-
-        real_open = builtins.open
+        real_open = open
+        guarded_paths: list[Path] = []
 
         def guarded_open(file, *args, **kwargs):
             handle = real_open(file, *args, **kwargs)
             if Path(file) == big_file:
+                guarded_paths.append(Path(file))
                 return GuardedFile(handle)
             return handle
 
-        with patch("builtins.open", side_effect=guarded_open):
+        with patch.object(local_sandbox, "open", side_effect=guarded_open, create=True):
             content = sandbox.read_file("/mnt/data/huge.log", start_line=1, end_line=10)
 
+        assert guarded_paths == [big_file], "the streaming guard was not injected"
         assert content == "\n".join(f"line {i}" for i in range(1, 11))
 
     def test_read_file_single_sided_line_ranges_supported(self, tmp_path):
@@ -1205,3 +1204,107 @@ class TestLocalSandboxProviderResetClearsSingleton:
             assert lsp_module._singleton is None
         finally:
             lsp_module._singleton = None
+
+
+_FIFO_CALL_SCRIPT = """
+import sys
+
+from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data", sys.argv[1])])
+try:
+    getattr(sandbox, sys.argv[2])(sys.argv[3])
+except OSError as exc:
+    print(f"{exc.errno}:{exc.filename}")
+else:
+    print("no error")
+"""
+
+
+class TestNonRegularFileReads:
+    """``read_file`` and ``download_file`` open only regular files.
+
+    ``open()`` on a FIFO blocks in the kernel until a writer connects, so the
+    blocking call runs in a child process: the timeout is the failure signal,
+    and a regression cannot leave a stuck thread inside the pytest worker.
+    """
+
+    @staticmethod
+    def _sandbox(tmp_path: Path) -> tuple[LocalSandbox, Path]:
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        sandbox = LocalSandbox("test", [PathMapping(container_path="/mnt/user-data", local_path=str(data_dir))])
+        return sandbox, data_dir
+
+    @pytest.mark.skipif(os.name == "nt", reason="mkfifo is POSIX-only")
+    @pytest.mark.parametrize("method", ["read_file", "download_file"])
+    def test_special_file_reads_do_not_wait_on_a_fifo(self, tmp_path, method):
+        _, data_dir = self._sandbox(tmp_path)
+        os.mkfifo(data_dir / "pipe")
+        virtual_path = "/mnt/user-data/pipe"
+
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-c", _FIFO_CALL_SCRIPT, str(data_dir), method, virtual_path],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"{method} waited on a FIFO instead of rejecting it")
+
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == f"{errno.EINVAL}:{virtual_path}"
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows open() on a directory reports EACCES, not EISDIR")
+    @pytest.mark.parametrize("method", ["read_file", "download_file"])
+    def test_reads_keep_the_directory_error(self, tmp_path, method):
+        sandbox, data_dir = self._sandbox(tmp_path)
+        (data_dir / "nested").mkdir()
+        virtual_path = "/mnt/user-data/nested"
+
+        with pytest.raises(IsADirectoryError) as exc_info:
+            getattr(sandbox, method)(virtual_path)
+
+        assert exc_info.value.errno == errno.EISDIR
+        assert exc_info.value.filename == virtual_path
+
+    def test_reads_follow_a_mount_symlink_to_a_regular_file(self, tmp_path):
+        sandbox, data_dir = self._sandbox(tmp_path)
+        target = data_dir / "target.txt"
+        target.write_text("linked\n", encoding="utf-8", newline="\n")
+        _symlink_to(target, data_dir / "link.txt")
+
+        assert sandbox.read_file("/mnt/user-data/link.txt") == "linked\n"
+        assert sandbox.download_file("/mnt/user-data/link.txt") == b"linked\n"
+
+    def test_regular_file_reads_work_with_path_only_open_auditing(self, tmp_path):
+        _, data_dir = self._sandbox(tmp_path)
+        (data_dir / "sample.txt").write_bytes(b"first\r\nsecond\n")
+        # Audit hooks cannot be removed, so install this one in a child process.
+        script = """
+import sys
+
+from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data", sys.argv[1])])
+path = "/mnt/user-data/sample.txt"
+
+def require_path(event, args):
+    if event == "open" and isinstance(args[0], int):
+        raise PermissionError("Reading requires a path")
+
+sys.addaudithook(require_path)
+assert sandbox.read_file(path) == "first\\r\\nsecond\\n"
+assert sandbox.read_file(path, start_line=1, end_line=1) == "first"
+assert sandbox.download_file(path) == b"first\\r\\nsecond\\n"
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(data_dir)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr

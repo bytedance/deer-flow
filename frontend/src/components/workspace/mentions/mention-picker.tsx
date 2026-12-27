@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  BotIcon,
   CheckIcon,
   FileIcon,
   MessagesSquareIcon,
@@ -20,6 +21,14 @@ import {
 } from "react";
 
 import type { ConversationReference } from "@/core/conversation-references";
+import {
+  MAX_WORKER_REFERENCES,
+  needsAttention,
+  workerDisplayTitle,
+  workerIdLabel,
+  type TaskSummary,
+  type WorkerReference,
+} from "@/core/coordination";
 import type { ExtensionMention } from "@/core/extensions/contracts";
 import {
   extensionMentionId,
@@ -35,9 +44,15 @@ import { agentNameOfThread, titleOfThread } from "@/core/threads/utils";
 import { isCompositionConfirmEnter, isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
+import {
+  workerStatus,
+  WorkerStatusDot,
+} from "../coordination/session-relations-card";
+
 import { MAX_EXPLICIT_SKILLS } from "./inline-references";
 
 export type MentionSelection =
+  | { kind: "worker"; worker: WorkerReference }
   | { kind: "skill"; skill: Skill }
   | { kind: "file"; document: ProjectDocument }
   | { kind: "conversation"; reference: ConversationReference }
@@ -50,6 +65,7 @@ type Option = {
   id: string;
   label: string;
   description?: string;
+  workerStatus?: { value: ReturnType<typeof workerStatus>; label: string };
   selection: MentionSelection;
   disabled?: boolean;
   selected?: boolean;
@@ -67,6 +83,8 @@ export function MentionPicker({
   onActiveOptionChange,
   selectedSkills,
   selectedExtensions = [],
+  workers = [],
+  selectedWorkers = [],
   references,
   threadId,
   projectId,
@@ -93,6 +111,8 @@ export function MentionPicker({
   onActiveOptionChange?: (id: string | undefined) => void;
   selectedSkills?: string[];
   selectedExtensions?: string[];
+  workers?: readonly TaskSummary[];
+  selectedWorkers?: readonly string[];
   references: ConversationReference[];
   threadId: string;
   projectId?: string | null;
@@ -121,18 +141,83 @@ export function MentionPicker({
     threadId,
   );
   const options = useMemo(() => {
-    const result: Option[] = skills
-      .filter((skill) => skill.enabled)
-      .map((skill) => ({
-        id: `skill:${skill.name}`,
-        label: skill.name,
-        description: skill.description,
-        selection: { kind: "skill", skill },
-        selected: selectedSkills?.includes(skill.name),
-        disabled:
-          !selectedSkills?.includes(skill.name) &&
-          new Set(selectedSkills).size >= MAX_EXPLICIT_SKILLS,
-      }));
+    const rows = workers.map((item) => ({
+      item,
+      label: workerDisplayTitle(item, untitled),
+      objective: Array.from(item.task.objective.trim().replace(/\s+/g, " "))
+        .slice(0, 60)
+        .join(""),
+    }));
+    const byTitle = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const group = byTitle.get(row.label);
+      if (group) group.push(row);
+      else byTitle.set(row.label, [row]);
+    }
+    const result: Option[] = rows
+      .sort(
+        (a, b) =>
+          Number(needsAttention(b.item)) - Number(needsAttention(a.item)),
+      )
+      .map(({ item, label, objective }) => {
+        const taskId = item.task.id;
+        const group = byTitle.get(label)!;
+        let description: string | undefined;
+        if (group.length > 1) {
+          const distinct =
+            objective &&
+            objective !== label &&
+            !group.some(
+              (other) =>
+                other.item.task.id !== taskId && other.objective === objective,
+            );
+          description = distinct
+            ? objective
+            : `#${workerIdLabel(
+                taskId,
+                group.map((row) => row.item.task.id),
+              )}`;
+        }
+        const status = workerStatus(item);
+        const selected = selectedWorkers.includes(taskId);
+        return {
+          id: `worker:${taskId}`,
+          label,
+          description,
+          workerStatus: {
+            value: status,
+            label:
+              status === "waiting"
+                ? t.coordinationTasks.waiting
+                : t.coordinationTasks.status[status],
+          },
+          selection: {
+            kind: "worker",
+            worker: {
+              taskId,
+              title: label,
+              workerThreadId: item.assignment?.thread_id,
+            },
+          },
+          selected,
+          disabled:
+            !selected && selectedWorkers.length >= MAX_WORKER_REFERENCES,
+        };
+      });
+    result.push(
+      ...skills
+        .filter((skill) => skill.enabled)
+        .map<Option>((skill) => ({
+          id: `skill:${skill.name}`,
+          label: skill.name,
+          description: skill.description,
+          selection: { kind: "skill", skill },
+          selected: selectedSkills?.includes(skill.name),
+          disabled:
+            !selectedSkills?.includes(skill.name) &&
+            new Set(selectedSkills).size >= MAX_EXPLICIT_SKILLS,
+        })),
+    );
     for (const document of documents.data?.pages.flatMap(
       (page) => page.documents,
     ) ?? []) {
@@ -172,7 +257,9 @@ export function MentionPicker({
       }
     }
     const filtered = result.filter((option) =>
-      `${option.label} ${option.description ?? ""}`
+      [option.label, option.workerStatus?.label, option.description]
+        .filter(Boolean)
+        .join(" ")
         .toLocaleLowerCase()
         .includes(filter),
     );
@@ -198,6 +285,9 @@ export function MentionPicker({
   }, [
     extensions.items,
     selectedExtensions,
+    workers,
+    selectedWorkers,
+    t.coordinationTasks,
     skills,
     selectedSkills,
     documents.data,
@@ -273,6 +363,7 @@ export function MentionPicker({
     (!!projectId && documents.isError) ||
     (capability.enabled && conversations.isError);
   const groups = [
+    { kind: "worker", title: labels.mentionWorkers, Icon: BotIcon },
     { kind: "skill", title: labels.mentionSkills, Icon: SparklesIcon },
     { kind: "file", title: labels.mentionFiles, Icon: FileIcon },
     {
@@ -375,6 +466,12 @@ export function MentionPicker({
                       </span>
                     )}
                   </span>
+                  {option.workerStatus && (
+                    <span className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs">
+                      <WorkerStatusDot status={option.workerStatus.value} />
+                      {option.workerStatus.label}
+                    </span>
+                  )}
                   {option.selected && <CheckIcon className="size-4 shrink-0" />}
                 </button>
               ))}
@@ -435,6 +532,12 @@ export function MentionPicker({
       <p className="text-muted-foreground px-2 py-1 text-xs">
         {labels.mentionMultipleSkills}
       </p>
+      {(workers.length > MAX_WORKER_REFERENCES ||
+        selectedWorkers.length >= MAX_WORKER_REFERENCES) && (
+        <p className="text-muted-foreground px-2 py-1 text-xs">
+          {labels.mentionWorkersLimit}
+        </p>
+      )}
       {capability.enabled && (
         <p className="text-muted-foreground px-2 py-1 text-xs">
           {labels.referenceConversationsLimit(capability.maxReferences)}

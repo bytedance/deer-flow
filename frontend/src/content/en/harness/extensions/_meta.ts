@@ -1,8 +1,14 @@
 import type { MetaRecord } from "nextra";
 
 const meta: MetaRecord = {
+  marketplace: {
+    title: "Find and Use Extensions",
+  },
   "quick-start": {
     title: "Quick Start",
+  },
+  contributing: {
+    title: "Contribute and Publish Extensions",
   },
   runtime: {
     title: "Runtime Model",

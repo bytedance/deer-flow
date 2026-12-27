@@ -115,7 +115,7 @@ def _stub_groundroute(module, url):
 
 def _stub_sofya(module, url):
     data = {"results": [{"title": "t", "url": url, "content": "c"}]}
-    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_sofya_post", return_value=(data, None))], _sync(module.web_search_tool)
+    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_sofya_post", return_value=(data, None, None))], _sync(module.web_search_tool)
 
 
 def _stub_ddg_search(module, url):

@@ -467,7 +467,7 @@ class TestPairToolCallResults:
         assert [(o.index, o.call_id, o.result) for o in occurrences] == [(0, "reused", None), (1, "r1", read_result), (3, "reused", later_result)]
 
     def test_result_answers_only_the_most_recent_preceding_turn(self):
-        """A result never answers a call from an earlier turn (same rule as DanglingToolCallMiddleware)."""
+        """A result never answers a call from an earlier turn, unlike the model request's delayed-result regrouping."""
         first = AIMessage(content="", tool_calls=[self._call("call-x")])
         second = AIMessage(content="", tool_calls=[self._call("call-y")])
         stale = ToolMessage(content="late", tool_call_id="call-x")

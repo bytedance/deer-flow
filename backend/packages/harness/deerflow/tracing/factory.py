@@ -10,6 +10,7 @@ from deerflow.config import (
     validate_enabled_tracing_providers,
 )
 from deerflow.tracing.monocle import is_monocle_setup_completed
+from deerflow.tracing.sanitization import make_sanitizing_callback_class
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,8 @@ logger = logging.getLogger(__name__)
 def _create_langsmith_tracer(config) -> Any:
     from langchain_core.tracers.langchain import LangChainTracer
 
-    return LangChainTracer(project_name=config.project)
+    sanitized_cls = make_sanitizing_callback_class(LangChainTracer)
+    return sanitized_cls(project_name=config.project)
 
 
 def _create_langfuse_handler(config) -> Any:
@@ -31,7 +33,8 @@ def _create_langfuse_handler(config) -> Any:
         public_key=config.public_key,
         host=config.host,
     )
-    return LangfuseCallbackHandler(public_key=config.public_key)
+    sanitized_cls = make_sanitizing_callback_class(LangfuseCallbackHandler)
+    return sanitized_cls(public_key=config.public_key)
 
 
 def build_tracing_callbacks() -> list[Any]:

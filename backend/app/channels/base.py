@@ -61,6 +61,10 @@ class ChannelUnavailable(Exception):
     """
 
 
+class InvalidNotificationTarget(RuntimeError):
+    """The destination is no longer authorized. Retrying cannot restore the binding."""
+
+
 class ChannelStopTimeout(RuntimeError):
     """A channel still owns a live provider worker after bounded teardown."""
 
@@ -211,11 +215,14 @@ class Channel(ABC):
 
         1. override this method and return only after the platform ACKs the send;
         2. raise :class:`ChannelUnavailable` for transient transport failures
-           (not connected, socket closed, timeout); any other exception counts
-           against the retry budget;
+           (not connected, socket closed, timeout) and :class:`InvalidNotificationTarget`
+           for a permanently invalid binding. Other exceptions count against the retry budget.
         3. set ``proactive_notifications`` to ``True`` for that provider in
-           ``CHANNEL_CAPABILITIES`` (a test fails while the flag and this
+           the channel catalog (a test fails while the flag and this
            override disagree).
+        4. register the provider in ``IM_NOTIFICATION_PROVIDERS`` in
+           ``deerflow.persistence.user.im_notifications``. The scheduler uses
+           this registry to resolve the owner's preference before enqueueing.
 
         The outbox, deduplication, retries, localized text and the Settings
         label are shared and need no provider code.

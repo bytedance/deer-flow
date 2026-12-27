@@ -102,8 +102,10 @@ services:
       # Override K8S API server URL since kubeconfig uses 127.0.0.1
       # which is unreachable from inside the container
       - K8S_API_SERVER=https://host.docker.internal:26443
-      # Optional: set PROVISIONER_API_KEY in .env to enable provisioner auth.
-      # The same value must be set on the gateway side via config.yaml sandbox.provisioner_api_key.
+      # Required in provisioner mode: while PROVISIONER_API_KEY is empty, the
+      # provisioner answers 401 to every /api/* request. Set it in the root .env;
+      # make docker-start hands it to interpolation, and the gateway below gets
+      # the same value for config.yaml sandbox.provisioner_api_key.
       - PROVISIONER_API_KEY=${PROVISIONER_API_KEY:-}
     env_file:
       - path: ../.env
@@ -121,7 +123,7 @@ services:
       start_period: 15s
 
   # ── Reverse Proxy ──────────────────────────────────────────────────────
-  # Routes API traffic to gateway and (optionally) provisioner.
+  # Routes API traffic to the gateway.
   nginx:
     # Pinned tag, not `nginx:alpine`: from 1.31.3 the alpine builds ship musl
     # 1.2.6, whose pwrite() issues pwritev2(RWF_NOAPPEND) — seccomp profiles

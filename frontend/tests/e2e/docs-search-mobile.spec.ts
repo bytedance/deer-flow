@@ -1,6 +1,42 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 700 }, hasTouch: true });
+
+// Keep the real Nextra combobox, portal, Radix modal and browser scrolling.
+// Only the search-engine response is deterministic; no generated index is
+// needed. Serve the stub as the module Nextra imports instead of presetting
+// `window.pagefind`: the docs layout deletes that global when it resets the
+// language (`DocsHtmlLang`), after which the next search re-imports this stub.
+async function stubPagefind(page: Page, language: string) {
+  await page.route("**/_pagefind/pagefind.js", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `
+export async function options() {}
+export async function debouncedSearch(_query, searchOptions) {
+  if (searchOptions?.filters?.lang !== ${JSON.stringify(language)}) {
+    return { results: [] };
+  }
+  return {
+    results: [
+      {
+        data: async () => ({
+          url: window.location.pathname,
+          meta: { title: "Documentation" },
+          sub_results: Array.from({ length: 40 }, (_, index) => ({
+            url: window.location.pathname + "#result-" + index,
+            title: "Result " + index,
+            excerpt: "A matching documentation section about sandboxes.",
+          })),
+        }),
+      },
+    ],
+  };
+}
+`,
+    }),
+  );
+}
 
 for (const lang of ["en", "zh"]) {
   test(`mobile ${lang} search results scroll and same-hash selection closes the menu`, async ({
@@ -12,37 +48,7 @@ for (const lang of ["en", "zh"]) {
       "lang",
       lang === "zh" ? "zh-CN" : "en-US",
     );
-    // Keep the real Nextra combobox, portal, Radix modal and browser scrolling.
-    // Only the search-engine response is deterministic; no generated index is needed.
-    await page.evaluate((language) => {
-      Object.defineProperty(window, "pagefind", {
-        configurable: true,
-        value: {
-          debouncedSearch: async (
-            _query: string,
-            options?: { filters?: { lang?: string } },
-          ) => ({
-            results:
-              options?.filters?.lang === language
-                ? [
-                    {
-                      data: async () => ({
-                        url: window.location.pathname,
-                        meta: { title: "Documentation" },
-                        sub_results: Array.from({ length: 40 }, (_, index) => ({
-                          url: `${window.location.pathname}#result-${index}`,
-                          title: `Result ${index}`,
-                          excerpt:
-                            "A matching documentation section about sandboxes.",
-                        })),
-                      }),
-                    },
-                  ]
-                : [],
-          }),
-        },
-      });
-    }, lang);
+    await stubPagefind(page, lang);
 
     await page.getByRole("button", { name: "Open menu" }).tap();
     const dialog = page.getByRole("dialog");

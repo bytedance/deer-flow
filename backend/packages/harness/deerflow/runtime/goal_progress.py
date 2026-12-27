@@ -32,7 +32,8 @@ def _kind(message: Any) -> str | None:
     return {"user": "human", "assistant": "ai"}.get(kind, kind)
 
 
-def _starts_goal_turn(message: Any) -> bool:
+def starts_goal_turn(message: Any) -> bool:
+    """Recognize user input and automatic continuations that begin a goal turn."""
     if _kind(message) != "human":
         return False
     kwargs = _field(message, "additional_kwargs", {}) or {}
@@ -119,7 +120,7 @@ def observe_goal_operations(goal: Mapping[str, Any], messages: list[Any]) -> dic
     seen = set(previous["seen_keys"]) if previous is not None else set()
     start = 0
     for index in range(len(messages) - 1, -1, -1):
-        if _starts_goal_turn(messages[index]):
+        if starts_goal_turn(messages[index]):
             start = index + 1
             break
     calls: dict[str, dict[str, Any]] = {}

@@ -24,12 +24,37 @@ deferred to a separate proposal and PR.
 | Deployment MCP settings and cache reload | Administrator-only `/api/mcp/config` and `extensions_config.json` |
 | Lark installation and personal account authorization | Existing `/api/integrations/lark` services |
 | Skill archives, enable state, user storage | Existing `/api/skills` services |
+| Computer Use status and local driver installation | `backend/app/gateway/capabilities.py` (`ComputerUseAdapter`) and `backend/packages/harness/deerflow/community/cua/status.py` |
 | Agent selection | Agent config `mcp_plugins` and existing `skills` |
 | Integration-specific UI | `frontend/src/components/workspace/capabilities/plugin-adapters.tsx` |
 
-There is no second credential database, background plugin daemon, executable
-package loader, or remote marketplace dependency. The operator Python extension
-loader is separate from this user-facing directory.
+The directory adds no credential database, background plugin daemon or executable
+package loader. Operators install Python extensions separately.
+
+By default, the **Extensions** tab reads public PyPI extension descriptions from the
+[Registry catalog](https://deer-flow.github.io/deer-flow-registry/catalog.json).
+The browser sends no credentials or referrer. The catalog supplies display metadata
+and guide links. When translations are missing or invalid, the directory uses
+the listing’s name, summary and HTTPS documentation link if all three are valid.
+The Gateway supplies installed extension details, status and runtime modules.
+A matching namespace alone cannot confirm package identity, so the detail page
+labels the matching Registry listing separately. Searching by the listing’s PyPI
+package name or localized title also finds the installed extension under its
+Gateway identity.
+When the registry is unreachable, local examples and Gateway results remain
+available. See the [independent repositories](../examples/README.md#published-extensions)
+for package-specific setup and tests.
+
+Set `NEXT_PUBLIC_EXTENSION_REGISTRY_URL` before starting the frontend dev server
+or building the production frontend. For Docker production images, pass it as
+a build argument and rebuild the image. Changing the running container environment
+does not change the browser bundle.
+
+- Leave it unset to use the public Registry.
+- Set it to a same-origin path such as `/mirror/catalog.json` or a browser-accessible
+  HTTPS URL serving the same schema. Cross-origin mirrors must allow CORS.
+- Set it to an empty string (`NEXT_PUBLIC_EXTENSION_REGISTRY_URL=""`) to skip
+  catalog requests entirely and show only local examples and Gateway results.
 
 ## Bundled business integrations
 
@@ -128,6 +153,8 @@ The catalog version describes this manifest, not a remotely detected server
 version. A catalog listing does not install, enable, or authorize anything.
 
 The MCP form saves a personal HTTP endpoint and Authorization header.
+Before saving, it rejects a server URL that does not parse, is not HTTP(S), or
+embeds credentials, and shows the same localized message for each case.
 The advanced JSON editor retains stdio, SSE, OAuth token configuration, and
 per-user credential mappings supported by the existing MCP runtime. The presence
 of `oauth` in a manifest is not a new interactive OAuth implementation. Lark
@@ -142,7 +169,7 @@ service's authorization and validation; never add a provider branch to the galle
 
 - `GET /api/capabilities/catalog`: validated bundled manifests.
 - `GET /api/capabilities/installations/{adapter}`: safe installation projections
-  for `mcp`, `business`, `lark`, and `skills`; separate requests isolate integration failures.
+  for `mcp`, `business`, `lark`, `skills`, and `computer_use`; separate requests isolate integration failures.
 - `POST /api/capabilities/installations`: installation dispatch with `plugin_id`,
   `name`, adapter `configuration`, and optional `scope` (default `deployment`).
   Deployment scope requires an administrator; authenticated users may choose
@@ -160,6 +187,19 @@ OAuth secrets, and per-user credential mappings. `configured` means credentials
 are present; it does not mean a connection test succeeded. `health: unknown`
 is deliberate when no live check has run. Lark's existing configuration dialog
 owns live account verification.
+For `computer_use`, `installed` reports only whether the pinned local driver is
+installed (or `remote.base_url` is configured for `remote_cua`), `auth_status`
+is `configured` when all registration and readiness prerequisites pass and
+`required` otherwise, and `health` stays `unknown` without loading the native
+driver library during listing. Its item also carries a `computer_use` object
+(`null` on every other adapter's items): `backend`, `ready`, the ordered
+`blockers` as stable `code` plus operator `message`, `pinned_driver_version`,
+`host_install_available` with `host_install_refusal`, and `permissions`.
+`host_install_available` applies the same guards as the install endpoint, not
+the agent's `computer_install` gate, so `allow_agent_install` does not affect
+it. Listing never probes native permissions, so `permissions` values stay
+`null`, meaning not checked. The panel localizes blockers and refusals by
+code and falls back to the server message for an unknown code.
 
 ## Compatibility and execution
 
@@ -213,9 +253,10 @@ Writes still return 405 locally.
 Focused backend coverage includes real HTTP install/edit/delete against a
 temporary config, role checks, secret-free discovery, identity preservation,
 Agent persistence, delegated selection, and a real local stdio MCP invocation.
-Browser tests cover catalog installation, Agent selection save/reopen, existing
-icon editing, filtering, and desktop/mobile settings layouts. Browser fixture
-screenshots show sample integrations; they are not production default settings.
+Browser tests cover catalog installation, rejected server URLs, Agent
+selection save/reopen, existing icon editing, filtering, and desktop/mobile
+settings layouts. Browser fixture screenshots show sample integrations; they
+are not production default settings.
 
 ## Personal and deployment MCP configuration
 

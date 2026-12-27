@@ -1,10 +1,11 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
+
 import {
   extractContentFromMessage,
   extractReasoningContentFromMessage,
   hasContent,
-  hasToolCalls,
   isHiddenFromUIMessage,
   stripInternalMarkers,
 } from "../messages/utils";
@@ -57,8 +58,7 @@ function formatMessageContent(message: Message): string {
 }
 
 function formatToolCalls(message: Message): string {
-  if (message.type !== "ai" || !hasToolCalls(message)) return "";
-  const calls = message.tool_calls ?? [];
+  const calls = getToolCalls(message);
   return calls.map((call) => `- **Tool:** \`${call.name}\``).join("\n");
 }
 
@@ -148,13 +148,8 @@ function buildJSONMessage(
     options.includeReasoning && msg.type === "ai"
       ? (extractReasoningContentFromMessage(msg) ?? undefined)
       : undefined;
-  const toolCalls =
-    options.includeToolCalls &&
-    msg.type === "ai" &&
-    "tool_calls" in msg &&
-    msg.tool_calls?.length
-      ? msg.tool_calls
-      : undefined;
+  const calls = options.includeToolCalls ? getToolCalls(msg) : [];
+  const toolCalls = calls.length ? calls : undefined;
 
   // Drop rows with no exportable payload (empty content + no opted-in
   // reasoning / tool_calls). Uses falsy semantics so `reasoning: ""` (the

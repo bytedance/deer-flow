@@ -608,6 +608,32 @@ describe("TaskFormDialog", () => {
     expect(screen.getByRole("heading", { name: "Edit task" })).toBeTruthy();
   });
 
+  test("requires a replacement interval before saving a malformed paused task", async () => {
+    const source = task({
+      status: "paused",
+      schedule_type: "interval",
+      schedule_spec: null,
+    });
+    updateTask.mockResolvedValue(source);
+    renderForm({ mode: "edit", task: source });
+    const save = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Save changes",
+    });
+    const amount = screen.getByRole<HTMLInputElement>("spinbutton", {
+      name: "Every",
+    });
+    expect(amount.value).toBe("");
+    expect(save.disabled).toBe(true);
+    fireEvent.change(amount, { target: { value: "15" } });
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith("task-1", {
+        schedule_spec: { every_seconds: 900 },
+        timezone: "UTC",
+      }),
+    );
+  });
+
   test("a duplicate keeps the cap but starts its run count at zero", () => {
     renderForm({ mode: "duplicate", task: task() });
     expect(

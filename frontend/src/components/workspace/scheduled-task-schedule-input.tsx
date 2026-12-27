@@ -30,6 +30,7 @@ import {
   type CronPreset,
   type IntervalUnit,
   type ScheduleLocale,
+  type ScheduleSpec,
   type ScheduleType,
   type Weekday,
 } from "@/core/scheduled-tasks/cron";
@@ -37,19 +38,22 @@ import { browserTimeZone } from "@/core/scheduled-tasks/format";
 
 export type ScheduleValue = {
   schedule_type: ScheduleType;
-  schedule_spec: { cron?: string; run_at?: string; every_seconds?: number };
+  schedule_spec: ScheduleSpec;
   timezone: string;
 };
 
-function parseInitialInterval(spec: { every_seconds?: number }): {
-  amount: number;
+function parseInitialInterval(initial: ScheduleValue): {
+  amount: number | null;
   unit: IntervalUnit;
 } {
-  const raw = spec.every_seconds;
+  const raw = initial.schedule_spec.every_seconds;
   if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
     return secondsToInterval(raw);
   }
-  return { amount: 60, unit: "minutes" };
+  return {
+    amount: initial.schedule_type === "interval" ? null : 60,
+    unit: "minutes",
+  };
 }
 
 const PRESETS: CronPreset[] = [
@@ -105,11 +109,14 @@ export function ScheduledTaskScheduleInput({
   const [scheduleType, setScheduleType] = useState<ScheduleType>(
     initial.schedule_type,
   );
+  const initialCron =
+    initial.schedule_spec.cron ??
+    (initial.schedule_type === "cron" ? "" : "0 9 * * *");
   const [preset, setPreset] = useState<CronPreset>(
-    () => parseCron(initial.schedule_spec.cron ?? "0 9 * * *").preset,
+    () => parseCron(initialCron).preset,
   );
   const [parts, setParts] = useState<CronParts>(
-    () => parseCron(initial.schedule_spec.cron ?? "0 9 * * *").parts,
+    () => parseCron(initialCron).parts,
   );
   const [timezone, setTimezone] = useState<string>(
     () => initial.timezone || browserTimeZone(),
@@ -136,10 +143,10 @@ export function ScheduledTaskScheduleInput({
         }
       : null,
   );
-  const initialInterval = parseInitialInterval(initial.schedule_spec);
+  const initialInterval = parseInitialInterval(initial);
   const [intervalAmount, setIntervalAmount] = useState(initialInterval.amount);
   const [intervalAmountText, setIntervalAmountText] = useState(
-    String(initialInterval.amount),
+    initialInterval.amount === null ? "" : String(initialInterval.amount),
   );
   const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>(
     initialInterval.unit,
@@ -174,6 +181,14 @@ export function ScheduledTaskScheduleInput({
       return;
     }
     if (scheduleType === "interval") {
+      if (intervalAmount === null) {
+        onChangeRef.current({
+          schedule_type: "interval",
+          schedule_spec: {},
+          timezone,
+        });
+        return;
+      }
       // Existing API-approved intervals may be below the default UI floor.
       // Preserve their cadence on edit/duplicate until the amount or unit is
       // explicitly changed; the server owns the configurable minimum.
@@ -253,7 +268,7 @@ export function ScheduledTaskScheduleInput({
       preset,
       parts,
       runAtLocal,
-      intervalAmount,
+      intervalAmount: intervalAmount ?? undefined,
       intervalUnit,
       timezone,
     },
@@ -412,7 +427,11 @@ export function ScheduledTaskScheduleInput({
               setIntervalAmount(next);
             }}
             onBlur={() => {
-              if (!intervalEdited) return;
+              if (
+                !intervalEdited ||
+                (intervalAmount === null && !intervalAmountText)
+              )
+                return;
               const next = clampIntervalAmount(
                 Number(intervalAmountText),
                 intervalUnit,
@@ -429,6 +448,7 @@ export function ScheduledTaskScheduleInput({
               const unit = value as IntervalUnit;
               setIntervalEdited(true);
               setIntervalUnit(unit);
+              if (intervalAmount === null) return;
               const next = clampIntervalAmount(
                 intervalAmount,
                 unit,
@@ -494,7 +514,9 @@ export function ScheduledTaskScheduleInput({
         className="text-muted-foreground text-sm"
         data-testid="schedule-preview"
       >
-        {preview}
+        {scheduleType === "interval" && intervalAmount === null
+          ? labels.apiErrors.invalidSchedule
+          : preview}
       </div>
       {scheduleType === "interval" &&
         (intervalUnit === "seconds" ||
