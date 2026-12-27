@@ -2236,6 +2236,47 @@ async def test_worker_recovers_second_approval_with_an_earlier_resume(worker_gat
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("assembly", "queued", "second"), [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
 async def test_worker_recovers_approval_on_shutdown_before_graph_entry(worker_gateway, monkeypatch, assembly, queued, second):
+    await _check_worker_approval_shutdown(worker_gateway, monkeypatch, assembly=assembly, queued=queued, second=second)
+
+
+@pytest.mark.asyncio
+async def test_worker_approval_without_writes_requires_a_title_only_update():
+    from app.gateway.hitl_approval import worker_approval_checkpoint
+    from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
+
+    parent = SimpleNamespace(
+        metadata={WORKER_CHECKPOINT_RUN: "asking"},
+        checkpoint={"id": "pause", "channel_versions": {"messages": "v1"}},
+        pending_writes=[("task", "__interrupt__", [])],
+    )
+    head = SimpleNamespace(
+        metadata={WORKER_CHECKPOINT_RUN: "asking", "source": "update"},
+        checkpoint={"id": "head", "channel_values": {"title": "Report"}, "channel_versions": {"messages": "v1", "title": "v2"}},
+        parent_config={"configurable": {"thread_id": "worker", "checkpoint_id": "pause"}},
+        pending_writes=[],
+    )
+    saver = SimpleNamespace(aget_tuple=AsyncMock(side_effect=[head, parent, head, parent, head, parent]))
+    assert await worker_approval_checkpoint(saver, "worker", "head") is parent
+    head.checkpoint["channel_versions"]["messages"] = "v2"
+    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    head.checkpoint["channel_versions"]["messages"] = "v1"
+    head.metadata["writes"] = {"other": {}}
+    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+
+
+@pytest.mark.asyncio
+async def test_worker_recovers_approval_on_shutdown_postgres(worker_gateway, monkeypatch):
+    uri = os.environ.get("TEST_POSTGRES_URI")
+    if not uri:
+        pytest.skip("TEST_POSTGRES_URI is not set")
+    aio = pytest.importorskip("langgraph.checkpoint.postgres.aio")
+    async with aio.AsyncPostgresSaver.from_conn_string(uri) as saver:
+        await saver.setup()
+        worker_gateway[2].checkpointer = saver
+        await _check_worker_approval_shutdown(worker_gateway, monkeypatch, assembly=True, queued=True, second=True, postgres=True)
+
+
+async def _check_worker_approval_shutdown(worker_gateway, monkeypatch, *, assembly, queued, second, postgres=False):
     import asyncio
 
     from app.gateway import services
@@ -2266,7 +2307,11 @@ async def test_worker_recovers_approval_on_shutdown_before_graph_entry(worker_ga
     assert (await state.run_store.get(reply["run_id"], user_id=owner))["stop_reason"] == WORKER_SHUTDOWN
     if assembly:
         head = await state.checkpointer.aget_tuple({"configurable": {"thread_id": thread, "checkpoint_ns": ""}})
-        assert "runtime_interrupt_title" in head.metadata["writes"] and not head.pending_writes
+        assert head.checkpoint["channel_values"]["title"] and not head.pending_writes
+        if postgres:
+            assert "writes" not in head.metadata
+        else:
+            assert "runtime_interrupt_title" in head.metadata["writes"]
     recovered = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input", after_execution_id=first["execution"]["id"])
     assert recovered["execution"]["run_id"] == reply["run_id"]
     assert recovered["execution"]["pending_input"]["request"]["request_id"] == "project-approval"

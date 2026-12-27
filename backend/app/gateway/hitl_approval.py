@@ -93,6 +93,28 @@ async def _selected_checkpoint_ancestry(checkpointer: Any, read_config: dict[str
         current = getattr(checkpoint, "parent_config", None)
 
 
+def _is_interrupt_title_update(head: Any, parent: Any) -> bool:
+    if "writes" in head.metadata:
+        writes = head.metadata["writes"]
+        return isinstance(writes, Mapping) and set(writes) == {"runtime_interrupt_title"}
+
+    # Postgres drops writes. _ensure_interrupted_title fills an empty title
+    # and advances only that channel on a copy of the pinned parent.
+    versions = head.checkpoint.get("channel_versions")
+    previous = parent.checkpoint.get("channel_versions")
+    if not isinstance(versions, dict) or not isinstance(previous, dict) or not previous:
+        return False
+    title = (head.checkpoint.get("channel_values") or {}).get("title")
+    return (
+        isinstance(title, str)
+        and bool(title)
+        and not (parent.checkpoint.get("channel_values") or {}).get("title")
+        and versions.get("title") is not None
+        and versions["title"] != previous.get("title")
+        and versions == {**previous, "title": versions["title"]}
+    )
+
+
 async def worker_approval_checkpoint(saver: Any, thread_id: str, checkpoint_id: str) -> Any:
     """Find the original LangGraph task for a worker pause under a title update."""
     from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
@@ -106,17 +128,19 @@ async def worker_approval_checkpoint(saver: Any, thread_id: str, checkpoint_id: 
     run_id = head.metadata.get(WORKER_CHECKPOINT_RUN)
     seen = {checkpoint_id}
     while not any(len(write) >= 2 and write[1] in ("__resume__", "__interrupt__") for write in head.pending_writes or ()):
-        writes = head.metadata.get("writes")
-        if not run_id or head.metadata.get("source") != "update" or not isinstance(writes, dict) or set(writes) != {"runtime_interrupt_title"}:
+        if not run_id or head.metadata.get("source") != "update":
             return None
         parent = (head.parent_config or {}).get("configurable", {})
         parent_id = parent.get("checkpoint_id")
         if not parent_id or parent_id in seen or parent.get("thread_id") != thread_id or parent.get("checkpoint_ns", "") != "":
             return None
         seen.add(parent_id)
-        head = await saver.aget_tuple({"configurable": {**scope, "checkpoint_id": parent_id}})
-        if head is None or head.checkpoint["id"] != parent_id or head.metadata.get(WORKER_CHECKPOINT_RUN) != run_id:
+        previous = await saver.aget_tuple({"configurable": {**scope, "checkpoint_id": parent_id}})
+        if previous is None or previous.checkpoint["id"] != parent_id or previous.metadata.get(WORKER_CHECKPOINT_RUN) != run_id:
             return None
+        if not _is_interrupt_title_update(head, previous):
+            return None
+        head = previous
     return head
 
 
@@ -131,6 +155,10 @@ def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) 
     except HTTPException:
         return False
     for write in writes:
+        # Postgres can keep the old control rows when the same task later
+        # commits output. An interrupted task writes only interrupt/resume.
+        if len(write) >= 2 and str(write[0]) in grouped and write[1] not in ("__interrupt__", "__resume__"):
+            return False
         if len(write) < 2 or write[1] != "__resume__":
             continue
         # A missing or unidentifiable answer cannot prove a recoverable pause.
@@ -458,8 +486,7 @@ async def validate_resume_request(*, request: Any, thread_id: str, accessor: Any
     if all_reject:
         # A title update has a different task id and no previous replies.
         # Resume the original task so earlier approvals cannot be asked again.
-        writes = (getattr(snapshot, "metadata", None) or {}).get("writes")
-        if worker and not has_waiting_run and isinstance(writes, Mapping) and set(writes) == {"runtime_interrupt_title"}:
+        if worker and not has_waiting_run and (getattr(snapshot, "metadata", None) or {}).get("source") == "update":
             checkpoint = await worker_approval_checkpoint(accessor.checkpointer, thread_id, head_checkpoint_id)
             if checkpoint is None or not matches_unconsumed_approval(checkpoint, body.command, None):
                 raise _error(409, "no_pending_approval", "Worker pause changed")
