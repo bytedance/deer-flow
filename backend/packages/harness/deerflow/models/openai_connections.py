@@ -16,6 +16,10 @@ from langchain_openai.chat_models.base import BaseChatOpenAI
 _httpx = _langchain_clients.httpx
 
 
+def _has_failed(build: asyncio.Future[Any]) -> bool:
+    return build.done() and (build.cancelled() or build.exception() is not None)
+
+
 class PerLoopAsyncClient(openai.DefaultAsyncHttpxClient):
     """Sends each request over connections that belong to the running event loop.
 
@@ -34,30 +38,49 @@ class PerLoopAsyncClient(openai.DefaultAsyncHttpxClient):
         # ``send`` never uses this client's own transport.
         super().__init__(transport=_httpx.AsyncBaseTransport(), **settings)
         self._build_pool = build_pool
-        self._pools: dict[asyncio.AbstractEventLoop, Any] = {}
+        self._pools: dict[asyncio.AbstractEventLoop, asyncio.Future[Any]] = {}
         self._pools_lock = Lock()
 
-    async def send(self, request: Any, **kwargs: Any) -> Any:
+    async def _running_pool(self) -> Any:
+        """Return the running loop's pool. Calls that arrive while it is being built wait for that one build."""
         loop = asyncio.get_running_loop()
-        pool = self._pools.get(loop)
-        if pool is None:
-            # Building a client reads the TLS trust store from disk.
-            pool = await asyncio.to_thread(self._build_pool)
+        while True:
             with self._pools_lock:
-                for closed in [known for known in self._pools if known.is_closed()]:
-                    del self._pools[closed]
-                pool = self._pools.setdefault(loop, pool)
-        response = await pool.send(request, **kwargs)
-        # The next request is built from this client's cookies, not from the pool's.
-        self.cookies.extract_cookies(response)
-        return response
+                build = self._pools.get(loop)
+                if build is None or _has_failed(build):
+                    for closed in [known for known in self._pools if known.is_closed()]:
+                        del self._pools[closed]
+                    # Building a client reads the TLS trust store from disk.
+                    build = self._pools[loop] = loop.run_in_executor(None, self._build_pool)
+                    build.add_done_callback(self._forget_failed_build)
+            # A call that is cancelled must not take the build away from the others.
+            pool = await asyncio.shield(build)
+            # ``aclose`` can run after the build and before this call.
+            if self._pools.get(loop) is build:
+                return pool
+
+    def _forget_failed_build(self, build: asyncio.Future[Any]) -> None:
+        """Keep no error, and nothing it refers to, after the waiting calls got it."""
+        loop = build.get_loop()
+        with self._pools_lock:
+            if _has_failed(build) and self._pools.get(loop) is build:
+                del self._pools[loop]
+
+    async def send(self, request: Any, **kwargs: Any) -> Any:
+        pool = await self._running_pool()
+        # One cookie jar for all loops. The pool reads and fills it at every step of a redirect.
+        pool.cookies = self.cookies.jar
+        return await pool.send(request, **kwargs)
 
     async def aclose(self) -> None:
         """Close the running loop's connections. Other loops and later requests are not affected."""
+        loop = asyncio.get_running_loop()
         with self._pools_lock:
-            pool = self._pools.pop(asyncio.get_running_loop(), None)
-        if pool is not None:
-            await pool.aclose()
+            build = self._pools.get(loop)
+            if build is None or not build.done() or _has_failed(build):
+                return  # A pool has no connections before its build is complete.
+            del self._pools[loop]
+        await build.result().aclose()
 
 
 def _build_client(base_url: Any, timeout: Any, socket_options: tuple[Any, ...]) -> PerLoopAsyncClient:
@@ -72,7 +95,23 @@ def _build_client(base_url: Any, timeout: Any, socket_options: tuple[Any, ...]) 
     return PerLoopAsyncClient(build_pool, **settings)
 
 
-_shared_client = lru_cache(_build_client)
+def _account(model: BaseChatOpenAI) -> tuple[Any, ...]:
+    """Return all that a model signs in with."""
+    sdk = model.root_async_client  # It has also read the environment.
+    extra = model.model_kwargs
+
+    def as_sent(query: Any) -> tuple[Any, ...]:
+        # 1 and True are equal but are sent differently, and a list or a URL is no usable key.
+        return tuple((name, sdk.qs.stringify({name: value})) for name, value in (query or {}).items())
+
+    headers = [tuple((values or {}).items()) for values in (sdk._custom_headers, extra.get("extra_headers"))]
+    return sdk.api_key, sdk.organization, sdk.project, *headers, as_sent(sdk._custom_query), as_sent(extra.get("extra_query"))
+
+
+@lru_cache
+def _shared_client(_account: tuple[Any, ...], *settings: Any) -> PerLoopAsyncClient:
+    """Share a client, and with it the cookies, only between models of one account."""
+    return _build_client(*settings)
 
 
 def per_loop_client_for(model: BaseChatOpenAI) -> PerLoopAsyncClient | None:
@@ -89,7 +128,10 @@ def per_loop_client_for(model: BaseChatOpenAI) -> PerLoopAsyncClient | None:
         openai_proxy=model.openai_proxy,
     )
     socket_options = () if bypass else _langchain_clients._resolve_socket_options(model.http_socket_options)
+    settings = (str(model.root_async_client.base_url), model.request_timeout, socket_options)
+    if callable(model.openai_api_key):  # It can return the key of another account for the next model.
+        return _build_client(*settings)
     try:
-        return _shared_client(str(default.base_url), model.request_timeout, socket_options)
+        return _shared_client(_account(model), *settings)
     except TypeError:  # An ``httpx.Timeout`` is not hashable; LangChain does not share a client then either.
-        return _build_client(default.base_url, model.request_timeout, socket_options)
+        return _build_client(*settings)
