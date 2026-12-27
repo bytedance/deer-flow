@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm.attributes import flag_modified
 
-from deerflow.scheduler.schedules import cron_cursor_local, pauses_unschedulable, stored_next_run_at
+from deerflow.scheduler.schedules import cron_cursor_local, fixed_cron_time, pauses_unschedulable, stored_next_run_at
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -31,8 +31,28 @@ def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, reschedule
     task.cron_cursor_local = local
 
 
+def has_later_cron_cursor(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:
+    """A scheduled launch could only claim a cursor due by scheduled_for.
+
+    Queue expiry may have advanced it under different zone rules. Neither
+    recovery nor the original launch response owns that next occurrence,
+    even if it has since become overdue.
+    """
+    due = task.next_run_at
+    if occurrence.trigger != "scheduled" or task.schedule_type != "cron" or due is None:
+        return False
+    admitted = occurrence.scheduled_for
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=UTC)
+    if admitted.tzinfo is None:
+        admitted = admitted.replace(tzinfo=UTC)
+    return due > admitted and fixed_cron_time(task.schedule_spec) is not None
+
+
 def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *, now: datetime) -> str | None:
     """Apply the same cursor transition as a launch when projecting a stored occurrence."""
+    if has_later_cron_cursor(task, occurrence):
+        return None
     next_at, error = stored_next_run_at(
         task.schedule_type,
         task.schedule_spec,
@@ -40,7 +60,6 @@ def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *,
         now=now,
         previous=task.next_run_at,
         previous_local=task.cron_cursor_local,
-        admitted_at=occurrence.scheduled_for,
     )
     set_next_run(task, next_at)
     return error

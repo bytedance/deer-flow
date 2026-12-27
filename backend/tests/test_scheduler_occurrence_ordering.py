@@ -239,13 +239,16 @@ async def test_fixed_cron_keeps_one_occurrence_after_timezone_rule_change(occurr
     assert (await tasks.get_internal("daily"))["cron_cursor_local"] is None
 
 
-async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(occurrence_databases, monkeypatch, set_launch_db_time, run_lease_clock):
+@pytest.mark.parametrize("interrupt_before_parent", [True, False], ids=["restart", "late-response"])
+async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(occurrence_databases, monkeypatch, set_launch_db_time, run_lease_clock, interrupt_before_parent):
     factories, multi = occurrence_databases
-    monkeypatch.setattr(schedules, "ZoneInfo", lambda _: UTC)
+    # On a rolling update the launching Gateway still has the old rules.
+    zone = UTC if interrupt_before_parent else timezone(timedelta(hours=1))
+    monkeypatch.setattr(schedules, "ZoneInfo", lambda _: zone)
     for module in ("app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
         monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
-    due = datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
-    tomorrow = due + timedelta(days=1)
+    due = datetime(2027, 7, 15, 9, 30, tzinfo=zone).astimezone(UTC)
+    tomorrow = datetime(2027, 7, 16, 9, 30, tzinfo=UTC)
     expired = due + timedelta(seconds=30)
     durable = RunRepository(factories[0])
     tasks = ScheduledTaskRepository(factories[0], run_repository=durable)
@@ -262,7 +265,9 @@ async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(o
         launches.append(record)
         if len(launches) == 1:
             # The queue times out before the slow Gateway returns a durable run.
-            await poll(peer, expired)
+            with monkeypatch.context() as peer_rules:
+                peer_rules.setattr(schedules, "ZoneInfo", lambda _: UTC)
+                await poll(peer, expired)
             assert (await runs.list_by_task("daily"))[0]["status"] == "failed"
             assert (await tasks.get_internal("daily"))["next_run_at"] == tomorrow.isoformat()
             # Exercise live association on a peer and terminal repair on a singleton.
@@ -292,18 +297,21 @@ async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(o
         prompt="test",
         schedule_type="cron",
         schedule_spec={"cron": "30 9 * * *"},
-        timezone="UTC",
+        timezone="Test/Shift",
         next_run_at=due,
         max_runs=2,
     )
 
-    # Interrupt after reconcile_launched_run revived the occurrence, before
-    # the parent has recorded its run ID or counted the launch.
-    monkeypatch.setattr(tasks, "update_after_launch", interrupt_parent_write)
-    with pytest.raises(asyncio.CancelledError):
+    if interrupt_before_parent:
+        # Stop after reviving the occurrence but before accounting the launch.
+        monkeypatch.setattr(tasks, "update_after_launch", interrupt_parent_write)
+        with pytest.raises(asyncio.CancelledError):
+            await poll(service, due)
+        assert (await runs.list_by_task("daily"))[0]["status"] == "running"
+        assert (await tasks.get_internal("daily"))["run_count"] == 0
+    else:
         await poll(service, due)
-    assert (await runs.list_by_task("daily"))[0]["status"] == "running"
-    assert (await tasks.get_internal("daily"))["run_count"] == 0
+        zone = UTC
 
     await poll(peer, expired + timedelta(seconds=1))
     repaired = await tasks.get_internal("daily")
@@ -314,6 +322,8 @@ async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(o
         await durable.update_status(launches[0].run_id, "success")
         await peer.handle_run_completion(launches[0])
 
+    await poll(peer, tomorrow - timedelta(hours=1))
+    assert len(launches) == 1
     await poll(peer, tomorrow)
     assert len(launches) == 2
     await peer.handle_run_completion(launches[1])

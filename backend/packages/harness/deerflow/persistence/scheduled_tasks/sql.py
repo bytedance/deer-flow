@@ -13,7 +13,7 @@ from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, run_metadata_links_occurrence, run_metadata_matches_occurrence, set_next_run
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, has_later_cron_cursor, run_metadata_links_occurrence, run_metadata_matches_occurrence, set_next_run
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
@@ -680,7 +680,8 @@ class ScheduledTaskRepository:
                 row.status = status
                 if not keep_pause_marker:
                     row.last_error = last_error
-            set_next_run(row, _coerce_datetime(next_run_at), protect_terminal=protect_terminal)
+            if occurrence is None or not has_later_cron_cursor(row, occurrence):
+                set_next_run(row, _coerce_datetime(next_run_at), protect_terminal=protect_terminal)
             row.last_run_at = _coerce_datetime(last_run_at)
             row.last_run_id = last_run_id
             row.last_thread_id = last_thread_id
