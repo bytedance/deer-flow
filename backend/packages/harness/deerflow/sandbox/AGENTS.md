@@ -84,18 +84,15 @@ run; portable string assertions do not replace it.
   because `splitlines()` also splits on other Unicode separators.
 - A failed or incomplete directory traversal is an error. Returning a partial
   listing makes the model believe that files do not exist.
-- Search roots decide what counts as noise. `search.ignore_rules_for()` hides
-  `*.log`, `logs/` and other data-looking names except in the user's own files;
-  an explicit glob wins. The local provider labels a root from its mount table,
-  so a host path the tools resolved from `/mnt/user-data/...` counts as user
-  data, and a skills mount or other root keeps the repository filter. Remote
-  providers label the root with `search.is_user_data_path()` on the path before
-  any rewrite, because e2b and Tenki map the prefix under a home directory. A
-  search rooted at the virtual prefix therefore treats the whole backing home as
-  user data, including a skills root inside it; a search at the home path
-  directly keeps the repository filter. `.upload-*.part` files stay hidden in
-  both types. A file named as the search root is read at any size; the 1 MB
-  bound only skips files a directory walk discovers.
+- Outside user data, `search.ignore_rules_for()` hides names like `*.log` and
+  `logs/` unless a glob explicitly requests them. `.upload-*.part` files stay
+  hidden everywhere. The 1 MB limit applies only to directory walks.
+- Classify the search root locally by its mount. Resolved `/mnt/user-data`
+  paths remain user data. Skills and other mounts keep the repository filter.
+  Remote providers call `search.is_user_data_path()` before rewriting paths.
+  On e2b and Tenki, searching `/mnt/user-data` treats the whole backing home
+  (including nested skills) as user data. Searching the home path directly
+  keeps the repository filter.
 - Same-path write serialization is scoped to `(sandbox.id, path)`. Two isolated
   sandboxes use the same virtual paths and must not contend.
 
