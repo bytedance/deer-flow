@@ -5,6 +5,7 @@ from functools import cache
 from typing import Annotated, Any, NotRequired, TypedDict, cast, get_type_hints
 
 from langchain.agents import AgentState
+from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import (
     AnyMessage,
     BaseMessageChunk,
@@ -508,6 +509,8 @@ class ThreadState(AgentState):
     # A stable policy preserves the prompt prefix (#7320). Later changes ride
     # as appended hidden messages; see durable_context_middleware.
     durable_context_snapshot: NotRequired[dict | None]
+    # Response id -> request-only context digest; invalidates Responses continuation on managed changes.
+    dynamic_context_response_fingerprints: NotRequired[Annotated[dict[str, str], PrivateStateAttr]]
     background_tasks: NotRequired[list[BackgroundTaskState]]
     # Server-owned: see ``deerflow.utils.messages.IMPORTED_HISTORY_CHANNEL``.
     imported_history: NotRequired[str | None]
