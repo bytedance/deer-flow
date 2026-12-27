@@ -9,6 +9,7 @@ import { toast } from "sonner";
 
 import { type PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { ArtifactTrigger } from "@/components/workspace/artifacts";
+import { BotHandoff } from "@/components/workspace/bots/bot-handoff";
 import { BrowserTrigger } from "@/components/workspace/browser-view";
 import { ContextUsageBadge } from "@/components/workspace/context-usage-badge";
 import { ThreadWorkersTrigger } from "@/components/workspace/coordination/session-relations-card";
@@ -930,6 +931,10 @@ export default function ChatPage() {
                 <ThreadWorkersTrigger />
                 <SidecarTrigger />
                 {browserEnabled && <BrowserTrigger />}
+                {!isNewThread &&
+                  !isMock &&
+                  !isManagedWorkerThread &&
+                  canCreateRuns && <BotHandoff key={threadId} />}
                 <ExportTrigger threadId={threadId} />
                 <ThreadExtensionActions threadId={threadId} />
                 <ArtifactTrigger />

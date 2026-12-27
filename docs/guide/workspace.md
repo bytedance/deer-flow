@@ -151,7 +151,21 @@ Use only a trusted local, single-user development environment with synthetic dat
 
 Choose a preset avatar or upload a JPEG, PNG or WebP up to 5 MB. The browser crops a square 96 px JPEG before saving. **Host default** uses the operator's model when configured, otherwise the offline demo. The demo echoes text and accepts commands like `remember cedar` and `recall`. Only a real model interprets instructions and the built-in summarization, translation and planning prompts. Keep secrets out of instructions.
 
+### Connect the DeerFlow catalog
+
+Start the matching Bot Host with `BOT_DEERFLOW_ROOT=/absolute/path/to/deer-flow` before the host command in step 1. Use the same trusted checkout, local data directory and operator environment as the single-user Gateway, with authorization disabled. The process and local container backends support this integration; Kubernetes does not. Without this setting, built-in choices still work.
+
+- **Models** lists configured and enabled managed profiles by name. Selecting one pins that profile, rather than changing the classic chat default. The host runs the native model client; provider credentials are not copied into the Bot. Model replies are returned as completed turns, not incremental tokens.
+- **Skills** searches installed and enabled skills. Install or enable skills in Capability Center before selecting them. Only selected Markdown instructions are loaded (60 KiB total), not scripts, attachments or secret-dependent skills. A real model is needed to interpret them.
+- **MCP** lists tools from servers explicitly approved by the operator, for example `BOT_MCP_SERVERS=docs,search`. Configure these servers in the shared DeerFlow configuration, then restart Bot Host. Only trusted HTTP/SSE servers with read-only tools are supported. A read-only hint is a server declaration, not proof of safety. Do not approve an untrusted server. Local commands, OAuth and write tools are not enabled through this picker.
+
+Refresh settings after catalog changes. Replace missing selections before saving. Changes take effect on the next boot. Personality revisions remain in local control storage until the Bot is deleted.
+
+In an existing chat, choose **Hand off to Bot** and paste only the excerpt you want to share. Review the destination and text before sending. This adds one message to the selected Bot's conversation. It does not move the Thread or automatically copy history, files or future messages.
+
 Review file, memory, external write and shell permissions separately. Skills never grant tools. External writes still require a host grant. Shell access can read and modify sandbox files independently of file tools. New Bots leave shell and external writes off. Older Bots keep their original access until edited.
+
+If a turn blocks the queue, wait for the host to confirm that the Bot has stopped. You can then change an unavailable model or remove a missing skill in **Bot settings**. Review any tool side effects before confirming a retry: the same message starts a new attempt and tools may run twice. Later messages keep their order. If retry is unavailable, ask the host operator to verify shutdown and storage ownership.
 
 Open **Bot settings** in a conversation. Save after the Bot finishes its queue and sleeps; changes apply on its next wake. The desk shows the last 50 turns. **Delete Bot** requires confirmation, stops the Bot and starts permanent cleanup. A deleting Bot cannot chat or be edited. If cleanup is blocked, check the host and retry deletion from the Bot list. If any request is not confirmed, check **All Bots** before submitting again.
 

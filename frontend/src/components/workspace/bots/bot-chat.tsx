@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
@@ -7,11 +7,66 @@ import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { type Bot, history, sendMessage } from "@/core/bots/api";
+import { type Bot, history, retryBot, sendMessage } from "@/core/bots/api";
 import { useI18n } from "@/core/i18n/hooks";
 
 import { BotAvatar } from "./bot-avatar";
 import { conversation } from "./bot-editor";
+
+function RetryQueue({ url, bot }: { url: string; bot: Bot }) {
+  const {
+    t: { bots },
+  } = useI18n();
+  const [confirming, setConfirming] = useState(false);
+  const client = useQueryClient();
+  const retry = useMutation({
+    mutationFn: () => retryBot(url, bot),
+    retry: false,
+    networkMode: "always",
+    onSettled: () => client.invalidateQueries({ queryKey: ["bots", url] }),
+  });
+  if (retry.isSuccess)
+    return (
+      <p role="status" className="text-sm">
+        {bots.retryAccepted}
+      </p>
+    );
+  if (retry.isError)
+    return (
+      <p role="alert" className="text-destructive text-sm">
+        {bots.retryUnknown}
+      </p>
+    );
+  if (!confirming)
+    return (
+      <Button
+        variant="outline"
+        className="self-start"
+        onClick={() => setConfirming(true)}
+      >
+        {bots.retryBot}
+      </Button>
+    );
+  return (
+    <div className="space-y-2">
+      <p role="alert" className="text-destructive text-sm">
+        {bots.retryWarning}
+      </p>
+      <div className="flex gap-2">
+        <Button
+          variant="outline"
+          disabled={retry.isPending}
+          onClick={() => setConfirming(false)}
+        >
+          {bots.cancel}
+        </Button>
+        <Button disabled={retry.isPending} onClick={() => retry.mutate()}>
+          {bots.retryConfirm}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 export function BotChat({ url, bot }: { url: string; bot: Bot }) {
   const {
@@ -94,6 +149,9 @@ export function BotChat({ url, bot }: { url: string; bot: Bot }) {
               ? bots.sendFailed
               : bots.offline}
         </p>
+      )}
+      {blocked && bot.editable_blocked && bot.retry_token && (
+        <RetryQueue key={bot.retry_token} url={url} bot={bot} />
       )}
       <form
         className="flex items-end gap-2"

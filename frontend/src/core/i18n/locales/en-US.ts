@@ -62,6 +62,51 @@ export const enUS: Translations = {
       "Preview shows the first 512 KiB. Download for the complete file.",
   },
   bots: {
+    handoffRejected:
+      "Bot Host rejected this attempt. Check the destination and its conversation before sending again.",
+    blockedEditable:
+      "The Bot has stopped after an error. Save any fixes here, then retry the queue from the conversation.",
+    retryBot: "Retry queue",
+    retryWarning:
+      "Retrying may run tools twice. Check for completed actions and fix the cause before continuing.",
+    retryConfirm: "Confirm retry",
+    retryUnknown:
+      "Could not confirm the retry. Check Bot Host and the queue before trying again.",
+    retryAccepted: "Bot Host accepted the retry. Check the queue status.",
+    handoff: "Hand off to Bot",
+    handoffScope:
+      "Paste the text you want to share. Only the excerpt you confirm goes to the Bot as a new message. Your chat stays unchanged.",
+    handoffTarget: "Destination Bot",
+    chooseTarget: "Choose a Bot…",
+    handoffExcerpt: "Plain text excerpt",
+    handoffLimit: "Shorten the excerpt to 1,500 characters or fewer.",
+    handoffEmpty: "No Bots are available. Create a Bot or check its status.",
+    handoffReview: "Preview handoff",
+    handoffBack: "Edit excerpt",
+    handoffSend: "Confirm and send",
+    handoffPending: "Sending…",
+    handoffChanged:
+      "The destination is no longer available or has changed. Close and select it again.",
+    handoffUnknown:
+      "Delivery is uncertain. Retry here with the same message ID, or check the Bot conversation before sending again.",
+    handoffDone: "Message queued for this Bot.",
+    handoffClose: "Close",
+    tooMany: "Choose up to 64 skills and 64 MCP tools per Bot.",
+    deerflowModels: "DeerFlow models",
+    searchModels: "Search models…",
+    marketplace: "DeerFlow skills",
+    marketHint:
+      "Only enabled skills are listed. Bots use SKILL.md instructions, not bundled scripts.",
+    marketLink: "Manage skills",
+    mcp: "MCP tools",
+    mcpHint:
+      "Choose individual read-only tools from servers approved by the host. Restart Bot Host after changing models or MCP settings.",
+    mcpLink: "Manage MCP servers",
+    searchMcp: "Search servers or tools…",
+    notOffered: "No entries available. Check the Bot Host configuration.",
+    missingChoice:
+      "Replace the unavailable model or remove unavailable selections before saving.",
+    discardMissing: "Remove unavailable selections",
     edit: "Bot settings",
     save: "Save changes",
     saving: "Saving…",

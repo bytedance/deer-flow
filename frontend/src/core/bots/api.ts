@@ -27,15 +27,23 @@ const policy = z.object({
       .max(16407)
       .regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/),
   ]),
-  model: z.enum(["default", "fixture", "host"]),
-  skills: z.array(z.enum(skillIds)),
+  model: z.union([
+    z.enum(["default", "fixture", "host"]),
+    z.string().regex(/^deerflow:.+$/),
+  ]),
+  skills: z.array(z.union([z.enum(skillIds), z.string().regex(/^skill:.+$/)])),
   tools: z.array(tool),
+  mcp: z.array(z.string().min(1)).optional(),
 });
 function avatarsKeys() {
   return Object.keys(avatars) as (keyof typeof avatars)[];
 }
+const entry = z.object({ id: z.string().min(1), label: z.string().min(1) });
 const options = z.object({
   model: z.string().nullable(),
+  models: z.array(entry).default([]),
+  marketplace: z.array(entry.extend({ description: z.string() })).default([]),
+  mcp: z.array(entry.extend({ server: z.string().min(1) })).default([]),
   tools: z.array(tool),
 });
 export type Policy = z.infer<typeof policy>;
@@ -46,6 +54,8 @@ const profile = registration.extend({
   display_name: z.string(),
   instructions: z.string(),
   phase: z.string(),
+  editable_blocked: z.boolean().default(false),
+  retry_token: z.string().optional(),
   policy: policy.nullable().default(null),
   deleting: z.boolean().default(false),
 });
@@ -56,6 +66,12 @@ const turn = z.object({
 });
 
 export type Bot = z.infer<typeof profile>;
+
+export class BotDeskError extends Error {
+  constructor(readonly status: number) {
+    super(String(status));
+  }
+}
 
 async function post(
   url: string,
@@ -71,7 +87,7 @@ async function post(
     body: JSON.stringify(body),
     signal,
   });
-  if (!response.ok) throw new Error(String(response.status));
+  if (!response.ok) throw new BotDeskError(response.status);
   return response.json();
 }
 
@@ -87,6 +103,19 @@ export async function deleteBot(url: string, { bot, route }: Bot) {
   return z
     .object({ deleting: z.literal(bot) })
     .parse(await post(url + "/delete", { bot, route }));
+}
+
+export async function retryBot(url: string, { bot, route, retry_token }: Bot) {
+  if (!retry_token) throw new BotDeskError(409);
+  return z
+    .object({ retrying: z.literal(bot) })
+    .parse(
+      await post(
+        url + "/retry",
+        { bot, route, retry_token },
+        AbortSignal.timeout(15000),
+      ),
+    );
 }
 
 export async function saveBot(
@@ -111,6 +140,25 @@ export async function history(url: string, route: string, signal: AbortSignal) {
   return turn.array().parse(await post(url + "/history", { route }, signal));
 }
 
+export async function handoff(
+  url: string,
+  target: Pick<Bot, "bot" | "route" | "display_name">,
+  id: string,
+  text: string,
+  signal: AbortSignal,
+) {
+  const { bot, route, display_name } = target;
+  return z
+    .object({ bot: z.string(), seq: z.number().int().positive() })
+    .parse(
+      await post(
+        url + "/handoff",
+        { bot, route, display_name, id, text },
+        signal,
+      ),
+    );
+}
+
 export async function sendMessage(
   url: string,
   route: string,
@@ -118,6 +166,6 @@ export async function sendMessage(
   text: string,
 ) {
   return z
-    .object({ bot: z.string(), seq: z.number() })
+    .object({ bot: z.string(), seq: z.number().int().positive() })
     .parse(await post(url + "/send", { route, id, text }));
 }

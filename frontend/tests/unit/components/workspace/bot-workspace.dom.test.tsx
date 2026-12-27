@@ -8,10 +8,12 @@ import {
   waitFor,
 } from "@testing-library/react";
 
+import { BotHandoff } from "@/components/workspace/bots/bot-handoff";
 import { BotWorkspace } from "@/components/workspace/bots/bot-workspace";
 import { enUS } from "@/core/i18n/locales/en-US";
 
 const navigation = rs.hoisted(() => ({
+  desk: null as string | null,
   params: new URLSearchParams(),
   replace: rs.fn(),
 }));
@@ -20,6 +22,9 @@ rs.mock("next/navigation", () => ({
   useSearchParams: () => navigation.params,
 }));
 rs.mock("@/core/i18n/hooks", () => ({ useI18n: () => ({ t: enUS }) }));
+rs.mock("@/core/bots/use-bot-desk-url", () => ({
+  useBotDeskUrl: () => navigation.desk,
+}));
 
 const url = "http://127.0.0.1:8787";
 const bot = {
@@ -45,16 +50,137 @@ afterEach(() => {
   cleanup();
   globalThis.fetch = original;
   navigation.replace.mockReset();
+  navigation.desk = null;
 });
 
 function workspace(query: string) {
+  const client = new QueryClient();
   navigation.params = new URLSearchParams(query);
   render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <BotWorkspace url={url} />
     </QueryClientProvider>,
   );
+  return client;
 }
+
+async function previewHandoff() {
+  navigation.desk = url;
+  const view = render(<BotHandoff key="one" />);
+  fireEvent.click(screen.getByRole("button", { name: enUS.bots.handoff }));
+  const excerpt = await screen.findByLabelText<HTMLTextAreaElement>(
+    enUS.bots.handoffExcerpt,
+  );
+  expect(excerpt.value).toBe("");
+  fireEvent.change(excerpt, { target: { value: "  <b>Approved</b>  " } });
+  const preview = screen.getByRole<HTMLButtonElement>("button", {
+    name: enUS.bots.handoffReview,
+  });
+  expect(preview.disabled).toBe(true);
+  fireEvent.change(screen.getByRole("combobox"), {
+    target: { value: bot.route },
+  });
+  fireEvent.click(preview);
+  expect(screen.getByText("<b>Approved</b>")).toBeTruthy();
+  return view;
+}
+
+test("handoff is gated, filters unavailable Bots, and never sends a cancelled draft", async () => {
+  const calls: string[] = [];
+  globalThis.fetch = async (input) => {
+    calls.push(String(input));
+    return Response.json([
+      bot,
+      { ...bot, route: "gone", deleting: true },
+      { ...bot, route: "blocked", phase: "blocked" },
+    ]);
+  };
+  const hidden = render(<BotHandoff />);
+  expect(screen.queryByRole("button")).toBeNull();
+  hidden.unmount();
+  await previewHandoff();
+  fireEvent.click(screen.getByText(enUS.bots.handoffBack));
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+  fireEvent.click(screen.getByText(enUS.bots.cancel));
+  expect(calls).toEqual([url + "/bots"]);
+});
+
+test("handoff freezes the confirmed plain text and retries a lost receipt only on demand", async () => {
+  const requests: RequestInit[] = [];
+  globalThis.fetch = async (input, init) => {
+    if (input === url + "/bots") return Response.json([bot]);
+    expect(input).toBe(url + "/handoff");
+    requests.push(init ?? {});
+    if (requests.length === 1) throw new Error("lost receipt");
+    return Response.json({ bot: bot.bot, seq: 1 });
+  };
+  await previewHandoff();
+  expect(requests).toHaveLength(0);
+  fireEvent.click(screen.getByText(enUS.bots.handoffSend));
+  await screen.findByText(enUS.bots.handoffUnknown);
+  expect(requests).toHaveLength(1);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(requests[0]?.credentials).toBe("omit");
+  const body = requests[0]?.body;
+  expect(typeof body === "string" && JSON.parse(body)).toEqual({
+    id: expect.any(String),
+    bot: bot.bot,
+    display_name: bot.display_name,
+    route: bot.route,
+    text: "<b>Approved</b>",
+  });
+  fireEvent.click(screen.getByText(enUS.bots.retry));
+  await screen.findByText(enUS.bots.handoffDone);
+  expect(requests).toHaveLength(2);
+  expect(requests[1]?.body).toBe(requests[0]?.body);
+  expect(navigation.replace).not.toHaveBeenCalled();
+});
+
+test.each([400, 409])(
+  "handoff treats HTTP %i as a rejection, not a lost receipt",
+  async (status) => {
+    globalThis.fetch = async (input) =>
+      input === url + "/bots"
+        ? Response.json([bot])
+        : new Response(null, { status });
+    await previewHandoff();
+    fireEvent.click(screen.getByText(enUS.bots.handoffSend));
+    await screen.findByText(enUS.bots.handoffRejected);
+    expect(screen.queryByText(enUS.bots.retry)).toBeNull();
+  },
+);
+
+test("handoff rejects a stale registration without sending to its replacement", async () => {
+  let calls = 0;
+  globalThis.fetch = async () =>
+    Response.json([++calls === 1 ? bot : { ...bot, route: "replacement" }]);
+  await previewHandoff();
+  fireEvent.click(screen.getByText(enUS.bots.handoffSend));
+  await screen.findByText(enUS.bots.handoffChanged);
+  expect(calls).toBe(2);
+});
+
+test("switching Classic threads aborts a pending handoff and clears the excerpt", async () => {
+  let active: AbortSignal | null | undefined;
+  globalThis.fetch = async (input, init) => {
+    if (input === url + "/bots") return Response.json([bot]);
+    active = init?.signal;
+    return new Promise<Response>((_, reject) =>
+      active?.addEventListener("abort", () => reject(new Error("closed"))),
+    );
+  };
+  const view = await previewHandoff();
+  fireEvent.click(screen.getByText(enUS.bots.handoffSend));
+  await waitFor(() => expect(active?.aborted).toBe(false));
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: enUS.bots.handoffPending,
+    }).disabled,
+  ).toBe(true);
+  view.rerender(<BotHandoff key="two" />);
+  expect(active?.aborted).toBe(true);
+  expect(screen.queryByText("<b>Approved</b>")).toBeNull();
+});
 
 test("creation trims the profile, sends no session and opens the registered Bot", async () => {
   const requests: RequestInit[] = [];
@@ -125,6 +251,136 @@ test("editing uses the registration route and preserves unmodified settings", as
   });
 });
 
+test("DeerFlow catalogs filter independently and submit only selected IDs", async () => {
+  const changes: string[] = [];
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/options")
+      return Response.json({
+        ...catalog,
+        models: [
+          { id: "vendor/mini", label: "Reader" },
+          { id: "vendor/full", label: "Writer" },
+        ],
+        marketplace: [
+          { id: "notes", label: "Notes", description: "Capture decisions" },
+          { id: "charts", label: "Charts", description: "Draw graphs" },
+        ],
+        mcp: [
+          { id: "mcp_search", label: "Search", server: "Documents" },
+          { id: "mcp_list", label: "List", server: "Calendar" },
+        ],
+      });
+    if (input === url + "/update") {
+      changes.push(String(options?.body));
+      return Response.json(bot);
+    }
+    return Response.json([{ ...bot, policy }]);
+  };
+  workspace("bot=bot-1&edit=1");
+  const search = await screen.findByLabelText(enUS.bots.searchModels);
+  fireEvent.change(search, { target: { value: "FULL" } });
+  expect(screen.queryByRole("option", { name: /Reader/ })).toBeNull();
+  fireEvent.change(screen.getByRole("combobox"), {
+    target: { value: "deerflow:vendor/full" },
+  });
+  fireEvent.change(screen.getByLabelText(enUS.capabilities.searchSkills), {
+    target: { value: "decisions" },
+  });
+  expect(screen.queryByText("Charts")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Notes"));
+  fireEvent.change(screen.getByLabelText(enUS.bots.searchMcp), {
+    target: { value: "documents" },
+  });
+  expect(screen.queryByText("Calendar")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Search"));
+  expect(
+    screen
+      .getByRole("link", { name: enUS.bots.marketLink })
+      .getAttribute("href"),
+  ).toBe("/workspace/capabilities?tab=skills");
+  expect(
+    screen.getByRole("link", { name: enUS.bots.mcpLink }).getAttribute("href"),
+  ).toBe("/workspace/capabilities?tab=plugins");
+  fireEvent.click(screen.getByText(enUS.bots.save));
+  await waitFor(() => expect(changes).toHaveLength(1));
+  expect(JSON.parse(changes[0]!).policy).toEqual({
+    ...policy,
+    model: "deerflow:vendor/full",
+    skills: ["plan", "skill:notes"],
+    mcp: ["mcp_search"],
+  });
+});
+
+test("missing capabilities block save until explicitly removed or replaced", async () => {
+  const changes: string[] = [];
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/options") return Response.json(catalog);
+    if (input === url + "/update") {
+      changes.push(String(options?.body));
+      return Response.json(bot);
+    }
+    return Response.json([
+      {
+        ...bot,
+        policy: {
+          ...policy,
+          model: "deerflow:gone",
+          skills: ["plan", "skill:gone"],
+          tools: ["memory_search", "read_file"],
+          mcp: ["mcp_gone"],
+        },
+      },
+    ]);
+  };
+  workspace("bot=bot-1&edit=1");
+  const save = await screen.findByRole<HTMLButtonElement>("button", {
+    name: enUS.bots.save,
+  });
+  expect(save.disabled).toBe(true);
+  expect(screen.getByRole<HTMLSelectElement>("combobox").value).toBe(
+    "deerflow:gone",
+  );
+  fireEvent.click(screen.getByText(enUS.bots.discardMissing));
+  expect(save.disabled).toBe(true);
+  fireEvent.change(screen.getByRole("combobox"), {
+    target: { value: "fixture" },
+  });
+  fireEvent.click(save);
+  await waitFor(() => expect(changes).toHaveLength(1));
+  expect(JSON.parse(changes[0]!).policy).toEqual({
+    ...policy,
+    model: "fixture",
+    mcp: [],
+  });
+});
+
+test("failed catalog refresh keeps the draft but blocks saving stale grants", async () => {
+  let online = true;
+  globalThis.fetch = async (input) => {
+    if (input === url + "/options")
+      return online
+        ? Response.json(catalog)
+        : new Response(null, { status: 503 });
+    return Response.json([{ ...bot, policy }]);
+  };
+  const client = workspace("bot=bot-1&edit=1");
+  const field = await screen.findByLabelText<HTMLInputElement>(enUS.bots.name);
+  fireEvent.change(field, { target: { value: "Unsaved" } });
+  online = false;
+  await client.invalidateQueries({ queryKey: ["bot-options", url] });
+  await screen.findByText(enUS.bots.offline);
+  const save = screen.getByRole<HTMLButtonElement>("button", {
+    name: enUS.bots.save,
+  });
+  expect(save.disabled).toBe(true);
+  online = true;
+  fireEvent.click(screen.getByText(enUS.bots.retry));
+  await waitFor(() => expect(save.disabled).toBe(false));
+  expect(screen.getByLabelText<HTMLInputElement>(enUS.bots.name).value).toBe(
+    "Unsaved",
+  );
+});
+
 test("an active Bot cannot save, and deletion requires explicit confirmation", async () => {
   const deletes: string[] = [];
   globalThis.fetch = async (input, options) => {
@@ -153,6 +409,75 @@ test("an active Bot cannot save, and deletion requires explicit confirmation", a
   );
   expect(deletes).toEqual([JSON.stringify({ bot: bot.bot, route: bot.route })]);
 });
+
+test.each([true, false])(
+  "blocked profile editing requires a confirmed exit: %s",
+  async (editable) => {
+    const updates: string[] = [];
+    globalThis.fetch = async (input) => {
+      if (input === url + "/options") return Response.json(catalog);
+      if (input === url + "/bots")
+        return Response.json([
+          { ...bot, policy, phase: "blocked", editable_blocked: editable },
+        ]);
+      updates.push(String(input));
+      return Response.json(bot);
+    };
+    workspace("bot=bot-1&edit=1");
+    await screen.findByText(
+      editable ? enUS.bots.blockedEditable : enUS.bots.blocked,
+    );
+    expect(screen.queryByText(enUS.bots.sleepFirst)).toBeNull();
+    const save = screen.getByRole<HTMLButtonElement>("button", {
+      name: enUS.bots.save,
+    });
+    expect(save.disabled).toBe(!editable);
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(updates).toEqual(editable ? [url + "/update"] : []),
+    );
+  },
+);
+
+test.each([true, false])(
+  "queue retry requires a fresh confirmation and token, receipt: %s",
+  async (received) => {
+    const requests: string[] = [];
+    const blocked = { ...bot, phase: "blocked", editable_blocked: true };
+    let token: string | undefined;
+    globalThis.fetch = async (input, options) => {
+      if (input === url + "/bots")
+        return Response.json([{ ...blocked, retry_token: token }]);
+      if (input === url + "/retry") {
+        requests.push(String(options?.body));
+        if (!received) throw new Error("lost receipt");
+        return Response.json({ retrying: bot.bot });
+      }
+      return Response.json([]);
+    };
+    const client = workspace("bot=bot-1");
+    await screen.findByText(enUS.bots.blocked);
+    expect(screen.queryByText(enUS.bots.retryBot)).toBeNull();
+    token = "first";
+    await client.invalidateQueries({ queryKey: ["bots", url] });
+    fireEvent.click(await screen.findByText(enUS.bots.retryBot));
+    expect(screen.getByText(enUS.bots.retryWarning)).toBeTruthy();
+    token = "second";
+    await client.invalidateQueries({ queryKey: ["bots", url] });
+    fireEvent.click(await screen.findByText(enUS.bots.retryBot));
+    fireEvent.click(screen.getByText(enUS.bots.cancel));
+    expect(requests).toHaveLength(0);
+    fireEvent.click(screen.getByText(enUS.bots.retryBot));
+    fireEvent.click(screen.getByText(enUS.bots.retryConfirm));
+    await screen.findByText(
+      received ? enUS.bots.retryAccepted : enUS.bots.retryUnknown,
+    );
+    expect(requests).toEqual([
+      JSON.stringify({ bot: bot.bot, route: bot.route, retry_token: token }),
+    ]);
+    expect(screen.queryByText(enUS.bots.retryConfirm)).toBeNull();
+  },
+);
 
 test("blocked cleanup offers retry without loading conversation or settings", async () => {
   globalThis.fetch = async () =>

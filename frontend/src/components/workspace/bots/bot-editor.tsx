@@ -18,6 +18,7 @@ import {
 import { useI18n } from "@/core/i18n/hooks";
 
 import { AvatarPicker } from "./bot-avatar";
+import { CatalogPicker, ModelPicker, unavailable } from "./bot-catalog";
 
 type Props = { url: string; bot?: Bot };
 export const home = "/workspace/bots";
@@ -76,16 +77,15 @@ export function RemoveBot({ url, bot }: { url: string; bot: Bot }) {
   );
 }
 
-function Choices<
-  Item extends Policy["tools"][number] | Policy["skills"][number],
->({
+function Choices<Item extends string>({
   items,
   value,
   onChange,
   title,
   hint,
 }: {
-  items: readonly Item[];
+  items: readonly (Item &
+    (Policy["tools"][number] | (typeof skillIds)[number]))[];
   value: Item[];
   onChange: (items: Item[]) => void;
   title: string;
@@ -123,7 +123,12 @@ function Choices<
   );
 }
 
-function Profile({ url, bot, options }: { options: Options } & Props) {
+function Profile({
+  url,
+  bot,
+  options,
+  stale,
+}: { options: Options; stale: boolean } & Props) {
   const {
     t: { bots },
   } = useI18n();
@@ -149,13 +154,21 @@ function Profile({ url, bot, options }: { options: Options } & Props) {
     retry: false,
     onSettled: () => client.invalidateQueries({ queryKey: ["bots", url] }),
   });
-  const running = !!bot && bot.phase !== "stopped";
+  const blocked = bot?.phase === "blocked";
+  const locked =
+    !!bot && bot.phase !== "stopped" && !(blocked && bot.editable_blocked);
+  const missing = unavailable(policy, options);
+  const tooMany = policy.skills.length > 64 || (policy.mcp?.length ?? 0) > 64;
+  const removed = [...missing.skills, ...missing.tools, ...missing.mcp];
   const disabled =
-    running ||
+    stale ||
+    tooMany ||
+    locked ||
     busy ||
     !name.trim() ||
     save.isPending ||
-    (policy.model === "host" && !options.model);
+    missing.model ||
+    removed.length > 0;
   return (
     <form
       onSubmit={(event) => {
@@ -196,34 +209,26 @@ function Profile({ url, bot, options }: { options: Options } & Props) {
           />
         </label>
         <p className="text-muted-foreground text-sm">{bots.privacy}</p>
-        <label className="grid gap-2 text-sm font-medium">
-          {bots.model}
-          <select
-            className="bg-background h-10 rounded-md border px-2"
-            value={policy.model}
-            onChange={(event) =>
-              setPolicy({
-                ...policy,
-                model: event.target.value as Policy["model"],
-              })
-            }
-          >
-            <option value="default">
-              {bots.automatic} · {options.model ?? bots.fixture}
-            </option>
-            <option value="fixture">{bots.fixture}</option>
-            {(!!options.model || policy.model === "host") && (
-              <option value="host" disabled={!options.model}>
-                {options.model ?? bots.unavailable}
-              </option>
-            )}
-          </select>
-        </label>
+        <ModelPicker
+          options={options}
+          value={policy.model}
+          missing={missing.model}
+          onChange={(model) => setPolicy({ ...policy, model })}
+        />
         <Choices
           items={skillIds}
           value={policy.skills}
           title={bots.skills}
           hint={bots.skillHint}
+          onChange={(skills) => setPolicy({ ...policy, skills })}
+        />
+        <CatalogPicker
+          kind="marketplace"
+          items={options.marketplace.map((skill) => ({
+            ...skill,
+            id: "skill:" + skill.id,
+          }))}
+          value={policy.skills}
           onChange={(skills) => setPolicy({ ...policy, skills })}
         />
         <Choices
@@ -233,10 +238,57 @@ function Profile({ url, bot, options }: { options: Options } & Props) {
           hint={bots.toolHint}
           onChange={(tools) => setPolicy({ ...policy, tools })}
         />
-        {running && (
-          <p role="status" className="text-muted-foreground text-sm">
-            {bots.sleepFirst}
+        <CatalogPicker
+          kind="mcp"
+          items={options.mcp}
+          value={policy.mcp ?? []}
+          onChange={(mcp) => setPolicy({ ...policy, mcp })}
+        />
+        {(missing.model || removed.length > 0) && (
+          <div role="alert" className="text-destructive space-y-2 text-sm">
+            <p>{bots.missingChoice}</p>
+            {removed.length > 0 && (
+              <>
+                <p className="wrap-anywhere">{removed.join(", ")}</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() =>
+                    setPolicy({
+                      ...policy,
+                      skills: policy.skills.filter(
+                        (id) => !missing.skills.includes(id),
+                      ),
+                      tools: policy.tools.filter(
+                        (id) => !missing.tools.includes(id),
+                      ),
+                      mcp: policy.mcp?.filter(
+                        (id) => !missing.mcp.includes(id),
+                      ),
+                    })
+                  }
+                >
+                  {bots.discardMissing}
+                </Button>
+              </>
+            )}
+          </div>
+        )}
+        {tooMany && (
+          <p className="text-destructive text-sm" role="alert">
+            {bots.tooMany}
           </p>
+        )}
+        {blocked ? (
+          <p role="alert" className="text-destructive text-sm">
+            {bot.editable_blocked ? bots.blockedEditable : bots.blocked}
+          </p>
+        ) : (
+          locked && (
+            <p role="status" className="text-muted-foreground text-sm">
+              {bots.sleepFirst}
+            </p>
+          )
         )}
         {save.isError && (
           <p role="alert" className="text-destructive text-sm">
@@ -279,17 +331,22 @@ export function BotEditor({ url, bot }: Props) {
         </h1>
         <p className="text-muted-foreground mt-2 text-sm">{bots.intro}</p>
       </div>
-      {options.data ? (
-        <Profile options={options.data} url={url} bot={bot} />
-      ) : options.isPending ? (
-        <Skeleton className="h-32" />
-      ) : (
+      {options.isError && (
         <div role="alert">
           {bots.offline}
           <Button variant="outline" onClick={() => void options.refetch()}>
             {bots.retry}
           </Button>
         </div>
+      )}
+      {options.isPending && <Skeleton className="h-32" />}
+      {options.data && (
+        <Profile
+          options={options.data}
+          url={url}
+          bot={bot}
+          stale={options.isError}
+        />
       )}
       {bot && <RemoveBot url={url} bot={bot} />}
     </section>
