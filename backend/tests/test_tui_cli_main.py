@@ -446,6 +446,16 @@ def test_main_threads_list_prints_ids_titles_and_update_times(monkeypatch, capsy
     assert session.calls == [(20, "updated_at")]
 
 
+@pytest.mark.parametrize(("encoding", "expected"), [("gbk", "进展 ?"), ("utf-8", "进展 📊")])
+def test_main_threads_list_replaces_only_unencodable_title_characters(monkeypatch, encoding, expected):
+    document = {"thread_list": [{"thread_id": "work", "title": "进展 📊"}]}
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert cli.main(["threads", "list"]) == 0
+    assert raw.getvalue().decode(encoding).splitlines()[1].endswith(expected)
+
+
 def test_main_help_advertises_thread_listing(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--help"])
