@@ -46,6 +46,13 @@ def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def cron_cursor_already_advanced(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:
+    """A scheduled cron was due by admission. A later cursor belongs to a subsequent run."""
+    # Queue expiry can advance the cursor before a late launch is recorded.
+    # Compare with admission time, since the gateway clock can lag behind it.
+    return task.schedule_type == "cron" and occurrence.trigger == "scheduled" and task.next_run_at is not None and utc(task.next_run_at) > utc(occurrence.scheduled_for)
+
+
 # Goal-check failures: the host could not judge the run, so it neither counts
 # as a miss nor resets the unmet streak. Pinned as ``check_failure_codes`` in
 # contracts/scheduled_goal_notes_contract.json.
@@ -165,7 +172,7 @@ async def finalize_occurrence(
         task.last_thread_id = occurrence.thread_id
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence; only scheduled runs and once-task boundary logic advance it.
-        if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
+        if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger) and not cron_cursor_already_advanced(task, occurrence):
             task.next_run_at, schedule_error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=launched_at, consumed_at=task.next_run_at)
         task.lease_owner = None
         task.lease_expires_at = None

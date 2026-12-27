@@ -11,7 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
+from deerflow.persistence.scheduled_task_runs.finalization import (
+    CHECK_FAILURE_CODES,
+    FinalizationObserver,
+    automatic_runs_used,
+    cron_cursor_already_advanced,
+    end_condition_reached,
+    finalize_occurrence,
+    finish_task_at_end_condition,
+    is_host_pause_marker,
+    utc,
+)
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, run_metadata_links_occurrence, run_metadata_matches_occurrence
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
@@ -675,7 +685,8 @@ class ScheduledTaskRepository:
                 row.status = status
                 if not keep_pause_marker:
                     row.last_error = last_error
-            row.next_run_at = _coerce_datetime(next_run_at)
+            if occurrence is None or not cron_cursor_already_advanced(row, occurrence):
+                row.next_run_at = _coerce_datetime(next_run_at)
             row.last_run_at = _coerce_datetime(last_run_at)
             row.last_run_id = last_run_id
             row.last_thread_id = last_thread_id

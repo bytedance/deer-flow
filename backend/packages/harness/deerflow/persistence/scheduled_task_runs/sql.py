@@ -13,7 +13,7 @@ from sqlalchemy.orm import aliased
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
+from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, cron_cursor_already_advanced, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable, run_metadata_links_occurrence, run_metadata_matches_occurrence
 from deerflow.persistence.scheduled_tasks.model import (
@@ -251,7 +251,7 @@ class ScheduledTaskRunRepository:
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence while repairing launch bookkeeping after a crash.
         schedule_error = None
-        if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger):
+        if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger) and not cron_cursor_already_advanced(task, row):
             task.next_run_at, schedule_error = stored_next_run_at(
                 task.schedule_type,
                 task.schedule_spec,
