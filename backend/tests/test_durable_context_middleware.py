@@ -1961,6 +1961,65 @@ class TestArtifactDeltaProjection:
         sections = _durable_artifact_sections(model.received[-1])
         assert len(sections) == 1 and sections[0].startswith(ARTIFACT_RENDER_HEADING)
 
+    def test_new_snapshot_pins_delta_protocol_and_compact_contract(self):
+        a, b = _delta_artifact_entry("art_00000001"), _delta_artifact_entry("art_00000002")
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-contract"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
+
+        assert agent.get_state(config).values["durable_context_snapshot"]["artifact_updates"] == "by_handle_v1"
+        system = next(message for message in model.received[-1] if message.type == "system")
+        assert '"Artifact handle changes" adds or replaces only the listed handles.' in system.content
+        assert "Each <durable_context_data> replaces all fields." in system.content
+        # The explanation is stated once in the contract, not repeated per delta.
+        assert "keeps the value and availability" not in system.content
+        section = _durable_artifact_sections(model.received[-1])[-1]
+        assert section.startswith(ARTIFACT_RENDER_UPDATE_HEADING)
+        assert all(line.startswith("- `") for line in section.split("\n")[1:])
+
+    def test_legacy_snapshot_keeps_base_contract_and_full_list(self):
+        a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-legacy-checkpoint"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
+
+        # Downgrade the checkpoint to the merge-base shape: no protocol pin on
+        # the snapshot and no wire digest on the stored update.
+        state = agent.get_state(config).values
+        legacy_snapshot = {key: value for key, value in state["durable_context_snapshot"].items() if key != "artifact_updates"}
+        stripped = [
+            message.model_copy(update={"additional_kwargs": {key: value for key, value in message.additional_kwargs.items() if key != "durable_context_wire_digest"}})
+            for message in state["messages"]
+            if message.additional_kwargs.get("durable_context_data")
+        ]
+        assert stripped and all("durable_context_wire_digest" not in message.additional_kwargs for message in stripped)
+        agent.update_state(config, {"durable_context_snapshot": legacy_snapshot, "messages": stripped})
+
+        agent.invoke({"messages": [HumanMessage(content="add c")], "tool_artifacts": [a, b, c]}, config)
+
+        system = next(message for message in model.received[-1] if message.type == "system")
+        assert "A <durable_context_data> message restates every field still in effect" in system.content
+        assert "Artifact handle changes" not in system.content
+        sections = _durable_artifact_sections(model.received[-1])
+        assert sections and all(section.startswith(ARTIFACT_RENDER_HEADING) for section in sections)
+        assert "`art_00000001`" in sections[-1] and "`art_00000002`" in sections[-1] and "`art_00000003`" in sections[-1]
+        # The legacy snapshot is kept as-is instead of being silently upgraded.
+        assert "artifact_updates" not in agent.get_state(config).values["durable_context_snapshot"]
+
+    def test_artifact_delta_contract_omitted_when_injection_disabled(self):
+        a = _delta_artifact_entry("art_00000001")
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(inject_tool_artifacts=False)], state_schema=ThreadState)
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]})
+
+        system = next(message for message in model.received[-1] if message.type == "system")
+        assert "A <durable_context_data> message restates every field still in effect" in system.content
+        assert "Artifact handle changes" not in system.content
+
 
 def test_artifact_projection_coexists_with_task_notes_and_summary():
     model = RecordingFakeModel(responses=[AIMessage(content="ok")])

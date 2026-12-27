@@ -10,7 +10,7 @@ from _agent_e2e_helpers import FakeToolCallingModel
 from fastapi import HTTPException
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -424,6 +424,118 @@ def test_responses_api_replays_a_rebuilt_anchor_over_a_resumed_chain():
     assert "art_00000002" in json.dumps(payloads[2]["input"])
     assert "art_00000003" in json.dumps(payloads[3]["input"])
     assert "art_00000001" in json.dumps(payloads[1:])  # delivered once, then kept by the chain
+
+
+def test_responses_api_restores_chaining_after_compaction_recomputes_a_delta():
+    """A recomputed delta replays once, then subsequent calls resume chaining (#9392)."""
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "b.txt")
+    c = artifact("art_00000003", "c.txt")
+    config = {"configurable": {"thread_id": "durable-delta-compaction-chain"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        agent = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        for turn, artifacts in enumerate(([a], [a, b], [a, b, c]), start=1):
+            agent.invoke({"messages": [HumanMessage(content=f"Turn {turn}")], "summary_text": "Kept summary", "tool_artifacts": artifacts}, config)
+        assert payloads[2]["previous_response_id"] == "resp_2"
+        # Compaction drops the intermediate AB update; the surviving update now
+        # projects to +B and +C instead of the +C it originally carried.
+        ab_update = next(
+            message for message in agent.get_state(config).values["messages"] if message.additional_kwargs.get("durable_context_data") and "`art_00000002`" in str(message.content) and "`art_00000003`" not in str(message.content)
+        )
+        agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
+        agent.invoke({"messages": [HumanMessage(content="Turn 4")], "summary_text": "Kept summary", "tool_artifacts": [a, b, c]}, config)
+        agent.invoke({"messages": [HumanMessage(content="Turn 5")], "summary_text": "Kept summary", "tool_artifacts": [a, b, c]}, config)
+
+    # The changed projection replays once in full...
+    replay = payloads[3]
+    assert "previous_response_id" not in replay
+    replayed = json.dumps(replay["input"])
+    assert ARTIFACT_RENDER_UPDATE_HEADING in replayed
+    assert "art_00000002" in replayed and "art_00000003" in replayed
+    # ...and the next unchanged call resumes chaining from the replay response.
+    continued = payloads[4]
+    assert continued["previous_response_id"] == "resp_4"
+    assert "art_00000002" not in json.dumps(continued["input"])
+
+
+def test_responses_api_preserves_legacy_checkpoint_protocol_and_chain():
+    """A merge-base checkpoint keeps its full-list protocol and response chain (#9392)."""
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "b.txt")
+    c = artifact("art_00000003", "c.txt")
+    config = {"configurable": {"thread_id": "durable-legacy-checkpoint-chain"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        agent = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        agent.invoke({"messages": [HumanMessage(content="Turn 1")], "summary_text": "Kept summary", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="Turn 2")], "summary_text": "Kept summary", "tool_artifacts": [a, b]}, config)
+        # Downgrade to the merge-base checkpoint shape: no protocol pin on the
+        # snapshot and no wire digest on the stored update.
+        state = agent.get_state(config).values
+        legacy_snapshot = {key: value for key, value in state["durable_context_snapshot"].items() if key != "artifact_updates"}
+        stripped = [
+            message.model_copy(update={"additional_kwargs": {key: value for key, value in message.additional_kwargs.items() if key != "durable_context_wire_digest"}})
+            for message in state["messages"]
+            if message.additional_kwargs.get("durable_context_data")
+        ]
+        assert stripped and all("durable_context_wire_digest" not in message.additional_kwargs for message in stripped)
+        agent.update_state(config, {"durable_context_snapshot": legacy_snapshot, "messages": stripped})
+        agent.invoke({"messages": [HumanMessage(content="Turn 3")], "summary_text": "Kept summary", "tool_artifacts": [a, b, c]}, config)
+        agent.invoke({"messages": [HumanMessage(content="Turn 4")], "summary_text": "Kept summary", "tool_artifacts": [a, b, c]}, config)
+
+    # The pre-upgrade checkpoint keeps chaining and its original full-list format.
+    assert payloads[1]["previous_response_id"] == "resp_1"
+    assert payloads[2]["previous_response_id"] == "resp_2"
+    third = json.dumps(payloads[2]["input"])
+    assert ARTIFACT_RENDER_HEADING in third and ARTIFACT_RENDER_UPDATE_HEADING not in third
+    assert "art_00000001" in third and "art_00000002" in third and "art_00000003" in third
+    assert payloads[3]["previous_response_id"] == "resp_3"
+    assert "artifact_updates" not in agent.get_state(config).values["durable_context_snapshot"]
 
 
 def test_responses_api_keeps_chaining_across_successive_artifact_updates():

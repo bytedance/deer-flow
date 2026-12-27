@@ -89,12 +89,11 @@ _REF_CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{", "）": "（", "】": "�
 
 _ARTIFACT_RENDER_CHAR_BUDGET = 3000
 ARTIFACT_RENDER_HEADING = "## Available artifact handles"
-ARTIFACT_RENDER_UPDATE_HEADING = "## Available artifact handles (changes)"
+ARTIFACT_RENDER_UPDATE_HEADING = "## Artifact handle changes"
 _ARTIFACT_RENDER_PREAMBLE = (
     "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
     "Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.",
 )
-_ARTIFACT_RENDER_UPDATE_RULE = "Only added or changed handles are listed; a handle not listed keeps its earlier value and availability."
 _ARTIFACT_RENDER_OMISSION_FRAGMENT = "more artifact handles not shown"
 _ARTIFACT_RENDER_ROW = re.compile(r"^- `(?P<handle>[^`]+)` -> ")
 _STRUCTURED_DATA_MAX_BYTES = 4096
@@ -707,6 +706,9 @@ def parse_rendered_artifact_rows(section: str) -> dict[str, str] | None:
 def render_artifact_registry_update(previous: str, current: str, *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str | None:
     """Render only the added or changed rows of *current* relative to *previous*.
 
+    The replacement semantics are stated once in the authority contract, so the
+    update itself carries only its heading and the changed rows.
+
     Returns ``None`` unless both sections are verified full renders, the change
     only adds or edits rows in place (no deletion, no reordering, no shift of
     the truncated display window), and the update body is strictly smaller than
@@ -726,7 +728,7 @@ def render_artifact_registry_update(previous: str, current: str, *, max_chars: i
     changed = [row for handle, row in current_rows.items() if previous_rows.get(handle) != row]
     if not changed:
         return None
-    text = "\n".join([ARTIFACT_RENDER_UPDATE_HEADING, _ARTIFACT_RENDER_UPDATE_RULE, *changed])
+    text = "\n".join([ARTIFACT_RENDER_UPDATE_HEADING, *changed])
     if len(text) >= len(current) or len(text) > max_chars:
         return None
     return text

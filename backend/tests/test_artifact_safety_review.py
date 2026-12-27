@@ -292,6 +292,9 @@ def test_registry_update_lists_only_added_and_changed_rows():
 
     assert update is not None and len(update) < len(second)
     assert update.startswith(f"{ARTIFACT_RENDER_UPDATE_HEADING}\n")
+    # The replacement rule lives once in the authority contract; the update
+    # itself carries only its heading and the changed rows.
+    assert all(line.startswith("- `") for line in update.splitlines()[1:])
     assert "`art_00000002`" in update and "`art_00000001`" not in update
 
     consumed = render_artifact_registry([_delta_entry("art_00000001", name="a.txt", consumed=True), _delta_entry("art_00000002", name="b.txt")])
