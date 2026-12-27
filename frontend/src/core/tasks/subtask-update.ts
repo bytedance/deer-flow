@@ -40,12 +40,14 @@ export function computeNextSubtask(
   } as Subtask;
 
   if (task.steps) {
-    // Step indices restart in each run. A late change of execution run
-    // invalidates the previous timeline, even at non-overlapping indices.
+    // A new execution or a switch from legacy to attributed history
+    // replaces the timeline, including indices absent from the new read.
     const prior =
       previous?.stepsRunId &&
       task.stepsRunId &&
-      previous.stepsRunId !== task.stepsRunId
+      (previous.stepsRunId !== task.stepsRunId ||
+        previous.steps?.[0]?.dispatch_message_id !==
+          task.steps[0]?.dispatch_message_id)
         ? []
         : (previous?.steps ?? []);
     // Persisted steps are bounded previews. A delayed backfill must not

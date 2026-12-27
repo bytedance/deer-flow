@@ -6,7 +6,7 @@ import errno
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
@@ -16,6 +16,7 @@ from app.gateway.routers.agents import AGENT_NAME_PATTERN as GATEWAY_AGENT_NAME_
 from deerflow.agents.memory.backends.deermem.deermem.core.paths import AGENT_NAME_PATTERN as DEERMEM_AGENT_NAME_PATTERN
 from deerflow.agents.memory.backends.deermem.deermem.core.paths import DEFAULT_AGENT_BUCKET, agent_facts_directory, validate_agent_name
 from deerflow.config.agents_api_config import AgentsApiConfig, get_agents_api_config, set_agents_api_config
+from deerflow.persistence.agents.file import FileAgentStore
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -697,7 +698,7 @@ class TestAgentsAPI:
             json=package,
         )
         assert imported.status_code == 201
-        assert imported.json() == {**payload, "name": "research-lead-copy", "knowledge_scope": None}
+        assert imported.json() == {**payload, "name": "research-lead-copy", "knowledge_scope": None, "shared": False}
 
     def test_agent_package_excludes_runtime_state_and_operator_github_binding(self, agent_client, tmp_path):
         assert agent_client.post("/api/agents", json={"name": "portable", "soul": "Portable soul"}).status_code == 201
@@ -808,6 +809,146 @@ class TestAgentsAPI:
             "memory_enabled": True,
             "soul": "database soul",
         }
+
+    @pytest.fixture()
+    def shared_agent(self, agent_client, tmp_path):
+        """The caller belongs to ``/team``, which gets ``reviewer`` from admin ``owner``."""
+        from sqlalchemy import create_engine
+
+        import app.gateway.routers.agents as agents_router
+        from deerflow.persistence.agents import AgentShare
+        from deerflow.persistence.agents.sql import SqlAgentStore
+        from deerflow.persistence.models import AgentRow, AgentShareRow, UserGroupRow, UserRow
+
+        url = f"sqlite:///{tmp_path}/shared.db"
+        engine = create_engine(url)
+        for table in (UserRow, UserGroupRow, AgentRow, AgentShareRow):
+            table.__table__.create(engine)
+        engine.dispose()
+        store = SqlAgentStore(url)
+        with store._Session.begin() as session:
+            session.add_all([UserRow(id="owner", email="o@example.com", system_role="admin"), UserRow(id="test-user-autouse", email="m@example.com")])
+            session.flush()
+            session.add(UserGroupRow(user_id="test-user-autouse", provider="keycloak", group_name="/team"))
+        store.create("reviewer", {"description": "shared"}, "Soul", user_id="owner")
+        store.set_shares("reviewer", [AgentShare("keycloak", "/team")], user_id="owner")
+        with patch.object(agents_router, "get_agent_store", return_value=store), patch("deerflow.persistence.agents.get_agent_store", return_value=store):
+            yield store
+
+    def test_shared_agent_is_readable_but_not_changeable(self, agent_client, shared_agent):
+        agent_client.post("/api/agents", json={"name": "own", "soul": ""})
+        listed = {agent["name"]: agent["shared"] for agent in agent_client.get("/api/agents").json()["agents"]}
+        assert listed == {"own": False, "reviewer": True}
+        assert agent_client.get("/api/agents/reviewer").json()["shared"] is True
+
+        assert agent_client.put("/api/agents/reviewer", json={"soul": "mine"}).status_code == 403
+        assert agent_client.delete("/api/agents/reviewer").status_code == 403
+        # Neither attempt changed the shared agent or forked a private copy.
+        assert shared_agent.get_soul("reviewer", user_id="owner") == "Soul"
+        assert not shared_agent.exists("reviewer", user_id="test-user-autouse")
+        assert agent_client.put("/api/agents/own", json={"soul": "mine"}).status_code == 200
+
+        # Creating one of the same name is a deliberate own agent, which wins.
+        assert agent_client.post("/api/agents", json={"name": "reviewer", "soul": "mine"}).status_code == 201
+        assert agent_client.get("/api/agents/reviewer").json()["shared"] is False
+
+    @pytest.mark.parametrize("path", ["/api/agents", "/api/agents/reviewer", "/api/agents/reviewer/export"])
+    def test_responses_describe_one_definition(self, agent_client, shared_agent, path):
+        from sqlalchemy import event
+
+        before = agent_client.get(path).json()
+        pending = [True]
+
+        # The owner stops sharing right after the first share query.
+        def unshare(_conn, _cursor, statement, *_):
+            if pending and "agent_shares" in statement:
+                pending.clear()
+                shared_agent.set_shares("reviewer", [], user_id="owner")
+
+        event.listen(shared_agent._Session.kw["bind"], "after_cursor_execute", unshare)
+        assert agent_client.get(path).json() == before
+        assert not pending
+
+    @pytest.mark.parametrize("through_tool", [False, True])
+    def test_a_share_during_an_edit_never_creates_a_private_copy(self, agent_client, shared_agent, through_tool):
+        from sqlalchemy import event
+
+        from deerflow.persistence.agents import AgentShare
+        from deerflow.tools.builtins import update_agent_tool
+
+        shared_agent.set_shares("reviewer", [], user_id="owner")
+        pending = [True]
+
+        # The owner shares right after the edit found no share.
+        def share(_conn, _cursor, statement, *_):
+            if pending and "agent_shares" in statement:
+                pending.clear()
+                shared_agent.set_shares("reviewer", [AgentShare("keycloak", "/team")], user_id="owner")
+
+        event.listen(shared_agent._Session.kw["bind"], "after_cursor_execute", share)
+        if through_tool:
+            with patch.object(update_agent_tool, "get_agent_store", return_value=shared_agent):
+                result = update_agent_tool.update_agent.func(runtime=SimpleNamespace(context={"agent_name": "reviewer"}, tool_call_id="call"), soul="mine")
+            assert "does not exist" in result.update["messages"][0].content
+            with patch.object(update_agent_tool, "get_agent_store", return_value=shared_agent):
+                result = update_agent_tool.update_agent.func(runtime=SimpleNamespace(context={"agent_name": "reviewer"}, tool_call_id="call"), soul="mine")
+            assert "only be changed by its owner" in result.update["messages"][0].content
+        else:
+            assert agent_client.put("/api/agents/reviewer", json={"soul": "mine"}).status_code == 404
+            assert agent_client.put("/api/agents/reviewer", json={"soul": "mine"}).status_code == 403
+        assert not pending
+        assert not shared_agent.exists("reviewer", user_id="test-user-autouse")
+
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    def test_update_does_not_recreate_an_agent_deleted_meanwhile(self, agent_client, request, backend):
+        import app.gateway.routers.agents as agents_router
+
+        if backend == "db":
+            request.getfixturevalue("shared_agent")
+        agent_client.post("/api/agents", json={"name": "own", "soul": ""})
+        store = agents_router.get_agent_store()
+        update = store.update
+
+        def delete_first(name, *args, **kwargs):
+            store.delete(name, user_id=kwargs["user_id"])
+            return update(name, *args, **kwargs)
+
+        with patch.object(agents_router, "get_agent_store", return_value=store), patch.object(store, "update", delete_first):
+            assert agent_client.put("/api/agents/own", json={"soul": "mine"}).status_code == 404
+        assert agent_client.get("/api/agents/own").status_code == 404
+
+    def test_only_admins_share_their_own_agents(self, agent_client, shared_agent):
+        import app.gateway.routers.agents as agents_router
+        from app.gateway.deps import get_config
+
+        providers = {"keycloak": SimpleNamespace(groups_claim="groups"), "plain": SimpleNamespace(groups_claim=None)}
+        agent_client.app.dependency_overrides[get_config] = lambda: SimpleNamespace(auth=SimpleNamespace(oidc=SimpleNamespace(providers=providers)))
+        agent_client.post("/api/agents", json={"name": "own", "soul": ""})
+        body = {"shares": [{"provider": "keycloak", "group": "/other"}]}
+
+        with patch("app.gateway.deps.is_admin_user", AsyncMock(return_value=False)):
+            assert agent_client.put("/api/agents/own/shares", json=body).status_code == 403
+            assert agent_client.get("/api/agents/own/shares").status_code == 403
+
+        with patch("app.gateway.deps.is_admin_user", AsyncMock(return_value=True)):
+            assert agent_client.put("/api/agents/own/shares", json=body).json() == body
+            assert agent_client.get("/api/agents/own/shares").json() == body
+            # An admin still shares only what they own.
+            assert agent_client.put("/api/agents/reviewer/shares", json=body).status_code == 404
+            for provider in ("plain", "unknown"):
+                rejected = agent_client.put("/api/agents/own/shares", json={"shares": [{"provider": provider, "group": "/other"}]})
+                assert rejected.status_code == 422
+            # A group no login can belong to is refused before the current shares are replaced.
+            for group in ("   ", "/te\x00am"):
+                assert agent_client.put("/api/agents/own/shares", json={"shares": [{"provider": "keycloak", "group": group}]}).status_code == 422
+            assert agent_client.get("/api/agents/own/shares").json() == body
+            padded = {"shares": [{"provider": "keycloak", "group": " /Other "}]}
+            assert agent_client.put("/api/agents/own/shares", json=padded).json() == padded
+            taken = agent_client.post("/api/agents", json={"name": "reviewer", "soul": ""}), agent_client.put("/api/agents/reviewer/shares", json={"shares": [{"provider": "keycloak", "group": "/team"}]})
+            assert [response.status_code for response in taken] == [201, 409]
+
+            with patch.object(agents_router, "get_agent_store", return_value=FileAgentStore()):
+                assert agent_client.put("/api/agents/own/shares", json=body).status_code == 409
 
     @pytest.mark.parametrize("display_name", ["x" * 150, 123, "\u200b" * 3])
     def test_invalid_stored_display_name_falls_back_in_api(self, agent_client, display_name):

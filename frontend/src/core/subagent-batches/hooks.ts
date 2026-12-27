@@ -1,5 +1,6 @@
 import {
   useInfiniteQuery,
+  useIsFetching,
   useMutation,
   useQuery,
   useQueryClient,
@@ -36,10 +37,15 @@ export function useSubagentBatches(
   options: { enabled?: boolean; polling?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
+  const fetchingUsage = useIsFetching({
+    queryKey: threadTokenUsageQueryKey(threadId),
+    exact: true,
+  });
   const observed = useRef({
     threadId,
     runs: new Set<string>(),
     usage: undefined as string | undefined,
+    usageChanged: false,
   });
   const query = useQuery({
     queryKey: subagentBatchesKey(threadId),
@@ -57,6 +63,7 @@ export function useSubagentBatches(
         threadId,
         runs: new Set<string>(),
         usage: undefined,
+        usageChanged: false,
       };
     }
     // Batch items add their tokens to the thread's usage when an attempt
@@ -66,13 +73,16 @@ export function useSubagentBatches(
       ?.map((batch) => `${batch.id}:${JSON.stringify(batch.counts ?? null)}`)
       .join("|");
     if (usage !== undefined && usage !== observed.current.usage) {
-      const known = observed.current.usage !== undefined;
+      observed.current.usageChanged = observed.current.usage !== undefined;
       observed.current.usage = usage;
-      if (known) {
-        void queryClient.invalidateQueries({
-          queryKey: threadTokenUsageQueryKey(threadId),
-        });
-      }
+    }
+    // Let a slow read finish, then refresh once for all changes during it,
+    // including a final item that won't be followed by another count change.
+    if (observed.current.usageChanged && !fetchingUsage) {
+      observed.current.usageChanged = false;
+      void queryClient.invalidateQueries({
+        queryKey: threadTokenUsageQueryKey(threadId),
+      });
     }
     const newRuns =
       query.data?.flatMap((batch) =>
@@ -88,7 +98,7 @@ export function useSubagentBatches(
     void queryClient.invalidateQueries({
       queryKey: threadHistoryQueryKey(threadId),
     });
-  }, [query.data, queryClient, threadId]);
+  }, [fetchingUsage, query.data, queryClient, threadId]);
   return query;
 }
 

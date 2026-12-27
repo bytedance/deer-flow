@@ -5,10 +5,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool, ToolException
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from mcp.types import CallToolResult
 from pydantic import BaseModel, ValidationError
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
+from support.mcp_cache import tool_graph
 
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
@@ -114,6 +120,138 @@ def test_on_missing_passthrough_keeps_static_headers():
     request = _request(headers={"Authorization": "Bearer discovery-token"}, runtime=_runtime_for_user("stranger"))
     result = asyncio.run(interceptor(request, _echo_handler))
     assert result.headers["Authorization"] == "Bearer discovery-token"
+
+
+def _call(name):
+    return {"messages": [AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": "call-1", "type": "tool_call"}])]}
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize("missing", ["deny", "passthrough"])
+@pytest.mark.parametrize("users", [{}, {"default": ""}, {"default": "Bearer research-client-default"}])
+async def test_storage_fallback_cannot_select_default_user_mapping(transport, missing, users, agent_mcp_transport, reconciler):
+    from deerflow.mcp.tools import get_mcp_tools
+
+    config = _config(users=users, on_missing=missing)
+    server = config.mcp_servers.pop("shared-http")
+    server.type = transport
+    server.url = f"https://mcp.example/{transport}"
+    server.headers = {"Authorization": "Bearer discovery-secret"}
+    graph = tool_graph(await get_mcp_tools(ExtensionsConfig(mcpServers={"work": server})))
+    expected = []
+    for owner in (None, "default", None):
+        invocation = graph.ainvoke(_call("work_search"), context={"user_id": owner})
+        if not users.get(owner) and missing == "deny":
+            with pytest.raises(ToolException):
+                await invocation
+        else:
+            result = await invocation
+            assert result["messages"][-1].status == "success"
+            expected.append(("search", users.get(owner) or "Bearer discovery-secret"))
+        assert agent_mcp_transport.calls == expected
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_graph_mapping_requires_runtime_caller_even_with_legacy_storage_user(agent_mcp_transport, reconciler):
+    from deerflow.mcp.tools import get_mcp_tools
+
+    server = _config(users={"default": "Bearer research-client-default", "alice": "Bearer research-client-alice"}, on_missing="passthrough").mcp_servers["shared-http"]
+    server.headers = {"Authorization": "Bearer discovery-secret"}
+    graph = tool_graph(await get_mcp_tools(ExtensionsConfig(mcpServers={"work": server})))
+    for legacy, caller in [("default", None), ("alice", None), ("alice", "default")]:
+        await graph.ainvoke(_call("work_search"), config={"configurable": {"user_id": legacy, "langgraph_auth_user_id": caller}})
+    assert agent_mcp_transport.calls == [("search", "Bearer discovery-secret"), ("search", "Bearer discovery-secret"), ("search", "Bearer research-client-default")]
+
+
+@pytest.mark.asyncio
+async def test_empty_stdio_owner_skips_user_discovery(discovery_session, reconciler):
+    from langchain_mcp_adapters import sessions
+
+    from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
+
+    status = {}
+    config = _stdio_config({"": "fixture", "default": "other"})
+    with patch.object(sessions, "stdio_client", wraps=sessions.stdio_client) as transport:
+        assert await get_user_scoped_stdio_mcp_tools(config, "", discovery_status=status) == []
+        transport.assert_not_called()
+        assert status["complete"]
+        assert await get_user_scoped_stdio_mcp_tools(config, "default")
+        transport.assert_called_once()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incarnation", [None, "one"])
+async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_session, reconciler, incarnation, tmp_path, monkeypatch):
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.tools import get_mcp_tools
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    config = ExtensionsConfig.model_validate({"mcpServers": {"shared": {"type": "stdio", "command": "fixture"}}})
+    graph = tool_graph(await get_mcp_tools(config))
+    discovery_session.opened.clear()
+
+    async def invoke(owner, thread_id="shared", generation=incarnation):
+        context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": generation}
+        result = await graph.ainvoke(_call("shared_search"), context=context)
+        assert result["messages"][-1].status == "success"
+        return discovery_session.callers[-1]
+
+    try:
+        for owner, connections in [(None, 1), ("default", 2), (None, 2)]:
+            await invoke(owner)
+            assert discovery_session.opened == ["stdio"] * connections
+        first, named, last = discovery_session.callers
+        assert first is last and first is not named
+
+        # Recreating the thread must not expose either caller's previous session.
+        recreated = await invoke(None, generation="two")
+        assert recreated not in (first, named)
+        assert await invoke(None) is first
+        assert await invoke(None, generation="two") is recreated
+
+        # Deletion knows the storage bucket, not which callers used the thread.
+        neighbor = await invoke(None, "other")
+        await get_session_pool().close_thread_scope(user_id="default", thread_id="shared")
+        for owner in (None, "default"):
+            assert await invoke(owner) not in (first, named, neighbor)
+        assert await invoke(None, generation="two") is not recreated
+        assert await invoke(None, "other") is neighbor
+    finally:
+        await get_session_pool().close_all()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_default_user_tools_require_an_execution_owner(owner_catalog, discovery_session):
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
+    from deerflow.mcp.user_tools import get_user_mcp_tools
+
+    owner_catalog("default", "default")
+    mapped = await get_user_scoped_stdio_mcp_tools(ExtensionsConfig.from_file(), "default")
+    personal, _ = await asyncio.to_thread(get_user_mcp_tools, "default")
+    assert len(mapped) == len(personal) == 1
+    graph = tool_graph(mapped + personal)
+    try:
+        for tool in mapped + personal:
+            calls = list(discovery_session.calls)
+            for owner in (None, "other", "default", None):
+                invocation = graph.ainvoke(_call(tool.name), context={"user_id": owner, "thread_id": "local", "thread_incarnation": None})
+                if owner == "default":
+                    result = await invocation
+                    assert result["messages"][-1].status == "success"
+                    calls.append(("search", "fixture-default" if tool in mapped else None))
+                else:
+                    with pytest.raises(ToolException, match="another user"):
+                        await invocation
+                assert discovery_session.calls == calls
+    finally:
+        await get_session_pool().close_all()
 
 
 def test_default_user_fallback_is_denied_when_unmapped():

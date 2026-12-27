@@ -247,6 +247,9 @@ class GitHubAPI:
             if depth < max_depth:
                 indent = "  " * depth
                 name = path.split("/")[-1]
+                # Keep control characters on one line and literal backslashes distinct.
+                if not name.isprintable() or "\\" in name:
+                    name = repr(name)
                 if item["type"] == "tree":
                     lines.append(f"{indent}{name}/")
                 else:

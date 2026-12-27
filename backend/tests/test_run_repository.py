@@ -255,12 +255,13 @@ class TestRunRepository:
         original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
         answered_metadata = {"retained": True}
         answered_updated_at = "2026-01-02T03:04:05.123456+00:00"
-        await repo.put(
-            "paused-run",
-            thread_id="t1",
-            status="waiting_for_input",
-            metadata=original_metadata,
-        )
+        # Completion can be the first durable write if the status update failed.
+        manager = RunManager(store=repo)
+        paused = await manager.create_or_reject("t1", run_id="paused-run", metadata=answered_metadata)
+        paused.metadata = original_metadata
+        await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
+        await manager.update_run_completion(paused.run_id, status="waiting_for_input")
+        assert (await repo.get(paused.run_id))["metadata"] == original_metadata
 
         assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-0") is False
         assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is True
@@ -340,7 +341,14 @@ class TestRunRepository:
             repo = RunRepository(get_session_factory())
             original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
             answered_updated_at = "2026-01-02T03:04:05.123456+00:00"
-            await repo.put("paused-run", thread_id="t1", status="waiting_for_input", metadata=original_metadata)
+            lease = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+            await repo.put("paused-run", thread_id="t1", status="running", owner_worker_id="worker", lease_expires_at=lease)
+            rejected = await repo.finalize_if_not_cancelled("paused-run", status="waiting_for_input", owner_worker_id="peer", pause_metadata=original_metadata)
+            assert not rejected.finalized
+            assert "hitl_approval" not in (await repo.get("paused-run"))["metadata"]
+            result = await repo.finalize_if_not_cancelled("paused-run", status="waiting_for_input", owner_worker_id="worker", pause_metadata=original_metadata)
+            assert result.finalized
+            assert (await repo.get("paused-run"))["metadata"] == original_metadata
             assert await repo.answer_approval("paused-run", metadata={"retained": True}, answered_updated_at=answered_updated_at, expected_request_id="approval-0") is False
             assert await repo.answer_approval("paused-run", metadata={"retained": True}, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is True
             assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at="2026-01-02T03:04:05.123455+00:00") is False
