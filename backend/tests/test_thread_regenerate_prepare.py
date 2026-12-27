@@ -996,6 +996,40 @@ async def test_branch_seed_exempts_inherited_hidden_tail_until_post_branch_wakeu
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_seed_survives_a_delta_replay_rollback(monkeypatch):
+    from app.gateway import services
+    from app.gateway.routers import thread_runs
+    from deerflow.runtime.checkpoint_state import build_state_mutation_graph
+    from deerflow.runtime.runs.worker import _capture_rollback_point, _linearize_delta_checkpoint_resume, _rollback_to_pre_run_checkpoint
+
+    saver = InMemorySaver()
+    accessor = CheckpointStateAccessor.bind(build_state_mutation_graph("checkpoint_resume", "delta"), saver, mode="delta")
+    config = {"configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}}
+    request = _request(saver, MemoryRunEventStore())
+    monkeypatch.setattr(services, "abuild_checkpoint_state_accessor", AsyncMock(return_value=(accessor, config)))
+    monkeypatch.setattr(thread_runs, "build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, config)))
+    await accessor.aupdate(config, {"messages": [], "title": "Initial"}, as_node="checkpoint_resume")
+    wake = HumanMessage(id="old", content="update", additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "run_id": "worker"})
+    await accessor.aupdate(config, {"messages": [HumanMessage(id="h", content="question"), AIMessage(id="a", content="answer"), wake]}, as_node="checkpoint_resume")
+    await services.ensure_checkpoint_history_seeded(request, thread_id="thread-1", assistant_id=None)
+    prepared = await thread_runs._prepare_regenerate_payload("thread-1", "a", request)
+    rollback = await _capture_rollback_point(accessor, saver, config)
+    run = dict(accessor=accessor, checkpointer=saver, thread_id="thread-1", run_id="retry")
+    await _linearize_delta_checkpoint_resume(**run, config={"configurable": {**config["configurable"], **prepared.checkpoint}})
+    base = await accessor.aget(config)
+    assert not base.values.get("messages")
+    assert await _rollback_to_pre_run_checkpoint(**run, rollback_point=rollback, snapshot_capture_failed=False)
+
+    again = await thread_runs._prepare_regenerate_payload("thread-1", "a", request)
+    assert again.checkpoint["checkpoint_id"] == base.config["configurable"]["checkpoint_id"]
+    assert again.target_run_id == prepared.target_run_id
+    await accessor.aupdate(config, {"messages": [wake.model_copy(update={"id": "new"})]}, as_node="checkpoint_resume")
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._prepare_regenerate_payload("thread-1", "a", request)
+    assert exc.value.detail == thread_runs._CROSS_RUN_REPLAY_DETAIL
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["inherited", "renamed", "appended", "replaced", "reused-id", "clean-then-woken", "deep", "deep-woken"])
 async def test_checkpoint_backfill_only_exempts_the_inherited_wakeup_tail(case: str):
     from app.gateway.routers import thread_runs

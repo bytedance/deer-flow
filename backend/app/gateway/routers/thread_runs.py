@@ -698,24 +698,22 @@ async def _checked_replay_base(thread_id: str, request: Request, head: Any, mess
     seeded_until = target_index
     seed_id = seed_metadata.get("history_seed_checkpoint_id")
     branch = seed_metadata.get("branch_seed") is True
-    found = target_index == len(messages) - 1
 
-    def observe(snapshot: Any) -> None:
-        nonlocal found, seeded_until
-        if found:
-            return
+    def match_seed(snapshot: Any) -> bool:
+        nonlocal seeded_until
         if branch:
             metadata = getattr(snapshot, "metadata", None)
-            found = isinstance(metadata, Mapping) and metadata.get("deerflow_branch") is True
-        elif isinstance(seed_id, str) and seed_id:
-            found = _checkpoint_configurable(snapshot).get("checkpoint_id") == seed_id
-        if found:
-            inherited = _checkpoint_messages(snapshot)
-            if len(inherited) > target_index and _seed_prefix_matches(inherited, messages):
-                seeded_until = len(inherited) - 1
+            if not isinstance(metadata, Mapping) or metadata.get("deerflow_branch") is not True:
+                return False
+        elif _checkpoint_configurable(snapshot).get("checkpoint_id") != seed_id:
+            return False
+        inherited = _checkpoint_messages(snapshot)
+        if len(inherited) > target_index and _seed_prefix_matches(inherited, messages):
+            seeded_until = len(inherited) - 1
+        return True
 
-    observe(head)
-    base = await _find_base_checkpoint_before_human(thread_id, source_id, request, head_checkpoint=head, visit_parent=observe)
+    needs_seed = target_index < len(messages) - 1 and (branch or (isinstance(seed_id, str) and bool(seed_id))) and not match_seed(head)
+    base = await _find_base_checkpoint_before_human(thread_id, source_id, request, head_checkpoint=head, match_ancestor=match_seed if needs_seed else None)
     _check_replay_turn(messages, source, seeded_until=seeded_until)
     return base
 
@@ -1060,7 +1058,7 @@ async def _find_base_checkpoint_before_human(
     request: Request,
     *,
     head_checkpoint: Any | None = None,
-    visit_parent: Callable[[Any], None] | None = None,
+    match_ancestor: Callable[[Any], bool] | None = None,
 ) -> Any:
     try:
         accessor, base_config = await build_thread_checkpoint_state_accessor(request, thread_id=thread_id)
@@ -1068,7 +1066,7 @@ async def _find_base_checkpoint_before_human(
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
     if head_checkpoint is not None:
         try:
-            return await find_replay_checkpoint_before_message(accessor, head_checkpoint, human_message_id, visit_parent=visit_parent)
+            return await find_replay_checkpoint_before_message(accessor, head_checkpoint, human_message_id, match_ancestor=match_ancestor)
         except CheckpointLineageTimeoutError as exc:
             raise replay_lineage_timeout_http_error(thread_id, exc) from exc
         except CheckpointParentMissingError:
