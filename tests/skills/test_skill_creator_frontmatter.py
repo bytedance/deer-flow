@@ -56,6 +56,28 @@ def test_optimizer_rejects_invalid_metadata(tmp_path, frontmatter):
         load_script("utils").parse_skill_md(tmp_path)
 
 
+@pytest.mark.parametrize("opening", ["  ---", " ---", "\t---"])
+def test_optimizer_rejects_indented_opening_delimiter(tmp_path, opening):
+    content = opening + "\nname: example\ndescription: text\n---\n# Body\n"
+    (tmp_path / "SKILL.md").write_text(content, encoding="utf-8")
+    valid, message = load_script("quick_validate").validate_skill(tmp_path)
+    assert valid is False
+    assert message == "No YAML frontmatter found"
+    with pytest.raises(ValueError, match="missing frontmatter \\(no opening ---\\)"):
+        load_script("utils").parse_skill_md(tmp_path)
+
+
+@pytest.mark.parametrize("opening", ["---", "---  ", "---\t", "--- \t"])
+def test_optimizer_accepts_opening_delimiter_trailing_whitespace(tmp_path, opening):
+    content = opening + "\nname: example\ndescription: text\n---\n# Body\n"
+    (tmp_path / "SKILL.md").write_text(content, encoding="utf-8")
+    assert load_script("quick_validate").validate_skill(tmp_path)[0]
+    name, description, body = load_script("utils").parse_skill_md(tmp_path)
+    assert name == "example"
+    assert description == "text"
+    assert body == content
+
+
 # PyYAML's timestamp constructor raises ValueError/AttributeError, not a
 # YAMLError, for an explicit date-like value it cannot build.
 _INVALID_YAML_TIMESTAMPS = ["2026-02-30", "2026-11-26T25:00:00Z", "!!timestamp 2026-11-26T13:45:00+08:0"]

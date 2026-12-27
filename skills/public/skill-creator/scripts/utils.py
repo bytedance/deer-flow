@@ -12,7 +12,7 @@ def parse_skill_md(skill_path: Path) -> tuple[str, str, str]:
     content = (skill_path / "SKILL.md").read_text(encoding="utf-8-sig")
     lines = content.split("\n")
 
-    if lines[0].strip() != "---":
+    if lines[0].rstrip(" \t") != "---":
         raise ValueError("SKILL.md missing frontmatter (no opening ---)")
 
     end_idx = None
