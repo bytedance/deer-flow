@@ -2685,8 +2685,8 @@ def test_prepare_edit_regenerate_payload_allows_unchanged_text():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["edit-regenerate", "regenerate"])
-@pytest.mark.parametrize("advance_at_admission", [False, True])
-async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind, advance_at_admission):
+@pytest.mark.parametrize("race", [None, "advance", "retry", "peer"])
+async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind, race):
     from langgraph.store.memory import InMemoryStore
 
     from app.gateway import services
@@ -2771,7 +2771,7 @@ async def test_replay_submits_and_persists_message_without_old_conversation_refe
         assert prepared.status_code == 200, prepared.text
         prepared_run = prepared.json()
         assert prepared_run["target_run_id"] == failed.run_id
-        if advance_at_admission:
+        if race == "advance":
             # Simulate a peer finishing between validation and the durable slot.
             original_admit = manager.create_or_reject
 
@@ -2781,8 +2781,11 @@ async def test_replay_submits_and_persists_message_without_old_conversation_refe
 
             monkeypatch.setattr(manager, "create_or_reject", advance_then_admit)
         payload = {key: prepared_run[key] for key in ("input", "checkpoint", "metadata")}
-        submitted = await client.post("/api/threads/thread-1/runs", json=payload)
-        if advance_at_admission:
+        if race in ("retry", "peer"):
+            submitted = await _submit_overlapping_replays(client, payload, worker, monkeypatch, peer=race == "peer")
+        else:
+            submitted = await client.post("/api/threads/thread-1/runs", json=payload)
+        if race == "advance":
             assert submitted.status_code == 409, submitted.text
             assert (await accessor.aget(config)).values["messages"][-1].id == "late"
             worker.assert_not_awaited()
@@ -2802,6 +2805,66 @@ async def test_replay_submits_and_persists_message_without_old_conversation_refe
     assert replacement.id == prepared_run["input"]["messages"][0]["id"]
     assert "conversation_references" not in replacement.additional_kwargs
     assert {key: replacement.additional_kwargs[key] for key in context} == context
+
+
+async def _submit_overlapping_replays(client, payload, worker, monkeypatch, *, peer):
+    from contextlib import asynccontextmanager, nullcontext
+
+    from app.gateway import services
+    from app.gateway.routers import thread_runs
+
+    # Keep the winner pending so only admission changes source visibility.
+    lock = services.goal_thread_lock
+    ready = asyncio.Barrier(2)
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def rendezvous(thread_id):
+        await ready.wait()
+        async with lock(thread_id):
+            yield
+
+    async def paused_worker(*args, **kwargs):
+        await release.wait()
+        return await run_agent(*args, **kwargs)
+
+    worker.side_effect = paused_worker
+    url = "/api/threads/thread-1/runs"
+    headers = {"Idempotency-Key": "overlap"}
+    validate = thread_runs.validate_prepared_replay
+    first = None
+
+    async def admit_peer_before_read(*args, **kwargs):
+        nonlocal first
+        # A separate Gateway does not share this event loop's thread lock.
+        with monkeypatch.context() as patcher:
+            patcher.setattr(services, "goal_thread_lock", lambda thread_id: nullcontext())
+            patcher.setattr(thread_runs, "validate_prepared_replay", validate)
+            first = await client.post(url, json=payload, headers=headers)
+        return await validate(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patcher:
+            async with asyncio.timeout(10):
+                if peer:
+                    patcher.setattr(thread_runs, "validate_prepared_replay", admit_peer_before_read)
+                    second = await client.post(url, json=payload, headers=headers)
+                else:
+                    # Both requests reach the lock before either can claim the key.
+                    patcher.setattr(services, "goal_thread_lock", rendezvous)
+                    first, second = await asyncio.gather(*(client.post(url, json=payload, headers=headers) for _ in range(2)))
+        assert first.status_code == 200, first.text
+        assert second.status_code == 200, second.text
+        assert first.json()["run_id"] == second.json()["run_id"]
+        changed = copy.deepcopy(payload)
+        changed["input"]["messages"][0]["content"] = "different request"
+        mismatch = await client.post(url, json=changed, headers=headers)
+        assert mismatch.status_code == 409 and "Idempotency-Key" in mismatch.text
+        stale = await client.post(url, json=payload, headers={"Idempotency-Key": "another"})
+        assert stale.status_code == 409
+        return first
+    finally:
+        release.set()
 
 
 def test_prepare_edit_regenerate_payload_requires_latest_human_turn():

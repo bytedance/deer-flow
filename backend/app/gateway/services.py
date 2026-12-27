@@ -2866,17 +2866,14 @@ async def start_run_reporting_reuse(
         from app.gateway.hitl_approval import reject_new_run_when_approval_pending, validate_resume_request
 
         current_user = get_current_user()
-        run_user_id = str(current_user.id) if current_user is not None else None
-        admitted_run = (
-            await _find_admitted_run_for_idempotency_key(
-                run_mgr,
-                thread_id,
-                idempotency_key,
-                user_id=run_user_id,
-            )
-            if idempotency_key is not None
-            else None
-        )
+        run_user_id = owner_user_id or (str(current_user.id) if current_user is not None else None)
+
+        async def existing_run() -> RunRecord | None:
+            if idempotency_key is None:
+                return None
+            return await _find_admitted_run_for_idempotency_key(run_mgr, thread_id, idempotency_key, user_id=run_user_id)
+
+        admitted_run = await existing_run()
         if command and command.get("resume") is not None:
             graph_input = Command(resume=command["resume"])
             stored_idempotency_request = (admitted_run.idempotency_request or _legacy_stored_idempotency_request(admitted_run.kwargs or {})) if admitted_run is not None else None
@@ -3397,10 +3394,24 @@ async def start_run_reporting_reuse(
                 # A first journal backfill gives a legacy turn a synthetic
                 # owner. Verify the prepared source before that migration.
                 replay_head = None
-                if admitted_run is None and "regenerate_from_run_id" in run_metadata:
+                is_replay = "regenerate_from_run_id" in run_metadata
+                if is_replay and admitted_run is None:
                     from app.gateway.routers.thread_runs import validate_prepared_replay
 
-                    replay_head = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+                    # A winner can hide the source while this retry waits for
+                    # the lock. Leave key and input matching to create_or_reject
+                    # and the shared reuse checks below.
+                    admitted_run = await existing_run()
+                    if admitted_run is None:
+                        try:
+                            replay_head = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+                        except HTTPException as exc:
+                            # A peer Gateway can win during the source read.
+                            if exc.status_code != 409 or idempotency_key is None:
+                                raise
+                            admitted_run = await existing_run()
+                            if admitted_run is None:
+                                raise
 
                 await ensure_checkpoint_history_seeded(
                     request,
@@ -3535,10 +3546,14 @@ async def start_run_reporting_reuse(
                     else:
                         return RunStart(record, created=False, reused=True)
                 check_queue = getattr(request.state, "check_queued_run", None)
-                if replay_head is not None or check_queue:
+                if is_replay or check_queue:
                     # The durable slot now excludes competing turns, including on other Gateway workers.
                     try:
-                        if replay_head is not None:
+                        if is_replay:
+                            # A key that disappeared after the lookup must never
+                            # turn a retry into an unvalidated new replay.
+                            if replay_head is None:
+                                raise HTTPException(409, "Replay target changed. Prepare the replay again.")
                             current = await get_checkpointer(request).aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
                             if current is None or current.checkpoint["id"] != replay_head:
                                 raise HTTPException(409, "Replay target changed. Prepare the replay again.")
