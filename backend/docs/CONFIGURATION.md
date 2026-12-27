@@ -1625,6 +1625,26 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### Sofya source filters
+
+These settings on Sofya's `web_search` entry in `config.yaml` keep results
+from `example.com` and its subdomains except for `ads.example.com` and its
+subdomains. Exclusion takes precedence.
+
+```yaml
+include_domains: [example.com]
+exclude_domains: [ads.example.com]
+```
+
+Each list accepts up to 10 domains under the [DuckDuckGo domain rules](#duckduckgo-source-filters).
+Invalid settings fail before the request. DeerFlow checks the original result
+URLs locally, preserving their order and applying `max_results` to the matches.
+The request stays the same, so filtering can leave fewer results than requested.
+With either list active, the tool returns `results: []` and `total_results: 0`
+when Sofya finds nothing or all results are filtered out.
+Omit both lists or set them to `[]` to keep the usual `No results found` error.
+These settings leave `web_fetch` unchanged.
+
 #### Serper source filters
 
 ```yaml

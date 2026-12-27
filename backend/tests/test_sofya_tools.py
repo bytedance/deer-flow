@@ -53,6 +53,23 @@ def _make_fetch_response(results: list) -> MagicMock:
     return _make_response({"results": results})
 
 
+def _search_offline(monkeypatch: pytest.MonkeyPatch, rows: list, **settings: object) -> tuple[dict, list[dict]]:
+    from deerflow.community.sofya import tools
+    from deerflow.config.tool_config import ToolConfig
+
+    config = ToolConfig(name="web_search", group="web", use="deerflow.community.sofya.tools:web_search_tool", api_key="test-key", **settings)
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"results": rows})
+
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+    return json.loads(tools.web_search_tool.invoke({"query": "test query", "time_range": "week"})), requests
+
+
 class TestGetApiKey:
     def test_returns_config_key_when_present(self):
         with patch("deerflow.community.sofya.tools.get_app_config") as mock:
@@ -417,17 +434,34 @@ class TestWebSearchTool:
 
         assert parsed["total_results"] == 2
 
-    def test_empty_results_return_error_json(self, mock_config_with_key):
-        """An empty result list returns a structured error, matching ddg_search convention."""
-        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_search_response([])
+    def test_domain_filters_apply_before_limit_and_preserve_request(self, monkeypatch):
+        dropped = ["https://ads.example.com/", "https://example.com.evil.test/", " https://example.com/"]
+        kept = ["https://docs.example.com/", "https://example.com/"]
+        rows = [{"url": url, "content": url} for url in [*dropped, *kept, "https://example.com/last"]]
+        result, requests = _search_offline(monkeypatch, rows, include_domains=["EXAMPLE.COM."], exclude_domains=["ads.example.com"], max_results=2)
+        assert requests == [{"query": "test query", "max_results": 2, "search_depth": "basic", "freshness": "week"}]
+        assert result["total_results"] == 2
+        assert result["results"] == [{"title": "", "url": url, "content": url} for url in kept]
 
-            from deerflow.community.sofya.tools import web_search_tool
+    @pytest.mark.parametrize("rows", [[], [{"url": "https://docs.example.com/"}]], ids=["empty-upstream", "all-excluded"])
+    def test_active_filter_allows_empty_results(self, monkeypatch, rows):
+        result, requests = _search_offline(monkeypatch, rows, exclude_domains=["example.com"])
+        assert len(requests) == 1
+        assert result == {"query": "test query", "total_results": 0, "results": []}
 
-            parsed = json.loads(web_search_tool.invoke({"query": "no results"}))
+    @pytest.mark.parametrize("settings", [{}, {"include_domains": [], "exclude_domains": []}], ids=["omitted", "empty"])
+    def test_empty_results_return_error_json(self, monkeypatch, settings):
+        result, _ = _search_offline(monkeypatch, [], **settings)
+        assert result == {"error": "No results found", "query": "test query"}
 
-        assert parsed["error"] == "No results found"
-        assert parsed["query"] == "no results"
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    def test_invalid_domain_filters_stop_before_http(self, monkeypatch, caplog, field):
+        invalid = "https://private.example/path"
+        result, requests = _search_offline(monkeypatch, [], **{field: [invalid]})
+        assert not requests
+        assert field in result["error"] and field in caplog.text
+        for value in (invalid, "test query"):
+            assert value not in result["error"] and value not in caplog.text
 
     def test_unexpected_results_type_returns_error_json(self, mock_config_with_key):
         with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:

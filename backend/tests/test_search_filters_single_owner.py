@@ -14,7 +14,7 @@ from deerflow.community.ddg_search import tools as ddg_search_tools
 
 COMMUNITY_ROOT = Path(ddg_search_tools.__file__).resolve().parent.parent
 SHARED_OWNER_MODULE = "deerflow.community.search_filters"
-SHARED_OWNER_PROVIDERS = {"ddg_search", "serper", "serply", "youcom"}
+SHARED_OWNER_PROVIDERS = {"ddg_search", "serper", "serply", "sofya", "youcom"}
 PUBLIC_HELPERS = {"normalize_domain", "domain_list", "matches_domain_scope"}
 REQUIRED_REFERENCES = {"domain_list", "matches_domain_scope"}
 REQUIRED_FIELDS = {"include_domains", "exclude_domains"}
