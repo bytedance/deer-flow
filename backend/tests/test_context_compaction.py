@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph._internal._constants import NULL_TASK_ID
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.message import add_messages
 from langgraph.types import Overwrite
@@ -830,3 +831,118 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
     assert captured["skip_memory_flush"] is expected_skip
     if checkpoint_metadata == {}:
         assert "checkpoint carries no agent binding" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["off_head_parallel_partial", "head_only_sequential_interrupt", "cross_checkpoint_partial_resume"],
+)
+@pytest.mark.asyncio
+async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_writes(monkeypatch, scenario):
+    """Any ``__resume__`` write must not hide an unsettled task interrupt."""
+    messages = [HumanMessage(content="question"), AIMessage(content="answer")]
+    qa = SimpleNamespace(value={"branch": "a"})
+    qb = SimpleNamespace(value={"branch": "b"})
+    q2 = SimpleNamespace(value={"step": 2})
+
+    accessor = _FakeAccessor({"messages": messages})
+    if scenario == "head_only_sequential_interrupt":
+        head = SimpleNamespace(
+            checkpoint={"channel_values": {"messages": messages}},
+            pending_writes=(
+                (NULL_TASK_ID, "__resume__", "one"),
+                ("task-1", "__resume__", ["one"]),
+                ("task-1", "__interrupt__", q2),
+            ),
+        )
+        accessor.checkpointer = None
+        accessor.aget_tuple = AsyncMock(return_value=head)
+    else:
+        if scenario == "off_head_parallel_partial":
+            tuples = (
+                SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=()),
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        ("task-1", "__resume__", ["a"]),
+                        ("task-1", "__interrupt__", qa),
+                        ("task-1", "messages", []),
+                        ("task-2", "__interrupt__", qb),
+                    ),
+                ),
+            )
+        else:
+            tuples = (
+                SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=(("task-1", "__resume__", "a"),)),
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        ("task-1", "__interrupt__", qa),
+                        ("task-2", "__interrupt__", qb),
+                    ),
+                ),
+            )
+
+        class _HistorySaver:
+            async def alist(self, *args, **kwargs):
+                for item in tuples:
+                    yield item
+
+        accessor.checkpointer = _HistorySaver()
+
+    create_middleware = MagicMock(return_value=_FakeCompactionMiddleware())
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", create_middleware)
+
+    with pytest.raises(ContextCompactionPendingWork, match="resumable pending execution"):
+        await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+
+    create_middleware.assert_not_called()
+    assert accessor.update_args is None
+
+
+@pytest.mark.parametrize("scenario", ["no_writes_completion", "errored_resume"])
+@pytest.mark.asyncio
+async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatch, scenario):
+    """Tasks settled by ``__no_writes__`` or ``__error__`` are no longer pending interrupts."""
+    messages = [HumanMessage(content="question"), AIMessage(content="answer")]
+    q1 = SimpleNamespace(value={"question": "continue?"})
+    if scenario == "no_writes_completion":
+        tuples = (
+            SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=()),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                pending_writes=(
+                    (NULL_TASK_ID, "__resume__", "yes"),
+                    ("task-1", "__resume__", ["yes"]),
+                    ("task-1", "__interrupt__", q1),
+                    ("task-1", "__no_writes__", None),
+                ),
+            ),
+        )
+    else:
+        tuples = (
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                pending_writes=(
+                    (NULL_TASK_ID, "__resume__", "yes"),
+                    ("task-1", "__resume__", ["yes"]),
+                    ("task-1", "__interrupt__", q1),
+                    ("task-1", "__error__", "boom"),
+                ),
+            ),
+        )
+
+    class _HistorySaver:
+        async def alist(self, *args, **kwargs):
+            for item in tuples:
+                yield item
+
+    accessor = _FakeAccessor({"messages": messages})
+    accessor.checkpointer = _HistorySaver()
+    middleware = _FakeCompactionMiddleware()
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", lambda **_kwargs: middleware)
+
+    result = await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+
+    assert result.compacted is True
+    assert accessor.update_args is not None

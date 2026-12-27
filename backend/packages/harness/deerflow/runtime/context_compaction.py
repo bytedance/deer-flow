@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from langgraph._internal._constants import ERROR_SOURCE_NODE, INTERRUPT, NULL_TASK_ID, RESUME
 from langgraph.types import Overwrite
 
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummaryGenerationError, create_summarization_middleware
@@ -22,6 +23,50 @@ from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
 logger = logging.getLogger(__name__)
 _AGENT_CONFIG_NOT_LOADED = object()
+_NON_TERMINAL_CONTROL_CHANNELS = frozenset((INTERRUPT, RESUME, ERROR_SOURCE_NODE))
+
+
+def _analyze_checkpoint_interrupt_writes(
+    pending_writes: object,
+    resumed_in_newer_checkpoints: set[object],
+) -> tuple[bool, bool, set[object]]:
+    """Inspect one checkpoint's pending writes for unresolved task interrupts.
+
+    Returns ``(has_pending, stop_history, new_resumed_task_ids)``.
+    Per LangGraph's task-status rules, a ``__resume__`` write alone does not
+    settle a checkpoint's interrupts: a parallel sibling task can remain paused,
+    or the same task can pause on a later ``interrupt()`` call while retaining
+    its earlier ``__resume__`` entry. A task's interrupt on a checkpoint is
+    settled only by a non-control output write (channel write or ``__no_writes__``)
+    or ``__error__``, or by a matching resume recorded on a newer checkpoint.
+    """
+    writes = pending_writes if isinstance(pending_writes, (list, tuple)) else ()
+    interrupted_task_ids: set[object] = set()
+    resumed_task_ids: set[object] = set()
+    settled_task_ids: set[object] = set()
+    global_resume = False
+
+    for write in writes:
+        if not isinstance(write, (list, tuple)) or len(write) < 2:
+            continue
+        task_id, channel = write[0], write[1]
+        if task_id == NULL_TASK_ID:
+            if channel == RESUME:
+                global_resume = True
+            continue
+        if channel == INTERRUPT:
+            interrupted_task_ids.add(task_id)
+        elif channel == RESUME:
+            resumed_task_ids.add(task_id)
+        elif channel not in _NON_TERMINAL_CONTROL_CHANNELS:
+            settled_task_ids.add(task_id)
+
+    unresolved = interrupted_task_ids - settled_task_ids - resumed_in_newer_checkpoints
+    if unresolved:
+        return True, True, set()
+    if interrupted_task_ids or global_resume:
+        return False, True, set()
+    return False, False, resumed_task_ids
 
 
 def _checkpoint_agent_binding(metadata: object) -> tuple[bool, str | None]:
@@ -184,22 +229,29 @@ async def compact_thread_context(
     # recent history because a head-moving state write can hide the pause. The
     # newest checkpoint carrying either marker wins, so an answered pause is
     # not revived by its older interrupt write.
-    pending_writes = getattr(checkpoint_tuple, "pending_writes", ()) or ()
-    interrupted_task_ids = {write[0] for write in pending_writes if isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__interrupt__"}
-    resumed_task_ids = {write[0] for write in pending_writes if isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__resume__"}
     history_checked = False
     history_pending = False
+    resumed_in_newer_checkpoints: set[object] = set()
     async for historical_tuple in recent_checkpoint_history(getattr(accessor, "checkpointer", None), read_config):
         history_checked = True
-        writes = list(getattr(historical_tuple, "pending_writes", ()) or ())
-        if any(isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__resume__" for write in writes):
-            break
-        if any(isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__interrupt__" for write in writes):
+        has_pending, stop_history, new_resumed = _analyze_checkpoint_interrupt_writes(
+            list(getattr(historical_tuple, "pending_writes", ()) or ()),
+            resumed_in_newer_checkpoints,
+        )
+        if has_pending:
             history_pending = True
             break
+        if stop_history:
+            break
+        resumed_in_newer_checkpoints.update(new_resumed)
+    if not history_checked:
+        history_pending, _, _ = _analyze_checkpoint_interrupt_writes(
+            list(getattr(checkpoint_tuple, "pending_writes", ()) or ()),
+            set(),
+        )
     pending_next = getattr(snapshot, "next", None) or ()
     snapshot_interrupts = bool(pending_next) and any(getattr(task, "interrupts", None) or () for task in (getattr(snapshot, "tasks", None) or ()))
-    if pending_sends or snapshot_interrupts or history_pending or (not history_checked and interrupted_task_ids - resumed_task_ids):
+    if pending_sends or snapshot_interrupts or history_pending:
         raise ContextCompactionPendingWork("Thread has resumable pending execution. Resume the paused run before compacting.")
 
     binding_known, checkpoint_agent_name = _checkpoint_agent_binding(getattr(snapshot, "metadata", None))

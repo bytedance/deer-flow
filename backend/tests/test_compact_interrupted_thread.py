@@ -29,7 +29,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import StateGraph
+from langgraph.graph import END, START, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, interrupt
 
@@ -345,6 +345,101 @@ def test_compact_still_accepts_idle_completed_thread(mode: str, _summarization_a
     assert list(idle.next) == []
 
     app = _make_compact_app(mode, checkpointer)
+    with TestClient(app) as client:
+        response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+    assert response.status_code == 200, response.text
+    assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_compact_rejects_partially_resumed_parallel_interrupts(mode: str, _summarization_app_config, _fake_summary_model):
+    """Resuming one parallel interrupt must not let compaction drop its paused sibling."""
+    checkpointer = InMemorySaver()
+
+    def pause_a(state):
+        answer = interrupt({"branch": "a"})
+        return {"messages": [AIMessage(content=f"resumed-a:{answer}", id="resumed-a")]}
+
+    def pause_b(state):
+        answer = interrupt({"branch": "b"})
+        return {"messages": [AIMessage(content=f"resumed-b:{answer}", id="resumed-b")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("pause_a", pause_a)
+    builder.add_node("pause_b", pause_b)
+    builder.add_edge(START, "pause_a")
+    builder.add_edge(START, "pause_b")
+    builder.add_edge("pause_a", END)
+    builder.add_edge("pause_b", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    config = _config(mode)
+
+    graph.invoke({"messages": [HumanMessage(content="hello", id="h1")]}, config)
+    paused = graph.get_state(config)
+    assert len(paused.interrupts) == 2
+    interrupt_a = next(item for item in paused.interrupts if item.value["branch"] == "a")
+    interrupt_b = next(item for item in paused.interrupts if item.value["branch"] == "b")
+
+    graph.invoke(Command(resume={interrupt_a.id: "yes-a"}), config)
+    partially_resumed = graph.get_state(config)
+    assert len(partially_resumed.interrupts) == 1
+    partially_resumed_checkpoint_id = partially_resumed.config["configurable"]["checkpoint_id"]
+
+    app = _make_compact_app(mode, checkpointer)
+    with TestClient(app) as client:
+        response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+    assert graph.get_state(config).config["configurable"]["checkpoint_id"] == partially_resumed_checkpoint_id
+
+    graph.invoke(Command(resume={interrupt_b.id: "yes-b"}), config)
+    final_state = graph.get_state(config)
+    assert not final_state.next
+    contents = [message.content for message in final_state.values["messages"] if isinstance(message, AIMessage)]
+    assert "resumed-a:yes-a" in contents
+    assert "resumed-b:yes-b" in contents
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+    assert response.status_code == 200, response.text
+    assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, _summarization_app_config, _fake_summary_model):
+    """An earlier ``__resume__`` write must not hide a later ``interrupt()`` in the same task."""
+    checkpointer = InMemorySaver()
+
+    def two_step_pause(state):
+        first = interrupt({"step": 1})
+        second = interrupt({"step": 2})
+        return {"messages": [AIMessage(content=f"done:{first}+{second}", id="done")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("two_step_pause", two_step_pause)
+    builder.add_edge(START, "two_step_pause")
+    builder.add_edge("two_step_pause", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    config = _config(mode)
+
+    graph.invoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+    graph.invoke(Command(resume="one"), config)
+    second_pause = graph.get_state(config)
+    assert len(second_pause.interrupts) == 1
+    second_pause_checkpoint_id = second_pause.config["configurable"]["checkpoint_id"]
+
+    app = _make_compact_app(mode, checkpointer)
+    with TestClient(app) as client:
+        response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+    assert graph.get_state(config).config["configurable"]["checkpoint_id"] == second_pause_checkpoint_id
+
+    graph.invoke(Command(resume="two"), config)
+    final_state = graph.get_state(config)
+    assert not final_state.next
+    assert any(isinstance(message, AIMessage) and message.content == "done:one+two" for message in final_state.values["messages"])
+
     with TestClient(app) as client:
         response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
     assert response.status_code == 200, response.text
