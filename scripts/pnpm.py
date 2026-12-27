@@ -63,6 +63,8 @@ def run_pnpm(arguments: Sequence[str]) -> int:
                 [command[0], "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdin=subprocess.DEVNULL,
                 check=False,
                 shell=False,
