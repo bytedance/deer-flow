@@ -8,7 +8,8 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator, Mapping
-from contextvars import Context
+from contextlib import AsyncExitStack
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -16,6 +17,8 @@ from uuid import uuid4
 try:
     from redis.asyncio import Redis
     from redis.asyncio.cluster import ClusterNode, RedisCluster
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
     from redis.exceptions import RedisClusterException, RedisError, ResponseError
 except ImportError:  # pragma: no cover - only hit when the optional extra is missing
     # ``redis`` is an optional extra (mirrors the ``postgres``/asyncpg path in
@@ -199,6 +202,47 @@ def _normalise_xread(response: list[Any] | Mapping[Any, list[Any]]) -> list[Any]
     return response
 
 
+class _StreamRedisCluster(RedisCluster):
+    """Keep ASKING and its command on one socket during slot migration."""
+
+    # redis-py 5 uses a separate cluster retry loop, independent of Retry.
+    # Do not retry a command that may already have committed an XADD.
+    ERRORS_ALLOW_RETRY = ()
+
+    # redis-py looks up the ASK target by name, then sends ASKING and the
+    # command separately. A shared pool can put them on different sockets.
+    # Scope the importing node to this command, even after a MOVED redirect.
+    _redirects: ContextVar[AsyncExitStack | None] = ContextVar("stream_redis_redirects", default=None)
+
+    def get_node(self, host: str | None = None, port: int | None = None, node_name: str | None = None) -> ClusterNode | None:
+        pool = super().get_node(host=host, port=port, node_name=node_name)
+        redirects = self._redirects.get()
+        if node_name is None or redirects is None:
+            return pool
+
+        host, raw_port = node_name.rsplit(":", 1)
+        target = ClusterNode(host, int(raw_port), **self.get_connection_kwargs())
+        if pool is not None and hasattr(pool, "release"):
+            # Lend the command-local node one socket from the real pool, so
+            # cancellation of XREAD BLOCK cannot strand a connection there.
+            connection = pool.acquire_connection()
+            redirects.callback(pool.release, connection)
+            target.release(connection)
+        else:
+            # The importing node can be new to the slot map. redis-py 5 also
+            # lacks a public release method. Use a short-lived node in either case.
+            redirects.push_async_callback(target.disconnect)
+        return target
+
+    async def _execute_command(self, target_node: ClusterNode, *args: Any, **kwargs: Any) -> Any:
+        async with AsyncExitStack() as redirects:
+            token = self._redirects.set(redirects)
+            try:
+                return await super()._execute_command(target_node, *args, **kwargs)
+            finally:
+                self._redirects.reset(token)
+
+
 class RedisStreamBridge(StreamBridge):
     """Per-run stream bridge backed by Redis Streams.
 
@@ -243,7 +287,17 @@ class RedisStreamBridge(StreamBridge):
             validate_cluster_redis_url(redis_url)  # The effective seed may come from the environment.
             seeds = [ClusterNode(*parse_cluster_node(node)) for node in cluster_nodes]
             options = {"max_connections": max_connections} if max_connections is not None else {}
-            self._redis = RedisCluster.from_url(redis_url, startup_nodes=seeds, decode_responses=True, **options)
+            # A lost EVAL reply may hide a committed XADD *. Transport retries
+            # would duplicate that delta. Explicit Redis redirects remain safe.
+            self._redis = _StreamRedisCluster.from_url(redis_url, startup_nodes=seeds, decode_responses=True, retry=Retry(NoBackoff(), 0), **options)
+            # Discovery tries seeds serially. Reserve time for the healthy
+            # seed and primary probes within the Gateway's two-second budget.
+            # Only seed pools have a short read timeout. Data pools may block
+            # in XREAD for a full heartbeat interval.
+            startup_nodes = self._redis.nodes_manager.startup_nodes.values()
+            seed_timeout = 1.0 / len(startup_nodes)
+            for seed in startup_nodes:
+                seed.connection_kwargs.update(socket_connect_timeout=seed_timeout, socket_timeout=seed_timeout)
         else:
             self._redis = Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
         self._owns_client = client is None
@@ -832,7 +886,7 @@ class RedisStreamBridge(StreamBridge):
         return bool(await self._redis.exists(self._stream_key(run_id)))
 
     async def ping(self) -> bool:
-        """Round-trip ``PING`` to the Redis backend for the readiness probe.
+        """Check the standalone server or every primary for readiness.
 
         The client connects lazily, so until something publishes nothing has
         verified that Redis is reachable; this is the only call that does.
@@ -840,6 +894,13 @@ class RedisStreamBridge(StreamBridge):
         than a stack of client internals. Callers bound the wait themselves.
         """
         try:
+            if self._cluster:
+                await self._redis.initialize()
+                # PING can succeed even when the node rejects all writes.
+                # Drain every probe before releasing the Gateway's probe gate.
+                probes = (self._redis.cluster_info(target_nodes=node) for node in self._redis.get_primaries())
+                states = await asyncio.gather(*probes, return_exceptions=True)
+                return bool(states) and all(isinstance(state, dict) and state.get("cluster_state") == "ok" for state in states)
             return bool(await self._redis.ping())
         except (RedisError, RedisClusterException):
             logger.warning("Redis stream bridge ping failed", exc_info=True)

@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import SlotNotCoveredError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from deerflow.config.stream_bridge_config import (
     MAX_HEARTBEAT_INTERVAL_SECONDS,
@@ -2596,8 +2597,9 @@ async def test_cluster_bridge_validates_resolved_seed_and_colocates_each_run(mon
     monkeypatch.setenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", "rediss://seed:7000/0")
     async with make_stream_bridge(app) as bridge:
         assert isinstance(bridge._redis, RedisCluster)
-        assert {(n.host, n.port) for n in bridge._redis.startup_nodes} == {("seed", 7000), ("::1", 7001)}
-        assert all(n.max_connections == 12 for n in bridge._redis.startup_nodes)
+        seeds = bridge._redis.nodes_manager.startup_nodes.values()
+        assert {(n.host, n.port) for n in seeds} == {("seed", 7000), ("::1", 7001)}
+        assert all(n.max_connections == 12 for n in seeds)
         for run_id in ("run-a", "run-b"):
             keys = [bridge._stream_key(run_id), bridge._producer_active_key(run_id), bridge._producer_tracking_key(run_id)]
             assert {key_slot(key.encode()) for key in keys} == {key_slot(run_id.encode())}
@@ -2656,11 +2658,119 @@ async def real_redis_bridge():
         await client.aclose()
 
 
+requires_cluster = pytest.mark.skipif(not os.getenv("TEST_REDIS_CLUSTER_URL"), reason="TEST_REDIS_CLUSTER_URL is unset")
+
+
+@pytest.mark.integration
+@requires_cluster
+@pytest.mark.anyio
+@pytest.mark.parametrize("leased", [False, True])
+@pytest.mark.parametrize("error_type", [RedisConnectionError, RedisTimeoutError])
+async def test_cluster_lost_append_reply_is_not_retried(monkeypatch, leased, error_type):
+    from redis.asyncio.connection import Connection
+
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_REDIS_CLUSTER_URL"])
+    async with make_stream_bridge(SimpleNamespace(stream_bridge=config)) as bridge:
+        run_id = uuid.uuid4().hex
+        lost_id = None
+        read_response = Connection.read_response
+
+        async def lose_first_id(connection, *args, **kwargs):
+            nonlocal lost_id
+            reply = await read_response(connection, *args, **kwargs)
+            if lost_id is None and isinstance(reply, str) and re.fullmatch(r"[0-9]+-[0-9]+", reply):
+                lost_id = reply
+                await connection.disconnect()
+                raise error_type("lost append reply")
+            return reply
+
+        try:
+            assert await bridge.ping()
+            if leased:
+                assert await bridge.start_producer_lease(run_id)
+            with monkeypatch.context() as patch:
+                patch.setattr(Connection, "read_response", lose_first_id)
+                with pytest.raises(error_type, match="lost append reply"):
+                    await bridge.publish(run_id, "messages", "12")
+            assert lost_id is not None
+            # A second intentional publish of the same delta is a separate event.
+            await bridge.publish(run_id, "messages", "12")
+            await bridge.publish_end(run_id)
+            with anyio.fail_after(3):
+                first, second, end = [item async for item in bridge.subscribe(run_id)]
+            assert first.id == lost_id and second.id != first.id
+            assert first.data == second.data == "12"
+            assert end is END_SENTINEL
+        finally:
+            await bridge.cleanup(run_id)
+
+
+@pytest.mark.integration
+@requires_cluster
+@pytest.mark.anyio
+async def test_cluster_discovery_skips_stalled_seed_without_shortening_blocking_reads():
+    from app.gateway.health import PROBE_OK, _probe_stream_bridge
+
+    connections = []
+    async with await asyncio.start_server(lambda _, writer: connections.append(writer), "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_REDIS_CLUSTER_URL"], redis_cluster_nodes=[f"127.0.0.1:{port}"])
+        try:
+            async with make_stream_bridge(SimpleNamespace(stream_bridge=config)) as bridge:
+                result = await _probe_stream_bridge(bridge)
+                assert connections
+                assert result == PROBE_OK
+                key = bridge._stream_key(uuid.uuid4().hex)
+                with anyio.fail_after(3):
+                    assert not await bridge._redis.xread({key: "0-0"}, block=1100)
+        finally:
+            for writer in connections:
+                writer.close()
+                await writer.wait_closed()
+
+
+@pytest.mark.integration
+@requires_cluster
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["unreachable", "failed"])
+async def test_cluster_readiness_requires_every_primary(monkeypatch, fault):
+    from redis.asyncio.connection import Connection
+
+    from app.gateway.health import PROBE_OK, PROBE_UNREACHABLE, _probe_stream_bridge
+
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_REDIS_CLUSTER_URL"])
+    async with make_stream_bridge(SimpleNamespace(stream_bridge=config)) as bridge:
+        assert await _probe_stream_bridge(bridge) == PROBE_OK
+        client = bridge._redis
+        other = next(n for n in client.get_primaries() if n != client.get_default_node())
+        read_response = Connection.read_response
+        injected = False
+
+        async def fail_primary(connection, *args, **kwargs):
+            nonlocal injected
+            reply = await read_response(connection, *args, **kwargs)
+            if (connection.host, connection.port) == (other.host, other.port):
+                if fault == "unreachable":
+                    injected = True
+                    await connection.disconnect()
+                    raise RedisConnectionError("unreachable primary")
+                if isinstance(reply, str) and "cluster_state:ok" in reply:
+                    injected = True
+                    return reply.replace("cluster_state:ok", "cluster_state:fail")
+            return reply
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Connection, "read_response", fail_primary)
+            assert await _probe_stream_bridge(bridge) == PROBE_UNREACHABLE
+            assert injected
+        assert await _probe_stream_bridge(bridge) == PROBE_OK
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(not os.getenv("TEST_DISPOSABLE_REDIS_CLUSTER_URL"), reason="slot migration requires a disposable Redis Cluster")
 @pytest.mark.anyio
 async def test_cluster_follows_ask_and_moved_during_slot_migration():
-    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_DISPOSABLE_REDIS_CLUSTER_URL"])
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_DISPOSABLE_REDIS_CLUSTER_URL"], max_connections=2)
     async with make_stream_bridge(SimpleNamespace(stream_bridge=config)) as bridge:
         assert await bridge.ping()
         client = bridge._redis
@@ -2675,21 +2785,44 @@ async def test_cluster_follows_ask_and_moved_during_slot_migration():
 
         async def redirects(kind):
             stats = await source.execute_command("INFO", "errorstats")
-            return stats.get(f"errorstat_{kind}", {}).get("count", 0)
+            counter = stats.get(f"errorstat_{kind}", {})
+            # redis-py 5 returns "count=N" instead of a nested mapping.
+            return int(counter.removeprefix("count=")) if isinstance(counter, str) else counter.get("count", 0)
 
+        # With two idle sockets, independent ASKING and EXISTS calls can
+        # rotate onto different connections in the importing node's pool.
+        ids = await asyncio.gather(target.execute_command("CLIENT ID"), target.execute_command("CLIENT ID"))
+        assert len(set(ids)) == 2
         # A missing key is temporarily served by the importing node via ASK.
         await target.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", source_id)
         await source.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", target_id)
-        asks = await redirects("ASK")
-        assert not await bridge.stream_exists(run_id)
-        assert await redirects("ASK") > asks
-        assert client.get_node_from_key(key) == source
-
-        # Complete the empty slot move without refreshing the bridge's slot map.
-        for node in (target, source, *peers):
-            await node.execute_command("CLUSTER", "SETSLOT", slot, "NODE", target_id)
-        moved = await redirects("MOVED")
         try:
+            try:
+                asks = await redirects("ASK")
+                assert not await bridge.stream_exists(run_id)
+                assert await redirects("ASK") > asks
+                # Cancel a redirected blocking read, then check both pool
+                # slots are still usable before claiming the producer lease.
+                read = asyncio.create_task(client.xread({key: "0-0"}, block=10_000))
+                try:
+                    with anyio.fail_after(3):
+                        while not (await target.execute_command("INFO", "clients"))["blocked_clients"]:
+                            await anyio.sleep(0)
+                finally:
+                    read.cancel()
+                    await asyncio.gather(read, return_exceptions=True)
+                assert read.cancelled()
+                ids = await asyncio.gather(target.execute_command("CLIENT ID"), target.execute_command("CLIENT ID"))
+                assert len(set(ids)) == 2
+                # Each lease SET can follow ASK independently. A multi-key
+                # append needs the migration to finish while a key is missing.
+                assert await bridge.start_producer_lease(run_id)
+                assert client.get_node_from_key(key) == source
+            finally:
+                # Finish the migration without refreshing the bridge's slot map.
+                for node in (target, source, *peers):
+                    await node.execute_command("CLUSTER", "SETSLOT", slot, "NODE", target_id)
+            moved = await redirects("MOVED")
             await bridge.publish(run_id, "metadata", {"run_id": run_id})
             assert await redirects("MOVED") > moved
             assert client.get_node_from_key(key) == target
@@ -2703,7 +2836,7 @@ async def test_cluster_follows_ask_and_moved_during_slot_migration():
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not os.getenv("TEST_REDIS_CLUSTER_URL"), reason="TEST_REDIS_CLUSTER_URL is unset")
+@requires_cluster
 @pytest.mark.anyio
 async def test_cluster_cross_worker_replay_and_producer_recovery():
     config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_REDIS_CLUSTER_URL"], queue_maxsize=2)
