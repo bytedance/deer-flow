@@ -98,8 +98,10 @@ behavior, and current boundaries.
 Across sessions, DeerFlow builds a persistent memory of your profile, preferences, and accumulated knowledge. The more you use it, the better it knows you — your writing style, your technical stack, your recurring workflows. Memory is stored locally and stays under your control.
 
 DeerMem and mem0 capture user inputs and final assistant replies. Assistant
-turns that request tools, including malformed or provider-raw calls, are
-excluded from memory extraction even when they contain visible text.
+turns that request client tools are excluded from memory extraction even when
+they contain visible text. This includes malformed calls and calls preserved
+only in message content blocks. A final reply can still include results from
+server-side tools.
 
 DeerMem remains the default local backend. An opt-in `mem0` backend is also
 available for the hosted mem0 Platform API or API-compatible self-hosted

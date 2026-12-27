@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 _UPLOAD_OPENING_RE = re.compile(r"<current_uploads>", re.IGNORECASE)
 _UPLOAD_CLOSING_RE = re.compile(r"</current_uploads>\n*", re.IGNORECASE)
+_CLIENT_TOOL_CALL_BLOCKS = ("tool_use", "function_call", "custom_tool_call", "tool_call", "tool_call_chunk", "invalid_tool_call")
 
 
 def remove_tag_blocks(text: str, opening: re.Pattern[str], closing: re.Pattern[str]) -> str:
@@ -232,6 +233,10 @@ def filter_messages_for_memory(messages: list[Any], *, should_keep_hidden_messag
             # Invalid/provider-raw calls are still tool turns, not final replies.
             additional_kwargs = getattr(msg, "additional_kwargs", {}) or {}
             if getattr(msg, "tool_calls", None) or getattr(msg, "invalid_tool_calls", None) or additional_kwargs.get("tool_calls") or additional_kwargs.get("function_call"):
+                continue
+            # Restored messages can carry a client call only in content. Server-side tools can accompany a final reply.
+            content = getattr(msg, "content", None)
+            if isinstance(content, list) and any(isinstance(block, Mapping) and block.get("type") in _CLIENT_TOOL_CALL_BLOCKS for block in content):
                 continue
             if skip_next_ai:
                 skip_next_ai = False
