@@ -664,19 +664,34 @@ async def _run_wrapped_model_call(middleware, request: ModelRequest, mode: str) 
     raise AssertionError(f"Unsupported mode: {mode}")
 
 
+@pytest_asyncio.fixture
+async def deepseek_replay(deepseek_loopback_server):
+    """Share middleware setup and the common wrapped-call checks for loopback replay tests."""
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    middleware = DanglingToolCallMiddleware()
+
+    async def send(messages, mode: str = "ainvoke", *, thinking: bool = True):
+        model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled" if thinking else "disabled"}})
+        previous = len(deepseek_loopback_server.payloads)
+        response = await _run_wrapped_model_call(middleware, ModelRequest(model=model, messages=messages), mode)
+        assert response.result[0].content == "recovered"
+        assert len(deepseek_loopback_server.payloads) == previous + 1
+        payload = deepseek_loopback_server.payloads[previous]
+        assert bool(payload.get("stream")) is (mode in ("stream", "astream"))
+        return payload["messages"]
+
+    return SimpleNamespace(middleware=middleware, send=send)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["invoke", "ainvoke", "stream", "astream"])
 @pytest.mark.parametrize("reasoning_content", ["Plan: write the summary file.", None])
 async def test_invalid_tool_call_fallback_replays_paired_assistant_and_tool_message(
-    deepseek_loopback_server,
+    deepseek_replay,
     mode: str,
     reasoning_content: str | None,
 ):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
-
     first_user = HumanMessage(content="Write the report to disk.")
     malformed_ai = AIMessage(
         content="",
@@ -694,114 +709,57 @@ async def test_invalid_tool_call_fallback_replays_paired_assistant_and_tool_mess
     )
 
     if mode in ("invoke", "stream"):
-        after_update = middleware.after_model({"messages": [first_user, malformed_ai]}, None)
+        after_update = deepseek_replay.middleware.after_model({"messages": [first_user, malformed_ai]}, None)
     else:
-        after_update = await middleware.aafter_model({"messages": [first_user, malformed_ai]}, None)
+        after_update = await deepseek_replay.middleware.aafter_model({"messages": [first_user, malformed_ai]}, None)
 
     assert after_update is not None
     fallback_ai = after_update["messages"][-1]
     assert fallback_ai.additional_kwargs["deerflow_error_fallback"] is True
     assert fallback_ai.invalid_tool_calls
 
-    follow_up_user = HumanMessage(content="Please retry with valid JSON.")
-    request = ModelRequest(model=model, messages=[first_user, fallback_ai, follow_up_user])
-    response = await _run_wrapped_model_call(middleware, request, mode)
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    assert bool(deepseek_loopback_server.payloads[0].get("stream")) is (mode in ("stream", "astream"))
-
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    wire_messages = await deepseek_replay.send([first_user, fallback_ai, HumanMessage(content="Please retry with valid JSON.")], mode)
     assert [msg["role"] for msg in wire_messages] == ["user", "assistant", "tool", "user"]
-
-    assistant_msg = wire_messages[1]
-    tool_msg = wire_messages[2]
-    assert assistant_msg["tool_calls"] == [
+    assert wire_messages[1]["tool_calls"] == [
         {
             "id": "call_invalid_1",
             "type": "function",
             "function": {"name": "write_file", "arguments": "{}"},
         }
     ]
-    assert assistant_msg["reasoning_content"] == (reasoning_content if reasoning_content is not None else "")
-    assert tool_msg["tool_call_id"] == "call_invalid_1"
+    assert wire_messages[1]["reasoning_content"] == (reasoning_content if reasoning_content is not None else "")
+    assert wire_messages[2]["tool_call_id"] == "call_invalid_1"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["invoke", "ainvoke", "stream", "astream"])
-async def test_plain_error_fallback_filtered_while_tool_call_fallbacks_preserved(
-    deepseek_loopback_server,
-    mode: str,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "disabled"}})
-
-    plain_fallback = AIMessage(
-        content="Temporary upstream 503 error.",
-        additional_kwargs={"deerflow_error_fallback": True},
-    )
-    malformed_str_raw_fallback = AIMessage(
-        content="Corrupted string tool_calls metadata.",
-        additional_kwargs={"deerflow_error_fallback": True, "tool_calls": "not-a-list"},
-    )
-    malformed_dict_raw_fallback = AIMessage(
-        content="Corrupted dict tool_calls metadata.",
-        additional_kwargs={"deerflow_error_fallback": True, "tool_calls": {"id": "not-a-list"}},
-    )
-    malformed_item_raw_fallback = AIMessage(
-        content="Corrupted item in tool_calls metadata.",
-        additional_kwargs={"deerflow_error_fallback": True, "tool_calls": ["not-a-dict"]},
-    )
-    structured_tool_fallback = AIMessage(
-        content="Structured tool call fallback.",
-        tool_calls=[{"id": "call_struct_1", "name": "bash", "args": {"command": "pwd"}}],
-        additional_kwargs={"deerflow_error_fallback": True},
-    )
-    raw_tool_fallback = AIMessage(
-        content="Malformed raw tool call fallback.",
-        additional_kwargs={
-            "deerflow_error_fallback": True,
-            "tool_calls": [
-                {
-                    "id": "call_raw_1",
-                    "type": "function",
-                    "function": {"name": "lookup", "arguments": "{}"},
-                }
-            ],
-        },
-    )
+async def test_plain_error_fallback_filtered_while_tool_call_fallbacks_preserved(deepseek_replay, mode: str):
     messages = [
         HumanMessage(content="First attempt"),
-        plain_fallback,
-        malformed_str_raw_fallback,
-        malformed_dict_raw_fallback,
-        malformed_item_raw_fallback,
+        AIMessage(content="Temporary upstream 503 error.", additional_kwargs={"deerflow_error_fallback": True}),
+        AIMessage(content="Corrupted string tool_calls metadata.", additional_kwargs={"deerflow_error_fallback": True, "tool_calls": "not-a-list"}),
+        AIMessage(content="Corrupted dict tool_calls metadata.", additional_kwargs={"deerflow_error_fallback": True, "tool_calls": {"id": "not-a-list"}}),
+        AIMessage(content="Corrupted item in tool_calls metadata.", additional_kwargs={"deerflow_error_fallback": True, "tool_calls": ["not-a-dict"]}),
         HumanMessage(content="Second attempt"),
-        structured_tool_fallback,
+        AIMessage(
+            content="Structured tool call fallback.",
+            tool_calls=[{"id": "call_struct_1", "name": "bash", "args": {"command": "pwd"}}],
+            additional_kwargs={"deerflow_error_fallback": True},
+        ),
         ToolMessage(content="structured tool error", tool_call_id="call_struct_1", name="bash"),
-        raw_tool_fallback,
+        AIMessage(
+            content="Malformed raw tool call fallback.",
+            additional_kwargs={
+                "deerflow_error_fallback": True,
+                "tool_calls": [{"id": "call_raw_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+        ),
         ToolMessage(content="raw tool error", tool_call_id="call_raw_1", name="lookup"),
         HumanMessage(content="Third attempt"),
     ]
-    request = ModelRequest(model=model, messages=messages)
-    response = await _run_wrapped_model_call(middleware, request, mode)
+    wire_messages = await deepseek_replay.send(messages, mode, thinking=False)
 
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    assert bool(deepseek_loopback_server.payloads[0].get("stream")) is (mode in ("stream", "astream"))
-
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
-    assert [msg["role"] for msg in wire_messages] == [
-        "user",
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
-        "tool",
-        "user",
-    ]
+    assert [msg["role"] for msg in wire_messages] == ["user", "user", "assistant", "tool", "assistant", "tool", "user"]
     filtered_contents = {
         "Temporary upstream 503 error.",
         "Corrupted string tool_calls metadata.",
@@ -818,28 +776,12 @@ async def test_plain_error_fallback_filtered_while_tool_call_fallbacks_preserved
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("malformed_tool_calls", ["not-a-list", 42, {"id": "not-a-list"}, ["not-a-dict"]])
-async def test_corrupted_raw_tool_calls_fallback_filtered_without_serialization_error(
-    deepseek_loopback_server,
-    malformed_tool_calls,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
+async def test_corrupted_raw_tool_calls_fallback_filtered_without_serialization_error(deepseek_replay, malformed_tool_calls):
     corrupted_fallback = AIMessage(
         content="Corrupted persisted fallback.",
         additional_kwargs={"deerflow_error_fallback": True, "tool_calls": malformed_tool_calls},
     )
-
-    request = ModelRequest(
-        model=model,
-        messages=[HumanMessage(content="Retry"), corrupted_fallback, HumanMessage(content="Continue")],
-    )
-    response = await _run_wrapped_model_call(middleware, request, "ainvoke")
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    wire_messages = await deepseek_replay.send([HumanMessage(content="Retry"), corrupted_fallback, HumanMessage(content="Continue")])
     assert [msg["role"] for msg in wire_messages] == ["user", "user"]
     assert all(msg.get("content") != "Corrupted persisted fallback." for msg in wire_messages)
 
@@ -854,30 +796,13 @@ async def test_corrupted_raw_tool_calls_fallback_filtered_without_serialization_
         ["not-a-dict"],
     ],
 )
-async def test_corrupted_invalid_tool_calls_fallback_filtered_without_serialization_error(
-    deepseek_loopback_server,
-    corrupted_invalid_tool_calls,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
+async def test_corrupted_invalid_tool_calls_fallback_filtered_without_serialization_error(deepseek_replay, corrupted_invalid_tool_calls):
     corrupted_fallback = AIMessage.model_construct(
         content="Corrupted invalid_tool_calls fallback.",
-        tool_calls=[],
         invalid_tool_calls=corrupted_invalid_tool_calls,
         additional_kwargs={"deerflow_error_fallback": True},
     )
-
-    request = ModelRequest(
-        model=model,
-        messages=[HumanMessage(content="Retry"), corrupted_fallback, HumanMessage(content="Continue")],
-    )
-    response = await _run_wrapped_model_call(middleware, request, "ainvoke")
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    wire_messages = await deepseek_replay.send([HumanMessage(content="Retry"), corrupted_fallback, HumanMessage(content="Continue")])
     assert [msg["role"] for msg in wire_messages] == ["user", "user"]
     assert all(msg.get("content") != "Corrupted invalid_tool_calls fallback." for msg in wire_messages)
 
@@ -890,138 +815,80 @@ async def test_corrupted_invalid_tool_calls_fallback_filtered_without_serializat
         {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {"city": "Sydney"}},
     ],
 )
-async def test_reused_tool_call_id_with_stripped_content_blocks_preserves_reasoning_order(
-    deepseek_loopback_server,
-    stripped_block: dict,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
-    messages = [
-        HumanMessage(content="Check Sydney and London."),
-        AIMessage(
-            content=[stripped_block],
-            tool_calls=[{"id": "call_1", "name": "lookup", "args": {"city": "Sydney"}}],
-            additional_kwargs={"reasoning_content": "Sydney reasoning"},
-        ),
-        ToolMessage(content="Sydney: 22C", tool_call_id="call_1", name="lookup"),
-        AIMessage(
-            content="",
-            tool_calls=[{"id": "call_1", "name": "lookup", "args": {"city": "London"}}],
-            additional_kwargs={"reasoning_content": "London reasoning"},
-        ),
-        ToolMessage(content="London: 14C", tool_call_id="call_1", name="lookup"),
-        HumanMessage(content="Summarize both cities."),
-    ]
-    request = ModelRequest(model=model, messages=messages)
-    response = await _run_wrapped_model_call(middleware, request, "ainvoke")
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    assistant_msgs = [msg for msg in deepseek_loopback_server.payloads[0]["messages"] if msg["role"] == "assistant"]
-    assert [msg["reasoning_content"] for msg in assistant_msgs] == [
-        "Sydney reasoning",
-        "London reasoning",
-    ]
+async def test_reused_tool_call_id_with_stripped_content_blocks_preserves_reasoning_order(deepseek_replay, stripped_block: dict):
+    wire_messages = await deepseek_replay.send(
+        [
+            HumanMessage(content="Check Sydney and London."),
+            AIMessage(
+                content=[stripped_block],
+                tool_calls=[{"id": "call_1", "name": "lookup", "args": {"city": "Sydney"}}],
+                additional_kwargs={"reasoning_content": "Sydney reasoning"},
+            ),
+            ToolMessage(content="Sydney: 22C", tool_call_id="call_1", name="lookup"),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call_1", "name": "lookup", "args": {"city": "London"}}],
+                additional_kwargs={"reasoning_content": "London reasoning"},
+            ),
+            ToolMessage(content="London: 14C", tool_call_id="call_1", name="lookup"),
+            HumanMessage(content="Summarize both cities."),
+        ]
+    )
+    assistant_msgs = [msg for msg in wire_messages if msg["role"] == "assistant"]
+    assert [msg["reasoning_content"] for msg in assistant_msgs] == ["Sydney reasoning", "London reasoning"]
 
 
 @pytest.mark.asyncio
-async def test_reused_tool_call_id_with_flattened_text_blocks_preserves_reasoning_order(
-    deepseek_loopback_server,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
-
+async def test_reused_tool_call_id_with_flattened_text_blocks_preserves_reasoning_order(deepseek_replay):
     # Case 1: explicit list text block vs plain string with reused call_0.
-    explicit_messages = [
-        HumanMessage(content="Run lookup twice."),
-        AIMessage(
-            content=[{"type": "text", "text": "same"}],
-            invalid_tool_calls=[
-                {
-                    "type": "invalid_tool_call",
-                    "id": "call_0",
-                    "name": "lookup",
-                    "args": "{broken",
-                    "error": "JSONDecodeError",
-                }
-            ],
-            additional_kwargs={"reasoning_content": "Turn 1 reasoning", "deerflow_error_fallback": True},
-        ),
-        AIMessage(
-            content="same",
-            invalid_tool_calls=[
-                {
-                    "type": "invalid_tool_call",
-                    "id": "call_0",
-                    "name": "lookup",
-                    "args": "{broken",
-                    "error": "JSONDecodeError",
-                }
-            ],
-            additional_kwargs={"reasoning_content": "Turn 2 reasoning", "deerflow_error_fallback": True},
-        ),
-        HumanMessage(content="Retry cleanly."),
-    ]
-    response = await _run_wrapped_model_call(middleware, ModelRequest(model=model, messages=explicit_messages), "ainvoke")
-    assert response.result[0].content == "recovered"
-    assistant_msgs = [msg for msg in deepseek_loopback_server.payloads[0]["messages"] if msg["role"] == "assistant"]
-    assert [msg["reasoning_content"] for msg in assistant_msgs] == [
-        "Turn 1 reasoning",
-        "Turn 2 reasoning",
-    ]
+    wire_messages = await deepseek_replay.send(
+        [
+            HumanMessage(content="Run lookup twice."),
+            AIMessage(
+                content=[{"type": "text", "text": "same"}],
+                invalid_tool_calls=[{"type": "invalid_tool_call", "id": "call_0", "name": "lookup", "args": "{broken", "error": "JSONDecodeError"}],
+                additional_kwargs={"reasoning_content": "Turn 1 reasoning", "deerflow_error_fallback": True},
+            ),
+            AIMessage(
+                content="same",
+                invalid_tool_calls=[{"type": "invalid_tool_call", "id": "call_0", "name": "lookup", "args": "{broken", "error": "JSONDecodeError"}],
+                additional_kwargs={"reasoning_content": "Turn 2 reasoning", "deerflow_error_fallback": True},
+            ),
+            HumanMessage(content="Retry cleanly."),
+        ]
+    )
+    assistant_msgs = [msg for msg in wire_messages if msg["role"] == "assistant"]
+    assert [msg["reasoning_content"] for msg in assistant_msgs] == ["Turn 1 reasoning", "Turn 2 reasoning"]
 
     # Case 2: real DanglingToolCallMiddleware.after_model path on content=[] vs content="".
     first_malformed = AIMessage(
         content=[],
         tool_calls=[],
-        invalid_tool_calls=[
-            {
-                "type": "invalid_tool_call",
-                "id": "call_0",
-                "name": "lookup",
-                "args": "{broken",
-                "error": "JSONDecodeError",
-            }
-        ],
+        invalid_tool_calls=[{"type": "invalid_tool_call", "id": "call_0", "name": "lookup", "args": "{broken", "error": "JSONDecodeError"}],
         additional_kwargs={"reasoning_content": "List fallback reasoning"},
     )
     second_malformed = AIMessage(
         content="",
         tool_calls=[],
-        invalid_tool_calls=[
-            {
-                "type": "invalid_tool_call",
-                "id": "call_0",
-                "name": "lookup",
-                "args": "{broken",
-                "error": "JSONDecodeError",
-            }
-        ],
+        invalid_tool_calls=[{"type": "invalid_tool_call", "id": "call_0", "name": "lookup", "args": "{broken", "error": "JSONDecodeError"}],
         additional_kwargs={"reasoning_content": "String fallback reasoning"},
     )
-    first_fallback = middleware.after_model({"messages": [HumanMessage(content="First"), first_malformed]}, None)["messages"][-1]
-    second_fallback = middleware.after_model({"messages": [HumanMessage(content="Second"), second_malformed]}, None)["messages"][-1]
+    first_fallback = deepseek_replay.middleware.after_model({"messages": [HumanMessage(content="First"), first_malformed]}, None)["messages"][-1]
+    second_fallback = deepseek_replay.middleware.after_model({"messages": [HumanMessage(content="Second"), second_malformed]}, None)["messages"][-1]
     assert isinstance(first_fallback.content, list)
     assert isinstance(second_fallback.content, str)
 
-    fallback_messages = [
-        HumanMessage(content="First"),
-        first_fallback,
-        HumanMessage(content="Second"),
-        second_fallback,
-        HumanMessage(content="Third"),
-    ]
-    response = await _run_wrapped_model_call(middleware, ModelRequest(model=model, messages=fallback_messages), "ainvoke")
-    assert response.result[0].content == "recovered"
-    assistant_msgs = [msg for msg in deepseek_loopback_server.payloads[1]["messages"] if msg["role"] == "assistant"]
-    assert [msg["reasoning_content"] for msg in assistant_msgs] == [
-        "List fallback reasoning",
-        "String fallback reasoning",
-    ]
+    wire_messages = await deepseek_replay.send(
+        [
+            HumanMessage(content="First"),
+            first_fallback,
+            HumanMessage(content="Second"),
+            second_fallback,
+            HumanMessage(content="Third"),
+        ]
+    )
+    assistant_msgs = [msg for msg in wire_messages if msg["role"] == "assistant"]
+    assert [msg["reasoning_content"] for msg in assistant_msgs] == ["List fallback reasoning", "String fallback reasoning"]
 
 
 @pytest.mark.asyncio
@@ -1035,124 +902,63 @@ async def test_reused_tool_call_id_with_flattened_text_blocks_preserves_reasonin
 )
 @pytest.mark.parametrize("with_persisted_tool_result", [False, True])
 async def test_malformed_raw_function_shape_and_orphan_tool_message_dropped_on_wire(
-    deepseek_loopback_server,
+    deepseek_replay,
     malformed_raw_tool_calls: list[dict],
     with_persisted_tool_result: bool,
 ):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
     corrupted_fallback = AIMessage.model_construct(
         content="Malformed raw function payload.",
-        type="ai",
-        tool_calls=[],
-        invalid_tool_calls=[],
-        additional_kwargs={
-            "deerflow_error_fallback": True,
-            "tool_calls": malformed_raw_tool_calls,
-        },
-        response_metadata={},
+        additional_kwargs={"deerflow_error_fallback": True, "tool_calls": malformed_raw_tool_calls},
     )
     messages: list = [HumanMessage(content="Start"), corrupted_fallback]
     if with_persisted_tool_result:
         messages.append(ToolMessage(content="stale result", tool_call_id="oops", name="lookup"))
     messages.append(HumanMessage(content="Continue"))
 
-    response = await _run_wrapped_model_call(middleware, ModelRequest(model=model, messages=messages), "ainvoke")
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    wire_messages = await deepseek_replay.send(messages)
     assert [msg["role"] for msg in wire_messages] == ["user", "user"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["invalid_tool_calls", "raw_tool_calls", "tool_calls"])
-async def test_mixed_valid_and_malformed_tool_calls_preserve_surviving_pair_on_wire(
-    deepseek_loopback_server,
-    source: str,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
-
+async def test_mixed_valid_and_malformed_tool_calls_preserve_surviving_pair_on_wire(deepseek_replay, source: str):
     if source == "invalid_tool_calls":
         mixed_ai = AIMessage.model_construct(
             content="Mixed invalid fallback.",
-            type="ai",
-            tool_calls=[],
             invalid_tool_calls=[
-                {
-                    "type": "invalid_tool_call",
-                    "id": "call_valid",
-                    "name": "write_file",
-                    "args": "{broken",
-                    "error": "JSONDecodeError",
-                },
+                {"type": "invalid_tool_call", "id": "call_valid", "name": "write_file", "args": "{broken", "error": "JSONDecodeError"},
                 None,
                 {"id": "bad"},
             ],
-            additional_kwargs={
-                "deerflow_error_fallback": True,
-                "reasoning_content": "mixed invalid reasoning",
-            },
-            response_metadata={},
+            additional_kwargs={"deerflow_error_fallback": True, "reasoning_content": "mixed invalid reasoning"},
         )
         expected_name = "write_file"
         expected_reasoning = "mixed invalid reasoning"
     elif source == "raw_tool_calls":
         mixed_ai = AIMessage.model_construct(
             content="Mixed raw fallback.",
-            type="ai",
-            tool_calls=[],
-            invalid_tool_calls=[],
             additional_kwargs={
                 "deerflow_error_fallback": True,
                 "reasoning_content": "mixed raw reasoning",
                 "tool_calls": [
-                    {
-                        "id": "call_valid",
-                        "type": "function",
-                        "function": {"name": "lookup", "arguments": "{}"},
-                    },
+                    {"id": "call_valid", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
                     None,
                     {"id": "oops", "type": "function", "function": None},
                 ],
             },
-            response_metadata={},
         )
         expected_name = "lookup"
         expected_reasoning = "mixed raw reasoning"
     else:
         mixed_ai = AIMessage.model_construct(
             content="Mixed structured fallback.",
-            type="ai",
-            tool_calls=[
-                {"id": "call_valid", "name": "bash", "args": {"command": "pwd"}},
-                None,
-                {"id": "bad"},
-            ],
-            invalid_tool_calls=[],
-            additional_kwargs={
-                "deerflow_error_fallback": True,
-                "reasoning_content": "mixed struct reasoning",
-            },
-            response_metadata={},
+            tool_calls=[{"id": "call_valid", "name": "bash", "args": {"command": "pwd"}}, None, {"id": "bad"}],
+            additional_kwargs={"deerflow_error_fallback": True, "reasoning_content": "mixed struct reasoning"},
         )
         expected_name = "bash"
         expected_reasoning = "mixed struct reasoning"
 
-    request = ModelRequest(
-        model=model,
-        messages=[HumanMessage(content="Run tool"), mixed_ai, HumanMessage(content="Continue")],
-    )
-    response = await _run_wrapped_model_call(middleware, request, "ainvoke")
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    wire_messages = await deepseek_replay.send([HumanMessage(content="Run tool"), mixed_ai, HumanMessage(content="Continue")])
     assert [msg["role"] for msg in wire_messages] == ["user", "assistant", "tool", "user"]
     assert len(wire_messages[1]["tool_calls"]) == 1
     assert wire_messages[1]["tool_calls"][0]["id"] == "call_valid"
@@ -1162,22 +968,16 @@ async def test_mixed_valid_and_malformed_tool_calls_preserve_surviving_pair_on_w
 
 
 @pytest.mark.asyncio
-async def test_direct_deepseek_invoke_drops_orphan_tool_messages_for_stripped_calls(
-    deepseek_loopback_server,
-):
+async def test_direct_deepseek_invoke_drops_orphan_tool_messages_for_stripped_calls(deepseek_loopback_server):
     model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
 
     # Case 1: entire malformed raw fallback AIMessage dropped -> trailing matching ToolMessage dropped too.
     dropped_raw_fallback = AIMessage.model_construct(
         content="Malformed raw fallback.",
-        type="ai",
-        tool_calls=[],
-        invalid_tool_calls=[],
         additional_kwargs={
             "deerflow_error_fallback": True,
             "tool_calls": [{"id": "oops", "type": "function", "function": None}],
         },
-        response_metadata={},
     )
     result = await model.ainvoke(
         [
@@ -1194,20 +994,11 @@ async def test_direct_deepseek_invoke_drops_orphan_tool_messages_for_stripped_ca
     # Case 2: mixed invalid_tool_calls where one sibling is stripped -> only its ToolMessage is dropped.
     mixed_ai = AIMessage.model_construct(
         content="Mixed direct invoke.",
-        type="ai",
-        tool_calls=[],
         invalid_tool_calls=[
-            {
-                "type": "invalid_tool_call",
-                "id": "call_valid",
-                "name": "write_file",
-                "args": "{}",
-                "error": "parse error",
-            },
+            {"type": "invalid_tool_call", "id": "call_valid", "name": "write_file", "args": "{}", "error": "parse error"},
             {"id": "oops", "name": "write_file"},
         ],
         additional_kwargs={"reasoning_content": "direct mixed reasoning"},
-        response_metadata={},
     )
     result = await model.ainvoke(
         [
@@ -1227,18 +1018,9 @@ async def test_direct_deepseek_invoke_drops_orphan_tool_messages_for_stripped_ca
 
 
 @pytest.mark.asyncio
-async def test_repairable_raw_function_fields_normalized_and_paired_on_wire(
-    deepseek_loopback_server,
-):
-    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
-
-    middleware = DanglingToolCallMiddleware()
-    model = deepseek_loopback_server.build_model(extra_body={"thinking": {"type": "enabled"}})
+async def test_repairable_raw_function_fields_normalized_and_paired_on_wire(deepseek_replay):
     repairable_raw_ai = AIMessage.model_construct(
         content="Repairable raw fallback.",
-        type="ai",
-        tool_calls=[],
-        invalid_tool_calls=[],
         additional_kwargs={
             "deerflow_error_fallback": True,
             "reasoning_content": "repairable raw reasoning",
@@ -1248,18 +1030,8 @@ async def test_repairable_raw_function_fields_normalized_and_paired_on_wire(
                 {"id": "oops", "type": "function", "function": None},
             ],
         },
-        response_metadata={},
     )
-
-    request = ModelRequest(
-        model=model,
-        messages=[HumanMessage(content="Run tool"), repairable_raw_ai, HumanMessage(content="Continue")],
-    )
-    response = await _run_wrapped_model_call(middleware, request, "ainvoke")
-
-    assert response.result[0].content == "recovered"
-    assert len(deepseek_loopback_server.payloads) == 1
-    wire_messages = deepseek_loopback_server.payloads[0]["messages"]
+    wire_messages = await deepseek_replay.send([HumanMessage(content="Run tool"), repairable_raw_ai, HumanMessage(content="Continue")])
     assert [msg["role"] for msg in wire_messages] == ["user", "assistant", "tool", "tool", "user"]
     assert wire_messages[1]["tool_calls"] == [
         {
