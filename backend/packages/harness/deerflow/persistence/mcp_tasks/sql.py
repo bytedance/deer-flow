@@ -851,11 +851,10 @@ class McpTaskRepository:
                     # was answered), or the row carries an empty generation left by
                     # a pre-fix claim. Consume only what was proven empty — the
                     # current event version for a rebuild, the empty dispatch
-                    # generation otherwise — through a conditional UPDATE fenced on
-                    # the event version, phase and dispatch version this read saw.
-                    # SQLite has no ``SELECT FOR UPDATE``, so a newer event recorded
-                    # after the read must win: the fence then matches no row, this
-                    # consume is a no-op, and the newer event stays claimable.
+                    # generation otherwise. SQLite ignores SELECT FOR UPDATE.
+                    # The same prompt or poll failure can return after the read
+                    # without changing event_version, so also check the task
+                    # state that made the snapshot empty.
                     # Clearing the content fingerprint keeps an identical later
                     # event from being suppressed by a snapshot that was never
                     # delivered.
@@ -867,6 +866,8 @@ class McpTaskRepository:
                         .where(
                             McpTaskRow.id == row.id,
                             McpTaskRow.event_version == consumed_version,
+                            McpTaskRow.status == row.status,
+                            McpTaskRow.consecutive_poll_error_count == row.consecutive_poll_error_count,
                             McpTaskRow.notification_status == status_at_read,
                             dispatch_version_fence,
                         )
