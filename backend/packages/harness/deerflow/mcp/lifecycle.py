@@ -105,6 +105,18 @@ def parse_mcp_lifecycle(raw_config: Mapping[str, Any] | None) -> McpLifecycleLed
         raise InvalidMcpLifecycle("mcpLifecycle is present but invalid") from exc
 
 
+def catalog_lifecycle_tokens(config) -> dict[str, str]:
+    """Return the stdio generations that can change independently of a catalog snapshot.
+
+    The snapshot already identifies legacy connections. Only explicitly recorded
+    generations distinguish an identical reinstall, and only stdio tools bind sessions.
+    """
+    ledger = parse_mcp_lifecycle(config.model_extra)
+    if ledger is None:
+        return {}
+    return {name: ledger.servers[name] for name, server in config.get_enabled_mcp_servers().items() if server.type == "stdio" and name in ledger.servers}
+
+
 def _stdio_fingerprints(config) -> dict[str, str]:
     """Return the enabled stdio server names mapped to connection fingerprints."""
     from deerflow.mcp.client import build_server_params, stdio_binding_fingerprint

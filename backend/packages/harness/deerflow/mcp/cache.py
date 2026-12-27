@@ -19,6 +19,7 @@ from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, n
 from deerflow.mcp.lifecycle import (
     InvalidMcpLifecycle,
     _stdio_fingerprints,
+    catalog_lifecycle_tokens,
     effective_tokens,
     lifecycle_delta,
     parse_mcp_lifecycle,
@@ -126,17 +127,19 @@ class _PublishedTools(list[BaseTool]):
         super().__init__(tools)
         # A successful empty group still covers its server. Keep only digests,
         # not connection details, on the list returned to callers.
-        self._servers = {name: self._revision(config, name) for name in groups}
+        generations = catalog_lifecycle_tokens(config)
+        self._servers = {name: self._revision(config, name, generations) for name in groups}
         # Readers that observed the same failure share one retry per server.
         self.failures: dict[str, object] = {}
 
     @staticmethod
-    def _revision(config: "ExtensionsConfig", name: str) -> bytes:
+    def _revision(config: "ExtensionsConfig", name: str, generations: Mapping[str, str]) -> bytes:
         snapshot = _server_config_snapshot(config.mcp_servers[name])
-        return hashlib.sha256((_interceptors_snapshot(config) + snapshot).encode()).digest()
+        return hashlib.sha256((_interceptors_snapshot(config) + snapshot + generations.get(name, "")).encode()).digest()
 
-    def covers(self, config: "ExtensionsConfig", name: str) -> bool:
-        return self._servers.get(name) == self._revision(config, name)
+    def covered_servers(self, config: "ExtensionsConfig", names: set[str]) -> set[str]:
+        generations = catalog_lifecycle_tokens(config)
+        return {name for name in names if self._servers.get(name) == self._revision(config, name, generations)}
 
 
 _mcp_tools_cache: list[BaseTool] | None = None
@@ -1407,7 +1410,7 @@ def select_deployment_tools(tools: list[BaseTool], config: "ExtensionsConfig", s
         # Lazy initialization returns a plain empty list on total failure.
         return list(tools), bool(tools) or not expected
 
-    ready = {name for name in expected if tools.covers(config, name)}
+    ready = tools.covered_servers(config, expected)
     complete = ready == expected
     if retry_missing and expected - ready - tools.failures.keys():
         with _init_condition:

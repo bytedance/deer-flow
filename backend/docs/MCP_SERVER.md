@@ -172,7 +172,10 @@ connection leaves discovery and reuse unaffected unless it changes the
 selection. A duplicate discovered on the second read also removes an
 ambiguous deployment tool from that turn. The client pairs deployment
 tools with their published configuration and refreshes a cached graph when
-a selected deployment endpoint changes, even under the same name.
+a selected deployment endpoint changes, even under the same name. Removing
+and re-adding a selected stdio server through the Gateway or another
+`DeerFlowClient` also refreshes the graph on the next turn, even if the
+connection settings are identical.
 If a selected deployment server fails discovery, the client can still use
 healthy tools immediately. Later turns retry only selected missing servers.
 Readers share a retry and recheck installation IDs after waiting. If an edit

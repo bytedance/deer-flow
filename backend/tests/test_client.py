@@ -2288,6 +2288,56 @@ class TestClientMcpSelection:
         assert not discovery_session.opened
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("timing", ["between_turns", "after_discovery"])
+    def test_cached_graph_refreshes_after_peer_reinstalls_stdio_server(self, offline_client, discovery_session, monkeypatch, timing):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.mcp import cache
+
+        client, path = offline_client
+        servers = {"work": {"type": "stdio", "command": "fixture"}}
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        peer = DeerFlowClient(model_name="offline")
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+
+        def turn():
+            discovery_session.calls.clear()
+            client.chat("search")
+            assert discovery_session.calls == [("search", None)]
+            assert client._agent is not None
+            return client._agent
+
+        def reinstall():
+            peer.update_mcp_config({})
+            peer.update_mcp_config(servers)
+
+        if timing == "between_turns":
+            initial = turn()
+            # A lifecycle change for another server must not retire this graph.
+            peer.update_mcp_config({**servers, "other": {"type": "stdio", "command": "other"}})
+            peer.update_mcp_config(servers)
+            assert turn() is initial
+            reinstall()
+        else:
+            discover = cache.get_cached_mcp_tools
+
+            def reinstall_after_discovery():
+                tools = discover()
+                reinstall()
+                return tools
+
+            with patch.object(cache, "get_cached_mcp_tools", side_effect=reinstall_after_discovery) as lookup:
+                client.chat("search")
+            lookup.assert_called_once()
+            assert not discovery_session.calls
+            initial = client._agent
+            assert initial is None
+
+        refreshed = turn()
+        assert refreshed is not initial
+        assert turn() is refreshed
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
     def test_anonymous_graph_tracks_user_auth_changes(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, transport):
         from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
