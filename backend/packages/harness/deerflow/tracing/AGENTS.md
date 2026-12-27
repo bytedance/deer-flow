@@ -31,8 +31,10 @@ python -m pytest tests -q -k "tracing or langfuse or monocle"
   because Monocle and Langfuse already share it.
 - **`inject_langfuse_metadata()` also injects the OTel trace metadata** (thread,
   agent, model); a new graph entry point still calls it after model selection.
-- **Spans carry metadata and token counts only**; never attach prompt text,
-  tool arguments, or tool results.
+- **Spans carry metadata and token counts by default.** Prompt text, model output,
+  tool arguments and tool results go only through `_record_content()`, which is
+  off unless `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set. Error
+  events never carry content, with or without it.
 
 ## Monocle
 

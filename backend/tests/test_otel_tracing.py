@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from typing import Any
 
 import pytest
+from langchain.tools import ToolRuntime
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.runnables import RunnableLambda
+from langchain_core.tools import tool
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -47,6 +53,7 @@ _TRACING_ENV = (
     "OTEL_EXPORTER_OTLP_PROTOCOL",
     "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
     "OTEL_SERVICE_NAME",
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
 )
 
 
@@ -424,3 +431,121 @@ def test_inject_langfuse_metadata_is_noop_when_only_otel_is_disabled():
 
 def test_build_otel_trace_metadata_returns_empty_when_otel_disabled():
     assert build_otel_trace_metadata(thread_id="thread-1", assistant_id="lead-agent", deerflow_trace_id="trace-1") == {}
+
+
+class _SecretState(MessagesState):
+    secret: str
+
+
+def _run_tool_graph(tracer, *, capture_content: bool) -> None:
+    """Run model and tools in a real graph whose state, context and config hold a secret."""
+
+    @tool
+    def lookup(query: str, runtime: ToolRuntime) -> str:
+        """Look something up."""
+        assert runtime.state["secret"] == "STATE-SECRET"
+        return f"found {query}"
+
+    @tool
+    def handoff(query: str, runtime: ToolRuntime) -> Command:
+        """Return a state update."""
+        return Command(update={"secret": "STATE-SECRET", "messages": [ToolMessage("handed off", tool_call_id=runtime.tool_call_id)]})
+
+    def call_model(state, config):
+        FakeListChatModel(responses=["the answer"]).invoke([SystemMessage("be brief"), HumanMessage("the question")], config)
+        calls = [{"name": "lookup", "args": {"query": "Köln"}, "id": "c1"}, {"name": "handoff", "args": {"query": "b"}, "id": "c2"}]
+        return {"messages": [AIMessage("", tool_calls=calls)]}
+
+    graph = StateGraph(_SecretState)
+    graph.add_node("model", call_model)
+    graph.add_node("tools", ToolNode([lookup, handoff]))
+    graph.add_edge(START, "model")
+    graph.add_edge("model", "tools")
+    graph.add_edge("tools", END)
+    handler = OtelGenAiCallbackHandler(tracer, capture_content=capture_content)
+    graph.compile().invoke({"messages": [], "secret": "STATE-SECRET"}, {"callbacks": [handler], "metadata": _metadata(), "configurable": {"token": "STATE-SECRET"}})
+
+
+_CONTENT_KEYS = {"gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"}
+
+
+def test_content_is_not_recorded_by_default(span_exporter):
+    exporter, tracer = span_exporter
+    _run_tool_graph(tracer, capture_content=False)
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 4
+    assert not any(_CONTENT_KEYS & set(span.attributes) for span in spans)
+
+
+def test_opt_in_records_messages_and_tool_content_without_injected_state(span_exporter):
+    exporter, tracer = span_exporter
+    _run_tool_graph(tracer, capture_content=True)
+
+    spans = _by_name(exporter)
+    chat = next(span for name, span in spans.items() if name.startswith("chat"))
+    assert json.loads(chat.attributes["gen_ai.input.messages"]) == [
+        {"role": "system", "parts": [{"type": "text", "content": "be brief"}]},
+        {"role": "user", "parts": [{"type": "text", "content": "the question"}]},
+    ]
+    assert json.loads(chat.attributes["gen_ai.output.messages"]) == [{"role": "assistant", "parts": [{"type": "text", "content": "the answer"}], "finish_reason": "unknown"}]
+    assert spans["execute_tool lookup"].attributes["gen_ai.tool.call.arguments"] == '{"query": "Köln"}'
+    assert spans["execute_tool lookup"].attributes["gen_ai.tool.call.result"] == "found Köln"
+    assert spans["execute_tool handoff"].attributes["gen_ai.tool.call.result"] == "handed off"
+    assert "STATE-SECRET" not in str([dict(span.attributes) for span in exporter.get_finished_spans()])
+
+
+def test_opt_in_keeps_tool_calls_and_names_media_without_data(span_exporter):
+    exporter, tracer = span_exporter
+    handler = OtelGenAiCallbackHandler(tracer, capture_content=True)
+    run_id = uuid.uuid4()
+    call = {"name": "web_search", "args": {"q": "x"}, "id": "c1"}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,PIXELS"}}
+    history = [
+        HumanMessage([{"type": "text", "text": "what is this?"}, image]),
+        AIMessage([{"type": "tool_use", "id": "c1", "name": "web_search", "input": {"q": "x"}}], tool_calls=[call]),
+        ToolMessage("a cat", tool_call_id="c1"),
+    ]
+    handler.on_chat_model_start({}, [history], run_id=run_id, metadata={"ls_model_name": "m"})
+    handler.on_llm_end(LLMResult(generations=[[ChatGeneration(message=AIMessage("", tool_calls=[call], response_metadata={"finish_reason": "tool_calls"}))]]), run_id=run_id)
+
+    attributes = _by_name(exporter)["chat m"].attributes
+    recorded_call = {"type": "tool_call", "id": "c1", "name": "web_search", "arguments": {"q": "x"}}
+    assert json.loads(attributes["gen_ai.input.messages"]) == [
+        {"role": "user", "parts": [{"type": "text", "content": "what is this?"}, {"type": "image_url"}]},
+        {"role": "assistant", "parts": [recorded_call]},
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "c1", "response": "a cat"}]},
+    ]
+    assert json.loads(attributes["gen_ai.output.messages"]) == [{"role": "assistant", "parts": [recorded_call], "finish_reason": "tool_calls"}]
+
+
+def test_opt_in_keeps_error_events_free_of_content_and_objects_opaque(span_exporter):
+    exporter, tracer = span_exporter
+    handler = OtelGenAiCallbackHandler(tracer, capture_content=True)
+
+    class Connection:
+        def __repr__(self) -> str:
+            return "Connection(password=hunter2)"
+
+    run_id = uuid.uuid4()
+    handler.on_tool_start({"name": "query"}, "", inputs={"sql": "select 1", "conn": Connection()}, run_id=run_id, metadata=_metadata())
+    handler.on_tool_error(ValueError("failed for hunter2"), run_id=run_id)
+
+    span = _by_name(exporter)["execute_tool query"]
+    assert json.loads(span.attributes["gen_ai.tool.call.arguments"]) == {"sql": "select 1", "conn": "<Connection>"}
+    assert "gen_ai.tool.call.result" not in span.attributes
+    assert dict(span.events[0].attributes) == {"exception.type": "ValueError"}
+    assert "hunter2" not in f"{dict(span.attributes)} {span.status.description}"
+
+
+def test_span_length_limit_of_the_sdk_cuts_content(monkeypatch):
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "10")
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handler = OtelGenAiCallbackHandler(provider.get_tracer("test"), capture_content=True)
+    run_id = uuid.uuid4()
+    handler.on_tool_start({"name": "bash"}, "x" * 50, run_id=run_id)
+    handler.on_tool_end("y" * 50, run_id=run_id)
+
+    assert _by_name(exporter)["execute_tool bash"].attributes["gen_ai.tool.call.result"] == "y" * 10

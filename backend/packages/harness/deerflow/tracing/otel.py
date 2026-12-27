@@ -4,12 +4,14 @@
 spans following the OpenTelemetry GenAI semantic conventions: the graph root is
 an ``invoke_agent`` span, each chat model call is a ``chat`` span, and each
 tool call (including MCP tools) is an ``execute_tool`` span. Spans record
-structural metadata and provider-reported token usage only; prompt text, tool
-arguments and tool results never enter a span.
+structural metadata and provider-reported token usage only. Prompt text, model
+output, tool arguments and tool results enter a span only when the operator sets
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT``.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -17,6 +19,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import BaseMessage
+from langgraph.types import Command
 
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY
 from deerflow.tracing.metadata import (
@@ -80,7 +84,7 @@ def reset_otel_tracing() -> None:
 
 def create_otel_callback_handler(config: Any) -> OtelGenAiCallbackHandler:
     """Build the per-run GenAI callback handler over the shared OTLP tracer."""
-    return OtelGenAiCallbackHandler(get_otel_tracer(config))
+    return OtelGenAiCallbackHandler(get_otel_tracer(config), capture_content=config.capture_content)
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -106,6 +110,83 @@ def _int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
+
+
+_MESSAGE_ROLES = {"human": "user", "ai": "assistant", "AIMessageChunk": "assistant", "function": "tool"}
+
+
+def _to_json(value: Any) -> str:
+    # A value JSON cannot express is written as its type name, never as its
+    # repr: runtime objects must not carry their state into a span.
+    return json.dumps(value, ensure_ascii=False, default=lambda item: f"<{type(item).__name__}>")
+
+
+def _content_parts(content: Any) -> list[dict[str, Any]]:
+    """Return text parts; other blocks (images, files) are named by type, without their data."""
+    parts: list[dict[str, Any]] = []
+    for block in content if isinstance(content, list) else [content]:
+        if isinstance(block, dict) and block.get("type", "text") != "text":
+            parts.append({"type": str(block["type"])})
+            continue
+        text = block.get("text") if isinstance(block, dict) else block
+        if isinstance(text, str) and text:
+            parts.append({"type": "text", "content": text})
+    return parts
+
+
+def _message_payload(message: Any, finish_reason: str | None = None) -> dict[str, Any]:
+    """Convert a LangChain message to the GenAI semantic-convention message shape."""
+    message_type = str(getattr(message, "type", "user"))
+    content = getattr(message, "content", None)
+    if message_type == "tool":
+        response = content if isinstance(content, str) else _content_parts(content)
+        parts = [{"type": "tool_call_response", "id": getattr(message, "tool_call_id", None), "response": response}]
+    else:
+        # Some providers repeat a tool call as a content block; the parsed call below is the complete one.
+        parts = [part for part in _content_parts(content) if part["type"] not in ("tool_use", "tool_call", "function_call")]
+    for call in getattr(message, "tool_calls", None) or []:
+        parts.append({"type": "tool_call", "id": call.get("id"), "name": call.get("name"), "arguments": call.get("args")})
+    payload: dict[str, Any] = {"role": _MESSAGE_ROLES.get(message_type, message_type), "parts": parts}
+    if finish_reason:
+        payload["finish_reason"] = finish_reason
+    return payload
+
+
+def _input_messages(inputs: Any) -> str:
+    """Serialize chat message batches or plain prompts as ``gen_ai.input.messages``."""
+    messages: list[dict[str, Any]] = []
+    for item in inputs or []:
+        if isinstance(item, str):
+            messages.append({"role": "user", "parts": _content_parts(item)})
+        else:
+            messages.extend(_message_payload(message) for message in item)
+    return _to_json(messages)
+
+
+def _output_messages(response: Any) -> str:
+    """Serialize an ``LLMResult`` as ``gen_ai.output.messages``."""
+    messages: list[dict[str, Any]] = []
+    for generation in (item for batch in getattr(response, "generations", None) or [] for item in batch):
+        info = _as_dict(getattr(generation, "generation_info", None))
+        message = getattr(generation, "message", None)
+        if message is None:
+            messages.append({"role": "assistant", "parts": _content_parts(getattr(generation, "text", "")), "finish_reason": _first_str(info.get("finish_reason")) or "unknown"})
+            continue
+        details = _as_dict(getattr(message, "response_metadata", None))
+        finish_reason = _first_str(details.get("finish_reason"), details.get("stop_reason"), info.get("finish_reason"), info.get("stop_reason"))
+        messages.append(_message_payload(message, (finish_reason or "unknown").lower()))
+    return _to_json(messages)
+
+
+def _tool_result(output: Any) -> str:
+    """Serialize a tool's result; a ``Command`` contributes its messages, not its state update."""
+    if isinstance(output, Command):
+        messages = _as_dict(output.update).get("messages") or []
+        texts = [part["content"] for message in messages for part in _content_parts(getattr(message, "content", None)) if part["type"] == "text"]
+        return "\n".join(texts)
+    if isinstance(output, BaseMessage):
+        output = output.content if isinstance(output.content, str) else _content_parts(output.content)
+    return output if isinstance(output, str) else _to_json(output)
 
 
 def _model_details(serialized: Any, metadata: dict[str, Any], invocation_params: Any) -> tuple[str | None, str | None]:
@@ -217,9 +298,10 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
     raise_error = False
     run_inline = True
 
-    def __init__(self, tracer: Any) -> None:
+    def __init__(self, tracer: Any, *, capture_content: bool = False) -> None:
         super().__init__()
         self._tracer = tracer
+        self._capture_content = capture_content
         self._lock = threading.RLock()
         self._span_by_run: dict[Any, Any] = {}
         self._agent_run_by_run: dict[Any, Any] = {}
@@ -262,6 +344,15 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             except Exception:  # pragma: no cover - defensive
                 logger.debug("Failed to record error on OpenTelemetry span", exc_info=True)
         span.end()
+
+    def _record_content(self, span: Any, key: str, build: Any, value: Any) -> None:
+        """Attach content when the operator opted in; a failure never drops the span."""
+        if not self._capture_content:
+            return
+        try:
+            span.set_attribute(key, build(value))
+        except Exception:
+            logger.debug("Failed to record %s on OpenTelemetry span", key, exc_info=True)
 
     # -- chains -----------------------------------------------------------
 
@@ -329,7 +420,7 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
 
     # -- chat / LLM calls -------------------------------------------------
 
-    def _handle_model_start(self, serialized: Any, run_id: Any, parent_run_id: Any, metadata: Any, kwargs: dict[str, Any]) -> None:
+    def _handle_model_start(self, serialized: Any, inputs: Any, run_id: Any, parent_run_id: Any, metadata: Any, kwargs: dict[str, Any]) -> None:
         if run_id is None:
             return
         from opentelemetry.trace import SpanKind
@@ -345,6 +436,7 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
         }
         name = f"{_OPERATION_CHAT} {model}" if model else _OPERATION_CHAT
         span = self._open_span(name, kind=SpanKind.CLIENT, parent_run_id=parent_run_id, attributes=attributes)
+        self._record_content(span, "gen_ai.input.messages", _input_messages, inputs)
         with self._lock:
             agent_run_id = self._agent_run_by_run.get(parent_run_id)
             self._span_by_run[run_id] = span
@@ -373,6 +465,7 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
                 owned.span.set_attribute("gen_ai.response.id", response_id)
             if finish_reasons:
                 owned.span.set_attribute("gen_ai.response.finish_reasons", finish_reasons)
+            self._record_content(owned.span, "gen_ai.output.messages", _output_messages, response)
             if owned.agent_run_id is not None and (input_tokens is not None or output_tokens is not None):
                 with self._lock:
                     totals = self._agent_tokens.setdefault(owned.agent_run_id, [0, 0])
@@ -393,7 +486,7 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
 
     # -- tools ------------------------------------------------------------
 
-    def _handle_tool_start(self, serialized: Any, run_id: Any, parent_run_id: Any, metadata: Any, kwargs: dict[str, Any]) -> None:
+    def _handle_tool_start(self, serialized: Any, arguments: Any, run_id: Any, parent_run_id: Any, metadata: Any, kwargs: dict[str, Any]) -> None:
         if run_id is None:
             return
         from opentelemetry.trace import SpanKind
@@ -410,12 +503,13 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             "deerflow.trace_id": _first_str(meta.get(DEERFLOW_TRACE_METADATA_KEY)),
         }
         span = self._open_span(f"{_OPERATION_EXECUTE_TOOL} {tool_name}", kind=SpanKind.INTERNAL, parent_run_id=parent_run_id, attributes=attributes)
+        self._record_content(span, "gen_ai.tool.call.arguments", lambda value: value if isinstance(value, str) else _to_json(value), arguments)
         with self._lock:
             self._span_by_run[run_id] = span
             self._agent_run_by_run[run_id] = self._agent_run_by_run.get(parent_run_id)
             self._owned[run_id] = _OwnedSpan(span=span, kind="tool", agent_run_id=self._agent_run_by_run.get(parent_run_id))
 
-    def _handle_tool_end(self, run_id: Any) -> None:
+    def _handle_tool_end(self, output: Any, run_id: Any) -> None:
         if run_id is None:
             return
         with self._lock:
@@ -423,6 +517,7 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             self._span_by_run.pop(run_id, None)
             self._agent_run_by_run.pop(run_id, None)
         if owned is not None:
+            self._record_content(owned.span, "gen_ai.tool.call.result", _tool_result, output)
             owned.span.end()
 
     def _handle_tool_error(self, error: Any, run_id: Any) -> None:
@@ -447,10 +542,10 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
         self._handle_chain_error(error, run_id)
 
     def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: Any = None, parent_run_id: Any = None, tags: Any = None, metadata: Any = None, **kwargs: Any) -> None:
-        self._handle_model_start(serialized, run_id, parent_run_id, metadata, kwargs)
+        self._handle_model_start(serialized, messages, run_id, parent_run_id, metadata, kwargs)
 
     def on_llm_start(self, serialized: Any, prompts: Any, *, run_id: Any = None, parent_run_id: Any = None, tags: Any = None, metadata: Any = None, **kwargs: Any) -> None:
-        self._handle_model_start(serialized, run_id, parent_run_id, metadata, kwargs)
+        self._handle_model_start(serialized, prompts, run_id, parent_run_id, metadata, kwargs)
 
     def on_llm_end(self, response: Any, *, run_id: Any = None, parent_run_id: Any = None, **kwargs: Any) -> None:
         self._handle_llm_end(response, run_id)
@@ -459,10 +554,10 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
         self._handle_llm_error(error, run_id)
 
     def on_tool_start(self, serialized: Any, input_str: Any, *, run_id: Any = None, parent_run_id: Any = None, tags: Any = None, metadata: Any = None, inputs: Any = None, **kwargs: Any) -> None:
-        self._handle_tool_start(serialized, run_id, parent_run_id, metadata, kwargs)
+        self._handle_tool_start(serialized, input_str if inputs is None else inputs, run_id, parent_run_id, metadata, kwargs)
 
     def on_tool_end(self, output: Any, *, run_id: Any = None, parent_run_id: Any = None, **kwargs: Any) -> None:
-        self._handle_tool_end(run_id)
+        self._handle_tool_end(output, run_id)
 
     def on_tool_error(self, error: BaseException, *, run_id: Any = None, parent_run_id: Any = None, **kwargs: Any) -> None:
         self._handle_tool_error(error, run_id)

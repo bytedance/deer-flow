@@ -119,6 +119,10 @@ def _resolve_otel_trace_endpoint(traces_endpoint: str | None, base_endpoint: str
     return f"{base_endpoint.rstrip('/')}/v1/traces"
 
 
+_OTEL_CONTENT_ON = frozenset({"true", "1", "yes", "on", "span_only"})
+_OTEL_CONTENT_OFF = frozenset({"", "false", "0", "no", "off", "no_content"})
+
+
 class OtelTracingConfig(BaseModel):
     """Configuration for OpenTelemetry GenAI tracing over OTLP/HTTP."""
 
@@ -127,10 +131,16 @@ class OtelTracingConfig(BaseModel):
     service_name: str = Field(...)
     headers_raw: str | None = Field(...)
     protocol: str = Field(...)
+    capture_content_raw: str = Field(default="")
 
     @property
     def is_configured(self) -> bool:
         return self.enabled and bool(self.endpoint)
+
+    @property
+    def capture_content(self) -> bool:
+        """Whether spans also carry message text, tool arguments and tool results."""
+        return self.capture_content_raw.strip().lower() in _OTEL_CONTENT_ON
 
     @property
     def headers(self) -> dict[str, str]:
@@ -144,6 +154,8 @@ class OtelTracingConfig(BaseModel):
         if self.protocol != "http/protobuf":
             raise ValueError(f"OpenTelemetry tracing supports only the 'http/protobuf' OTLP protocol; OTEL_EXPORTER_OTLP_PROTOCOL is set to {self.protocol!r}.")
         _parse_otel_headers(self.headers_raw)
+        if self.capture_content_raw.strip().lower() not in _OTEL_CONTENT_ON | _OTEL_CONTENT_OFF:
+            raise ValueError(f"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT must be SPAN_ONLY (or true) or NO_CONTENT (or false), because message content is recorded on spans only; it is set to {self.capture_content_raw!r}.")
 
 
 class TracingConfig(BaseModel):
@@ -245,6 +257,7 @@ def get_tracing_config() -> TracingConfig:
                 service_name=_first_env_value("OTEL_SERVICE_NAME") or "deer-flow",
                 headers_raw=_first_env_value("OTEL_EXPORTER_OTLP_TRACES_HEADERS") or _first_env_value("OTEL_EXPORTER_OTLP_HEADERS"),
                 protocol=(_first_env_value("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") or _first_env_value("OTEL_EXPORTER_OTLP_PROTOCOL") or "http/protobuf").lower(),
+                capture_content_raw=_first_env_value("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT") or "",
             ),
         )
         return _tracing_config

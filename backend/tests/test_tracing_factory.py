@@ -177,9 +177,10 @@ def test_create_otel_handler_returns_genai_callback_handler(monkeypatch):
     fake_tracer = object()
     monkeypatch.setattr(otel_module, "get_otel_tracer", lambda cfg: fake_tracer)
 
-    handler = tracing_factory._create_otel_handler(types.SimpleNamespace(endpoint="http://collector:4318/v1/traces", service_name="deer-flow"))
+    handler = tracing_factory._create_otel_handler(types.SimpleNamespace(endpoint="http://collector:4318/v1/traces", service_name="deer-flow", capture_content=True))
 
     assert isinstance(handler, otel_module.OtelGenAiCallbackHandler)
+    assert handler._capture_content is True
 
 
 def test_create_langfuse_handler_initializes_client_before_handler(monkeypatch):

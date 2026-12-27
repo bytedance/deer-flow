@@ -39,6 +39,7 @@ def clear_tracing_env(monkeypatch):
         "OTEL_EXPORTER_OTLP_PROTOCOL",
         "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
         "OTEL_SERVICE_NAME",
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
     ):
         monkeypatch.delenv(name, raising=False)
     _reset_tracing_cache()
@@ -233,3 +234,31 @@ def test_otel_rejects_unsupported_protocol_and_malformed_headers(monkeypatch):
     _reset_tracing_cache()
     with pytest.raises(ValueError, match="malformed entry"):
         tracing_module.validate_enabled_tracing_providers()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, False), ("", False), ("false", False), ("NO_CONTENT", False), ("true", True), ("SPAN_ONLY", True), (" span_only ", True)],
+)
+def test_otel_content_capture_is_opt_in(monkeypatch, value, expected):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    if value is not None:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", value)
+    reset_tracing_config()
+
+    cfg = tracing_module.get_tracing_config()
+    cfg.validate_enabled()
+
+    assert cfg.otel.capture_content is expected
+
+
+@pytest.mark.parametrize("value", ["EVENT_ONLY", "SPAN_AND_EVENT", "ture"])
+def test_otel_content_capture_rejects_unsupported_modes(monkeypatch, value):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", value)
+    reset_tracing_config()
+
+    with pytest.raises(ValueError, match="OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"):
+        tracing_module.get_tracing_config().validate_enabled()

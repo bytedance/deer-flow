@@ -123,7 +123,20 @@ Each graph invocation exports one trace with three span shapes:
 - `chat <model>` (`gen_ai.operation.name=chat`, client span) — one per model call, carrying `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons` and `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` from provider usage metadata.
 - `execute_tool <tool name>` (`gen_ai.operation.name=execute_tool`) — one per built-in or MCP tool call, carrying `gen_ai.tool.name`, `gen_ai.tool.type=function` and `gen_ai.tool.call.id` when the runtime provides it.
 
-Failed model, tool and graph calls record the exception event and set the span status to error. Spans carry structural metadata and token counts only — prompt text, tool arguments and tool results are never attached, so enabling this does not copy conversation content to the collector. The exporter owns its own `TracerProvider` instead of installing the process-global one, so it can run alongside LangSmith, Langfuse and Monocle without displacing their provider. Auxiliary model calls (goal evaluation, memory updates, prompt polish and security scans) emit `chat` spans without an enclosing `invoke_agent` span.
+Failed model, tool and graph calls record the exception event and set the span status to error. By default, spans carry structural metadata and token counts only — prompt text, tool arguments and tool results are not attached, so enabling this does not copy conversation content to the collector. The exporter owns its own `TracerProvider` instead of installing the process-global one, so it can run alongside LangSmith, Langfuse and Monocle without displacing their provider. Auxiliary model calls (goal evaluation, memory updates, prompt polish and security scans) emit `chat` spans without an enclosing `invoke_agent` span.
+
+### Message content (opt-in)
+
+Evaluation and debugging often need the messages themselves. To record them, set the switch that OpenTelemetry's GenAI instrumentations share:
+
+```bash
+OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY   # or true; default: NO_CONTENT
+OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT=32000                   # optional, read by the OpenTelemetry SDK: cut longer values
+```
+
+`chat` spans then also carry `gen_ai.input.messages` and `gen_ai.output.messages`, and `execute_tool` spans carry `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`. Images and files are named by type, without their data, and error events stay free of content. A cut value may no longer be valid JSON. `EVENT_ONLY` and `SPAN_AND_EVENT` are rejected at startup, because DeerFlow records content on spans only.
+
+> **Warning:** the collector then stores full conversations, including personal data and anything a tool returned. Enable this only for a backend that is allowed to hold them.
 
 ## Monocle Tracing
 
