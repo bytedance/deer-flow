@@ -63,6 +63,9 @@ BOM; reads accept it, while writes remain BOM-free UTF-8.
 Gateway shutdown drains memory updates before closing the backend, even when
 shutdown is cancelled. Before flushing, the Gateway cancels active runs and
 waits up to five seconds for run tasks to finish. Later updates are best-effort.
+A flush timeout does not stop an extraction that is already running. If updates
+are still processing or queued when the budget ends, the Gateway logs a warning
+and leaves the backend open; process exit can still lose those updates.
 Config reload failures are logged without aborting runtime
 teardown. For Kubernetes, budget `terminationGracePeriodSeconds` for all shutdown
 hooks, config/backend resolution, `memory.shutdown_flush_timeout_seconds`, and

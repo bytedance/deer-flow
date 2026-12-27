@@ -2780,6 +2780,7 @@ async def start_run_reporting_reuse(
     admission_run_id: str | None = None
     producer_lease_started = False
     producer_lease_handed_off = False
+    failed_start_cleanup: asyncio.Task[None] | None = None
     validated_approval_request_ids: dict[str, str] | None = None
 
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
@@ -3479,6 +3480,7 @@ async def start_run_reporting_reuse(
                         # a different request for the run already admitted.
                         raise HTTPException(status_code=409, detail="Idempotency-Key already used with a different request") from exc
 
+                run_mgr.expect_worker(admission_run_id)
                 record = await admit_run()
 
                 # Reading the shared flag here is safe only because
@@ -3580,6 +3582,7 @@ async def start_run_reporting_reuse(
                     task = record.task
                     if task is None:
                         worker.close()
+                    run_mgr.expect_worker(record.run_id)
 
                     async def cleanup_failed_attachment() -> None:
                         if task is not None:
@@ -3596,7 +3599,8 @@ async def start_run_reporting_reuse(
                             if not restored:
                                 raise RuntimeError(f"Failed to restore approval run {answered_approval.run_id} after worker attachment failed")
 
-                    await asyncio.shield(cleanup_failed_attachment())
+                    failed_start_cleanup = asyncio.create_task(cleanup_failed_attachment())
+                    await asyncio.shield(failed_start_cleanup)
                     raise
         except RunAdmissionClosedError as exc:
             raise ServiceDrainingError() from exc
@@ -3622,6 +3626,11 @@ async def start_run_reporting_reuse(
                         exc_info=True,
                     )
         finally:
+            if admission_run_id is not None:
+                if failed_start_cleanup is not None and not failed_start_cleanup.done():
+                    failed_start_cleanup.add_done_callback(lambda _: run_mgr.abandon_worker(admission_run_id))
+                else:
+                    run_mgr.abandon_worker(admission_run_id)
             if owner_context_token is not None:
                 reset_current_user(owner_context_token)
 

@@ -164,6 +164,36 @@ async def test_shutdown_cancels_worker_attached_after_store_admission(monkeypatc
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("attaches", [True, False])
+async def test_shutdown_waits_for_expected_worker_of_cancelled_run(attaches):
+    manager = RunManager(store=MemoryRunStore())
+    manager.expect_worker("run")
+    record = await manager.create_or_reject("thread", run_id="run")
+    assert await manager.cancel("run") == CancelOutcome.cancelled
+    assert record.status == RunStatus.interrupted and record.task is None
+    assert manager.drain_snapshot().active_run_ids == ("run",)
+    shutdown = asyncio.create_task(manager.shutdown(timeout=5))
+    tasks = [shutdown]
+    try:
+        settled, _ = await asyncio.wait({shutdown}, timeout=0.1)
+        assert not settled, "shutdown must wait while a worker may still attach"
+        if attaches:
+            worker = asyncio.create_task(asyncio.Event().wait())
+            tasks.append(worker)
+            manager.attach_task("run", worker)
+        else:
+            manager.abandon_worker("run")
+        await asyncio.wait_for(shutdown, timeout=2)
+        assert not attaches or worker.cancelled()
+        assert manager.drain_snapshot().inflight_runs == 0
+        assert record.status == RunStatus.interrupted
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_drain_rejects_creation_and_replay_but_allows_thread_operations():
     manager = RunManager(store=MemoryRunStore())
     original = await manager.create_or_reject("thread", idempotency_key="same")

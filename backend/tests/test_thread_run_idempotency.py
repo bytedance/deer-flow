@@ -1311,6 +1311,8 @@ async def test_cancelled_resume_marks_admitted_run_failed_without_attaching_work
     mark_started = asyncio.Event()
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
+    failure_persisted = asyncio.Event()
+    finish_cleanup = asyncio.Event()
     cleanup_finished = asyncio.Event()
     original_fail_start = manager.fail_start_if_pending
 
@@ -1323,6 +1325,8 @@ async def test_cancelled_resume_marks_admitted_run_failed_without_attaching_work
         cleanup_started.set()
         await release_cleanup.wait()
         await original_fail_start(*args, **kwargs)
+        failure_persisted.set()
+        await finish_cleanup.wait()
         cleanup_finished.set()
 
     manager.fail_start_if_pending = controlled_fail_start
@@ -1350,7 +1354,12 @@ async def test_cancelled_resume_marks_admitted_run_failed_without_attaching_work
         assert not cleanup_finished.is_set()
 
         release_cleanup.set()
+        await asyncio.wait_for(failure_persisted.wait(), 1)
+        manager.begin_drain()
+        assert not await manager.wait_runs_drained(timeout=0)
+        finish_cleanup.set()
         await asyncio.wait_for(cleanup_finished.wait(), 1)
+        assert await manager.wait_runs_drained(timeout=1)
 
     run_agent.assert_not_called()
     admitted = await manager.list_by_thread("thread-1")

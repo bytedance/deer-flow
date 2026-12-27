@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 
+from deerflow.agents.memory.manager import MemoryDrainSnapshot
+
 
 @asynccontextmanager
 async def _noop_langgraph_runtime(_app, _startup_config):
@@ -45,6 +47,7 @@ def test_lifespan_cancellation_drains_memory_flush_and_close(config_outcome: str
         allow_config = threading.Event()
         loop_thread = threading.get_ident()
         manager = MagicMock()
+        manager.drain_snapshot.return_value = MemoryDrainSnapshot()
         manager.warm_retrieval = None
         manager.warm.return_value = True
 
@@ -188,6 +191,7 @@ def test_lifespan_cancellation_shields_run_drain_before_memory_flush_and_close()
             events.append("close_finished")
 
         manager = MagicMock()
+        manager.drain_snapshot.return_value = MemoryDrainSnapshot()
         manager.warm_retrieval = None
         manager.warm.return_value = True
         manager.shutdown_flush.side_effect = blocking_flush

@@ -846,7 +846,10 @@ does. Restart the worker to accept runs again.
    work. Repeating it returns the current snapshot without resetting failures.
 2. `GET /api/lifecycle/drain` returns the same uncached snapshot: admission
    state (`open`, `draining` or `closed`), start time, in-flight count (including
-   admissions still being persisted), active run IDs and memory counters.
+   admissions still being persisted), active run IDs and memory counters. A run
+   cancelled before its worker attaches stays in the count until that worker
+   finishes or the failed start is cleaned up. The memory counters cover any
+   backend this process has loaded, including one enabled by a config reload.
 3. `POST /api/lifecycle/wait-drained` accepts e.g. `{"timeout": 20, "flush_memory": true}`.
    The optional timeout in seconds covers both phases; omission permits an
    unbounded run wait and uses the configured memory flush budget. Set
@@ -854,7 +857,8 @@ does. Restart the worker to accept runs again.
    409. Otherwise inspect `outcome`: `drained` (200), `runs_timed_out` or
    `memory_flush_timed_out` (504, retryable), or `memory_flush_failed` (503,
    retained for this drain). Timeouts never force cancellation. The online
-   memory flush leaves the backend open until process shutdown.
+   memory flush leaves the backend open until process shutdown. Shutdown also
+   leaves it open, and logs a warning, if updates outlive the flush budget.
 
 While draining, `GET /health` stays live and `GET /health/ready` reports 503
 without probing dependencies. Run creation (including resume and idempotent

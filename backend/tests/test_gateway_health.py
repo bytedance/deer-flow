@@ -905,7 +905,7 @@ async def test_draining_short_circuits_readiness_but_not_liveness(monkeypatch):
     bridge = _FakeCrossProcessBridge(result=True)
     app = _ready_client(monkeypatch, stream_bridge=bridge, provisioner_url=None).app
     runs = RunManager()
-    app.state.lifecycle = GatewayLifecycle(runs, memory_enabled=False)
+    app.state.lifecycle = GatewayLifecycle(runs)
     app.state.lifecycle.begin_drain()
     monkeypatch.setattr(health_module, "get_engine", lambda: pytest.fail("drain must not probe the database"))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

@@ -13,8 +13,9 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
+import yaml
 from deerflow_extension_api.agent_runs import AgentRunError
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import MessagesState, StateGraph
 from langgraph.store.memory import InMemoryStore
@@ -220,6 +221,109 @@ async def test_drain_admission_probe(gateway):
     assert (await client.post(WAIT, json={})).json()["outcome"] == "drained"
 
 
+@pytest.mark.parametrize("start", ["attaches", "fails"])
+async def test_cancelled_resume_stays_inflight_until_worker_attachment_settles(gateway, monkeypatch, start):
+    client, state, user = gateway
+    await state.thread_store.create("thread", user_id=str(user.id))
+    marking, answer = asyncio.Event(), asyncio.Event()
+    settling, settle = asyncio.Event(), asyncio.Event()
+    agent_factory = Mock(side_effect=RuntimeError("no agent in this test"))
+
+    async def mark_approval_answered(*_args, **_kwargs):
+        marking.set()
+        await answer.wait()
+        if start == "fails":
+            raise HTTPException(status_code=409, detail="injected start failure")
+
+    def hold(target, name):
+        original = getattr(target, name)
+
+        async def held(*args, **kwargs):
+            settling.set()
+            await settle.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, held)
+
+    monkeypatch.setattr("app.gateway.services.get_app_config", lambda: AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}))
+    monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *_args, **_kwargs: agent_factory)
+    monkeypatch.setattr("app.gateway.hitl_approval.validate_resume_request", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.gateway.hitl_approval.mark_approval_answered", mark_approval_answered)
+    if start == "attaches":
+        hold(state.stream_bridge, "publish_end")
+    else:
+        hold(state.run_manager, "fail_start_if_pending")
+
+    async def assert_still_inflight(run_id):
+        waiting = await client.post(WAIT, json={"timeout": 0})
+        assert waiting.status_code == 504, waiting.text
+        assert waiting.json()["status"]["active_run_ids"] == [run_id]
+        assert not waiter.done()
+
+    resume = asyncio.create_task(client.post("/api/threads/thread/runs", json={"command": {"resume": "continue"}}))
+    waiter = None
+    try:
+        await asyncio.wait_for(marking.wait(), 5)
+        (run_id,) = (await client.post(DRAIN)).json()["active_run_ids"]
+        waiter = asyncio.create_task(state.lifecycle.wait_drained())
+        assert (await client.post(f"/api/threads/thread/runs/{run_id}/cancel")).status_code == 202
+        record = await state.run_manager.get(run_id, user_id=str(user.id))
+        assert record.status == RunStatus.interrupted and record.task is None
+        await assert_still_inflight(run_id)
+        builds = agent_factory.call_count
+        answer.set()
+        await asyncio.wait_for(settling.wait(), 5)
+        await assert_still_inflight(run_id)
+        settle.set()
+        response = await asyncio.wait_for(resume, 5)
+        assert (await asyncio.wait_for(waiter, 5)).outcome == DrainOutcome.DRAINED
+        assert response.status_code == (200 if start == "attaches" else 409), response.text
+        assert (await state.run_store.get(run_id))["status"] == "interrupted"
+        if start == "attaches":
+            assert record.task.done()
+            assert await state.stream_bridge.stream_exists(run_id)
+            async with asyncio.timeout(5):
+                assert "event: end" in (await client.get(f"/api/threads/thread/runs/{run_id}/stream")).text
+        else:
+            assert record.task is None
+        assert agent_factory.call_count == builds
+        status = state.lifecycle.drain_status()
+        assert status.inflight_runs == status.admitting_runs == 0
+    finally:
+        answer.set()
+        settle.set()
+        for task in filter(None, (resume, waiter)):
+            task.cancel()
+        await asyncio.gather(*filter(None, (resume, waiter)), return_exceptions=True)
+
+
+async def test_rejected_and_reused_starts_leave_no_expected_worker(gateway, monkeypatch):
+    client, state, user = gateway
+    await state.thread_store.create("thread", user_id=str(user.id))
+    release = asyncio.Event()
+
+    async def run_agent(_bridge, manager, record, **_kwargs):
+        await release.wait()
+        await manager.set_status(record.run_id, RunStatus.success)
+
+    monkeypatch.setattr("app.gateway.services.get_app_config", lambda: AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}))
+    monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("app.gateway.services.run_agent", run_agent)
+    message = {"input": {"messages": [{"role": "user", "content": "work"}]}}
+    keyed = {"Idempotency-Key": "same"}
+    try:
+        first = await client.post("/api/threads/thread/runs", json=message, headers=keyed)
+        assert first.status_code == 200, first.text
+        reused = await client.post("/api/threads/thread/runs", json=message, headers=keyed)
+        assert reused.json()["run_id"] == first.json()["run_id"]
+        assert (await client.post("/api/threads/thread/runs", json=message)).status_code == 409
+        assert not state.run_manager._awaiting_worker
+        assert state.lifecycle.begin_drain().active_run_ids == (first.json()["run_id"],)
+    finally:
+        release.set()
+    assert (await state.lifecycle.wait_drained(timeout=5)).outcome == DrainOutcome.DRAINED
+
+
 async def test_run_wait_timeout_and_cancellation_leave_worker_and_memory_alone(monkeypatch):
     backend = Mock(spec=memory.MemoryManager)
     backend.drain_snapshot.return_value = memory.MemoryDrainSnapshot()
@@ -396,6 +500,61 @@ async def test_deermem_extraction_failure_survives_empty_queue(tmp_path, monkeyp
     finally:
         await lifecycle.join_memory_flush(5)
         backend.close()
+
+
+async def test_drain_flushes_memory_enabled_by_config_reload(tmp_path, monkeypatch):
+    from app.gateway.deps import langgraph_runtime
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+    from deerflow.config.app_config import get_app_config, reset_app_config
+    from deerflow.config.memory_config import load_memory_config_from_dict
+    from deerflow.config.paths import Paths
+
+    config_path = tmp_path / "config.yaml"
+
+    def write_config(*, enabled):
+        settings = {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "database": {"backend": "memory"},
+            "memory": {"enabled": enabled, "backend_config": {"storage_path": str(tmp_path / "memory"), "debounce_seconds": 300, "token_counting": "char"}},
+        }
+        config_path.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    (tmp_path / "extensions_config.json").write_text('{"mcpServers": {}, "skills": {}}', encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(tmp_path / "extensions_config.json"))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+    monkeypatch.setattr(memory, "_memory_manager", None)
+    write_config(enabled=False)
+    reset_app_config()
+    app = FastAPI()
+    backend = None
+    try:
+        startup_config = get_app_config()
+        assert not startup_config.memory.enabled
+        async with langgraph_runtime(app, startup_config):
+            lifecycle = app.state.lifecycle
+            write_config(enabled=True)
+            assert get_app_config().memory.enabled
+            assert lifecycle.drain_status().memory == memory.MemoryDrainSnapshot()
+            assert memory.peek_memory_manager() is None, "status must not build a backend"
+
+            backend = memory.get_memory_manager()
+            assert isinstance(backend, DeerMem)
+            update = Mock(return_value=True)
+            monkeypatch.setattr(backend._updater, "update_memory", update)
+            backend._queue.add(thread_id="thread", messages=["remember"])
+            assert lifecycle.begin_drain().memory.pending_updates == 1
+            update.assert_not_called()
+            result = await lifecycle.wait_drained(timeout=5)
+            assert result.outcome == DrainOutcome.DRAINED
+            update.assert_called_once()
+            assert result.status.memory == memory.MemoryDrainSnapshot()
+    finally:
+        if backend is not None:
+            backend._queue.clear()
+            backend.close()
+        load_memory_config_from_dict({})
+        reset_app_config()
 
 
 @pytest_asyncio.fixture

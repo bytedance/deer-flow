@@ -54,9 +54,8 @@ class DrainResult:
 
 
 class GatewayLifecycle:
-    def __init__(self, run_manager: RunManager, *, memory_enabled: bool = True, memory_timeout: float = 30.0) -> None:
+    def __init__(self, run_manager: RunManager, *, memory_timeout: float = 30.0) -> None:
         self._runs = run_manager
-        self._memory_enabled = memory_enabled
         self._memory_timeout = memory_timeout
         self._flush_task: asyncio.Task[MemoryDrainReport] | None = None
         self._flush_deadline = 0.0
@@ -80,7 +79,7 @@ class GatewayLifecycle:
         return max(0.0, deadline - loop.time()) if done else None
 
     def _memory(self) -> MemoryManager | None:
-        return peek_memory_manager() if self._memory_enabled else None
+        return peek_memory_manager()
 
     def begin_drain(self) -> DrainStatus:
         first = not self._runs.is_draining

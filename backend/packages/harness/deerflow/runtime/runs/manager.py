@@ -449,6 +449,7 @@ class RunManager:
         self._drain_started_at: str | None = None
         self._inflight_admissions: set[object] = set()
         self._active_run_ids: tuple[str, ...] = ()
+        self._awaiting_worker: set[str] = set()
         self._shutdown_cancelling = False
         self._drain_changed = asyncio.Event()
         # Secondary index: thread_id -> insertion-ordered run_id set (a dict is
@@ -521,8 +522,8 @@ class RunManager:
     def _sync_drain_run(self, run_id: str) -> None:
         """Publish an immutable active-ID snapshot, excluding retained terminal history."""
         record = self._runs.get(run_id)
-        active = False
-        if record is not None and record.operation_kind == ThreadOperationKind.run:
+        active = run_id in self._awaiting_worker
+        if not active and record is not None and record.operation_kind == ThreadOperationKind.run:
             if record.task is not None:
                 active = not record.task.done()
             else:
@@ -546,9 +547,28 @@ class RunManager:
         record.abort_action = action
         record.abort_event.set()
 
+    def expect_worker(self, run_id: str) -> None:
+        """Keep a run visible to drain until its worker attaches or its start is abandoned.
+
+        A caller that will attach a worker registers the ID before admission.
+        Cancellation can end the run at any await in between, so its status
+        cannot tell whether a worker is still coming. The admission ticket
+        counts the run until it is published.
+        """
+        self._awaiting_worker.add(run_id)
+        if run_id in self._runs:
+            self._sync_drain_run(run_id)
+
+    def abandon_worker(self, run_id: str) -> None:
+        """Confirm that no worker will attach. Idempotent, and safe after attachment."""
+        if run_id in self._awaiting_worker:
+            self._awaiting_worker.discard(run_id)
+            self._sync_drain_run(run_id)
+
     def attach_task(self, run_id: str, task: asyncio.Task[Any]) -> None:
         record = self._runs[run_id]
         record.task = task
+        self._awaiting_worker.discard(run_id)
         task.add_done_callback(lambda _: self._sync_drain_run(run_id))
         self._sync_drain_run(run_id)
         if self._shutdown_cancelling:
@@ -4005,8 +4025,10 @@ class RunManager:
         while True:
             self._drain_changed.clear()
             snapshot = self.drain_snapshot()
-            late = (self._runs[run_id] for run_id in snapshot.active_run_ids if run_id not in seen)
-            awaiting_attachment = any(record.task is None and record.status == RunStatus.pending for record in late)
+            awaiting_attachment = any(run_id in self._awaiting_worker for run_id in snapshot.active_run_ids)
+            if not awaiting_attachment:
+                late = (self._runs[run_id] for run_id in snapshot.active_run_ids if run_id not in seen)
+                awaiting_attachment = any(record.task is None and record.status == RunStatus.pending for record in late)
             if not snapshot.admitting_runs and not awaiting_attachment:
                 break
             try:

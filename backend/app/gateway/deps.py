@@ -1380,7 +1380,6 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         memory_config = getattr(startup_config, "memory", None)
         app.state.lifecycle = GatewayLifecycle(
             app.state.run_manager,
-            memory_enabled=getattr(memory_config, "enabled", False),
             memory_timeout=getattr(memory_config, "shutdown_flush_timeout_seconds", 30.0),
         )
         # Startup recovery: mark inflight runs whose lease has expired as error.

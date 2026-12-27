@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 
+from deerflow.agents.memory.manager import MemoryDrainSnapshot
+
 
 @asynccontextmanager
 async def _noop_langgraph_runtime(_app, _startup_config):
@@ -353,6 +355,7 @@ async def _run_lifespan_with_memory_flush(
         return fake_service
 
     manager = MagicMock()
+    manager.drain_snapshot.return_value = MemoryDrainSnapshot()
     if isinstance(flush_return, Exception):
         manager.shutdown_flush.side_effect = flush_return
     elif shutdown_events is not None:
@@ -698,7 +701,7 @@ async def test_lifespan_stops_admission_before_workers_close():
     config = SimpleNamespace(log_level="INFO", memory=SimpleNamespace(enabled=False, token_counting="char"))
     app = FastAPI()
     runs = RunManager()
-    app.state.lifecycle = GatewayLifecycle(runs, memory_enabled=False)
+    app.state.lifecycle = GatewayLifecycle(runs)
     observed = []
     with ExitStack() as stack:
         for patcher in _gateway_lifespan_patches(config):
@@ -713,7 +716,7 @@ async def test_lifespan_stops_admission_before_workers_close():
 async def test_shutdown_joins_cancelled_waiters_memory_worker(monkeypatch):
     from app.gateway.app import _shutdown_memory_backend
     from app.gateway.lifecycle import GatewayLifecycle
-    from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot
+    from deerflow.agents.memory.manager import MemoryDrainReport
     from deerflow.runtime import RunManager
 
     events = []
@@ -763,6 +766,73 @@ async def test_shutdown_joins_cancelled_waiters_memory_worker(monkeypatch):
             await shutdown
     assert events == ["online", "shutdown", "close"]
     assert 0 < manager.shutdown_flush.call_args.args[0] <= 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", ["processing", "before_pickup"])
+async def test_shutdown_leaves_storage_open_while_timed_out_flush_can_still_write(stalled, tmp_path, monkeypatch, caplog):
+    """The flush threads of a real DeerMem queue outlive both nested timeouts."""
+    from app.gateway.app import _shutdown_memory_backend
+    from app.gateway.lifecycle import DrainOutcome, GatewayLifecycle
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+    from deerflow.runtime import RunManager
+
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "debounce_seconds": 300, "token_counting": "char"})
+    queue = manager._queue
+    entered, release, updated = threading.Event(), threading.Event(), threading.Event()
+    closed_during_update = []
+    close_storage = MagicMock(side_effect=manager._storage.close)
+    flush = queue.flush
+
+    def stall():
+        entered.set()
+        assert release.wait(10), "the test never released the flush"
+
+    def update_memory(**_kwargs):
+        if stalled == "processing":
+            stall()
+        closed_during_update.append(close_storage.called)
+        updated.set()
+        return True
+
+    def flush_before_pickup(**kwargs):
+        stall()
+        flush(**kwargs)
+
+    monkeypatch.setattr(manager._storage, "close", close_storage)
+    monkeypatch.setattr(manager._updater, "update_memory", update_memory)
+    if stalled == "before_pickup":
+        monkeypatch.setattr(queue, "flush", flush_before_pickup)
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, shutdown_flush_timeout_seconds=0.05))
+    monkeypatch.setattr("app.gateway.app.get_app_config", lambda: config)
+    monkeypatch.setattr("app.gateway.lifecycle.peek_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    lifecycle = GatewayLifecycle(RunManager())
+    try:
+        queue.add(thread_id="thread", messages=["remember"])
+        lifecycle.begin_drain()
+        waiter = asyncio.create_task(lifecycle.wait_drained(timeout=1))
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert (await waiter).outcome == DrainOutcome.MEMORY_FLUSH_TIMED_OUT
+        await asyncio.wait_for(asyncio.wait({lifecycle._flush_task}), 5)
+
+        await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=lifecycle)
+
+        snapshot = manager.drain_snapshot()
+        assert (snapshot.processing_updates, snapshot.pending_updates) == ((1, 0) if stalled == "processing" else (0, 1))
+        close_storage.assert_not_called()
+        assert "leaving backend open" in caplog.text
+        release.set()
+        assert await asyncio.to_thread(updated.wait, 5)
+        assert closed_during_update == [False]
+        assert await asyncio.to_thread(queue.flush_sync, 5)
+        await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=lifecycle)
+        close_storage.assert_called_once_with()
+    finally:
+        release.set()
+        await asyncio.to_thread(queue.flush_sync, 5)
+        queue.clear()
+        manager._storage.close()
 
 
 @asynccontextmanager
@@ -941,6 +1011,7 @@ async def test_lifespan_flushes_memory_once_when_run_drain_exhausts_budget(caplo
     events = []
     release = asyncio.Event()
     manager = MagicMock(warm_retrieval=None)
+    manager.drain_snapshot.return_value = MemoryDrainSnapshot()
 
     def flush(timeout):
         events.append("flush")
@@ -1005,6 +1076,7 @@ async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, ca
         return True
 
     manager = MagicMock()
+    manager.drain_snapshot.return_value = MemoryDrainSnapshot()
     manager.shutdown_flush.side_effect = flush
     if case != "retrieval_warm_timeout":
         manager.warm_retrieval = None

@@ -319,6 +319,24 @@ async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]]
     await _shutdown_memory_backend(retrieval_warm_finished=retrieval_warm_finished, lifecycle=lifecycle)
 
 
+def _close_idle_memory_backend(manager) -> None:
+    """Close *manager* unless its own workers may still use the storage.
+
+    A flush timeout only ends the wait: the daemon thread keeps running. Queued
+    updates count as well, because a flush thread or timer can still pick them up.
+    An unreadable state is treated as busy.
+    """
+    snapshot = manager.drain_snapshot()
+    if snapshot.is_processing or snapshot.processing_updates or snapshot.pending_updates:
+        logger.warning(
+            "Memory updates still running after the shutdown budget (processing=%d, pending=%d); leaving backend open",
+            snapshot.processing_updates,
+            snapshot.pending_updates,
+        )
+        return
+    manager.close()
+
+
 async def _shutdown_memory_backend(*, retrieval_warm_finished: bool, lifecycle: GatewayLifecycle | None = None) -> None:
     """Resolve, drain, and close memory within the caller's cancellation shield.
 
@@ -352,7 +370,7 @@ async def _shutdown_memory_backend(*, retrieval_warm_finished: bool, lifecycle: 
         close = getattr(manager, "close", None)
         if callable(close) and retrieval_warm_finished:
             try:
-                await asyncio.to_thread(close)
+                await asyncio.to_thread(_close_idle_memory_backend, manager)
             except Exception:
                 logger.exception("Failed to close memory backend on shutdown")
 

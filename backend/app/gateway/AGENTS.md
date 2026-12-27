@@ -86,7 +86,8 @@ Read the matching contract before you change an area:
 
 ## Lifecycle
 
-- Use `RunManager.attach_task()` to track late workers. Only shutdown closes memory.
+- Pair `expect_worker()` with `attach_task()` or `abandon_worker()`. Only
+  shutdown closes memory.
 - **Probe file-backed managed subagent storage once during startup, off the
   event loop.** Probe failures warn operators before their first create request;
   atomic create stays fail-closed rather than falling back to an overwrite.
