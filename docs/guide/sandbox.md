@@ -236,6 +236,8 @@ also supports OpenSandbox cold acquisition, warm reuse and concurrent scopes,
 using the configured service connection and reporting unconfirmed cleanup as a
 failed run. Live runs require a disposable OpenSandbox service and runtime home.
 
+If workspace setup fails or is cancelled after a BoxLite VM starts, DeerFlow
+attempts to stop the VM before propagating the original failure.
 BoxLite shutdown rejects late VM registration and keeps its SDK loop open while
 in-flight acquisitions finish. If they cannot drain within five seconds,
 shutdown fails with resources still owned and can be retried.

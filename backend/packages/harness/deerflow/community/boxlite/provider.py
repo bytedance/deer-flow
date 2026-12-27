@@ -517,8 +517,18 @@ class BoxliteProvider(WarmPoolLifecycleMixin[BoxliteBox], SandboxProvider):
                 cpus=self._config["cpus"],
             )
             await box.start()
-            # Materialise DeerFlow's virtual prefixes so file ops resolve natively.
-            await box.exec("sh", "-lc", mkdir_cmd)
+            try:
+                # Materialise DeerFlow's virtual prefixes so file ops resolve natively.
+                result = await box.exec("sh", "-lc", mkdir_cmd)
+                if result.exit_code != 0:
+                    raise RuntimeError(f"BoxLite workspace setup failed for {sandbox_id} (mkdir exit code {result.exit_code})")
+            except BaseException:
+                # The provider cannot reclaim this VM until acquire registers it.
+                try:
+                    await box.stop()
+                except (Exception, asyncio.CancelledError):
+                    logger.exception("Failed to stop BoxLite box %s after workspace setup failed", sandbox_id)
+                raise
             return box
 
         box = self._loop.run(_make())

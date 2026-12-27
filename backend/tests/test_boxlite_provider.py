@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import CancelledError as FutureCancelledError
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -704,6 +706,32 @@ def test_create_box_passes_prefixed_sandbox_id_as_name(monkeypatch):
     assert len(created_boxes) == 1
     assert created_boxes[0]["name"] == "deer-flow-boxlite-test-sandbox-id"
     assert box.id == "test-sandbox-id"
+
+
+@pytest.mark.parametrize(
+    ("mkdir_result", "stop_error", "expected"),
+    [
+        pytest.param(OSError("exec failed"), RuntimeError("stop failed"), OSError, id="exec-and-stop-fail"),
+        pytest.param(asyncio.CancelledError(), None, FutureCancelledError, id="cancelled"),
+        pytest.param(types.SimpleNamespace(exit_code=1), None, RuntimeError, id="nonzero-exit"),
+    ],
+)
+def test_acquire_stops_started_box_when_bootstrap_fails(monkeypatch, mkdir_result, stop_error, expected):
+    box = _FakeBox()
+    box.exec = AsyncMock(side_effect=[mkdir_result])
+    box.stop = AsyncMock(side_effect=stop_error)
+    monkeypatch.setattr("deerflow.community.boxlite.provider.get_app_config", _stub_config)
+    monkeypatch.setattr("deerflow.community.boxlite.provider._import_simplebox", lambda: lambda **kwargs: box)
+
+    provider = BoxliteProvider()
+    try:
+        with pytest.raises(expected):
+            provider.acquire("thread-1", user_id="u")
+        assert box._started
+        box.exec.assert_awaited_once()
+        box.stop.assert_awaited_once_with()
+    finally:
+        provider.shutdown()
 
 
 def test_startup_reconciliation_adopts_prefixed_existing_boxes(monkeypatch):
