@@ -514,7 +514,7 @@ class RunRepository(RunStore):
             result = await session.execute(stmt)
             return {row.run_id: self._row_to_dict(row) for row in result.scalars()}
 
-    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, owner_worker_id=None) -> bool:
+    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, pause_metadata=None, owner_worker_id=None) -> bool:
         values: dict[str, Any] = {"status": status, "updated_at": datetime.now(UTC)}
         if error is not None:
             values["error"] = error
@@ -522,6 +522,8 @@ class RunRepository(RunStore):
             values["stop_reason"] = stop_reason
         if goal_verdict is not None:
             values["goal_verdict"] = self._safe_json(goal_verdict)
+        if status == "waiting_for_input" and pause_metadata is not None:
+            values["metadata_json"] = self._safe_json(pause_metadata)
         # Guard: only transition rows that are still active. ``interrupted`` is
         # included because the rollback path goes ``running → interrupted``
         # (cancel acknowledged) then ``interrupted → error`` (task finalize).
@@ -742,6 +744,7 @@ class RunRepository(RunStore):
         first_human_message: str | None = None,
         error: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update status + token usage + convenience fields on run completion.
 
@@ -773,6 +776,8 @@ class RunRepository(RunStore):
                 values["error"] = error
             if goal_verdict is not None:
                 values["goal_verdict"] = self._safe_json(goal_verdict)
+            if status == "waiting_for_input" and pause_metadata is not None:
+                values["metadata_json"] = self._safe_json(pause_metadata)
         allowed_sources = ["pending", "running"]
         if status not in allowed_sources:
             allowed_sources.append(status)
@@ -1041,6 +1046,7 @@ class RunRepository(RunStore):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> StatusFinalization:
         """Atomically let completion win only before cancellation."""
@@ -1054,6 +1060,8 @@ class RunRepository(RunStore):
             values["stop_reason"] = stop_reason
         if goal_verdict is not None:
             values["goal_verdict"] = self._safe_json(goal_verdict)
+        if status == "waiting_for_input" and pause_metadata is not None:
+            values["metadata_json"] = self._safe_json(pause_metadata)
 
         async with self._sf() as session:
             values["change_seq"] = await self._next_change_seq(session)

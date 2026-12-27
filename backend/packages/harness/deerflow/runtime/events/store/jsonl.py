@@ -445,6 +445,7 @@ class JsonlRunEventStore(RunEventStore):
         *,
         event_types=None,
         task_id=None,
+        dispatch_message_id=None,
         limit=500,
         after_seq=None,
         user_id: str | None | _AutoSentinel = AUTO,
@@ -454,6 +455,8 @@ class JsonlRunEventStore(RunEventStore):
             events = [e for e in events if e.get("event_type") in event_types]
         if task_id is not None:
             events = [e for e in events if (e.get("metadata") or {}).get("task_id") == task_id]
+        if dispatch_message_id is not None:
+            events = [e for e in events if (e.get("metadata") or {}).get("dispatch_message_id") == dispatch_message_id]
         if after_seq is not None:
             events = [e for e in events if e.get("seq", 0) > after_seq]
         return events[:limit]

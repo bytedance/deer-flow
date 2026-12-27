@@ -38,6 +38,7 @@ import json
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -45,7 +46,7 @@ from fastapi import HTTPException
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
 from app.gateway.routers.mcp import McpServerStateUpdateRequest
-from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock
+from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock, reset_extensions_config
 from deerflow.config.file_signature import get_config_signature
 from deerflow.mcp import session_pool as session_pool_module
 from deerflow.mcp.client import build_server_params, build_servers_config
@@ -3035,3 +3036,129 @@ async def test_metadata_change_reuses_b_and_keeps_a_session(reconciler, monkeypa
     assert _entry(pool, "A")[0] is session_a
     assert log["created"]["cmd-A"] == 1  # A's stdio process was not respawned
     assert session_pool_module.get_session_pool() is pool
+
+
+# ---------------------------------------------------------------------------
+# Embedded client MCP config updates converge peers selectively
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def embedded_client(monkeypatch):
+    """A ``DeerFlowClient`` on the same shared config directory as the cache."""
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.database_config import DatabaseConfig
+
+    config = SimpleNamespace(database=DatabaseConfig(backend="memory"))
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: config)
+    reset_extensions_config()
+    try:
+        yield DeerFlowClient()
+    finally:
+        reset_extensions_config()
+
+
+def _stub_writer_committed_reconciliation(monkeypatch) -> list[str]:
+    """Make ``update_mcp_config`` behave like a writer in *another* process.
+
+    The only cross-process channel for an MCP config change is the committed
+    ``extensions_config.json`` (content signature + ``mcpLifecycle`` ledger):
+    the writing Gateway reconciles its own cache, and every peer reacts to the
+    file, never to the writer's local teardown. Stubbing the writer's local
+    committed-reconciliation hooks keeps this process's warm peer image alive
+    so the peer-side read path below runs exactly as a second Gateway would.
+    """
+    calls: list[str] = []
+
+    def _prepare(*_args, **_kwargs):
+        calls.append("prepare")
+        return None
+
+    monkeypatch.setattr(cache_module, "prepare_mcp_reconciliation", _prepare)
+    monkeypatch.setattr(cache_module, "finish_mcp_reconciliation", lambda _pending: calls.append("finish"))
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_update_mcp_config_converges_peers_selectively(reconciler, embedded_client, monkeypatch, tmp_path):
+    """An embedded-SDK update propagates through the file and retires only A.
+
+    A change to server ``A`` must show up on a peer Gateway as a *selective*
+    transition: the unchanged deployment server ``B`` keeps its binding and
+    pooled session, and a same-named ``domain="personal"`` stdio session is
+    untouched. Publishing a shared reset marker would instead force the peer's
+    conservative full retirement and close both.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+
+    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")}, log)
+
+    binding_b = _binding(pool, "B")
+    session_b = _entry(pool, "B")[0]
+    binding_a = _binding(pool, "A")
+    personal_binding = pool.ensure_binding("B", "personal-fingerprint", domain="personal")
+    personal_session = await pool.get_session(
+        "B",
+        "u:t",
+        {"transport": "stdio", "command": "cmd-personal"},
+        binding=personal_binding,
+    )
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    assert not marker_path.exists()
+
+    writer_calls = _stub_writer_committed_reconciliation(monkeypatch)
+    result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+    assert writer_calls == ["prepare", "finish"]
+
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
+    assert result["mcp_servers"]["B"]["command"] == "cmd-B1"
+    committed = json.loads(cfg.read_text(encoding="utf-8"))
+    assert committed["mcpServers"]["A"]["command"] == "cmd-A2"
+    assert committed["mcpServers"]["B"]["command"] == "cmd-B1"
+    assert committed["mcpLifecycle"]["servers"]["A"]
+    # The committed file is the peer's only notification channel.
+    assert not marker_path.exists(), "update_mcp_config must not publish a shared MCP cache reset marker"
+
+    # Peer Gateway observes the committed revision on its next lookup.
+    assert cache_module.refresh_mcp_cache_if_active() is True
+
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")}, "A")
+    assert _binding(pool, "A") is not binding_a
+    assert _binding(pool, "B") is binding_b
+    assert _entry(pool, "B")[0] is session_b
+    assert pool._bindings[("personal", "B")] is personal_binding
+    assert _entry(pool, "B", domain="personal")[0] is personal_session
+
+    await _wait_until(lambda: log["exited"].get("cmd-A1") == 1, message="A's superseded session was never retired")
+    assert _entry(pool, "A") is None
+    assert log["cms"]["cmd-A1"][0].closed is True
+    assert log["exited"].get("cmd-B1") is None
+    assert log["exited"].get("cmd-personal") is None
+
+
+def test_update_mcp_config_does_not_publish_shared_reset(reconciler, embedded_client, monkeypatch, tmp_path):
+    """A config write relies on the file revision, never on a reset marker.
+
+    ``publish_mcp_tools_cache_reset()`` resets the whole session pool in this
+    process and forces every peer into the conservative full retirement, which
+    closes unaffected deployment servers and all personal stdio sessions. The
+    Gateway's own config-write handlers do not publish it either.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    publications: list[bool] = []
+    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", lambda: publications.append(True))
+
+    result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+
+    assert publications == [], "update_mcp_config must not publish the shared MCP cache reset"
+    assert not marker_path.exists()
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
+    assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A2"

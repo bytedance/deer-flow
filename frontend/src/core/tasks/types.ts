@@ -20,6 +20,8 @@ export interface Subtask {
    * historical runs (#3779). Replaces the old "only latestMessage" behavior.
    */
   steps?: SubtaskStep[];
+  /** Execution run that supplied the cached history for this dispatch. */
+  stepsRunId?: string;
   prompt: string;
   result?: string;
   error?: string;
