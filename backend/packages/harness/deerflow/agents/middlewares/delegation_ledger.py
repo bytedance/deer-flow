@@ -9,9 +9,11 @@ from typing import Any
 
 from langchain_core.messages import AnyMessage
 
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.receipt_verification import render_citation_verdict, validate_receipt_verdict
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 from deerflow.agents.thread_state import DelegationEntry
+from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, render_acceptance_segment, validate_acceptance_verdict
 from deerflow.subagents.status_contract import (
     read_subagent_result_metadata,
@@ -240,7 +242,7 @@ def _compact_ledger(entries: list[DelegationEntry], max_chars: int) -> tuple[str
     return rendered[: max(0, max_chars - 4)] + "\n...", 0
 
 
-def render_delegation_sections(entries: list[DelegationEntry], *, active_result_refs: set[str] | None, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> dict[str, str]:
+def render_delegation_sections(entries: list[DelegationEntry], *, active_result_refs: set[str] | None, pii_redaction_config: PiiRedactionConfig | None = None, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> dict[str, str]:
     """Spend only the space left after all visible statuses, verdicts and gaps.
 
     Keep excerpts in a separate section so compaction alone does not cause the
@@ -263,7 +265,10 @@ def render_delegation_sections(entries: list[DelegationEntry], *, active_result_
         prefix = f"- #{number} {_escape_context_text(entry['description'])} -> "
         share = remaining // (len(candidates) - index)
         budget = share - len(prefix) - 1  # newline
-        brief = entry["result_brief"]
+        if budget <= _LEDGER_ENTRY_RESULT_RENDER_CAP:
+            continue
+        # Either cut can split a sensitive value before the model-request redactor sees it.
+        brief = redact_text(entry["result_brief"], pii_redaction_config) or ""
         cap = min(_COMPACTED_EXCERPT_CAP, budget)
         while cap > _LEDGER_ENTRY_RESULT_RENDER_CAP:
             excerpt = _escape_context_text(brief[:cap]) + ("..." if len(brief) > cap else "")

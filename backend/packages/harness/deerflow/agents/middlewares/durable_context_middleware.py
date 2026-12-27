@@ -152,6 +152,7 @@ def _render_durable_sections(
     *,
     goal_objective: str | None = None,
     active_result_refs: set[str] | None = None,
+    pii_redaction_config: PiiRedactionConfig | None = None,
 ) -> dict[str, str]:
     """Render each durable field as its own section, in display order.
 
@@ -170,7 +171,7 @@ def _render_durable_sections(
         bounded_summary = _bound_text(str(summary_text), _SUMMARY_RENDER_CHAR_BUDGET)
         sections["summary"] = f"## Conversation summary so far\n{escape(bounded_summary, quote=False)}"
 
-    sections.update(render_delegation_sections(ledger or [], active_result_refs=active_result_refs))
+    sections.update(render_delegation_sections(ledger or [], active_result_refs=active_result_refs, pii_redaction_config=pii_redaction_config))
 
     skill_block = render_skill_context(skills or [])
     if skill_block:
@@ -764,6 +765,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             artifacts=artifacts,
             goal_objective=redact_text(_active_goal_objective(state.get("goal")), self._pii_redaction_config),
             active_result_refs=active_result_refs,
+            pii_redaction_config=self._pii_redaction_config,
         )
 
     def _plan_emission(self, state: AgentState, messages: list[AnyMessage], runtime: Runtime | None) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
