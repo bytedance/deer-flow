@@ -150,6 +150,7 @@ import {
   type UploadLimitViolation,
 } from "@/core/uploads";
 import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
+import { uuid } from "@/core/utils/uuid";
 import { appendVoiceTranscript } from "@/core/voice-input/api";
 import { useVoiceInputCapability } from "@/core/voice-input/capability";
 import { useVoiceInput } from "@/core/voice-input/use-voice-input";
@@ -283,7 +284,9 @@ function escapeXmlAttribute(value: string) {
     .replace(/>/g, "&gt;");
 }
 
-export type InputBoxSubmitOptions = SendMessageOptions;
+export type InputBoxSubmitOptions = SendMessageOptions & {
+  workerRequestId?: string;
+};
 
 function buildHiddenConversationQuoteMessage({
   contexts,
@@ -360,6 +363,7 @@ export function InputBox({
   canCreateRuns = true,
   inputLocked = false,
   managedWorkerMode = false,
+  workerTaskId,
   agentSkillNames,
   agentSkillsLoading = false,
   contextUsageBreakdown = null,
@@ -373,6 +377,7 @@ export function InputBox({
   /** Prevent new input while retaining cancellation of a live run. */
   inputLocked?: boolean;
   managedWorkerMode?: boolean;
+  workerTaskId?: string;
   context: Omit<
     AgentThreadContext,
     "thread_id" | "is_plan_mode" | "thinking_enabled" | "subagent_enabled"
@@ -1160,6 +1165,14 @@ export function InputBox({
               reconciled.edits,
             )),
       };
+      const previous = latestDraftRef.current;
+      if (
+        previous?.key === key &&
+        previous.draft.text.trim() === draft.text.trim() &&
+        previous.draft.workerInput
+      ) {
+        draft.workerInput = previous.draft.workerInput;
+      }
       latestDraftRef.current = { key, draft };
       cancelDraftSaveTimer();
       draftSaveGenerationRef.current += 1;
@@ -1288,6 +1301,8 @@ export function InputBox({
       return;
     }
 
+    if (savedDraft.workerInput)
+      latestDraftRef.current = { key: draftKey, draft: savedDraft };
     const resolvedDraft = resolveComposerDraft(savedDraft, enabledSkillNames);
     const restoredText =
       resolvedDraft.skillName &&
@@ -1725,7 +1740,29 @@ export function InputBox({
           : {}),
         ...(stagedFiles.length > 0 ? { files: stagedFiles } : {}),
       };
+      // Save before dispatch, including when Queue is clicked before the
+      // debounced draft write. Only this tab, user, thread and task may retry it.
+      let workerRequestId: string | undefined;
+      if (workerTaskId) {
+        const previous = latestDraftRef.current;
+        const saved =
+          previous?.key === draftKey &&
+          previous.draft.text.trim() === message.text
+            ? previous.draft.workerInput
+            : undefined;
+        workerRequestId =
+          saved?.taskId === workerTaskId ? saved.requestId : uuid();
+        invalidateDraftSaveTimer();
+        const draft = {
+          text: textInput.value,
+          skillName: null,
+          workerInput: { taskId: workerTaskId, requestId: workerRequestId },
+        };
+        latestDraftRef.current = { key: draftKey, draft };
+        writeComposerDraft(getSessionComposerDraftStorage(), draftKey, draft);
+      }
       const submitOptions: InputBoxSubmitOptions = {
+        ...(workerRequestId ? { workerRequestId } : {}),
         attachmentUploads,
         // Enter can precede the effect that updates the chat's run context.
         resolvedSelection: pendingSelection,
@@ -1787,6 +1824,7 @@ export function InputBox({
       textInput.value,
       conversationReferences,
       draftKey,
+      workerTaskId,
       attachmentUploads,
       invalidateDraftSaveTimer,
       onSubmit,
@@ -1909,7 +1947,10 @@ export function InputBox({
           runInputInFlight.current = true;
           setRunInputSending(true);
           try {
-            await onBusySubmit(message.text, runInputMode, files);
+            // Run Inputs scopes its IDs to a run. Worker Queue and Send must
+            // use the same task endpoint even when streaming changes mid-retry.
+            if (managedWorkerMode) await submitThreadMessage(message);
+            else await onBusySubmit(message.text, runInputMode, files);
             return;
           } finally {
             runInputInFlight.current = false;

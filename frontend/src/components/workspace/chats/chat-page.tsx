@@ -461,12 +461,7 @@ export default function ChatPage() {
   // not start a run in the abandoned conversation, and a late worker
   // receipt must not rewrite the new URL or clear the new composer.
   const submissionEpochRef = useRef(0);
-  const workerFollowUp = useRef<{
-    content: string;
-    requestId: string;
-    onSent?: () => void;
-    pending: boolean;
-  } | null>(null);
+  const workerFollowUp = useRef<Promise<unknown> | null>(null);
   const [workerFollowUpBusy, setWorkerFollowUpBusy] = useState(false);
   useEffect(() => {
     setWorkerFollowUpBusy(false);
@@ -474,7 +469,7 @@ export default function ChatPage() {
       submissionEpochRef.current += 1;
       workerFollowUp.current = null;
     };
-  }, [threadId, projectParam, workerTask?.task.id]);
+  }, [threadId, projectParam, workerTask?.task.id, user?.id]);
 
   const [workerReplyBusy, setWorkerReplyBusy] = useState(false);
   const workerReplyAttempts = useRef(
@@ -550,37 +545,31 @@ export default function ChatPage() {
       const submissionEpoch = submissionEpochRef.current;
       setModelChoiceSummary("");
       if (isManagedWorkerThread) {
-        const previous = workerFollowUp.current;
         if (
           !canCreateRuns ||
           !workerTask ||
           workerTask.waiting_for_input ||
-          previous?.pending
+          workerFollowUp.current
         ) {
           throw new Error("Worker follow-up is unavailable");
         }
-        // A lost response can still mean the task queued this exact input.
-        const attempt = {
+        const attempt = submitCoordinationInput(workerTask.task.id, {
           content: message.text,
-          requestId:
-            previous?.content === message.text ? previous.requestId : uuid(),
-          onSent: options?.onSent,
-          pending: true,
-        };
+          requestId: options?.workerRequestId ?? uuid(),
+        });
         workerFollowUp.current = attempt;
         setWorkerFollowUpBusy(true);
         try {
-          await submitCoordinationInput(workerTask.task.id, {
-            content: attempt.content,
-            requestId: attempt.requestId,
-          });
+          await attempt;
         } catch (error) {
           if (workerFollowUp.current === attempt)
             toast.error(t.coordinationTasks.actionFailed);
           throw error;
         } finally {
-          attempt.pending = false;
-          if (workerFollowUp.current === attempt) setWorkerFollowUpBusy(false);
+          if (workerFollowUp.current === attempt) {
+            workerFollowUp.current = null;
+            setWorkerFollowUpBusy(false);
+          }
           refreshWorkerTasks();
           invalidateWorkerThreadQueries(queryClient, threadId);
         }
@@ -589,7 +578,6 @@ export default function ChatPage() {
           options?.onSent?.();
           throw new Error("thread-submission-stale");
         }
-        workerFollowUp.current = null;
         onSent();
         return;
       }
@@ -742,17 +730,6 @@ export default function ChatPage() {
       workerTask,
     ],
   );
-
-  function queueWorkerInput(text: string) {
-    const previous = workerFollowUp.current;
-    // A lost receipt can be followed by a stream rejoin. Run Inputs uses
-    // a different idempotency key, so retry the original task input.
-    if (previous?.content === text) {
-      return handleSubmit({ text, files: [] }, { onSent: previous.onSent });
-    }
-    workerFollowUp.current = null;
-    return sendInput(text, "queue", []);
-  }
 
   async function handleSubmitHumanInput(
     request: HumanInputRequest,
@@ -1197,6 +1174,7 @@ export default function ChatPage() {
                           isWelcomeMode={isWelcomeMode}
                           threadId={threadId}
                           managedWorkerMode={isManagedWorkerThread}
+                          workerTaskId={workerTask?.task.id}
                           projectId={
                             isManagedWorkerThread
                               ? undefined
@@ -1276,9 +1254,7 @@ export default function ChatPage() {
                             canSendInput &&
                             canCreateRuns &&
                             !workerTask?.waiting_for_input
-                              ? isManagedWorkerThread
-                                ? queueWorkerInput
-                                : sendInput
+                              ? sendInput
                               : undefined
                           }
                           onStop={handleStop}

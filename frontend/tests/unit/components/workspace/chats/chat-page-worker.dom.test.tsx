@@ -641,15 +641,14 @@ it("queues only text from the active managed worker composer", async () => {
   fireEvent.change(input, { target: { value: "Include 2025" } });
   fireEvent.click(queue);
   await waitFor(() =>
-    expect(mocks.sendInput).toHaveBeenCalledExactlyOnceWith(
-      "Include 2025",
-      "queue",
-      [],
-    ),
+    expect(submit).toHaveBeenCalledExactlyOnceWith({
+      content: "Include 2025",
+      request_id: expect.any(String),
+    }),
   );
   await waitFor(() => expect(input.value).toBe(""));
   expect(mocks.sendMessage).not.toHaveBeenCalled();
-  expect(submit).not.toHaveBeenCalled();
+  expect(mocks.sendInput).not.toHaveBeenCalled();
 });
 
 it("restores attachments, mentions, and Steer and Queue after a worker lookup returns 404", async () => {
@@ -1245,6 +1244,55 @@ it("queues a follow-up when the worker pauses before the page sees the interrupt
   expect(mocks.sendMessage).not.toHaveBeenCalled();
   expect(mocks.sendInput).not.toHaveBeenCalled();
   await waitFor(() => expect(replyInput().value).toBe(""));
+  expect(workerDraft(threadId)).toBeNull();
+});
+
+it("restores the unacknowledged request ID with the worker draft after reopening", async () => {
+  const threadId = "coord-worker-review";
+  const submit = mockWorkerInputs(task(threadId)).mockRejectedValueOnce(
+    new Error("Lost receipt"),
+  );
+  const view = showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  fireEvent.change(composer(), { target: { value: "Verify totals" } });
+  await act(async () => fireEvent.click(send()));
+  view.unmount();
+  expect(workerDraft(threadId)?.text).toBe("Verify totals");
+
+  showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  await waitFor(() => expect(composer().value).toBe("Verify totals"));
+  await act(async () => fireEvent.click(send()));
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+  expect(workerDraft(threadId)).toBeNull();
+});
+
+it("retries a lost queue receipt under the same task input ID after streaming ends", async () => {
+  const threadId = "coord-worker-review";
+  const client = new QueryClient();
+  const item = task(threadId, false, "running");
+  mocks.streaming = true;
+  const submit = mockWorkerInputs(item).mockRejectedValueOnce(
+    new Error("Lost receipt"),
+  );
+  showChat(threadId, client);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  fireEvent.change(composer(), { target: { value: "Verify totals" } });
+  const queue = screen.getByRole("button", { name: enUS.inputBox.queueMode });
+  await act(async () => fireEvent.click(queue));
+  expect(composer().value).toBe("Verify totals");
+
+  mocks.streaming = false;
+  item.task.status = "succeeded";
+  await act(async () => {
+    await client.refetchQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY });
+  });
+  await waitFor(() => expect(send().disabled).toBe(false));
+  await act(async () => fireEvent.click(send()));
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+  expect(mocks.sendInput).not.toHaveBeenCalled();
   expect(workerDraft(threadId)).toBeNull();
 });
 

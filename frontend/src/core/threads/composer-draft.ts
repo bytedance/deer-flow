@@ -13,6 +13,7 @@ const COMPOSER_DRAFT_PREFIX = "deerflow:composer-draft:v1";
 export type ComposerDraft = {
   text: string;
   skillName: string | null;
+  workerInput?: { taskId: string; requestId: string };
   conversationReferences?: ConversationReference[];
   suggestionPlaceholder?: SuggestionTemplatePlaceholder;
 };
@@ -69,6 +70,7 @@ export function readComposerDraft(
       skillName?: unknown;
       conversationReferences?: unknown;
       suggestionPlaceholder?: unknown;
+      workerInput?: { taskId?: unknown; requestId?: unknown };
     };
     if (
       parsed.version !== COMPOSER_DRAFT_VERSION ||
@@ -100,6 +102,16 @@ export function readComposerDraft(
     return {
       ...(references.length ? { conversationReferences: references } : {}),
       ...(suggestionPlaceholder ? { suggestionPlaceholder } : {}),
+      ...(typeof parsed.workerInput?.taskId === "string" &&
+      typeof parsed.workerInput.requestId === "string" &&
+      parsed.workerInput.requestId
+        ? {
+            workerInput: {
+              taskId: parsed.workerInput.taskId,
+              requestId: parsed.workerInput.requestId,
+            },
+          }
+        : {}),
       text: parsed.text,
       skillName: parsed.skillName,
     };
@@ -132,6 +144,7 @@ export function writeComposerDraft(
         version: COMPOSER_DRAFT_VERSION,
         text: draft.text,
         skillName: draft.skillName,
+        workerInput: draft.workerInput,
         ...(draft.conversationReferences?.length
           ? { conversationReferences: draft.conversationReferences }
           : {}),
