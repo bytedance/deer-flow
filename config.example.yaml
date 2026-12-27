@@ -3239,9 +3239,9 @@ agent_storage:
 # max_concurrent_runs, max_concurrent_runs_per_user, queue_timeout_seconds,
 # min_once_delay_seconds) are restart-required.
 # recursion_limit is read at dispatch and applies to the next scheduled run
-# without a Gateway restart. The default (1000) matches the web UI's
-# interactive budget so scheduled and interactive runs behave identically out
-# of the box. Values above max_recursion_limit are clamped.
+# without a Gateway restart. It is passed as an explicit request value, so it
+# overrides lead_agent.max_turns, the turn budget interactive runs use by
+# default. Values above max_recursion_limit are clamped.
 #
 # Execution slots are shared fairly between task owners. Each owner may hold at
 # most max_concurrent_runs_per_user launching/running scheduled runs (manual
@@ -3278,7 +3278,7 @@ agent_storage:
 #   max_concurrent_runs_per_user: 2  # Per-owner cap (0 = off); never more than max_concurrent_runs
 #   queue_timeout_seconds: 3600  # Maximum durable queue wait before an occurrence fails
 #   min_once_delay_seconds: 60   # Floor for one-time run_at offset and interval every_seconds
-#   recursion_limit: 1000        # LangGraph super-step cap for scheduled runs (matches the web UI)
+#   recursion_limit: 1000        # LangGraph super-step cap for scheduled runs (overrides lead_agent.max_turns)
 scheduler:
   enabled: false
   tool_enabled: false          # Offer schedule tools to authorized Gateway conversations

@@ -216,7 +216,9 @@ call plus the tools it runs). The runtime converts it into super-steps from the
 middleware chain the run actually assembled, so built-in, config-declared and
 extension middlewares are counted. It also enforces the turn budget at the model
 boundary: a looping model stops before starting a model call beyond
-`max_turns`, while a final response still runs its exit hooks. Set
+`max_turns`, while a final response still runs its exit hooks. The budget
+belongs to the run: a Goal continuation is a separate graph invocation on the
+same run and spends the same budget, and a new run starts from a fresh one. Set
 `lead_agent.max_turns: null` to disable the turn budget.
 
 Precedence:
@@ -236,7 +238,7 @@ Precedence:
 All fields are read per run, so changes apply to the next request without a
 Gateway restart. Unmigrated configs that customize `recursion_limit` or
 `max_recursion_limit` and omit `lead_agent.max_turns` load with the turn budget
-disabled (`max_turns: null`), matching the v71 upgrade migration, so their raw
+disabled (`max_turns: null`), matching the v72 upgrade migration, so their raw
 limits keep governing until the operator sets `lead_agent.max_turns` explicitly.
 
 A run that reaches its limit ends with status `error` and
@@ -251,6 +253,16 @@ precedence. The GitHub channel instead uses `250`, or a higher
 Scheduled-task launches use `scheduler.recursion_limit` (default `1000`) as a
 raw super-step override. Embedded `DeerFlowClient` runs retain their own
 defaults and per-call options.
+
+**Upgrade note (behavior change):** every run that sends no explicit
+`recursion_limit` now gets the `lead_agent.max_turns` budget (default 50 turns).
+The Web UI used to send a hard-coded `1000` super-steps (about 55–60 turns). IM
+channels without a channel default and API callers that omitted the field used to get
+the top-level `recursion_limit` (default `100`, about 6 turns); they now also run up
+to 50 turns. To keep a raw budget for them, set `lead_agent.max_turns: null`.
+Runs launched from inside a run (`start_background_task`, batch continuations) resolve
+their own budget the same way, and inherit `recursion_limit` only when the parent run
+carried an explicit request value.
 
 ### Models
 
@@ -966,7 +978,7 @@ Notes:
 - A manual trigger remains explicit even while the recurring schedule is paused: it may wait in the durable queue and run later, while the task itself stays paused. Transitioning an enabled task to paused still cancels its waiting occurrence atomically.
 - Queue admission, PATCH/resume, pause, and delete serialize on the parent task row. Per-thread FIFO spans all active states, so an older `launching` or `running` occurrence blocks a newer queued occurrence on the same reused thread as well as an older `queued` occurrence.
 - Multi-instance reconciliation uses the run ownership lease: a live peer run is preserved, an expired lease is atomically taken over before its scheduled row is interrupted, and a stale Pod cannot overwrite a newer Pod's parent-task bookkeeping.
-- `recursion_limit` is the LangGraph super-step cap for scheduler-launched runs (default 1000, matching the web UI's interactive budget). Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
+- `recursion_limit` is the raw LangGraph super-step cap for scheduler-launched runs (default 1000). It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
 - Poller fields (`enabled`, `multi_instance`, `poll_interval_seconds`, `lease_seconds`, `max_concurrent_runs`, `max_concurrent_runs_per_user`, `queue_timeout_seconds`, `min_once_delay_seconds`) are restart-required; edits need a Gateway restart.
 - **Upgrade note (behavior change):** one owner now runs at most 2 scheduled runs at a time by default (before, up to `max_concurrent_runs`). Set `scheduler.max_concurrent_runs_per_user: 0` to restore the old behavior; the drain stays fair to owners either way.
 - **Upgrade note:** before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either run the scheduler on exactly one Gateway worker or enable `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The startup gate now rejects the unsafe combination instead of allowing it to start silently.

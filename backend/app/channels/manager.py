@@ -92,12 +92,13 @@ IN_PROCESS_CACHE_MAX_ENTRIES = 4096
 MAX_CHANNEL_AGENT_LIST_ITEMS = 50
 MAX_CHANNEL_AGENT_DESCRIPTION_CHARS = 120
 
-# No lead-agent recursion budget here: like Gateway API runs, IM runs get
-# the Gateway's configured top-level ``recursion_limit`` (clamped by
-# ``max_recursion_limit``) unless a session ``config.recursion_limit`` sets
-# one. The budget counts lead-graph super-steps only: a `task()` dispatch runs
-# the whole subagent inside ONE lead tools-node step, and subagents enforce
-# their own limit via `subagents.max_turns` (see SubagentExecutor).
+# No recursion limit is set here: like Gateway API runs, IM runs get the
+# ``lead_agent.max_turns`` budget unless a session ``config.recursion_limit``
+# or a channel run policy sets an explicit raw limit (clamped by
+# ``max_recursion_limit``). The budget counts lead-graph super-steps only: a
+# `task()` dispatch runs the whole subagent inside ONE lead tools-node step,
+# and subagents enforce their own limit via `subagents.max_turns` (see
+# SubagentExecutor).
 DEFAULT_RUN_CONFIG: dict[str, Any] = {}
 DEFAULT_RUN_CONTEXT: dict[str, Any] = {
     "thinking_enabled": True,
