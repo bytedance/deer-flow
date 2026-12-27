@@ -38,5 +38,8 @@ def selected_mcp_server_names(selected: list[str], config: ExtensionsConfig) -> 
 def filter_mcp_plugins(tools: list[Any], selected: list[str] | None, config: ExtensionsConfig) -> list[Any]:
     if selected is None:
         return tools
-    servers = selected_mcp_server_names(selected, config)
+    return filter_mcp_server_names(tools, selected_mcp_server_names(selected, config))
+
+
+def filter_mcp_server_names(tools: list[Any], servers: set[str] | frozenset[str]) -> list[Any]:
     return [tool for tool in tools if not is_mcp_tool(tool) or (get_mcp_source(tool) or {}).get("server_name") in servers]

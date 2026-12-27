@@ -149,6 +149,107 @@ def test_direct_fallback_replaces_same_message_without_remove_or_jump():
     assert not isinstance(replacement, RemoveMessage)
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "ask_clarification",
+                "request_id": "req-1",
+                "response_kind": "text",
+                "value": "Use inches",
+            },
+            id="text",
+        ),
+        pytest.param(
+            {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "ask_clarification",
+                "request_id": "req-1",
+                "response_kind": "option",
+                "option_id": "inches",
+                "value": "Use inches",
+            },
+            id="option",
+        ),
+    ],
+)
+def test_hidden_human_input_response_starts_current_turn_for_fallback(response: dict[str, Any]):
+    middleware = TerminalResponseMiddleware()
+    empty = AIMessage(content="", response_metadata={"finish_reason": "stop"})
+    state = {
+        "messages": [
+            HumanMessage(
+                content="Use inches",
+                additional_kwargs={"hide_from_ui": True, "human_input_response": response},
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call-write", "name": "write_file", "args": {}}],
+            ),
+            ToolMessage(content="OK", tool_call_id="call-write"),
+            empty,
+        ]
+    }
+
+    result = middleware.after_model(state, _runtime())
+
+    assert result is not None
+    replacement = result["messages"][0]
+    assert "returned no final response" in str(replacement.content)
+    assert replacement.additional_kwargs["deerflow_error_fallback"] is True
+
+
+def test_tool_result_before_latest_human_input_response_does_not_trigger_fallback():
+    middleware = TerminalResponseMiddleware()
+    response = {
+        "version": 1,
+        "kind": "human_input_response",
+        "source": "ask_clarification",
+        "request_id": "req-2",
+        "response_kind": "text",
+        "value": "Use inches",
+    }
+    state = {
+        "messages": [
+            HumanMessage(content="Check the status"),
+            ToolMessage(content="tool completed", tool_call_id="call-1"),
+            HumanMessage(
+                content="Use inches",
+                additional_kwargs={"hide_from_ui": True, "human_input_response": response},
+            ),
+            AIMessage(content="", response_metadata={"finish_reason": "stop"}),
+        ]
+    }
+
+    assert middleware.after_model(state, _runtime()) is None
+
+
+def test_hidden_message_without_human_input_response_does_not_move_turn_boundary():
+    middleware = TerminalResponseMiddleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Check the status"),
+            ToolMessage(content="tool completed", tool_call_id="call-1"),
+            HumanMessage(
+                content="injected context",
+                additional_kwargs={"hide_from_ui": True},
+            ),
+            AIMessage(content="", response_metadata={"finish_reason": "stop"}),
+        ]
+    }
+
+    result = middleware.after_model(state, _runtime())
+
+    assert result is not None
+    replacement = result["messages"][0]
+    assert "returned no final response" in str(replacement.content)
+    assert replacement.additional_kwargs["deerflow_error_fallback"] is True
+
+
 def test_empty_response_without_tool_result_is_not_handled_by_terminal_guard():
     middleware = TerminalResponseMiddleware()
     message = AIMessage(content="", response_metadata={"finish_reason": "stop"})

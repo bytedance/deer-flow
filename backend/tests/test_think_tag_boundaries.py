@@ -81,7 +81,7 @@ def test_suggestions_parser_preserves_unrelated_tag_inside_json() -> None:
     assert suggestions._parse_json_string_list(text) == ["How does <think-tank> work?", "What next?"]
 
 
-def test_generate_suggestions_keeps_questions_with_unrelated_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_generate_suggestions_keeps_unrelated_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(suggestions, "get_current_user_from_request", AsyncMock(return_value=SimpleNamespace()))
     monkeypatch.setattr(suggestions, "authorize_model_use", lambda *_args, **_kwargs: None)
     invoke = AsyncMock(return_value='<think>choose questions</think>\n["How does <think-tank> work?", "What next?"]')
@@ -89,12 +89,12 @@ def test_generate_suggestions_keeps_questions_with_unrelated_tags(monkeypatch: p
     result = asyncio.run(
         suggestions.generate_suggestions.__wrapped__(
             "thread-tags",
-            suggestions.SuggestionsRequest(messages=[suggestions.SuggestionMessage(role="user", content="Explain custom HTML tags")], n=2),
+            suggestions.SuggestionsRequest(messages=[suggestions.SuggestionMessage(role="user", content="Explain custom HTML tags")]),
             request=None,
-            config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True, max_suggestions=2)),
+            config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True)),
         )
     )
-    assert result.suggestions == ["How does <think-tank> work?", "What next?"]
+    assert result.suggestions == ["How does <think-tank> work?"]
     invoke.assert_awaited_once()
 
 

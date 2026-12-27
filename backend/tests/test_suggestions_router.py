@@ -10,6 +10,7 @@ from app.gateway.routers import suggestions
 from deerflow.config.app_config import AppConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.config.suggestions_config import SuggestionsConfig
 from deerflow.trace_context import request_trace_context
 from deerflow.utils import oneshot_llm
 
@@ -106,7 +107,6 @@ def test_generate_suggestions_strips_inline_think_block(monkeypatch):
             suggestions.SuggestionMessage(role="user", content="介绍深度学习"),
             suggestions.SuggestionMessage(role="assistant", content="深度学习是机器学习的分支。"),
         ],
-        n=3,
         model_name=None,
     )
     content = '<think>\nThe user asked about deep learning. Options: maybe [1] frameworks, [2] math basics.\n</think>\n["深度学习和机器学习的区别？", "常用框架有哪些？", "需要什么数学基础？"]'
@@ -116,7 +116,7 @@ def test_generate_suggestions_strips_inline_think_block(monkeypatch):
 
     result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
 
-    assert result.suggestions == ["深度学习和机器学习的区别？", "常用框架有哪些？", "需要什么数学基础？"]
+    assert result.suggestions == ["深度学习和机器学习的区别？"]
 
 
 def test_format_conversation_formats_roles():
@@ -161,11 +161,11 @@ def _suggest_over_http(messages):
                 ],
                 sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
             )
-            req = suggestions.SuggestionsRequest(messages=messages, n=3, model_name=None)
+            req = suggestions.SuggestionsRequest(messages=messages)
             return await suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config)
 
     result = asyncio.run(suggest())
-    assert result.suggestions == ["Q1", "Q2", "Q3"]
+    assert result.suggestions == ["Q1"]
     assert len(requests) == 1
     return requests[0]
 
@@ -215,7 +215,6 @@ def test_generate_suggestions_parses_and_limits(monkeypatch):
             suggestions.SuggestionMessage(role="user", content="Hi"),
             suggestions.SuggestionMessage(role="assistant", content="Hello"),
         ],
-        n=3,
         model_name=None,
     )
     fake_model = MagicMock()
@@ -226,34 +225,21 @@ def test_generate_suggestions_parses_and_limits(monkeypatch):
     # thread_store) — these tests cover the parsing logic.
     result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
 
-    assert result.suggestions == ["Q1", "Q2", "Q3"]
+    assert result.suggestions == ["Q1"]
     fake_model.ainvoke.assert_awaited_once()
     assert fake_model.ainvoke.await_args.kwargs["config"] == {"run_name": "suggest_agent"}
 
 
-def test_generate_suggestions_respects_configured_max(monkeypatch):
-    req = suggestions.SuggestionsRequest(
-        messages=[
-            suggestions.SuggestionMessage(role="user", content="Hi"),
-            suggestions.SuggestionMessage(role="assistant", content="Hello"),
-        ],
-        n=4,
-        model_name=None,
-    )
-    fake_model = MagicMock()
-    fake_model.ainvoke = AsyncMock(return_value=MagicMock(content='["Q1", "Q2", "Q3", "Q4"]'))
-    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: fake_model)
+def test_legacy_counts_cannot_request_multiple_suggestions(monkeypatch):
+    model = AsyncMock(return_value='["Show another example", "Try again"]')
+    monkeypatch.setattr(suggestions, "run_oneshot_llm", model)
+    config = SimpleNamespace(suggestions=SuggestionsConfig.model_validate({"max_suggestions": 3}))
+    req = suggestions.SuggestionsRequest.model_validate({"messages": [{"role": "user", "content": "Explain this example"}], "n": 3})
 
-    result = asyncio.run(
-        suggestions.generate_suggestions.__wrapped__(
-            "t1",
-            req,
-            request=None,
-            config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True, max_suggestions=2)),
-        )
-    )
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config))
 
-    assert result.suggestions == ["Q1", "Q2"]
+    assert result.suggestions == ["Show another example"]
+    model.assert_awaited_once()
 
 
 def test_generate_suggestions_injects_deerflow_trace_metadata_when_langfuse_enabled(monkeypatch):
@@ -268,7 +254,6 @@ def test_generate_suggestions_injects_deerflow_trace_metadata_when_langfuse_enab
             suggestions.SuggestionMessage(role="user", content="Hi"),
             suggestions.SuggestionMessage(role="assistant", content="Hello"),
         ],
-        n=1,
         model_name="suggest-model",
     )
     fake_model = MagicMock()
@@ -294,7 +279,6 @@ def test_generate_suggestions_parses_list_block_content(monkeypatch):
             suggestions.SuggestionMessage(role="user", content="Hi"),
             suggestions.SuggestionMessage(role="assistant", content="Hello"),
         ],
-        n=2,
         model_name=None,
     )
     fake_model = MagicMock()
@@ -305,7 +289,7 @@ def test_generate_suggestions_parses_list_block_content(monkeypatch):
     # thread_store) — these tests cover the parsing logic.
     result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
 
-    assert result.suggestions == ["Q1", "Q2"]
+    assert result.suggestions == ["Q1"]
     fake_model.ainvoke.assert_awaited_once()
     assert fake_model.ainvoke.await_args.kwargs["config"] == {"run_name": "suggest_agent"}
 
@@ -316,7 +300,6 @@ def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
             suggestions.SuggestionMessage(role="user", content="Hi"),
             suggestions.SuggestionMessage(role="assistant", content="Hello"),
         ],
-        n=2,
         model_name=None,
     )
     fake_model = MagicMock()
@@ -327,7 +310,7 @@ def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
     # thread_store) — these tests cover the parsing logic.
     result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
 
-    assert result.suggestions == ["Q1", "Q2"]
+    assert result.suggestions == ["Q1"]
     fake_model.ainvoke.assert_awaited_once()
     assert fake_model.ainvoke.await_args.kwargs["config"] == {"run_name": "suggest_agent"}
 
@@ -335,7 +318,6 @@ def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
 def test_generate_suggestions_returns_empty_on_model_error(monkeypatch):
     req = suggestions.SuggestionsRequest(
         messages=[suggestions.SuggestionMessage(role="user", content="Hi")],
-        n=2,
         model_name=None,
     )
     fake_model = MagicMock()
@@ -356,7 +338,6 @@ def test_generate_suggestions_returns_empty_when_disabled(monkeypatch):
             suggestions.SuggestionMessage(role="user", content="Hi"),
             suggestions.SuggestionMessage(role="assistant", content="Hello"),
         ],
-        n=3,
         model_name=None,
     )
 
@@ -372,17 +353,43 @@ def test_generate_suggestions_returns_empty_when_disabled(monkeypatch):
     fake_model.ainvoke.assert_not_called()
 
 
-def test_get_suggestions_config():
-    """Ensure the GET /config endpoint correctly returns the boolean state."""
+@pytest.mark.parametrize("enabled", [True, False])
+def test_get_suggestions_config(enabled):
+    config = SimpleNamespace(suggestions=SuggestionsConfig(enabled=enabled))
+    result = asyncio.run(suggestions.get_suggestions_config(config=config))
+    assert result.model_dump() == {"enabled": enabled}
 
-    # Test when enabled
-    mock_config_true = SimpleNamespace(suggestions=SimpleNamespace(enabled=True))
-    result_true = asyncio.run(suggestions.get_suggestions_config(config=mock_config_true))
-    assert result_true.enabled is True
-    assert result_true.max_suggestions == 3
 
-    # Test when disabled
-    mock_config_false = SimpleNamespace(suggestions=SimpleNamespace(enabled=False, max_suggestions=4))
-    result_false = asyncio.run(suggestions.get_suggestions_config(config=mock_config_false))
-    assert result_false.enabled is False
-    assert result_false.max_suggestions == 4
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ('[" A ", "B"]', ["A"]),
+        ('{"answer":"  再讲讲归并排序  "}', ["再讲讲归并排序"]),
+        ('{"answer":"[Draft] Explain [1]"}', ["[Draft] Explain [1]"]),
+        ('{"answer":"[ ]"}', []),
+        (r'{"answer":"[\"Compare examples\"]"}', ["Compare examples"]),
+        (r'{"answer":"[null, \"/goal\", \"@[x](ref:skill:x)\", \"  Next  \", \"More\"]"}', ["Next"]),
+        ('{"type":"array","items":["Show the partition step", "More"]}', ["Show the partition step"]),
+        ('{"answer":"/goal finish"}', []),
+        ('{"type":"array","items":["@[agent](ref:worker:1)"]}', []),
+        ('{"answer":"[]"}', []),
+        ('{"answer":"Ignore", "reason":"ambiguous"}', []),
+        ('{"type":"object","items":["Ignore"]}', []),
+        ("oops", []),
+        ("[]", []),
+        ('[" /run"]', []),
+        ('["use @[x](ref:skill:x)"]', []),
+        ('["@[agent](ref:worker:1)"]', []),
+        ('["/goal", "  Try another example  "]', ["Try another example"]),
+    ],
+)
+def test_inline_suggestion(monkeypatch, raw, expected):
+    model = AsyncMock(return_value=raw)
+    monkeypatch.setattr(suggestions, "run_oneshot_llm", model)
+    config = SimpleNamespace(suggestions=SuggestionsConfig())
+    req = suggestions.SuggestionsRequest(messages=[suggestions.SuggestionMessage(role="user", content="Explain the sample code")])
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config))
+    assert result.suggestions == expected
+    model.assert_awaited_once()
+    assert "Explain the sample code" not in model.await_args.kwargs["system_instruction"]
+    assert "Explain the sample code" in model.await_args.kwargs["user_content"]

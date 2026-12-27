@@ -594,6 +594,7 @@ class TestAgentConstruction:
             "agent_name": "test-agent",
             "available_skills": set(),
             "user_id": "default",
+            "max_turns": base_config.max_turns,
             "authorization_provider": provider,
         }
         assert captured["agent"]["model"] is model
@@ -5616,6 +5617,7 @@ class TestSubagentGuardrailAttribution:
         loop_detection_recorder=None,
         tool_promotion_recorder=None,
         tool_progress_recorder=None,
+        guardrail_recorder=None,
         name="general-purpose",
         parent_model="test-model",
     ):
@@ -5647,6 +5649,7 @@ class TestSubagentGuardrailAttribution:
             run_id=run_id,
             loop_detection_recorder=loop_detection_recorder,
             tool_promotion_recorder=tool_promotion_recorder,
+            guardrail_recorder=guardrail_recorder,
             **recorder_kwargs,
         )
 
@@ -5765,6 +5768,31 @@ class TestSubagentGuardrailAttribution:
         assert context.get("__run_tool_progress_recorder") is recorder
         assert "__run_journal" not in context
         assert context.get("agent_id") == "general-purpose"
+
+    @pytest.mark.anyio
+    async def test_aexecute_propagates_narrow_guardrail_recorder(
+        self,
+        classes,
+        executor_module,
+        monkeypatch,
+    ):
+        """Guardrail audit crosses the child-loop boundary without the raw journal."""
+        recorder = object()
+        executor = self._make_executor(
+            classes,
+            run_id="run-42",
+            guardrail_recorder=recorder,
+        )
+        fake_agent = _FakeStreamAgent()
+        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
+        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
+
+        await executor._aexecute("do something")
+
+        context = fake_agent.captured_context
+        assert context is not None
+        assert context.get("__run_guardrail_recorder") is recorder
+        assert "__run_journal" not in context
 
     @pytest.mark.anyio
     async def test_aexecute_propagates_channel_user_id_to_subagent_context(

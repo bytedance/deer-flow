@@ -12,25 +12,28 @@ current head (which has no siblings) and the run proceeds linearly.
 from __future__ import annotations
 
 import asyncio
+import operator
 from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
+from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Overwrite
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, Overwrite, Send
 
-from deerflow.agents.thread_state import merge_message_writes
+from deerflow.agents.thread_state import merge_message_writes, merge_viewed_images
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
 from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.schemas import RunStatus
-from deerflow.runtime.runs.worker import RunContext, _checkpoint_thread_lock, _linearize_delta_checkpoint_resume, run_agent
+from deerflow.runtime.runs.worker import RollbackPoint, RunContext, _checkpoint_thread_lock, _linearize_delta_checkpoint_resume, _pending_tool_updates, run_agent
 
 pytestmark = pytest.mark.anyio
 
@@ -546,3 +549,118 @@ async def test_unmaterializable_resume_state_fails_closed():
             thread_id="thread-1",
             run_id="run-1",
         )
+
+
+class _ToolUpdates(TypedDict):
+    viewed_images: Annotated[dict, merge_viewed_images]
+    history: Annotated[list[str], operator.add]
+    marker: str
+    source: str
+
+
+class _FullTools(_FullChannelState, _ToolUpdates):
+    pass
+
+
+class _DeltaTools(_DeltaChannelState, _ToolUpdates):
+    pass
+
+
+@pytest.mark.parametrize(("mode", "schema"), [("full", _FullTools), ("delta", _DeltaTools)])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("as_dict", [False, True])
+async def test_fresh_input_preserves_completed_tool_writes_without_restarting_tools(mode, schema, partial, as_dict):
+    """Fail the step before the next checkpoint, then submit a normal follow-up."""
+    saver = InMemorySaver()
+    config = _run_config("interrupted-tools")
+    calls = []
+    seen = []
+    images = {"demo.png": {"mime_type": "image/png"}}
+
+    def route(state):
+        if isinstance(state["messages"][-1], HumanMessage):
+            return "answer"
+        return [Send("tools", [call]) for call in state["messages"][-1].tool_calls]
+
+    first_saved = asyncio.Event()
+    save_writes = saver.aput_writes
+
+    async def track_writes(config, writes, task_id, task_path=""):
+        await save_writes(config, writes, task_id, task_path)
+        if any(channel == "messages" and isinstance(value, list) and value and isinstance(value[0], (ToolMessage, dict)) for channel, value in writes):
+            first_saved.set()
+
+    @tool
+    async def read(key: Annotated[str, InjectedToolCallId]) -> Command:
+        """Return a receipt and state updates for the current call."""
+        calls.append(key)
+        if partial and key == "b":
+            await asyncio.wait_for(first_saved.wait(), timeout=5)
+            raise RuntimeError("tool interrupted")
+        receipt = {"content": "Successfully read image" if key == "a" else "failed", "tool_call_id": key, "id": "result-" + key, "status": "success" if key == "a" else "error"}
+        update = {"messages": [{"role": "tool", **receipt} if as_dict else ToolMessage(**receipt)], "history": [key]}
+        if key == "a":
+            update.update(viewed_images=images, marker="previous", source="tool")
+        return Command(update=update)
+
+    def answer(state):
+        seen.append(state)
+        return {"messages": [AIMessage(content="done", id="answer")]}
+
+    builder = StateGraph(schema)
+    builder.add_node("tools", ToolNode([read], handle_tool_errors=False))
+    builder.add_node("answer", answer)
+    builder.set_conditional_entry_point(route)
+    graph = builder.compile(checkpointer=saver)
+    save = saver.aput
+
+    async def fail_before_commit(config, checkpoint, metadata, new_versions):
+        if metadata["step"] == 1:
+            raise RuntimeError("checkpoint interrupted")
+        return await save(config, checkpoint, metadata, new_versions)
+
+    ai = AIMessage(content="", id="batch", tool_calls=[{"id": k, "name": "read", "args": {}} for k in ("a", "b")])
+    with (
+        patch.object(saver, "aput", fail_before_commit),
+        patch.object(saver, "aput_writes", track_writes),
+        pytest.raises(RuntimeError, match="tool interrupted" if partial else "checkpoint interrupted"),
+    ):
+        await graph.ainvoke({"messages": [ai], "history": ["prior"]}, config, durability="sync")
+
+    expected = ["batch", "result-a"] if partial else ["batch", "result-a", "result-b"]
+    before = await graph.aget_state(config)
+    assert _ids(before) == expected
+    assert before.values["viewed_images"] == images
+    assert before.values["history"] == (["prior", "a"] if partial else ["prior", "a", "b"])
+    manager = RunManager()
+    record = await manager.create("interrupted-tools")
+    await run_agent(
+        SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock()),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=saver, checkpoint_channel_mode=mode),
+        agent_factory=lambda *, config: graph,
+        graph_input={"messages": [HumanMessage(content="status?", id="question")], "marker": "current"},
+        config=_run_config("interrupted-tools"),
+        stream_modes=["values"],
+    )
+    assert record.status == RunStatus.success
+    assert sorted(calls) == ["a", "b"]
+    (answer_input,) = seen
+    assert [m.id for m in answer_input["messages"]] == [*expected, "question"]
+    after = await graph.aget_state(config)
+    assert _ids(after) == [*expected, "question", "answer"]
+    for values in (answer_input, after.values):
+        assert values["viewed_images"] == images
+        assert values["history"] == before.values["history"]
+        assert values["marker"] == "current"
+        assert values["source"] == "tool"
+
+
+def test_malformed_pending_messages_do_not_hide_valid_tool_results():
+    batch = AIMessage(content="", tool_calls=[{"id": "a", "name": "read", "args": {}}])
+    result = ToolMessage(content="ok", tool_call_id="a", id="result-a")
+    writes = [None, {"role": "tool", "content": "missing call id"}, {"type": "tool", "content": "ok", "tool_call_id": "a", "id": "result-a"}]
+    point = RollbackPoint(config={}, state_values={}, messages=(batch, result), metadata={}, pending_writes=(("task", "messages", writes),))
+
+    assert _pending_tool_updates(point, SimpleNamespace()) == {"messages": [result]}

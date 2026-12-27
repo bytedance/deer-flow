@@ -1117,20 +1117,22 @@ def test_prepare_edit_regenerate_payload_matches_longest_label_and_drops_ambiguo
     assert _edited_kwargs(source, kwargs, replacement_text) == {"extension_mentions": expected}
 
 
-def _edited_kwargs(source: str, source_kwargs: dict, replacement_text: str) -> dict:
+def _edited_kwargs(source: str, source_kwargs: dict, replacement_text: str, *, worker_references: list[dict] | None = None) -> dict:
     from app.gateway.routers import thread_runs
 
     human = HumanMessage(id="human-1", content=source, additional_kwargs=source_kwargs)
     ai = AIMessage(id="ai-1", content="answer v1")
     checkpointer = FakeCheckpointer([_checkpoint("ckpt-ai", [human, ai]), _checkpoint("ckpt-base", [])])
     event_store, run_manager = _answer_run_fixtures()
+    body = thread_runs.EditRegeneratePrepareRequest.model_validate({"human_message_id": human.id, "replacement_text": replacement_text, "worker_references": worker_references})
 
     response = asyncio.run(
         thread_runs._prepare_edit_regenerate_payload(
             "thread-1",
-            "human-1",
-            replacement_text,
+            body.human_message_id,
+            body.replacement_text,
             _request(checkpointer, event_store, run_manager=run_manager),
+            worker_references=body.worker_references,
         )
     )
     return response.input["messages"][0]["additional_kwargs"]
@@ -1420,6 +1422,162 @@ def test_edit_prepare_validates_explicit_spans_and_deduplicates_task_ids():
     )
     edited = _edit_worker_message(_worker_mention_source(), body.replacement_text, worker_references=body.worker_references)
     assert edited["additional_kwargs"]["worker_references"] == [{"task_id": "task-2", "title": "Build", "worker_thread_id": "coord-worker-build", "mention_spans": [{"start": 3, "end": 9}]}]
+
+
+@pytest.mark.parametrize("kind", ["skill", "extension"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "implicit"])
+def test_edit_prepare_drops_removed_skill_or_extension_sharing_surviving_worker_label(kind, explicit):
+    from app.gateway.worker_reference_edits import EditWorkerReference
+
+    ext = {"namespace": "example.team", "provider": "members", "id": "bootstrap", "label": "bootstrap"}
+    source_kwargs = {
+        "skill_references": ["bootstrap"] if kind == "skill" else [],
+        "extension_mentions": [ext] if kind == "extension" else [],
+        "worker_references": [{"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 24, "end": 34}]}],
+    }
+    source_kwargs = {key: value for key, value in source_kwargs.items() if value}
+    human = HumanMessage(content="Use @bootstrap then ask @bootstrap", additional_kwargs=source_kwargs)
+    replacement = "🦌 ask @bootstrap"
+    explicit_refs = [EditWorkerReference(task_id="w1", title="bootstrap", mention_spans=[{"start": 7, "end": 17}])] if explicit else None
+
+    edited = _edit_worker_message(human, replacement, worker_references=explicit_refs)
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 7, "end": 17}]},
+    ]
+    assert "skill_references" not in edited["additional_kwargs"]
+    assert "extension_mentions" not in edited["additional_kwargs"]
+
+
+def test_edit_prepare_excludes_longer_worker_span_but_keeps_surviving_skill_mentions():
+    from app.gateway.worker_reference_edits import EditWorkerReference
+
+    # Deleting @Build skill while keeping @Build Check worker must drop the skill.
+    prefix_human = HumanMessage(
+        content="Run @Build and @Build Check",
+        additional_kwargs={
+            "skill_references": ["Build"],
+            "worker_references": [{"task_id": "w1", "title": "Build Check", "mention_spans": [{"start": 15, "end": 27}]}],
+        },
+    )
+    dropped = _edit_worker_message(
+        prefix_human,
+        "Review @Build Check",
+        worker_references=[EditWorkerReference(task_id="w1", title="Build Check", mention_spans=[{"start": 7, "end": 19}])],
+    )
+    assert "skill_references" not in dropped["additional_kwargs"]
+    assert dropped["additional_kwargs"]["worker_references"] == [
+        {"task_id": "w1", "title": "Build Check", "mention_spans": [{"start": 7, "end": 19}]},
+    ]
+
+    # Bidirectional anchors: deleting the worker keeps the same-named skill,
+    # keeping both preserves both, and a detached same-named worker does not drop the skill.
+    shared_human = HumanMessage(
+        content="Use @bootstrap then ask @bootstrap",
+        additional_kwargs={
+            "skill_references": ["bootstrap"],
+            "worker_references": [{"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 24, "end": 34}]}],
+        },
+    )
+    skill_only = _edit_worker_message(shared_human, "Use @bootstrap", worker_references=[])
+    assert skill_only["additional_kwargs"]["skill_references"] == ["bootstrap"]
+    assert "worker_references" not in skill_only["additional_kwargs"]
+
+    both = _edit_worker_message(
+        shared_human,
+        "🦌 Use @bootstrap then ask @bootstrap",
+        worker_references=[EditWorkerReference(task_id="w1", title="bootstrap", mention_spans=[{"start": 27, "end": 37}])],
+    )
+    assert both["additional_kwargs"]["skill_references"] == ["bootstrap"]
+    assert both["additional_kwargs"]["worker_references"] == [
+        {"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 27, "end": 37}]},
+    ]
+
+    detached_human = HumanMessage(
+        content="Use @bootstrap",
+        additional_kwargs={
+            "skill_references": ["bootstrap"],
+            "worker_references": [{"task_id": "w1", "title": "bootstrap"}],
+        },
+    )
+    detached_kept = _edit_worker_message(detached_human, "Please use @bootstrap", worker_references=[EditWorkerReference(task_id="w1", title="bootstrap")])
+    assert detached_kept["additional_kwargs"]["skill_references"] == ["bootstrap"]
+    assert detached_kept["additional_kwargs"]["worker_references"] == [{"task_id": "w1", "title": "bootstrap"}]
+
+
+@pytest.mark.parametrize("suffix", [" then ask @bootstrap", ""])
+def test_edit_prepare_does_not_bind_a_legacy_worker_to_the_skill(suffix):
+    workers = [{"task_id": "w1", "title": "bootstrap"}]
+    kwargs = {"skill_references": ["bootstrap"], "worker_references": workers}
+    source = f"Use @bootstrap{suffix}"
+    replacement = f"Please use @bootstrap{suffix}"
+    assert _edited_kwargs(source, kwargs, replacement, worker_references=workers) == kwargs
+    assert _edited_kwargs(source, kwargs, replacement) == kwargs
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["omitted", "unspanned"])
+def test_edit_prepare_reserves_longer_legacy_worker_titles_without_assigning_ids(explicit):
+    workers = [{"task_id": task, "title": "Build report"} for task in ("first", "second")]
+    kwargs = {"skill_references": ["Build"], "worker_references": workers}
+    source = "Use @Build then @Build report and @Build report"
+    replacement = "Compare @Build report with @Build report"
+    refs = workers if explicit else None
+    assert _edited_kwargs(source, kwargs, replacement, worker_references=refs) == {"worker_references": workers}
+    assert _edited_kwargs(source, kwargs, f"Use @Build. {replacement}", worker_references=refs) == kwargs
+
+
+@pytest.mark.parametrize("selection", ["explicit", "unspanned", "omitted", "removed"])
+def test_edit_prepare_compares_only_non_worker_mentions_for_shared_extension_labels(selection):
+    workers = [{"task_id": "w1", "title": "Alice"}]
+    members = [_ALICE_LI, _ALICE_WU]
+    kwargs = {"extension_mentions": members, "worker_references": workers}
+    source = "Ask @Alice and @Alice then notify @Alice"
+    for recipients, expected in [("@Alice and @Alice", members), ("@Alice", [])]:
+        text = f"Please ask {recipients}"
+        if selection != "removed":
+            text += " then notify @Alice"
+        refs = workers
+        if selection == "explicit":
+            refs = [{**workers[0], "mention_spans": [{"start": text.rindex("@"), "end": len(text)}]}]
+        elif selection == "removed":
+            refs = []
+        edited = _edited_kwargs(source, kwargs, text, worker_references=None if selection == "omitted" else refs)
+        assert edited.get("worker_references", []) == refs
+        assert edited.get("extension_mentions", []) == expected
+        if selection == "unspanned":
+            placed = {**workers[0], "mention_spans": [{"start": source.rindex("@"), "end": len(source)}]}
+            assert _edited_kwargs(source, {**kwargs, "worker_references": [placed]}, text, worker_references=refs) == edited
+
+
+def test_edit_prepare_reserves_only_the_unplaced_workers_share_of_longer_mentions():
+    worker = {"task_id": "w1", "title": "Alice Chen"}
+    source = "Ask @Alice and @Alice then notify @Alice Chen"
+    placed = {**worker, "mention_spans": [{"start": source.rindex("@"), "end": len(source)}]}
+    kwargs = {"extension_mentions": [_ALICE_LI, _ALICE_WU], "worker_references": [placed]}
+    text = "Ask @Alice Chen and @Alice Chen"
+    edited = _edited_kwargs(source, kwargs, text, worker_references=[worker])
+    assert edited == {"worker_references": [worker]}
+    both = _edited_kwargs(source, kwargs, f"{text} and @Alice", worker_references=[worker])
+    assert both == {**kwargs, "worker_references": [worker]}
+
+
+def test_edit_prepare_handles_a_legacy_worker_and_a_shorter_or_longer_selection():
+    worker = {"task_id": "w1", "title": "Alice Chen"}
+    same_prefix = {"worker_references": [worker], "extension_mentions": [_ALICE_LI]}
+    source = "Ask @Alice Chen and notify @Alice Chen"
+    assert _edited_kwargs(source, same_prefix, f"Please {source}") == same_prefix
+    assert _edited_kwargs(source, same_prefix, "Notify @Alice Chen") == {"worker_references": [worker]}
+
+    short_worker = {"task_id": "w1", "title": "Alice"}
+    longer_member = {"worker_references": [short_worker], "extension_mentions": [_ALICE]}
+    assert _edited_kwargs("Ask @Alice and @Alice Chen", longer_member, "Notify @Alice Chen") == {"extension_mentions": [_ALICE]}
+
+    source = "Ask @Alice Chen then @Alice Chen"
+    start = source.rindex("@")
+    placed = {**short_worker, "mention_spans": [{"start": start, "end": start + 6}]}
+    detached = {"task_id": "w2", "title": "Review"}
+    kwargs = {"worker_references": [placed, detached], "extension_mentions": [_ALICE]}
+    shifted = {**short_worker, "mention_spans": [{"start": start + 7, "end": start + 13}]}
+    assert _edited_kwargs(source, kwargs, f"Please {source}") == {**kwargs, "worker_references": [shifted, detached]}
 
 
 def _first_turn_checkpointer() -> FakeCheckpointer:

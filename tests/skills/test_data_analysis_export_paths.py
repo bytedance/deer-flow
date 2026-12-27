@@ -37,7 +37,7 @@ def assert_export(path, extension, empty=False):
         )
 
 
-def run_cached_export(tmp_path, sources, sql, output):
+def run_cached_export(tmp_path, sources, sql, output, *, encoding="utf-8"):
     # Build the real CSV cache without requiring the optional spatial extension.
     # The subprocess then exercises main's normal cache-hit and export branches.
     temp_dir = tmp_path / "runtime"
@@ -76,10 +76,11 @@ def run_cached_export(tmp_path, sources, sql, output):
             "TMPDIR": str(temp_dir),
             "TEMP": str(temp_dir),
             "TMP": str(temp_dir),
+            "PYTHONIOENCODING": f"{encoding}:strict",
         },
         capture_output=True,
         text=True,
-        encoding="utf-8",
+        encoding=encoding,
         check=False,
         timeout=30,
     )
@@ -116,6 +117,75 @@ def test_cli_exports_basename_from_real_read_only_cache(tmp_path, extension):
     assert_export(tmp_path / output, extension)
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["inspect"],
+        ["query", "--sql", "SELECT * FROM source"],
+        ["summary", "--table", "source"],
+    ],
+    ids=["inspect", "query", "summary"],
+)
+@pytest.mark.parametrize(
+    "encoding, expected",
+    [("cp1252", r"café \u8336 \U0001f375"), ("utf-8", "café 茶 🍵")],
+    ids=["cp1252", "utf-8"],
+)
+def test_cli_unicode_output(tmp_path, args, encoding, expected):
+    source = tmp_path / "source.csv"
+    source.write_text("label\ncafé 茶 🍵\n", encoding="utf-8")
+    env = {**os.environ, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(tmp_path))}
+    env["PYTHONIOENCODING"] = f"{encoding}:strict"
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--files", str(source), "--action", *args],
+        env=env,
+        capture_output=True,
+        encoding=encoding,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+
+
+def test_cli_unicode_export_path(tmp_path):
+    source = tmp_path / "source.csv"
+    source.write_text("answer,label\n42,分析\n", encoding="utf-8")
+    output = "café-报告.json"
+
+    result = run_cached_export(
+        tmp_path, [source], "SELECT * FROM source", output, encoding="cp1252"
+    )
+
+    assert_export(tmp_path / output, "json")
+    assert result.returncode == 0, result.stderr
+    assert r"Results exported to café-\u62a5\u544a.json (1 rows)" in result.stdout
+
+
+@pytest.mark.parametrize("encoding, header", [("cp1252", r"\u8336"), ("utf-8", "茶")])
+def test_cli_failed_query_preserves_existing_export(tmp_path, encoding, header):
+    source = tmp_path / "ratings.csv"
+    source.write_text("茶,answer\ntea,42\n", encoding="utf-8")
+    output = tmp_path / "result.json"
+    original = b'[{"answer": 7}]\n'
+    output.write_bytes(original)
+
+    result = run_cached_export(
+        tmp_path, [source], "SELECT missing FROM ratings", output, encoding=encoding
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    assert "SQL Error:" in result.stderr
+    assert "missing" in result.stderr
+    assert "Available tables:" in result.stderr
+    assert f"{header}, answer" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert output.read_bytes() == original
+
+
 @pytest.mark.parametrize("parent_is_file", [False, True], ids=["missing", "file"])
 def test_cli_query_failure_leaves_export_parent_untouched(
     input_sources, tmp_path, parent_is_file
@@ -129,9 +199,10 @@ def test_cli_query_failure_leaves_export_parent_untouched(
         tmp_path, input_sources, "SELECT missing_column FROM first", output
     )
 
-    assert "SQL Error:" in completed.stdout
-    assert "Available tables:" in completed.stdout
-    assert "Results exported" not in completed.stdout
+    assert completed.returncode == 1, completed.stderr
+    assert completed.stdout == ""
+    assert "SQL Error:" in completed.stderr
+    assert "Available tables:" in completed.stderr
     assert "Traceback" not in completed.stderr
     assert not output.exists()
     if parent_is_file:

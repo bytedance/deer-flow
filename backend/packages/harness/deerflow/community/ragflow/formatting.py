@@ -158,9 +158,10 @@ def format_retrieval_sources(
         header = f"[citation:{len(sources) + 1}](#knowledge-{source_id}) {dataset_name} / {document_name}\n"
         text = redact(str(chunk.get("content") or "").strip())
         allowance = min(max_chars_per_chunk, remaining - len(header) - (2 if entries else 0))
-        if allowance < 1:
-            break
         excerpt = _truncate(text, allowance)
+        if not excerpt or (excerpt == "…" and len(text) > 1):
+            # A truncation marker alone is not evidence. A later hit with a shorter title may still fit.
+            continue
         entry = header + excerpt
         entries.append(entry)
         remaining -= len(entry) + (2 if len(entries) > 1 else 0)

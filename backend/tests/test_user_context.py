@@ -15,11 +15,16 @@ from deerflow.config.paths import Paths, make_safe_user_id
 from deerflow.runtime.user_context import (
     DEFAULT_USER_ID,
     CurrentUser,
+    bind_authenticated_user,
+    bind_embedded_user,
+    get_authenticated_user_id,
     get_current_user,
     get_effective_user_id,
     require_current_user,
     reset_current_user,
+    resolve_config_owner,
     resolve_config_user_id,
+    resolve_runtime_owner,
     resolve_runtime_user_id,
     set_current_user,
 )
@@ -29,6 +34,23 @@ from deerflow.runtime.user_context import (
 def test_default_is_none():
     """Before any set, contextvar returns None."""
     assert get_current_user() is None
+
+
+def test_nested_embedded_storage_does_not_create_a_request_user():
+    host = get_current_user()
+    assert host is not None
+    with bind_authenticated_user(host.id):
+        with bind_embedded_user(host, "bob", get_authenticated_user_id()):
+            assert get_effective_user_id() == "bob"
+            assert get_current_user() is None
+            assert get_authenticated_user_id() is None
+            assert resolve_runtime_owner(None) is None
+            with bind_embedded_user(None, None, None):
+                assert get_effective_user_id() == DEFAULT_USER_ID
+            assert get_effective_user_id() == "bob"
+        assert get_authenticated_user_id() == host.id
+    assert get_current_user() is host
+    assert get_effective_user_id() == host.id
 
 
 @pytest.mark.no_auto_user
@@ -306,6 +328,16 @@ def test_runtime_user_id_falls_back_to_langgraph_auth_user_identity(monkeypatch)
     )
 
     assert resolve_runtime_user_id(None) == "identity-user"
+
+
+def test_explicit_anonymous_context_does_not_recover_the_ambient_caller():
+    assert resolve_config_owner({"context": {}}) == resolve_runtime_owner(Runtime(context={})) == "test-user-autouse"
+    context = {"user_id": None}
+    assert resolve_config_owner({"context": context}) is None
+    assert resolve_runtime_owner(Runtime(context=context)) is None
+    assert resolve_config_user_id({"context": context}) == resolve_runtime_user_id(Runtime(context=context)) == DEFAULT_USER_ID
+    assert resolve_config_user_id({"context": context, "configurable": {"user_id": "legacy"}}) == "legacy"
+    assert resolve_config_owner({"context": context, "configurable": {"langgraph_auth_user_id": "server"}}) == "server"
 
 
 @pytest.mark.no_auto_user
