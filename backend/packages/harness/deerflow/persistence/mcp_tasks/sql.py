@@ -825,7 +825,10 @@ class McpTaskRepository:
             sqlite = session.get_bind().dialect.name == "sqlite"
             claimed: list[McpTaskRow] = []
             for row in rows:
-                rebuild_snapshot = row.notification_status in ("pending", "claimed") or (row.notification_status == "retry" and row.dispatch_version != row.event_version)
+                # Resolving an input request or recovering from poll failures
+                # does not advance event_version. Recheck retries too, but keep
+                # the original snapshot for launches already in flight.
+                rebuild_snapshot = row.notification_status in ("pending", "claimed", "retry")
                 if not rebuild_snapshot and row.dispatch_event is None and row.dispatch_version != row.event_version:
                     # A legacy in-flight phase whose dispatch payload is gone, with
                     # a newer event already recorded: claim that newer event instead
@@ -938,6 +941,7 @@ class McpTaskRepository:
         dispatch_version: int,
         lease_seconds: int,
         now: datetime,
+        tracking_degraded_after_errors: int = 3,
     ) -> bool:
         """Reserve one idempotent Agent launch before starting the side effect."""
         launchable = or_(
@@ -945,6 +949,11 @@ class McpTaskRepository:
             and_(
                 McpTaskRow.notification_status.in_(("claimed", "retry")),
                 McpTaskRow.event_version == dispatch_version,
+                # The condition can also resolve between claim and reservation.
+                or_(
+                    McpTaskRow.status.in_(_ATTENTION_STATUS_VALUES),
+                    McpTaskRow.consecutive_poll_error_count >= tracking_degraded_after_errors,
+                ),
             ),
         )
         stmt = (

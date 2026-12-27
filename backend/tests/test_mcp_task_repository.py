@@ -1172,7 +1172,8 @@ async def test_finish_notification_run_after_reclaim_cannot_clear_new_claim(tmp_
 
 
 @pytest.mark.asyncio
-async def test_reclaimed_launching_notification_preserves_reserved_snapshot(tmp_path):
+@pytest.mark.parametrize("next_status", ["completed", "working"])
+async def test_reclaimed_launching_notification_preserves_reserved_snapshot(tmp_path, next_status):
     repo = await _make_repo(tmp_path)
     now = datetime.now(UTC)
     await _create_working_task(repo, task_id="task-launching-compat", now=now)
@@ -1214,14 +1215,14 @@ async def test_reclaimed_launching_notification_preserves_reserved_snapshot(tmp_
         "task-launching-compat",
         lease_owner="poller",
         lease_token=second_poll[0]["lease_token"],
-        status="completed",
-        result={"done": True},
+        status=next_status,
+        result={"done": True} if next_status == "completed" else None,
         result_preview=None,
         result_truncated=False,
         result_artifact=None,
         error=None,
         input_required=None,
-        next_poll_at=None,
+        next_poll_at=None if next_status == "completed" else now,
         polled_at=now,
     )
 
@@ -1238,18 +1239,23 @@ async def test_reclaimed_launching_notification_preserves_reserved_snapshot(tmp_
     assert reclaimed[0]["notification_status"] == "launching"
     assert reclaimed[0]["dispatch_version"] == first_version
     assert reclaimed[0]["dispatch_event"] == first_event
-    assert reclaimed[0]["event_version"] > first_version
+    if next_status == "working":
+        assert reclaimed[0]["event_version"] == first_version
+    else:
+        assert reclaimed[0]["event_version"] > first_version
+    launch = AsyncMock(side_effect=ConflictError("thread busy"))
     service = McpTaskService(
         repository=repo,
         drivers=McpTaskDriverRegistry(),
         poll_interval_seconds=5,
         lease_seconds=60,
         max_concurrent_polls=1,
-        launch_notification=AsyncMock(side_effect=ConflictError("thread busy")),
+        launch_notification=launch,
         get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
     )
     service._lease_owner = "notifier-b"
     await service._notify_one_claimed(reclaimed[0], now=reclaimed_at)
+    launch.assert_awaited_once()
 
     retry_at = reclaimed_at + timedelta(seconds=10)
     after_conflict = await repo.claim_notification_work(
@@ -1275,7 +1281,8 @@ async def test_reclaimed_launching_notification_preserves_reserved_snapshot(tmp_
 
 
 @pytest.mark.asyncio
-async def test_begin_notification_launch_rejects_unstarted_stale_snapshot(tmp_path):
+@pytest.mark.parametrize("next_status", ["completed", "working"])
+async def test_begin_notification_launch_rejects_unstarted_stale_snapshot(tmp_path, next_status):
     repo = await _make_repo(tmp_path)
     now = datetime.now(UTC)
     await _create_working_task(repo, task_id="task-notify-stale", now=now)
@@ -1306,14 +1313,14 @@ async def test_begin_notification_launch_rejects_unstarted_stale_snapshot(tmp_pa
         "task-notify-stale",
         lease_owner="poller",
         lease_token=second_poll[0]["lease_token"],
-        status="completed",
-        result={"done": True},
+        status=next_status,
+        result={"done": True} if next_status == "completed" else None,
         result_preview=None,
         result_truncated=False,
         result_artifact=None,
         error=None,
         input_required=None,
-        next_poll_at=None,
+        next_poll_at=None if next_status == "completed" else now,
         polled_at=now,
     )
 
@@ -1330,7 +1337,10 @@ async def test_begin_notification_launch_rejects_unstarted_stale_snapshot(tmp_pa
     stored = await repo.get("task-notify-stale", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
     assert stored is not None
     assert stored["notification_status"] == "claimed"
-    assert stored["event_version"] > stored["dispatch_version"]
+    if next_status == "working":
+        assert stored["event_version"] == stored["dispatch_version"]
+    else:
+        assert stored["event_version"] > stored["dispatch_version"]
 
 
 @pytest.mark.asyncio
@@ -1665,7 +1675,8 @@ async def test_notification_snapshot_is_versioned_and_not_overwritten_in_flight(
 
 
 @pytest.mark.asyncio
-async def test_notification_retry_rebuilds_a_newer_event_and_resets_its_budget(tmp_path):
+@pytest.mark.parametrize("next_status", ["completed", "working", "input_required"])
+async def test_notification_retry_tracks_the_current_event(tmp_path, next_status):
     repo = await _make_repo(tmp_path)
     now = datetime.now(UTC)
     await _create_working_task(repo, task_id="task-retry-latest", now=now)
@@ -1728,14 +1739,14 @@ async def test_notification_retry_rebuilds_a_newer_event_and_resets_its_budget(t
         "task-retry-latest",
         lease_owner="poller",
         lease_token=poll_claim[0]["lease_token"],
-        status="completed",
-        result={"done": True},
+        status=next_status,
+        result={"done": True} if next_status == "completed" else None,
         result_preview=None,
         result_truncated=False,
         result_artifact=None,
         error=None,
-        input_required=None,
-        next_poll_at=None,
+        input_required={"prompt": "Approve?"} if next_status == "input_required" else None,
+        next_poll_at=None if next_status == "completed" else now,
         polled_at=now,
     )
     latest = await repo.claim_notification_work(
@@ -1745,6 +1756,23 @@ async def test_notification_retry_rebuilds_a_newer_event_and_resets_its_budget(t
         limit=1,
         tracking_degraded_after_errors=3,
     )
+
+    if next_status == "working":
+        assert latest == []
+        stored = await repo.get("task-retry-latest", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+        assert stored is not None
+        assert stored["notification_status"] == "none"
+        assert stored["notified_version"] == stored["event_version"]
+        assert stored["dispatch_event"] is None
+        return
+
+    assert len(latest) == 1
+    if next_status == "input_required":
+        assert latest[0]["dispatch_event"] == first[0]["dispatch_event"]
+        assert latest[0]["dispatch_version"] == first[0]["dispatch_version"]
+        assert latest[0]["dispatch_attempt"] == 1
+        assert latest[0]["notification_attempt_count"] == 1
+        return
 
     assert latest[0]["dispatch_version"] == first[0]["dispatch_version"] + 1
     assert latest[0]["dispatch_event"]["status"] == "completed"

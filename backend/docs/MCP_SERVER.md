@@ -573,6 +573,11 @@ errors remain retryable with capped exponential backoff; the query API reports
 cut into invalid JSON: DeerFlow stores a text preview, marks
 `result_truncated`, and preserves any external `result_artifact` reference.
 
+If a notification run fails, DeerFlow checks the latest task state before
+retrying. Once the task resumes work, it skips the old input request. If the
+task still needs input, the retry keeps its attempt count. A notification
+whose launch outcome is unknown keeps its original payload and idempotency key.
+
 Only submit remains in the Agent's normal tool list. Status and cancel are
 runtime-internal. Query the current thread through:
 

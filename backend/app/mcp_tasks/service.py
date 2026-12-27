@@ -1138,6 +1138,7 @@ class McpTaskService:
             dispatch_version=dispatch_version,
             lease_seconds=self._lease_seconds,
             now=launch_started_at,
+            tracking_degraded_after_errors=self._tracking_degraded_after_errors,
         )
         if not launch_reserved:
             if recovering_launch:
