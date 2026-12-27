@@ -1495,8 +1495,24 @@ def create_summarization_middleware(
     hooks: list[BeforeSummarizationHook] = []
     if resolved_app_config.memory.enabled and not skip_memory_flush:
         from deerflow.agents.memory.summarization_hook import memory_flush_hook
+        from deerflow.extensions import get_bound_agent_build_extensions
 
-        hooks.append(partial(memory_flush_hook, pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None)))
+        hook_extensions = extensions if extensions is not None else get_bound_agent_build_extensions()
+        if hook_extensions is not None:
+            hooks.append(
+                partial(
+                    memory_flush_hook,
+                    pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+                    extensions=hook_extensions,
+                )
+            )
+        else:
+            hooks.append(
+                partial(
+                    memory_flush_hook,
+                    pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+                )
+            )
 
     return DeerFlowSummarizationMiddleware(
         **kwargs,

@@ -453,7 +453,7 @@ async def _run_lifespan_with_warm_return(warm_return: bool | None) -> MagicMock:
         log_level="INFO",
         memory=SimpleNamespace(
             token_counting="char",
-            enabled=False,
+            enabled=True,
             shutdown_flush_timeout_seconds=5.0,
         ),
     )
@@ -467,6 +467,7 @@ async def _run_lifespan_with_warm_return(warm_return: bool | None) -> MagicMock:
 
     manager = MagicMock()
     manager.warm.return_value = warm_return
+    manager.warm_retrieval = None
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),

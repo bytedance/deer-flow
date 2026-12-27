@@ -464,3 +464,194 @@ async def test_gateway_lifespan_stops_on_extension_memory_backend_construction_f
         set_memory_config(orig_mem)
         reset_memory_manager()
         reset_loaded_extensions()
+
+
+@pytest.mark.asyncio
+async def test_gateway_lifespan_skips_memory_backend_factory_and_warm_when_memory_disabled(monkeypatch) -> None:
+    """When memory.enabled is False, Gateway startup must neither construct the
+    configured extension memory backend nor invoke warm()."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import MemoryManager, reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import reset_loaded_extensions, set_loaded_extensions
+
+    factory_calls = 0
+    warm_calls = 0
+
+    class _DisabledExtMem(MemoryManager):
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def warm(self):
+            nonlocal warm_calls
+            warm_calls += 1
+            return True
+
+    def _factory(backend_config, *, mode="middleware", **host_hooks):
+        nonlocal factory_calls
+        factory_calls += 1
+        return _DisabledExtMem(backend_config=dict(backend_config), mode=mode)
+
+    @asynccontextmanager
+    async def _noop_runtime(_app, _cfg):
+        yield
+
+    orig_mem = get_memory_config()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext_disabled:install"):
+        require_capability(registry, MemoryBackendRegistry).memory_backend("ext_disabled", _DisabledExtMem, factory=_factory)
+    loaded = registry.build()
+    set_loaded_extensions(loaded)
+
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=False, manager_class="ext_disabled"),
+    )
+    app = app_module.FastAPI()
+    app.state.extensions = loaded
+    app.state.extension_diagnostics = []
+    fake_channel_service = MagicMock()
+    fake_channel_service.get_status.return_value = {}
+
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr(app_module, "langgraph_runtime", _noop_runtime)
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+    monkeypatch.setattr(app_module.auth, "close_oidc_service", AsyncMock())
+    monkeypatch.setattr("app.channels.service.start_channel_service", AsyncMock(return_value=fake_channel_service))
+    monkeypatch.setattr("app.channels.service.stop_channel_service", AsyncMock())
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+        async with app_module.lifespan(app):
+            pass
+        assert factory_calls == 0
+        assert warm_calls == 0
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+        reset_loaded_extensions()
+
+
+@pytest.mark.asyncio
+async def test_gateway_consecutive_lifespans_evict_closed_manager_and_construct_distinct_instances(monkeypatch) -> None:
+    """Gateway shutdown must evict the closed singleton so a second lifespan in
+    the same process with the same extension snapshot constructs a fresh manager."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import MemoryManager, get_memory_manager, reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import reset_loaded_extensions, set_loaded_extensions
+
+    instances: list[_RecreateMemoryBackend] = []
+
+    class _RecreateMemoryBackend(MemoryManager):
+        warm_calls: int = 0
+        flush_calls: int = 0
+        close_calls: int = 0
+        closed: bool = False
+
+        def __init__(self, *, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode)
+            instances.append(self)
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def warm(self):
+            assert not self.closed, "warm() called on an already-closed memory manager"
+            self.warm_calls += 1
+            return True
+
+        def shutdown_flush(self, timeout: float = 30.0) -> bool:
+            assert not self.closed, "shutdown_flush() called on an already-closed memory manager"
+            self.flush_calls += 1
+            return True
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self.closed = True
+
+    @asynccontextmanager
+    async def _noop_runtime(_app, _cfg):
+        yield
+
+    orig_mem = get_memory_config()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext_recreate:install"):
+        require_capability(registry, MemoryBackendRegistry).memory_backend("ext_recreate", _RecreateMemoryBackend)
+    loaded = registry.build()
+    set_loaded_extensions(loaded)
+
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=True, manager_class="ext_recreate"),
+    )
+    fake_channel_service = MagicMock()
+    fake_channel_service.get_status.return_value = {}
+
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr(app_module, "langgraph_runtime", _noop_runtime)
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+    monkeypatch.setattr(app_module.auth, "close_oidc_service", AsyncMock())
+    monkeypatch.setattr("app.channels.service.start_channel_service", AsyncMock(return_value=fake_channel_service))
+    monkeypatch.setattr("app.channels.service.stop_channel_service", AsyncMock())
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+
+        for _ in range(2):
+            app = app_module.FastAPI()
+            app.state.extensions = loaded
+            app.state.extension_diagnostics = []
+            async with app_module.lifespan(app):
+                pass
+
+        assert len(instances) == 2
+        assert instances[0] is not instances[1]
+        for inst in instances:
+            assert inst.warm_calls == 1
+            assert inst.flush_calls == 1
+            assert inst.close_calls == 1
+            assert inst.closed is True
+
+        # A post-shutdown lookup constructs a fresh instance rather than reusing the closed one.
+        fresh = get_memory_manager()
+        assert fresh is not instances[1]
+        assert fresh.closed is False
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+        reset_loaded_extensions()

@@ -740,3 +740,269 @@ def test_judge_hot_reload_refreshes_across_multiple_snapshots_and_updates_both_i
     finally:
         reset_memory_manager()
         reset_loaded_extensions()
+
+
+def test_run_bound_snapshot_isolates_writes_reads_and_tools_after_leaving_assembly_context() -> None:
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.agents.memory.summarization_hook import memory_flush_hook
+    from deerflow.agents.memory.tools import get_memory_tools, memory_add_tool, memory_search_tool
+    from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+    from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
+    from deerflow.agents.middlewares.summarization_middleware import SummarizationEvent
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import (
+        EXTENSION_SNAPSHOT_CONTEXT_KEY,
+        ExtensionRegistry,
+        bind_agent_build_extensions,
+        reset_loaded_extensions,
+        set_loaded_extensions,
+    )
+
+    events: dict[str, list[str]] = {"A": [], "B": []}
+
+    class _ScopedMem(MemoryManager):
+        supports_search: ClassVar[bool] = True
+        tag: str = "?"
+
+        def __init__(self, *, tag: str, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode, tag=tag)
+            self._facts: list[dict] = []
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(tag=str(backend_config.get("tag", "?")), backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            events[self.tag].append(f"add:{thread_id}")
+
+        async def aadd(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            events[self.tag].append(f"aadd:{thread_id}")
+
+        def add_nowait(self, thread_id, messages, *, agent_name=None, user_id=None):
+            events[self.tag].append(f"flush:{thread_id}")
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            events[self.tag].append("get_context")
+            return f"Memory from {self.tag}"
+
+        def get_memory(self, user_id=None, *, agent_name=None):
+            events[self.tag].append("get_memory")
+            return {"facts": list(self._facts)}
+
+        def search(self, query, top_k=5, *, user_id=None, agent_name=None, category=None):
+            events[self.tag].append(f"search:{query}")
+            return [{"id": f"{self.tag}-1", "content": f"fact from {self.tag}"}]
+
+        def create_fact(self, content, *, category="context", confidence=0.7, agent_name=None, user_id=None):
+            events[self.tag].append(f"create_fact:{content}")
+            fact_id = f"{self.tag}-fact-{len(self._facts) + 1}"
+            self._facts.append({"id": fact_id, "content": content, "category": category, "confidence": confidence})
+            return {"facts": list(self._facts)}, fact_id
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            return _ScopedMem(tag=tag, backend_config=dict(backend_config), mode=mode)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_scoped_mem", _ScopedMem, factory=_factory)
+        return reg.build()
+
+    snap_a = _build_snapshot("ext-a:install", "A")
+    snap_b = _build_snapshot("ext-b:install", "B")
+    mem_cfg = MemoryConfig(enabled=True, injection_enabled=True, mode="tool", manager_class="ext_scoped_mem")
+    app_cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=mem_cfg,
+    )
+
+    try:
+        reset_memory_manager()
+        set_memory_config(mem_cfg)
+        set_loaded_extensions(snap_b)
+        mgr_b = get_memory_manager()
+        assert mgr_b.tag == "B"
+
+        # Assemble middlewares and tools while snap_a is bound to graph build.
+        with bind_agent_build_extensions(snap_a):
+            mem_mw_assembled = MemoryMiddleware(memory_config=mem_cfg)
+            dyn_mw_assembled = DynamicContextMiddleware(app_config=app_cfg, memory_enabled=True)
+            assembled_tools = {t.name: t for t in get_memory_tools()}
+
+        # Standalone instances built outside assembly rely on runtime.context snapshot.
+        mem_mw_runtime = MemoryMiddleware(memory_config=mem_cfg)
+        dyn_mw_runtime = DynamicContextMiddleware(app_config=app_cfg, memory_enabled=True)
+
+        state = {
+            "messages": [
+                HumanMessage(content="Remember my preference"),
+                AIMessage(content="Saved."),
+            ]
+        }
+        plain_runtime = SimpleNamespace(context={"thread_id": "t-assembled", "user_id": "u1"})
+        snap_a_runtime = SimpleNamespace(
+            context={
+                "thread_id": "t-runtime",
+                "user_id": "u1",
+                EXTENSION_SNAPSHOT_CONTEXT_KEY: snap_a,
+            }
+        )
+
+        # 1. Writes (sync + async) after leaving bind_agent_build_extensions(snap_a)
+        mem_mw_assembled.after_agent(state, plain_runtime)
+        asyncio.run(mem_mw_assembled.aafter_agent(state, plain_runtime))
+        mem_mw_runtime.after_agent(state, snap_a_runtime)
+        asyncio.run(mem_mw_runtime.aafter_agent(state, snap_a_runtime))
+
+        # 2. Reads + read-failure policy via DynamicContextMiddleware
+        _, mem_block_assembled = dyn_mw_assembled._build_full_reminder(plain_runtime)
+        _, mem_block_runtime = dyn_mw_runtime._build_full_reminder(snap_a_runtime)
+        assert mem_block_assembled == "<memory>\nMemory from A\n</memory>"
+        assert mem_block_runtime == "<memory>\nMemory from A\n</memory>"
+        assert dyn_mw_assembled._read_failures_are_fatal(allow_io=False) is False
+        assert dyn_mw_runtime._read_failures_are_fatal(allow_io=False, extensions=snap_a) is False
+
+        # 3. Tools (assembly-captured and runtime-context-carried)
+        search_assembled = json.loads(assembled_tools["memory_search"].func(plain_runtime, "prefs"))
+        add_assembled = json.loads(assembled_tools["memory_add"].func(plain_runtime, "assembled fact"))
+        search_runtime = json.loads(memory_search_tool.func(snap_a_runtime, "prefs"))
+        add_runtime = json.loads(memory_add_tool.func(snap_a_runtime, "runtime fact"))
+        assert search_assembled["results"][0]["id"] == "A-1"
+        assert add_assembled["status"] == "added"
+        assert search_runtime["results"][0]["id"] == "A-1"
+        assert add_runtime["status"] == "added"
+
+        # 4. Pre-compaction flush hook
+        memory_flush_hook(
+            SummarizationEvent(
+                messages_to_summarize=tuple(state["messages"]),
+                preserved_messages=(),
+                thread_id="t-flush-runtime",
+                agent_name=None,
+                runtime=snap_a_runtime,
+            )
+        )
+        memory_flush_hook(
+            SummarizationEvent(
+                messages_to_summarize=tuple(state["messages"]),
+                preserved_messages=(),
+                thread_id="t-flush-bound",
+                agent_name=None,
+                runtime=plain_runtime,
+            ),
+            extensions=snap_a,
+        )
+
+        # Every operation routed strictly to A; process-global B received nothing.
+        assert events["B"] == []
+        assert "add:t-assembled" in events["A"]
+        assert "aadd:t-assembled" in events["A"]
+        assert "add:t-runtime" in events["A"]
+        assert "aadd:t-runtime" in events["A"]
+        assert "flush:t-flush-runtime" in events["A"]
+        assert "flush:t-flush-bound" in events["A"]
+        assert events["A"].count("get_context") == 2
+        assert "create_fact:assembled fact" in events["A"]
+        assert "create_fact:runtime fact" in events["A"]
+    finally:
+        reset_memory_manager()
+        reset_loaded_extensions()
+
+
+def test_bind_agent_build_extensions_reuses_isolated_manager_without_closing_process_manager() -> None:
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    from deerflow.agents.memory import MemoryBackendResolutionError
+    from deerflow.extensions import (
+        Diagnostic,
+        ExtensionRegistry,
+        bind_agent_build_extensions,
+        initialize_runtime_diagnostics,
+        reset_loaded_extensions,
+        reset_runtime_diagnostics,
+        set_loaded_extensions,
+    )
+
+    constructed: list[str] = []
+    closed: list[str] = []
+
+    class _TrackedMem(MemoryManager):
+        tag: str = "?"
+
+        def __init__(self, *, tag: str, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode, tag=tag)
+            constructed.append(tag)
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(tag=str(backend_config.get("tag", "?")), backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def close(self) -> None:
+            closed.append(self.tag)
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            return _TrackedMem(tag=tag, backend_config=dict(backend_config), mode=mode)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_iso_mem", _TrackedMem, factory=_factory)
+        return reg.build()
+
+    snap_b = _build_snapshot("ext-b:install", "B")
+    snap_a = _build_snapshot("ext-a:install", "A")
+    snap_c = _build_snapshot("ext-c:install", "C")
+
+    try:
+        reset_memory_manager()
+        set_memory_config(MemoryConfig(manager_class="ext_iso_mem"))
+        set_loaded_extensions(snap_b)
+
+        # Process owner B is constructed and cached.
+        mgr_b = get_memory_manager()
+        assert mgr_b.tag == "B"
+
+        # Case 1: Explicit isolated lookup for A followed by implicit lookup inside bind_agent_build_extensions(A).
+        mgr_a_explicit = get_memory_manager(extensions=snap_a)
+        assert mgr_a_explicit.tag == "A"
+        with bind_agent_build_extensions(snap_a):
+            mgr_a_implicit = get_memory_manager()
+            assert mgr_a_implicit is mgr_a_explicit
+            assert get_memory_manager(extensions=snap_a) is mgr_a_explicit
+        assert closed == []
+        assert get_memory_manager() is mgr_b
+
+        # Case 2: Cold implicit lookup inside bind_agent_build_extensions(C) populates isolated cache without touching B.
+        with bind_agent_build_extensions(snap_c):
+            mgr_c_implicit = get_memory_manager()
+            assert mgr_c_implicit.tag == "C"
+        assert get_memory_manager(extensions=snap_c) is mgr_c_implicit
+        assert get_memory_manager() is mgr_b
+        assert closed == []
+        assert constructed == ["B", "A", "C"]
+
+        # Case 3: Resolution errors under bind_agent_build_extensions(non-process) do not leak process diagnostics.
+        initialize_runtime_diagnostics([Diagnostic(level="error", source="broken_process_ext:install", message="boom")])
+        set_memory_config(MemoryConfig(manager_class="missing_backend"))
+        snap_empty = ExtensionRegistry().build()
+        with bind_agent_build_extensions(snap_empty):
+            with pytest.raises(MemoryBackendResolutionError) as exc_info:
+                get_memory_manager()
+            assert "broken_process_ext:install" not in str(exc_info.value)
+    finally:
+        reset_runtime_diagnostics()
+        reset_memory_manager()
+        reset_loaded_extensions()

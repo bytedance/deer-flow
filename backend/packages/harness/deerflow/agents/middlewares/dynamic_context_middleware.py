@@ -62,6 +62,7 @@ from deerflow.agents.language import UI_LANGUAGES, ui_locale
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.coordination_references import MAX_WORKER_REFERENCES, WorkerReferenceCache, assemble_worker_references_request
+from deerflow.extensions import get_agent_build_extensions, get_bound_agent_build_extensions, resolve_run_extensions
 from deerflow.projects.context import build_project_context_message, is_project_context_message, pinned_project_snapshot, project_context_insertion_index, render_documents_block, render_project_block
 from deerflow.runtime.client_context import client_context_limits, render_client_context_for_prompt
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
@@ -71,6 +72,7 @@ from deerflow.utils.messages import INJECTED_USER_MESSAGE_ID_SUFFIX, ORIGINAL_US
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
     from deerflow.config.pii_redaction_config import PiiRedactionConfig
+    from deerflow.extensions import LoadedExtensions
 
 logger = logging.getLogger(__name__)
 
@@ -396,11 +398,13 @@ class DynamicContextMiddleware(AgentMiddleware):
         *,
         app_config: AppConfig | None = None,
         memory_enabled: bool = True,
+        extensions: LoadedExtensions | None = None,
     ):
         super().__init__()
         self._agent_name = agent_name
         self._app_config = app_config
         self._memory_enabled = memory_enabled
+        self._extensions = extensions if extensions is not None else get_bound_agent_build_extensions()
         self._worker_reference_cache = WorkerReferenceCache()
         # Message ID of the ``__memory`` block this instance injected during
         # the current run's ``before_agent`` (assembly is per run). The
@@ -438,6 +442,9 @@ class DynamicContextMiddleware(AgentMiddleware):
     def _pii_redaction_config(self) -> PiiRedactionConfig | None:
         return self._app_config.pii_redaction if self._app_config is not None else None
 
+    def _resolve_extensions(self, runtime: Runtime | None = None) -> LoadedExtensions | None:
+        return resolve_run_extensions(getattr(runtime, "context", None)) or self._extensions
+
     def _build_full_reminder(self, runtime: Runtime | None = None, *, query: str | None = None) -> tuple[str, str | None]:
         """Return (date_reminder, memory_block | None).
 
@@ -453,16 +460,25 @@ class DynamicContextMiddleware(AgentMiddleware):
         from deerflow.agents.lead_agent.prompt import _get_memory_context
 
         injection_enabled = self._memory_enabled and (self._app_config.memory.injection_enabled if self._app_config else True)
-        memory_context = (
-            _get_memory_context(
-                self._agent_name,
-                app_config=self._app_config,
-                user_id=resolve_runtime_user_id(runtime),
-                query=query,
-            )
-            if injection_enabled
-            else ""
-        )
+        if injection_enabled:
+            ext = self._resolve_extensions(runtime)
+            if ext is not None and ext is not get_agent_build_extensions():
+                memory_context = _get_memory_context(
+                    self._agent_name,
+                    app_config=self._app_config,
+                    user_id=resolve_runtime_user_id(runtime),
+                    query=query,
+                    extensions=ext,
+                )
+            else:
+                memory_context = _get_memory_context(
+                    self._agent_name,
+                    app_config=self._app_config,
+                    user_id=resolve_runtime_user_id(runtime),
+                    query=query,
+                )
+        else:
+            memory_context = ""
         current_date = _format_current_date()
         date_reminder = _format_current_date_reminder(current_date)
 
@@ -485,7 +501,7 @@ class DynamicContextMiddleware(AgentMiddleware):
                 removals.append(RemoveMessage(id=message_id))
         return removals
 
-    def _read_failures_are_fatal(self, *, allow_io: bool = True) -> bool | None:
+    def _read_failures_are_fatal(self, *, allow_io: bool = True, extensions: LoadedExtensions | None = None) -> bool | None:
         from deerflow.agents.memory import memory_read_failures_are_fatal
         from deerflow.config.memory_config import get_memory_config
 
@@ -497,6 +513,14 @@ class DynamicContextMiddleware(AgentMiddleware):
             memory_config = self._app_config.memory if self._app_config else get_memory_config()
             if not memory_config.enabled or not memory_config.injection_enabled:
                 return False
+            ext = extensions if extensions is not None else self._extensions
+            if ext is not None and ext is not get_agent_build_extensions():
+                return memory_read_failures_are_fatal(
+                    memory_config.manager_class,
+                    memory_config.backend_config,
+                    resolved_only=not allow_io,
+                    extensions=ext,
+                )
             return memory_read_failures_are_fatal(
                 memory_config.manager_class,
                 memory_config.backend_config,
@@ -638,12 +662,14 @@ class DynamicContextMiddleware(AgentMiddleware):
         # Cold discovery/config reload shares the injection's bounded worker,
         # never a second executor job after the timeout. Keep this value local:
         # a late worker must not overwrite another run's timeout policy.
-        read_failures_are_fatal = self._read_failures_are_fatal(allow_io=False)
+        run_extensions = resolve_run_extensions(getattr(runtime, "context", None))
+        has_distinct_run_extensions = run_extensions is not None and run_extensions is not self._extensions
+        read_failures_are_fatal = self._read_failures_are_fatal(allow_io=False, extensions=run_extensions) if has_distinct_run_extensions else self._read_failures_are_fatal(allow_io=False)
 
         def inject_with_policy():
             nonlocal read_failures_are_fatal
             if read_failures_are_fatal is None:
-                read_failures_are_fatal = self._read_failures_are_fatal()
+                read_failures_are_fatal = self._read_failures_are_fatal(extensions=run_extensions) if has_distinct_run_extensions else self._read_failures_are_fatal()
             return self._inject(state, runtime)
 
         # _inject() performs synchronous file I/O (memory JSON loading) and

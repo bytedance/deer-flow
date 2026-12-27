@@ -845,9 +845,9 @@ def _resolve_backend_spec(
     provided = ", ".join(f"{name} (from {source})" for source, (name, _, _) in (active_extensions.memory_backends if active_extensions is not None else ()) if name not in BUILTIN_MEMORY_BACKENDS) or "none"
     failed: list[str] = []
     if active_extensions is not None:
-        from deerflow.extensions import get_agent_build_extensions, get_runtime_diagnostics
+        from deerflow.extensions import get_loaded_extensions, get_runtime_diagnostics
 
-        include_runtime_diagnostics = extensions is None or extensions is get_agent_build_extensions()
+        include_runtime_diagnostics = active_extensions is get_loaded_extensions()
         if include_runtime_diagnostics:
             failed = sorted({d.source for d in get_runtime_diagnostics() if d.level == "error"})
     failed_detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
@@ -1343,7 +1343,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
     extension backends across snapshots.
     """
     global _memory_manager, _memory_manager_extensions, _memory_judge_signature
-    from deerflow.extensions import get_agent_build_extensions
+    from deerflow.extensions import get_agent_build_extensions, get_loaded_extensions
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
     # the update queue fires on a Timer thread, and gateway/agent threads all
@@ -1358,9 +1358,9 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
         with _manager_lock:
             _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
             try:
-                process_extensions = get_agent_build_extensions()
-                target_extensions = extensions if extensions is not None else process_extensions
-                is_isolated_snapshot = extensions is not None and extensions is not process_extensions
+                process_extensions = get_loaded_extensions()
+                target_extensions = extensions if extensions is not None else get_agent_build_extensions()
+                is_isolated_snapshot = target_extensions is not process_extensions
 
                 if is_isolated_snapshot:
                     snap_entry = _snapshot_memory_managers.get(id(target_extensions))
@@ -1485,6 +1485,43 @@ def memory_read_failures_are_fatal(
     except Exception:
         logger.exception("Could not resolve memory read failure policy; treating the read timeout as fatal")
         return True
+
+
+def detach_memory_manager(manager: Any) -> bool:
+    """Evict a specific manager instance from the singleton/snapshot caches without closing it.
+
+    Used by shutdown paths that already hold a manager reference and call
+    ``manager.close()`` directly (e.g. Gateway lifespan teardown), ensuring a
+    subsequent lifespan or lookup in the same process constructs a fresh
+    instance instead of reusing the closed one. Returns ``True`` if the
+    manager was removed from a cache.
+    """
+    global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    if manager is None:
+        return False
+    deferred: list[MemoryManager] = []
+    detached = False
+    with _manager_lock:
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            if _memory_manager is manager:
+                _memory_manager = None
+                _memory_manager_extensions = None
+                _memory_judge_signature = None
+                detached = True
+            for snap_id, entry in list(_snapshot_memory_managers.items()):
+                if entry.manager is manager:
+                    _snapshot_memory_managers.pop(snap_id, None)
+                    entry.finalizer.detach()
+                    detached = True
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                deferred.extend(_pending_closes)
+                _pending_closes.clear()
+    for pending in deferred:
+        _close_manager_best_effort(pending)
+    return detached
 
 
 def close_memory_manager(*, extensions: LoadedExtensions | None = None) -> bool:

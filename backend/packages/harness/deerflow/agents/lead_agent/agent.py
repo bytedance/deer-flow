@@ -193,11 +193,12 @@ def _append_named_tools_without_conflicts(tools: list, new_tools: list, *, kind:
         existing_names.add(new_tool.name)
 
 
-def _append_memory_tools_without_name_conflicts(tools: list) -> None:
+def _append_memory_tools_without_name_conflicts(tools: list, *, extensions=None) -> None:
     """Append memory tools without dropping unrelated duplicate-named tools."""
     from deerflow.agents.memory.tools import get_memory_tools
 
-    _append_named_tools_without_conflicts(tools, get_memory_tools(), kind="Memory")
+    memory_tools = get_memory_tools(extensions=extensions) if extensions is not None else get_memory_tools()
+    _append_named_tools_without_conflicts(tools, memory_tools, kind="Memory")
 
 
 def _append_project_document_tools_if_pinned(tools: list, cfg: dict) -> None:
@@ -548,9 +549,9 @@ def build_middlewares(
         List of middleware instances.
     """
     resolved_app_config = app_config or get_app_config()
-    from deerflow.extensions import get_agent_build_extensions
+    from deerflow.extensions import get_agent_build_extensions, resolve_run_extensions
 
-    resolved_extensions = extensions if extensions is not None else get_agent_build_extensions()
+    resolved_extensions = extensions if extensions is not None else (resolve_run_extensions((config or {}).get("context")) or get_agent_build_extensions())
     runtime_middleware_kwargs = {
         "app_config": resolved_app_config,
         "lazy_init": True,
@@ -592,6 +593,7 @@ def build_middlewares(
             agent_name=agent_name,
             app_config=resolved_app_config,
             memory_enabled=memory_enabled,
+            extensions=resolved_extensions,
         )
     )
 
@@ -681,6 +683,7 @@ def build_middlewares(
                         agent_name=agent_name,
                         memory_config=resolved_app_config.memory,
                         pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+                        extensions=resolved_extensions,
                     )
                 )
         else:
@@ -691,6 +694,7 @@ def build_middlewares(
                     agent_name=agent_name,
                     memory_config=resolved_app_config.memory,
                     pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+                    extensions=resolved_extensions,
                 )
             )
 
@@ -1339,7 +1343,12 @@ def _assemble_lead_agent(
         if skill_setup.describe_skill_tool:
             authorization_candidates.append(skill_setup.describe_skill_tool)
         if memory_enabled and should_use_memory_tools(resolved_app_config.memory):
-            _append_memory_tools_without_name_conflicts(authorization_candidates)
+            from deerflow.extensions import get_bound_agent_build_extensions, resolve_run_extensions
+
+            _append_memory_tools_without_name_conflicts(
+                authorization_candidates,
+                extensions=resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions(),
+            )
         _append_project_document_tools_if_pinned(authorization_candidates, cfg)
         append_task_continuity_tools(authorization_candidates, resolved_app_config)
         configured_tool_ids = {id(tool) for tool in configured_tools}
@@ -1519,7 +1528,12 @@ def _assemble_lead_agent(
     if skill_setup.describe_skill_tool:
         authorization_candidates.append(skill_setup.describe_skill_tool)
     if memory_enabled and should_use_memory_tools(resolved_app_config.memory):
-        _append_memory_tools_without_name_conflicts(authorization_candidates)
+        from deerflow.extensions import get_bound_agent_build_extensions, resolve_run_extensions
+
+        _append_memory_tools_without_name_conflicts(
+            authorization_candidates,
+            extensions=resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions(),
+        )
     _append_project_document_tools_if_pinned(authorization_candidates, cfg)
     append_task_continuity_tools(authorization_candidates, resolved_app_config)
     configured_tool_ids = {id(tool) for tool in configured_tools}

@@ -324,20 +324,24 @@ def _assemble_from_features(
             chain.append(feat.memory)
         else:
             from deerflow.config.memory_config import get_memory_config, should_use_memory_tools
+            from deerflow.extensions import get_agent_build_extensions, get_bound_agent_build_extensions
 
+            bound_extensions = get_bound_agent_build_extensions()
+            effective_extensions = bound_extensions or get_agent_build_extensions()
             memory_cfg: MemoryConfig = feat.memory_config or get_memory_config()
             if should_use_memory_tools(memory_cfg):
                 from deerflow.agents.memory.manager import backend_requires_passive_writes_in_tool_mode
                 from deerflow.agents.memory.tools import get_memory_tools
 
                 existing_names = {tool.name for tool in extra_tools}
-                for memory_tool in get_memory_tools():
+                memory_tools = get_memory_tools(extensions=bound_extensions) if bound_extensions is not None else get_memory_tools()
+                for memory_tool in memory_tools:
                     if memory_tool.name in existing_names:
                         logger.warning("Memory tool name %r already exists and was skipped.", memory_tool.name)
                         continue
                     extra_tools.append(memory_tool)
                     existing_names.add(memory_tool.name)
-                if backend_requires_passive_writes_in_tool_mode(memory_cfg.manager_class):
+                if backend_requires_passive_writes_in_tool_mode(memory_cfg.manager_class, extensions=effective_extensions):
                     from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 
                     chain.append(
@@ -345,6 +349,7 @@ def _assemble_from_features(
                             agent_name=name,
                             memory_config=memory_cfg,
                             pii_redaction_config=pii_redaction_config,
+                            extensions=bound_extensions,
                         )
                     )
             else:
@@ -357,6 +362,7 @@ def _assemble_from_features(
                         agent_name=name,
                         memory_config=memory_cfg,
                         pii_redaction_config=pii_redaction_config,
+                        extensions=bound_extensions,
                     )
                 )
 

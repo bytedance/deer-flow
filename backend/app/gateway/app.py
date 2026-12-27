@@ -344,8 +344,14 @@ async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
     finally:
         close = getattr(manager, "close", None)
         if callable(close) and retrieval_warm_finished:
+            from deerflow.agents.memory import detach_memory_manager
+
+            def _detach_and_close() -> None:
+                detach_memory_manager(manager)
+                close()
+
             try:
-                await asyncio.to_thread(close)
+                await asyncio.to_thread(_detach_and_close)
             except Exception:
                 logger.exception("Failed to close memory backend on shutdown")
 
@@ -832,29 +838,22 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # issue #3429). A backend with nothing to warm (e.g. noop) returns None from
     # the base default -- log "skipping" instead of the misleading "warmed
     # successfully" so the log reflects what actually happened.
-    try:
-        manager = startup_memory_manager
-        if manager is None and memory_enabled is not True:
-            from deerflow.agents.memory import get_memory_manager
-
-            manager = await asyncio.to_thread(get_memory_manager)
-        if manager is None:
-            warmed = None
-        else:
+    if memory_enabled and startup_memory_manager is not None:
+        try:
             warmed = await asyncio.wait_for(
-                asyncio.to_thread(manager.warm),
+                asyncio.to_thread(startup_memory_manager.warm),
                 timeout=5,
             )
-        if warmed is None:
-            logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(manager).__name__)
-        elif warmed:
-            logger.info("tiktoken encoding cache warmed successfully")
-        else:
-            logger.warning("tiktoken encoding cache warm-up failed; token counting will use character-based fallback until tiktoken loads successfully")
-    except TimeoutError:
-        logger.warning("tiktoken encoding cache warm-up timed out; token counting will use character-based fallback until tiktoken loads successfully")
-    except Exception:
-        logger.warning("tiktoken warm-up skipped", exc_info=True)
+            if warmed is None:
+                logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(startup_memory_manager).__name__)
+            elif warmed:
+                logger.info("tiktoken encoding cache warmed successfully")
+            else:
+                logger.warning("tiktoken encoding cache warm-up failed; token counting will use character-based fallback until tiktoken loads successfully")
+        except TimeoutError:
+            logger.warning("tiktoken encoding cache warm-up timed out; token counting will use character-based fallback until tiktoken loads successfully")
+        except Exception:
+            logger.warning("tiktoken warm-up skipped", exc_info=True)
 
     try:
         removed_upload_staging_files = await asyncio.to_thread(cleanup_stale_upload_staging_files)
