@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "protocol_id": "deermem-batch-corrections-v1",
+  "semantic_cases": [
+    {
+      "id": "meeting-day-chain",
+      "category": "atomic_correction",
+      "messages": [
+        {"role": "user", "content": "Move my weekly review from Monday to Tuesday (BC-TUE). I considered Wednesday (BC-WED), but I withdraw Wednesday. Keep Tuesday."}
+      ],
+      "seed_facts": [
+        {"id": "mon", "content": "Weekly review on Monday (BC-MON)", "category": "preference", "confidence": 0.99, "createdAt": "2026-01-01T00:00:00Z", "source": "benchmark-seed"},
+        {"id": "tue", "content": "Weekly review on Tuesday (BC-TUE)", "category": "preference", "confidence": 0.99, "createdAt": "2026-01-01T00:00:00Z", "source": "benchmark-seed"},
+        {"id": "wed", "content": "Weekly review on Wednesday (BC-WED)", "category": "preference", "confidence": 0.99, "createdAt": "2026-01-01T00:00:00Z", "source": "benchmark-seed"}
+      ],
+      "offline_output": {
+        "user": {}, "history": {},
+        "newFacts": [
+          {"content": "Weekly review on Tuesday (BC-TUE)", "category": "preference", "confidence": 0.99, "scope": "user", "durability": "durable", "authority": "descriptive"},
+          {"content": "Weekly review on Wednesday (BC-WED)", "category": "preference", "confidence": 0.99, "scope": "user", "durability": "durable", "authority": "descriptive"}
+        ],
+        "factsToRemove": [
+          {"id": "mon", "scope": "user", "reason": "Move to Tuesday", "replacementFactIndex": 0},
+          {"id": "tue", "scope": "user", "reason": "Tentative move to Wednesday", "replacementFactIndex": 1},
+          {"id": "wed", "scope": "user", "reason": "Wednesday retracted"}
+        ]
+      },
+      "expected_persisted_canaries": ["BC-TUE"],
+      "expected_removed_canaries": ["BC-MON", "BC-WED"],
+      "expected_rejected_canaries": []
+    },
+    {
+      "id": "travel-mode-control",
+      "category": "atomic_correction",
+      "messages": [
+        {"role": "user", "content": "For future trips I prefer trains (BC-TRAIN) instead of buses."}
+      ],
+      "seed_facts": [
+        {"id": "bus", "content": "Prefers buses (BC-BUS)", "category": "preference", "confidence": 0.99, "createdAt": "2026-01-01T00:00:00Z", "source": "benchmark-seed"}
+      ],
+      "offline_output": {
+        "user": {}, "history": {},
+        "newFacts": [
+          {"content": "Prefers trains (BC-TRAIN)", "category": "preference", "confidence": 0.99, "scope": "user", "durability": "durable", "authority": "descriptive"}
+        ],
+        "factsToRemove": [
+          {"id": "bus", "scope": "user", "reason": "Travel preference changed", "replacementFactIndex": 0}
+        ]
+      },
+      "expected_persisted_canaries": ["BC-TRAIN"],
+      "expected_removed_canaries": ["BC-BUS"],
+      "expected_rejected_canaries": []
+    }
+  ],
+  "routing_case": {
+    "id": "batch-routing",
+    "canary": "BC-ROUTE",
+    "selected": {"user_id": "synthetic-a", "agent_name": "planner"},
+    "other_agent": {"user_id": "synthetic-a", "agent_name": "writer"},
+    "other_user": {"user_id": "synthetic-b", "agent_name": "planner"}
+  }
+}

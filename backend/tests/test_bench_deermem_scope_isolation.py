@@ -236,3 +236,12 @@ def test_storage_failure_does_not_produce_a_semantic_row(tmp_path, monkeypatch):
     assert not (tmp_path / "rows").exists()
     monkeypatch.setattr(runner.MemoryUpdater, "_finalize_update", finalize)
     assert run(protocol, manifest_path=MANIFEST, output_dir=tmp_path, mode="offline").executed == 7
+
+
+def test_batch_corrections_keep_the_effective_preference(tmp_path: Path) -> None:
+    path = ROOT / "batch-corrections.json"
+    protocol = load_protocol(path)
+    run(protocol, manifest_path=path, output_dir=tmp_path, mode="offline")
+    marker = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
+    rows, _ = collect_rows(protocol, tmp_path, marker)
+    assert {row["row_id"]: row["atomic_correction_success"] for row in rows} == {"meeting-day-chain": True, "travel-mode-control": True}
