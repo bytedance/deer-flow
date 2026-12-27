@@ -250,6 +250,7 @@ export default function ChatPage() {
   const [knowledgeScope, setKnowledgeScope] =
     useState<KnowledgeScopeSelection | null>(null);
   const previousConversationRef = useRef({ threadId, isNewThread });
+  const messagesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setKnowledgeScope((current) => {
@@ -934,14 +935,19 @@ export default function ChatPage() {
                 {!isNewThread &&
                   !isMock &&
                   !isManagedWorkerThread &&
-                  canCreateRuns && <BotHandoff key={threadId} />}
+                  canCreateRuns && (
+                    <BotHandoff key={threadId} messagesRef={messagesRef} />
+                  )}
                 <ExportTrigger threadId={threadId} />
                 <ThreadExtensionActions threadId={threadId} />
                 <ArtifactTrigger />
               </div>
             </header>
             <main className="flex min-h-0 max-w-full grow flex-col">
-              <div className="flex min-h-0 flex-1 justify-center">
+              <div
+                ref={messagesRef}
+                className="flex min-h-0 flex-1 justify-center"
+              >
                 <MessageList
                   activeRunId={activeRunId}
                   activeRunStartedAt={activeRunStartedAt}

@@ -488,6 +488,114 @@ test("blocked cleanup offers retry without loading conversation or settings", as
   expect(screen.getByText(enUS.bots.remove)).toBeTruthy();
 });
 
+test("Bot joins use only the current desk identity and abort on switch", async () => {
+  const second = { ...bot, bot: "bot-2", route: "desk-2" };
+  const client = new QueryClient();
+  const signals: AbortSignal[] = [];
+  const bodies: unknown[] = [];
+  const unexpected: string[] = [];
+  let settled = false;
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/bots") return Response.json([bot, second]);
+    const request = JSON.parse(String(options?.body)) as { bot: string };
+    bodies.push(request);
+    if (input === url + "/history") {
+      return Response.json([
+        {
+          seq: 7,
+          text: "question",
+          reply: settled ? "durable" : null,
+          run_id: "run-1",
+        },
+      ]);
+    }
+    if (input !== url + "/stream") {
+      unexpected.push(String(input));
+      throw new Error("unexpected request");
+    }
+    const signal = options!.signal!;
+    signals.push(signal);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const content of [request.bot, " partial"]) {
+          const tuple = [
+            { type: "AIMessageChunk", id: "run-1-0", content },
+            {},
+          ];
+          controller.enqueue(
+            new TextEncoder().encode(
+              "event: messages\ndata: " + JSON.stringify(tuple) + "\n\n",
+            ),
+          );
+        }
+        signal.addEventListener("abort", () => controller.close(), {
+          once: true,
+        });
+      },
+    });
+    return new Response(stream, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+  const desk = (id: string) => {
+    navigation.params = new URLSearchParams({ bot: id });
+    return (
+      <QueryClientProvider client={client}>
+        <BotWorkspace url={url} />
+      </QueryClientProvider>
+    );
+  };
+  const view = render(desk(bot.bot));
+  await screen.findByText("bot-1 partial");
+  view.rerender(desk(second.bot));
+  expect(screen.queryByText("bot-1 partial")).toBeNull();
+  await screen.findByText("bot-2 partial");
+  expect(signals[0]?.aborted).toBe(true);
+  expect(signals[1]?.aborted).toBe(false);
+  expect(bodies).toEqual(
+    [bot, second].flatMap(({ bot, route }) => [
+      { bot, route },
+      { bot, route, seq: 7, run_id: "run-1" },
+    ]),
+  );
+  settled = true;
+  await client.invalidateQueries({
+    queryKey: ["bot-history", url, second.bot, second.route],
+  });
+  await screen.findByText("durable");
+  expect(screen.queryByText("bot-2 partial")).toBeNull();
+  expect(signals[1]?.aborted).toBe(true);
+  expect(signals).toHaveLength(2);
+  expect(unexpected).toEqual([]);
+});
+
+test("a stale Bot join falls back to durable history without creating a Run", async () => {
+  const calls: string[] = [];
+  let settled = false;
+  globalThis.fetch = async (input) => {
+    if (input === url + "/bots") return Response.json([bot]);
+    if (input === url + "/history")
+      return Response.json([
+        {
+          seq: 1,
+          text: "hello",
+          run_id: "run-1",
+          reply: settled ? "finished" : null,
+        },
+      ]);
+    calls.push(String(input));
+    return new Response(null, { status: 409 });
+  };
+  const client = workspace("bot=bot-1");
+  await waitFor(() => expect(calls).toEqual([url + "/stream"]));
+  settled = true;
+  await client.invalidateQueries({
+    queryKey: ["bot-history", url, bot.bot, bot.route],
+  });
+  await screen.findByText("finished");
+  expect(calls).toEqual([url + "/stream"]);
+});
+
 test("an uncertain send keeps the draft and reuses the request ID only on explicit retry", async () => {
   const sends: string[] = [];
   globalThis.fetch = async (input, options) => {
@@ -512,8 +620,110 @@ test("an uncertain send keeps the draft and reuses the request ID only on explic
   expect(sends).toHaveLength(2);
   expect(sends[1]).toBe(sends[0]);
   expect(JSON.parse(sends[0]!)).toMatchObject({
+    bot: bot.bot,
     route: bot.route,
     text: "hello",
     id: expect.any(String),
   });
 });
+
+test.each([
+  ["answer", "excerpt"],
+  ["prompt", "excerpt"],
+  ["attachment", ""],
+  ["hidden", ""],
+  ["invisible", ""],
+  ["offscreen", ""],
+  ["outside", ""],
+  ["crossing", ""],
+  ["editable", ""],
+])(
+  "handoff prefill is limited to visible message text: %s",
+  async (source, expected) => {
+    navigation.desk = url;
+    const calls: string[] = [];
+    globalThis.fetch = async (input) => {
+      calls.push(String(input));
+      return Response.json([bot]);
+    };
+    const messagesRef = { current: null };
+    render(
+      <>
+        <div ref={messagesRef} data-testid="messages">
+          <div className="is-user">
+            <div>
+              <div>
+                <span data-testid="attachment">file excerpt</span>
+                <div
+                  className="break-words whitespace-pre-wrap"
+                  data-testid="prompt"
+                >
+                  user excerpt
+                </div>
+              </div>
+            </div>
+          </div>
+          <div data-assistant-turn="">
+            <div className="is-assistant">
+              <div>
+                <div className="my-3">
+                  <p data-testid="answer">text excerpt</p>
+                  <p data-testid="crossing">text excerpt</p>
+                  <p hidden data-testid="hidden">
+                    text excerpt
+                  </p>
+                  <p data-testid="invisible">text excerpt</p>
+                  <p data-testid="offscreen">text excerpt</p>
+                  <p
+                    contentEditable
+                    suppressContentEditableWarning
+                    data-testid="editable"
+                  >
+                    text excerpt
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="is-user">
+          <div>
+            <div>
+              <div
+                className="break-words whitespace-pre-wrap"
+                data-testid="outside"
+              >
+                text excerpt
+              </div>
+            </div>
+          </div>
+        </div>
+        <BotHandoff messagesRef={messagesRef} />
+      </>,
+    );
+    const selected = screen.getByTestId(source);
+    screen.getByTestId("messages").getBoundingClientRect = () =>
+      new DOMRect(0, 0, 200, 200);
+    selected.checkVisibility = () => source !== "invisible";
+    const range = document.createRange();
+    range.setStart(selected.firstChild!, 5);
+    const end =
+      source === "crossing" ? screen.getByTestId("invisible") : selected;
+    range.setEnd(end.firstChild!, 12);
+    Object.defineProperty(range, "getClientRects", {
+      value: () => [new DOMRect(1, source === "offscreen" ? 300 : 1, 40, 15)],
+    });
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const trigger = screen.getByRole("button", { name: enUS.bots.handoff });
+    fireEvent.mouseDown(trigger);
+    fireEvent.click(trigger);
+    const field = await screen.findByLabelText<HTMLTextAreaElement>(
+      enUS.bots.handoffExcerpt,
+    );
+    expect(field.value).toBe(expected);
+    expect(calls).toEqual([url + "/bots"]);
+    selection.removeAllRanges();
+  },
+);

@@ -60,9 +60,13 @@ const profile = registration.extend({
   deleting: z.boolean().default(false),
 });
 const turn = z.object({
-  seq: z.number(),
+  seq: z.number().int().positive(),
   text: z.string(),
   reply: z.string().nullable(),
+  run_id: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]{1,128}$/)
+    .nullish(),
 });
 
 export type Bot = z.infer<typeof profile>;
@@ -73,11 +77,11 @@ export class BotDeskError extends Error {
   }
 }
 
-async function post(
+export async function postToDesk(
   url: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<unknown> {
+): Promise<Response> {
   const response = await fetch(url, {
     method: "POST",
     credentials: "omit",
@@ -88,7 +92,15 @@ async function post(
     signal,
   });
   if (!response.ok) throw new BotDeskError(response.status);
-  return response.json();
+  return response;
+}
+
+async function post(
+  url: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return (await postToDesk(url, body, signal)).json();
 }
 
 export async function listBots(url: string, signal: AbortSignal) {
@@ -136,8 +148,14 @@ export async function saveBot(
   );
 }
 
-export async function history(url: string, route: string, signal: AbortSignal) {
-  return turn.array().parse(await post(url + "/history", { route }, signal));
+export async function history(
+  url: string,
+  { bot, route }: Bot,
+  signal: AbortSignal,
+) {
+  return turn
+    .array()
+    .parse(await post(url + "/history", { bot, route }, signal));
 }
 
 export async function handoff(
@@ -161,11 +179,11 @@ export async function handoff(
 
 export async function sendMessage(
   url: string,
-  route: string,
+  { bot, route }: Bot,
   id: string,
   text: string,
 ) {
   return z
-    .object({ bot: z.string(), seq: z.number().int().positive() })
-    .parse(await post(url + "/send", { route, id, text }));
+    .object({ bot: z.literal(bot), seq: z.number().int().positive() })
+    .parse(await post(url + "/send", { bot, route, id, text }));
 }

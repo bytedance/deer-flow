@@ -11,7 +11,7 @@ import { type Bot, listBots } from "@/core/bots/api";
 import { useI18n } from "@/core/i18n/hooks";
 
 import { BotAvatar } from "./bot-avatar";
-import { BotChat } from "./bot-chat";
+import { BotChatPage } from "./bot-chat";
 import { BotEditor, conversation, home, RemoveBot } from "./bot-editor";
 
 function BotList({ items }: { items: Bot[] }) {
@@ -117,7 +117,11 @@ export function BotWorkspace({ url }: { url: string }) {
         ) : active && params.has("edit") ? (
           <BotEditor key={active.route} url={url} bot={active} />
         ) : active ? (
-          <BotChat key={active.route} url={url} bot={active} />
+          <BotChatPage
+            key={JSON.stringify([url, active.bot, active.route])}
+            url={url}
+            bot={active}
+          />
         ) : (
           <p role="alert">{bots.missing}</p>
         )

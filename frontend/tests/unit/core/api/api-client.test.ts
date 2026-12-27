@@ -38,6 +38,56 @@ afterEach(() => {
   rs.unstubAllGlobals();
 });
 
+test("Bot transport only joins its assigned Run, without Gateway credentials", async () => {
+  const fetchFn = rs.fn(async () =>
+    makeSSEResponse("event: end\ndata: null\n\n"),
+  );
+  rs.stubGlobal("fetch", fetchFn);
+  const scope = {
+    kind: "bot",
+    apiUrl: "http://127.0.0.1:8787",
+    bot: "one",
+    route: "desk-1",
+    seq: 1,
+    runId: "run-1",
+  } as const;
+  const client = getAPIClient(scope);
+  expect(client).not.toBe(getAPIClient({ ...scope, route: "desk-2" }));
+  expect(client).not.toBe(getAPIClient(false));
+  expect(getAPIClient({ kind: "classic" })).toBe(getAPIClient(false));
+  await expect(
+    client.runs.joinStream("bot-one", "other").next(),
+  ).rejects.toThrow();
+  await expect(
+    client.runs.joinStream("bot-two", "run-1").next(),
+  ).rejects.toThrow();
+  await expect(client.runs.cancel("bot-one", "run-1")).rejects.toThrow();
+  await expect(client.threads.create()).rejects.toThrow();
+  await expect(
+    getAPIClient({ ...scope, apiUrl: "https://example.org" })
+      .runs.joinStream("bot-one", "run-1")
+      .next(),
+  ).rejects.toThrow();
+  expect(fetchFn).not.toHaveBeenCalled();
+  const signal = new AbortController().signal;
+  await client.runs.joinStream("bot-one", "run-1", { signal }).next();
+  expect(fetchFn).toHaveBeenCalledTimes(1);
+  expect(fetchFn).toHaveBeenCalledWith(scope.apiUrl + "/stream", {
+    method: "POST",
+    credentials: "omit",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      bot: "one",
+      route: "desk-1",
+      seq: 1,
+      run_id: "run-1",
+    }),
+    signal,
+  });
+});
+
 test("identifies inactive run stream errors", () => {
   const error = Object.assign(
     new Error(

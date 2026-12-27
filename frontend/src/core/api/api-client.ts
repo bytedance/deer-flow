@@ -6,6 +6,7 @@ import {
   RunsClient,
 } from "@langchain/langgraph-sdk/client";
 
+import { postToDesk } from "../bots/api";
 import { getLangGraphBaseURL } from "../config";
 import { isHiddenFromUIMessage } from "../messages/utils";
 import { isStaticWebsiteOnly } from "../static-mode";
@@ -686,13 +687,62 @@ function createStaticClient(): LangGraphClient {
   return client as LangGraphClient<AgentThreadState>;
 }
 
+export type ChatTransportScope =
+  | { kind: "classic"; isMock?: boolean }
+  | {
+      kind: "bot";
+      apiUrl: string;
+      bot: string;
+      route: string;
+      seq: number;
+      runId: string;
+    };
+
+function createBotClient({
+  apiUrl,
+  bot,
+  route,
+  seq,
+  runId,
+}: Extract<ChatTransportScope, { kind: "bot" }>): LangGraphClient {
+  const path = `/threads/bot-${bot}/runs/${runId}/stream`;
+  return new LangGraphClient({
+    apiUrl,
+    apiKey: null,
+    callerOptions: {
+      maxRetries: 0,
+      async fetch(input, init) {
+        const url = new URL(String(input));
+        if (
+          init?.method !== "GET" ||
+          url.origin !== apiUrl ||
+          url.hostname !== "127.0.0.1" ||
+          url.protocol !== "http:" ||
+          url.pathname !== path
+        ) {
+          throw new Error("Only the assigned Bot Run may be joined");
+        }
+        return postToDesk(
+          apiUrl + "/stream",
+          { bot, route, seq, run_id: runId },
+          init.signal ?? undefined,
+        );
+      },
+    },
+  });
+}
+
 const _clients = new Map<string, LangGraphClient>();
-export function getAPIClient(isMock?: boolean): LangGraphClient {
+export function getAPIClient(
+  scope?: boolean | ChatTransportScope,
+): LangGraphClient {
+  if (typeof scope === "object" && scope.kind === "bot") {
+    return createBotClient(scope);
+  }
+  const isMock = typeof scope === "object" ? scope.isMock : scope;
   const cacheKey = isStaticWebsiteOnly()
     ? "static"
-    : isMock
-      ? "mock"
-      : "default";
+    : JSON.stringify(["classic", getLangGraphBaseURL(isMock), !!isMock]);
   let client = _clients.get(cacheKey);
 
   if (!client) {

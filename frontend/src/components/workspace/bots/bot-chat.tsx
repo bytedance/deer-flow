@@ -1,3 +1,4 @@
+import { useStream } from "@langchain/langgraph-sdk/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
 import Link from "next/link";
@@ -7,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { type ChatTransportScope, getAPIClient } from "@/core/api/api-client";
 import { type Bot, history, retryBot, sendMessage } from "@/core/bots/api";
 import { useI18n } from "@/core/i18n/hooks";
 
@@ -68,22 +70,84 @@ function RetryQueue({ url, bot }: { url: string; bot: Bot }) {
   );
 }
 
-export function BotChat({ url, bot }: { url: string; bot: Bot }) {
+type BotRun = Extract<ChatTransportScope, { kind: "bot" }>;
+
+function StreamingReply({ scope }: { scope: BotRun }) {
+  const {
+    t: { bots },
+  } = useI18n();
+  const cache = useQueryClient();
+  const [client] = useState(() => getAPIClient(scope));
+  const stream = useStream({
+    client,
+    assistantId: "lead_agent",
+    threadId: "bot-" + scope.bot,
+    throttle: true,
+    reconnectOnMount: false,
+    thread: {
+      data: [],
+      isLoading: false,
+      error: null,
+      async mutate() {
+        await cache.invalidateQueries({
+          queryKey: ["bot-history", scope.apiUrl, scope.bot, scope.route],
+        });
+        return [];
+      },
+    },
+  });
+  const initial = useRef(stream);
+  useEffect(() => {
+    const { joinStream, stop } = initial.current;
+    const timer = window.setTimeout(() => {
+      void joinStream(scope.runId, undefined, {
+        streamMode: "messages-tuple",
+        filter: ({ event, data }) => {
+          if (event !== "messages" || !Array.isArray(data)) return false;
+          const message: unknown = data[0];
+          return (
+            !!message &&
+            typeof message === "object" &&
+            "type" in message &&
+            (message.type === "ai" || message.type === "AIMessageChunk") &&
+            "id" in message &&
+            typeof message.id === "string" &&
+            !!message.id &&
+            !Object.hasOwn(Object.prototype, message.id) &&
+            "content" in message &&
+            typeof message.content === "string"
+          );
+        },
+      });
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      void stop();
+    };
+  }, [scope.runId]);
+  const text = stream.messages.at(-1)?.content;
+  return typeof text === "string" && text ? text : bots.waiting;
+}
+
+export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
   const {
     t: { bots },
   } = useI18n();
   const [draft, setDraft] = useState("");
   const timeline = useRef<HTMLDivElement>(null);
   const messages = useQuery({
-    queryKey: ["bot-history", url, bot.route],
-    queryFn: ({ signal }) => history(url, bot.route, signal),
-    refetchInterval: 2000,
+    queryKey: ["bot-history", url, bot.bot, bot.route],
+    queryFn: ({ signal }) => history(url, bot, signal),
+    refetchInterval: (query) => {
+      const pending = query.state.data?.find((turn) => turn.reply === null);
+      return pending && !pending.run_id && bot.phase !== "blocked" ? 500 : 2000;
+    },
     retry: false,
     gcTime: 0,
   });
   const send = useMutation({
     mutationFn: ({ id, text }: { id: string; text: string }) =>
-      sendMessage(url, bot.route, id, text),
+      sendMessage(url, bot, id, text),
     retry: false,
   });
   const latest = messages.data?.at(-1);
@@ -137,7 +201,24 @@ export function BotChat({ url, bot }: { url: string; bot: Bot }) {
             <p className="bg-secondary ml-auto w-fit max-w-[85%] rounded-xl px-4 py-2">
               {turn.text}
             </p>
-            <p>{turn.reply ?? bots.waiting}</p>
+            <p>
+              {turn.reply ??
+                (turn.run_id && !blocked ? (
+                  <StreamingReply
+                    key={turn.run_id}
+                    scope={{
+                      kind: "bot",
+                      apiUrl: url,
+                      bot: bot.bot,
+                      route: bot.route,
+                      seq: turn.seq,
+                      runId: turn.run_id,
+                    }}
+                  />
+                ) : (
+                  bots.waiting
+                ))}
+            </p>
           </div>
         ))}
       </div>

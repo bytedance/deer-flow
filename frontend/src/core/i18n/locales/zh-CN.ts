@@ -69,7 +69,7 @@ export const zhCN: Translations = {
     retryAccepted: "Bot Host 已接受重试请求，请检查队列状态。",
     handoff: "转交给 Bot",
     handoffScope:
-      "粘贴要分享的文本。只有你确认的摘录会作为新消息发送给 Bot，原对话保持不变。",
+      "打开此窗口前可先选中消息中的一段正文，也可以在这里粘贴文本。只有你确认的摘录会作为新消息发送给 Bot，原对话保持不变。",
     handoffTarget: "目标 Bot",
     chooseTarget: "请选择 Bot…",
     handoffExcerpt: "纯文本摘录",

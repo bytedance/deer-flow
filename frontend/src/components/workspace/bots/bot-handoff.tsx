@@ -1,7 +1,7 @@
 "use client";
 
 import { BotIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -41,18 +41,69 @@ function nameOf(target: Target) {
     : target.bot;
 }
 
-export function BotHandoff() {
-  const url = useBotDeskUrl();
-  return url ? <HandoffDialog key={url} url={url} /> : null;
+type MessageScope = { messagesRef?: RefObject<HTMLDivElement | null> };
+
+function selectedExcerpt(root: HTMLDivElement | null | undefined) {
+  const selection = window.getSelection();
+  if (!root || selection?.rangeCount !== 1 || selection.isCollapsed) return "";
+  const range = selection.getRangeAt(0);
+  const node = range.startContainer;
+  const parent = node.parentElement;
+  if (
+    node !== range.endContainer ||
+    node.nodeType !== Node.TEXT_NODE ||
+    !parent ||
+    !root.contains(node) ||
+    !parent.closest(
+      ".is-user > div > div > .break-words.whitespace-pre-wrap, [data-assistant-turn] .is-assistant > div > .my-3 :is(p,li,h1,h2,h3,h4,h5,h6)",
+    ) ||
+    parent.closest(
+      'a,button,textarea,input,select,[contenteditable],[hidden],[inert],[aria-hidden="true"],.sr-only,[role="button"],[role="textbox"]',
+    ) ||
+    !parent.checkVisibility?.({
+      checkOpacity: true,
+      checkVisibilityCSS: true,
+      contentVisibilityAuto: true,
+    })
+  )
+    return "";
+  const bounds = root.getBoundingClientRect();
+  const rects = Array.from(range.getClientRects());
+  if (
+    !rects.length ||
+    !rects.every(
+      (rect) =>
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.bottom > Math.max(bounds.top, 0) &&
+        rect.top < Math.min(bounds.bottom, window.innerHeight) &&
+        rect.right > Math.max(bounds.left, 0) &&
+        rect.left < Math.min(bounds.right, window.innerWidth),
+    )
+  )
+    return "";
+  return range.toString().trim();
 }
 
-function HandoffDialog({ url }: { url: string }) {
+export function BotHandoff({ messagesRef }: MessageScope) {
+  const url = useBotDeskUrl();
+  return url ? (
+    <HandoffDialog key={url} url={url} messagesRef={messagesRef} />
+  ) : null;
+}
+
+function HandoffDialog({ url, messagesRef }: { url: string } & MessageScope) {
   const {
     t: { bots },
   } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [excerpt, setExcerpt] = useState<string>();
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={excerpt !== undefined}
+      onOpenChange={(open) =>
+        setExcerpt(open ? selectedExcerpt(messagesRef?.current) : undefined)
+      }
+    >
       <DialogTrigger asChild>
         <Button
           type="button"
@@ -60,22 +111,40 @@ function HandoffDialog({ url }: { url: string }) {
           size="icon"
           aria-label={bots.handoff}
           title={bots.handoff}
+          onMouseDown={(event) => {
+            if (event.button === 0 && !window.getSelection()?.isCollapsed)
+              event.preventDefault();
+          }}
         >
           <BotIcon aria-hidden />
         </Button>
       </DialogTrigger>
-      {open && <HandoffContent url={url} close={() => setOpen(false)} />}
+      {excerpt !== undefined && (
+        <HandoffContent
+          url={url}
+          excerpt={excerpt}
+          close={() => setExcerpt(undefined)}
+        />
+      )}
     </Dialog>
   );
 }
 
-function HandoffContent({ url, close }: { url: string; close: () => void }) {
+function HandoffContent({
+  url,
+  excerpt,
+  close,
+}: {
+  url: string;
+  excerpt: string;
+  close: () => void;
+}) {
   const {
     t: { bots },
   } = useI18n();
   const [targets, setTargets] = useState<Target[]>();
   const [route, setRoute] = useState("");
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(excerpt);
   const [preview, setPreview] = useState<Preview>();
   const [status, setStatus] = useState<
     | "ready"

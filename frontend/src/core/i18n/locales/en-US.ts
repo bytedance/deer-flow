@@ -75,7 +75,7 @@ export const enUS: Translations = {
     retryAccepted: "Bot Host accepted the retry. Check the queue status.",
     handoff: "Hand off to Bot",
     handoffScope:
-      "Paste the text you want to share. Only the excerpt you confirm goes to the Bot as a new message. Your chat stays unchanged.",
+      "Select a passage in a chat message before opening this dialog, or paste text here. Only the excerpt you confirm goes to the Bot as a new message. Your chat stays unchanged.",
     handoffTarget: "Destination Bot",
     chooseTarget: "Choose a Bot…",
     handoffExcerpt: "Plain text excerpt",
