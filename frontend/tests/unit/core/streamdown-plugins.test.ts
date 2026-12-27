@@ -47,6 +47,31 @@ function renderMemorySummaryMarkdown(content: string) {
   );
 }
 
+test("preserves the text and destination of bare links in exported tables", () => {
+  // Match the Markdown source emitted by the Data Analysis export regression.
+  const html = renderArtifactMarkdown(
+    [
+      "| https&#58;//example.com/a&#95;b |",
+      "| --- |",
+      "| https&#58;//example.com/a&#95;b?first=1&amp;second=2 |",
+      "| www&#46;example.com/a&#95;b |",
+      "| first&#95;last&#64;example.com |",
+    ].join("\n"),
+  );
+  for (const [label, href] of [
+    ["https://example.com/a_b", "https://example.com/a_b"],
+    [
+      "https://example.com/a_b?first=1&amp;second=2",
+      "https://example.com/a_b?first=1&amp;second=2",
+    ],
+    ["www.example.com/a_b", "http://www.example.com/a_b"],
+    ["first_last@example.com", "mailto:first_last@example.com"],
+  ]) {
+    expect(html).toContain(`href="${href}"`);
+    expect(html).toContain(`>${label}</a>`);
+  }
+});
+
 test("adds GitHub-style heading anchors to artifact markdown previews", () => {
   const html = renderArtifactMarkdown(
     ["[概述](#概述)", "", "## 概述"].join("\n"),

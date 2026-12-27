@@ -388,15 +388,22 @@ assert timed_out is False
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_read_file_uses_utf8_on_windows_locale(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bounds", [{}, {"start_line": 1, "end_line": 1}], ids=["full", "ranged"])
+def test_read_file_uses_utf8_on_windows_locale(tmp_path, monkeypatch, bounds):
     path = tmp_path / "utf8.txt"
     text = "\u201cutf8\u201d"
     path.write_text(text, encoding="utf-8")
+    opened: list[str] = []
     base = builtins.open
 
-    monkeypatch.setattr(local_sandbox, "open", lambda file, mode="r", *args, **kwargs: _open(base, file, mode, *args, **kwargs), raising=False)
+    def open_with_locale_default(file, mode="r", *args, **kwargs):
+        opened.append(file)
+        return _open(base, file, mode, *args, **kwargs)
 
-    assert LocalSandbox("t").read_file(str(path)) == text
+    monkeypatch.setattr(local_sandbox, "open", open_with_locale_default, raising=False)
+
+    assert LocalSandbox("t").read_file(str(path), **bounds) == text
+    assert opened == [str(path)]
 
 
 def test_write_file_uses_utf8_on_windows_locale(tmp_path, monkeypatch):
@@ -675,7 +682,7 @@ def test_execute_command_uses_cmd_command_mode_on_windows(monkeypatch):
             [r"C:\Windows\System32\cmd.exe", "/c", "echo hello"],
             600,
             {"PATH": r"C:\Windows"},
-            {"encoding": "cp850"},
+            {"encoding": "cp850", "cwd": None},
         )
     ]
 
@@ -739,7 +746,7 @@ def test_execute_command_cmd_rechecks_console_page_between_commands(monkeypatch)
     monkeypatch.setattr(LocalSandbox, "_get_shell", staticmethod(lambda: "cmd.exe"))
     payloads = iter(["café".encode("cp437"), "你好".encode()])
 
-    def fake_run(args, timeout, env, **kwargs):
+    def fake_run(args, timeout, env, *, cwd=None, **kwargs):
         capture = _BoundedPipeCapture(**kwargs)
         capture.append(next(payloads))
         return capture.read(), "", 0, False

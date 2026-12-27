@@ -24,13 +24,16 @@ from app.gateway.deps import (
     _validate_agent_storage,
     _validate_login_throttle_storage,
     _validate_memory_retrieval_index,
+    _validate_provisioner_environment,
     credentials_key_consumers,
     langgraph_runtime,
 )
 from app.gateway.routers.browser import _browser_tools_enabled
+from deerflow.config.checkpointer_config import CheckpointerConfig
 from deerflow.config.credentials_key import CREDENTIALS_KEY_ENV_VAR, GENERATE_KEY_COMMAND
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.deployment_config import MULTI_INSTANCE_ENV_VAR, DeploymentConfig, multi_instance_declaration
+from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.config.stream_bridge_config import StreamBridgeConfig
 
@@ -68,6 +71,23 @@ def _cluster_ready(**overrides):
     kwargs = dict(heartbeat_enabled=True, stream_bridge_type="redis")
     kwargs.update(overrides)
     return _config_with_backend("postgres", **kwargs)
+
+
+@pytest.mark.anyio
+async def test_checkpoint_schema_mismatch_stops_before_engine_start() -> None:
+    config = _config_with_backend("postgres", heartbeat_enabled=True)
+    config.database = DatabaseConfig(backend="postgres", postgres_url="postgresql://user:pass@localhost/app", postgres_schema="runs")
+    config.checkpointer = CheckpointerConfig(
+        type="postgres",
+        connection_string="postgresql://user:pass@localhost/app",
+        postgres_schema="checkpoints",
+    )
+    init_engine = AsyncMock()
+    with patch("deerflow.persistence.engine.init_engine_from_config", init_engine):
+        with pytest.raises(SystemExit, match="schema"):
+            async with langgraph_runtime(FastAPI(), config):
+                pass
+    init_engine.assert_not_awaited()
 
 
 @pytest.fixture(autouse=True)
@@ -876,6 +896,32 @@ def test_credentials_key_consumers_name_the_enabled_features():
     assert credentials_key_consumers(_with_channel_connections(_cluster_ready())) == ["channel_connections.enabled=true"]
 
 
+def _with_mcp_oauth(config, *, grant_type: str = "refresh_token", oauth_enabled: bool = True, server_enabled: bool = True):
+    oauth = {"enabled": oauth_enabled, "token_url": "https://auth.example.invalid/token", "grant_type": grant_type, "refresh_token": "seed", "client_id": "client", "client_secret": "secret"}
+    config.extensions = ExtensionsConfig.model_validate({"mcpServers": {"reports": {"enabled": server_enabled, "type": "http", "url": "https://mcp.example.invalid/mcp", "oauth": oauth}}})
+    return config
+
+
+def test_rotating_mcp_oauth_servers_store_tokens_under_the_credentials_key():
+    """mcp_oauth_tokens keeps refresh_token connections' tokens encrypted; client_credentials stay in process."""
+    assert credentials_key_consumers(_with_mcp_oauth(_cluster_ready())) == ["mcpServers.reports.oauth.enabled=true"]
+    assert credentials_key_consumers(_with_mcp_oauth(_cluster_ready(), grant_type="client_credentials")) == []
+    assert credentials_key_consumers(_with_mcp_oauth(_cluster_ready(), oauth_enabled=False)) == []
+    assert credentials_key_consumers(_with_mcp_oauth(_cluster_ready(), server_enabled=False)) == []
+
+
+def test_declared_multi_instance_with_rotating_mcp_oauth_requires_the_credentials_key(monkeypatch):
+    """A peer that cannot decrypt the stored chain falls back to the consumed seed and gets invalid_grant."""
+    with pytest.raises(SystemExit) as exc_info:
+        _enforce_credentials_key(_with_mcp_oauth(_cluster_ready(deployment_multi_instance=True)))
+    msg = str(exc_info.value)
+    assert CREDENTIALS_KEY_ENV_VAR in msg
+    assert "mcpServers.reports.oauth.enabled=true" in msg
+    assert "or set mcpServers.reports.oauth.enabled=false" in msg
+    monkeypatch.setenv(CREDENTIALS_KEY_ENV_VAR, _VALID_KEY)
+    _enforce_credentials_key(_with_mcp_oauth(_cluster_ready(deployment_multi_instance=True)))
+
+
 def test_declared_multi_instance_with_channel_connections_requires_the_credentials_key():
     """Each instance would otherwise generate its own key file and could not read its peers' credentials."""
     with pytest.raises(SystemExit) as exc_info:
@@ -948,6 +994,83 @@ async def test_langgraph_runtime_enforces_the_credentials_key_before_persistence
     ):
         startup_config = _with_channel_connections(_cluster_ready(deployment_multi_instance=True))
         with pytest.raises(SystemExit, match=CREDENTIALS_KEY_ENV_VAR):
+            async with langgraph_runtime(FastAPI(), startup_config):
+                pass
+
+    init_engine_from_config.assert_not_called()
+    make_stream_bridge.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# sandbox.environment for provisioner sandboxes
+# ---------------------------------------------------------------------------
+
+
+def _provisioner_config(environment: dict[str, str] | None, *, use: str = "deerflow.community.aio_sandbox:AioSandboxProvider", provisioner_url: str | None = "http://provisioner:8002"):
+    config = _cluster_ready()
+    config.sandbox = SimpleNamespace(use=use, environment=environment or {}, provisioner_url=provisioner_url)
+    return config
+
+
+def test_provisioner_environment_is_rejected_while_startup_config_is_validated():
+    """The provider is built lazily, so a config the provisioner refuses must fail before /health/ready.
+
+    It used to pass startup and only break the first sandbox create, which the
+    upload handler reported as a 400 against a request that was fine.
+    """
+    with pytest.raises(SystemExit) as exc_info:
+        _validate_provisioner_environment(_provisioner_config({f"OPERATOR_{index}": "true" for index in range(33)}))
+    msg = str(exc_info.value)
+    assert "sandbox.environment carries 33 entries; the provisioner applies at most 32" in msg
+    assert "config.yaml" in msg, "must point at the file an operator edits"
+
+
+@pytest.mark.parametrize(
+    ("environment", "message"),
+    [
+        ({"DISABLE JUPYTER": "true"}, "must match"),
+        ({"DISABLE_VNC": "x" * 1025}, "exceeds 1024 characters"),
+        ({"DISABLE_VNC": "true\x00"}, "NUL byte"),
+    ],
+)
+def test_provisioner_environment_rejects_the_names_and_values_the_provisioner_refuses(environment, message):
+    with pytest.raises(SystemExit, match=message):
+        _validate_provisioner_environment(_provisioner_config(environment))
+
+
+def test_provisioner_environment_counts_only_entries_the_operator_sends():
+    """The provider's own capacity keys travel in dedicated fields and never spend the 32 entries."""
+    operator = {f"OPERATOR_{index}": "true" for index in range(32)}
+    _validate_provisioner_environment(_provisioner_config({**operator, "AIO_BASH_MAX_SESSIONS": "50", "MAX_SHELL_SESSIONS": "13"}))
+
+
+@pytest.mark.parametrize(
+    ("use", "provisioner_url"),
+    [
+        ("deerflow.community.aio_sandbox:AioSandboxProvider", None),
+        ("deerflow.sandbox.local:LocalSandboxProvider", "http://provisioner:8002"),
+    ],
+    ids=["no-provisioner", "local-backend"],
+)
+def test_provisioner_environment_is_not_checked_without_a_provisioner_backend(use, provisioner_url):
+    """Nothing forwards this map to a provisioner, so its limits do not apply."""
+    _validate_provisioner_environment(_provisioner_config({f"OPERATOR_{index}": "true" for index in range(33)}, use=use, provisioner_url=provisioner_url))
+
+
+@pytest.mark.asyncio
+async def test_langgraph_runtime_validates_the_provisioner_environment_before_persistence_setup():
+    init_engine_from_config = AsyncMock(name="init_engine_from_config")
+
+    @asynccontextmanager
+    async def _noop_stream_bridge(_config):
+        yield MagicMock()
+
+    with (
+        patch("deerflow.persistence.engine.init_engine_from_config", init_engine_from_config),
+        patch("deerflow.runtime.make_stream_bridge", side_effect=_noop_stream_bridge) as make_stream_bridge,
+    ):
+        startup_config = _provisioner_config({f"OPERATOR_{index}": "true" for index in range(33)})
+        with pytest.raises(SystemExit, match="sandbox.environment carries 33 entries"):
             async with langgraph_runtime(FastAPI(), startup_config):
                 pass
 
@@ -1106,3 +1229,15 @@ def test_gate_doubles_without_channel_attributes_still_pass(monkeypatch):
     """The existing SimpleNamespace doubles carry neither model_extra nor channel_connections."""
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
     _enforce_postgres_for_multi_worker(_cluster_ready())
+
+
+def test_multi_process_refuses_enabled_computer_use(monkeypatch):
+    """Computer Use sessions and leases are process-local and refused under multi-worker deployments."""
+    from deerflow.config.computer_use_config import ComputerUseConfig
+
+    monkeypatch.setenv("GATEWAY_WORKERS", "2")
+    config = _cluster_ready()
+    config.computer_use = ComputerUseConfig(enabled=True)
+    with pytest.raises(SystemExit) as exc_info:
+        _enforce_postgres_for_multi_worker(config)
+    assert "computer_use" in str(exc_info.value)

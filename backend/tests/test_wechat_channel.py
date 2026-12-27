@@ -687,6 +687,7 @@ class TestWechatAllowedUsers:
                     "message_type": 1,
                     "from_user_id": "wxid-stranger",
                     "context_token": "ctx-connect",
+                    "msg_id": "wx-message",
                     "item_list": [{"type": 1, "text_item": {"text": "/connect one-time-fixture"}}],
                 }
             )
@@ -694,6 +695,7 @@ class TestWechatAllowedUsers:
             channel._bind_connection_from_connect_code.assert_awaited_once_with(
                 chat_id="wxid-stranger",
                 context_token="ctx-connect",
+                message_id="wx-message",
                 code="one-time-fixture",
             )
             channel._extract_inbound_files.assert_not_awaited()
@@ -793,6 +795,182 @@ def test_send_uses_cached_context_token(monkeypatch):
         assert post_calls[0]["headers"]["AuthorizationType"] == "ilink_bot_token"
         assert "X-WECHAT-UIN" in post_calls[0]["headers"]
         assert "iLink-App-ClientVersion" in post_calls[0]["headers"]
+
+    _run(go())
+
+
+def test_send_rejects_a_nonzero_errcode_even_when_ret_is_zero():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={"ret": 0, "errcode": 40001, "errmsg": "context-token-leaked"})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError, match=r"iLink sendmessage was not acknowledged \(ret=0 errcode=40001\)") as excinfo:
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+        assert len(requests) == 1
+        assert requests[0].url.path.endswith("/ilink/bot/sendmessage")
+        # The provider's errmsg can echo context credentials; it must not reach
+        # the exception that the retry helper logs.
+        assert "context-token-leaked" not in str(excinfo.value)
+
+    _run(go())
+
+
+def test_send_does_not_put_a_malformed_ack_code_into_the_error():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        def handler(_request: httpx.Request) -> httpx.Response:
+            # A malformed code is provider-controlled text and can echo a
+            # context credential.
+            return httpx.Response(200, json={"ret": "ctx-secret", "errcode": 40001})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError) as excinfo:
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+        assert "ctx-secret" not in str(excinfo.value)
+        assert "ret=<str>" in str(excinfo.value)
+        assert "errcode=40001" in str(excinfo.value)
+
+    _run(go())
+
+
+@pytest.mark.parametrize("payload", [{"ret": 0}, {"ret": 0, "errcode": 0}, {"ret": None, "errcode": 0}])
+def test_send_accepts_omitted_and_zero_success_codes(payload):
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=payload)
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            await channel.send(
+                OutboundMessage(
+                    channel_name="wechat",
+                    chat_id="wx-user-1",
+                    thread_id="thread-1",
+                    text="reply text",
+                ),
+                _max_retries=1,
+            )
+        finally:
+            await channel._client.aclose()
+
+        assert len(requests) == 1
+        body = json.loads(requests[0].content)
+        assert body["msg"]["to_user_id"] == "wx-user-1"
+        assert body["msg"]["context_token"] == "ctx-send"
+
+    _run(go())
+
+
+@pytest.mark.parametrize("body", [b"null", b"[]", b'"text"'])
+def test_send_rejects_a_non_object_acknowledgement(body):
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError, match="iLink response is not a JSON object"):
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+    _run(go())
+
+
+def test_send_retries_a_rejected_acknowledgement_and_delivers():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        responses = iter([{"ret": 0, "errcode": 40001}, {"ret": 0}])
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=next(responses))
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        channel._outbound_retry_delay = lambda attempt, exc: 0  # type: ignore[method-assign]
+        try:
+            await channel.send(
+                OutboundMessage(
+                    channel_name="wechat",
+                    chat_id="wx-user-1",
+                    thread_id="thread-1",
+                    text="reply text",
+                ),
+                _max_retries=2,
+            )
+        finally:
+            await channel._client.aclose()
+
+        assert len(requests) == 2
+        assert json.loads(requests[1].content)["msg"]["context_token"] == "ctx-send"
 
     _run(go())
 
@@ -1679,6 +1857,125 @@ def test_poll_loop_updates_server_timeout(monkeypatch):
         assert channel._get_updates_buf == "cursor-next"
         assert channel._server_longpoll_timeout_seconds == 42.0
         assert post_calls[0]["url"].endswith("/ilink/bot/getupdates")
+
+    _run(go())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        10**400,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        "1e400",
+        "Infinity",
+        "-Infinity",
+        "NaN",
+        -1.0,
+        0.0,
+        1,
+        999.999,
+        300_000.001,
+        10**300,
+        1e308,
+    ],
+)
+@pytest.mark.parametrize("previous_timeout", [None, 42.0])
+def test_update_longpoll_timeout_ignores_invalid_server_value(value, previous_timeout):
+    from app.channels.wechat import WechatChannel
+
+    channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token", "polling_timeout": 37})
+    channel._server_longpoll_timeout_seconds = previous_timeout
+
+    channel._update_longpoll_timeout({"longpolling_timeout_ms": value})
+
+    assert channel._server_longpoll_timeout_seconds == previous_timeout
+    assert channel._current_longpoll_timeout_seconds() == (37.0 if previous_timeout is None else previous_timeout)
+
+
+@pytest.mark.parametrize(("value", "expected"), [(1_000, 1.0), ("42000", 42.0), (300_000, 300.0)])
+def test_update_longpoll_timeout_accepts_values_in_range(value, expected):
+    from app.channels.wechat import WechatChannel
+
+    channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+
+    channel._update_longpoll_timeout({"longpolling_timeout_ms": value})
+
+    assert channel._current_longpoll_timeout_seconds() == expected
+
+
+def test_update_longpoll_timeout_respects_opt_out():
+    from app.channels.wechat import WechatChannel
+
+    channel = WechatChannel(
+        bus=MessageBus(),
+        config={"bot_token": "bot-token", "polling_timeout": 37, "respect_server_longpoll_timeout": False},
+    )
+
+    channel._update_longpoll_timeout({"longpolling_timeout_ms": 42_000})
+
+    assert channel._server_longpoll_timeout_seconds is None
+    assert channel._current_longpoll_timeout_seconds() == 37.0
+
+
+@pytest.mark.parametrize("invalid_timeout", [10**400, 1e308, 1], ids=["overflow", "huge-finite", "too-short"])
+def test_poll_loop_ignores_invalid_server_timeout(monkeypatch, invalid_timeout):
+    """Process the batch and reuse the last valid timeout on the next request."""
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        post_calls: list[dict[str, Any]] = []
+        handled: list[dict[str, Any]] = []
+
+        def _client_factory(*args, **kwargs):
+            return _MockAsyncClient(
+                post_calls=post_calls,
+                post_responses=[
+                    {
+                        "ret": 0,
+                        "msgs": [],
+                        "get_updates_buf": "cursor-1",
+                        "longpolling_timeout_ms": 42000,
+                    },
+                    {
+                        "ret": 0,
+                        "msgs": [
+                            {
+                                "message_type": 1,
+                                "message_id": "msg-1",
+                                "from_user_id": "wx-user-1",
+                                "context_token": "ctx-1",
+                                "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
+                            }
+                        ],
+                        "get_updates_buf": "cursor-2",
+                        "longpolling_timeout_ms": invalid_timeout,
+                    },
+                    {"ret": 0, "msgs": [{"message_id": "stop"}]},
+                ],
+                **kwargs,
+            )
+
+        monkeypatch.setattr("app.channels.wechat.httpx.AsyncClient", _client_factory)
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._running = True
+
+        async def _fake_handle_update(raw):
+            handled.append(raw)
+            if raw["message_id"] == "stop":
+                channel._running = False
+
+        channel._handle_update = _fake_handle_update  # type: ignore[method-assign]
+
+        await asyncio.wait_for(channel._poll_loop(), 3.0)
+
+        assert [message["message_id"] for message in handled] == ["msg-1", "stop"]
+        assert channel._get_updates_buf == "cursor-2"
+        assert channel._server_longpoll_timeout_seconds == 42.0
+        assert [call["json"]["get_updates_buf"] for call in post_calls] == ["", "cursor-1", "cursor-2"]
+        assert [call["timeout"] for call in post_calls] == [40.0, 47.0, 47.0]
 
     _run(go())
 

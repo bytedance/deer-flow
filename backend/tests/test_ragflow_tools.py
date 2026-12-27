@@ -1,10 +1,13 @@
 import asyncio
 import logging
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from pydantic import ValidationError
 
 import deerflow.community.ragflow.tools as ragflow_tools
 from deerflow.community.ragflow.client import RAGFlowAPIError, RAGFlowConnectionError
@@ -110,6 +113,7 @@ def _config(
     base_url: str = "http://ragflow.test",
     datasets: list[str] | None = None,
     page_size: int = 8,
+    max_total_chars: int = 8000,
 ) -> SimpleNamespace:
     extra: dict[str, object] = {
         "base_url": base_url,
@@ -120,7 +124,7 @@ def _config(
         "vector_similarity_weight": 0.3,
         "top_k": 256,
         "max_chars_per_chunk": 800,
-        "max_total_chars": 8000,
+        "max_total_chars": max_total_chars,
     }
     if datasets is not None:
         extra["datasets"] = datasets
@@ -1153,6 +1157,42 @@ def test_citation_budget_never_emits_partial_links_or_unseen_artifact_text() -> 
     assert sources[0]["truncated"] is True
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "room", "expected_id"),
+    [("See section 3.", 0, "short"), ("See section 3.", 1, "short"), ("   ", 5, "short"), ("5", 1, "long")],
+    ids=["header-only", "ellipsis-only", "blank", "one-character-evidence"],
+)
+async def test_citation_budget_requires_retrieved_text(monkeypatch: pytest.MonkeyPatch, text: str, room: int, expected_id: str) -> None:
+    title = "international-shipping-fees-for-returns.pdf"
+    # After the first result, leave exactly `room` characters for the long-titled excerpt.
+    prefix = f"[citation:1](#knowledge-{'0' * 32}-1) Policies / terms.md\nReturns accepted.\n\n"
+    limit = len(prefix) + len(f"[citation:2](#knowledge-{'0' * 32}-2) Policies / {title}\n") + room
+    chunks = [
+        {"id": "intro", "dataset_id": DATASET_ID_1, "document_id": "intro", "document_keyword": "terms.md", "content": "Returns accepted."},
+        {"id": "long", "dataset_id": DATASET_ID_1, "document_id": "a", "document_keyword": title, "content": text},
+        {"id": "short", "dataset_id": DATASET_ID_1, "document_id": "b", "document_keyword": "fees.md", "content": "Returns cost $5."},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/datasets":
+            return httpx.Response(200, json={"code": 0, "data": [_dataset(DATASET_ID_1, "Policies")]})
+        assert request.url.path == "/api/v1/retrieval"
+        return httpx.Response(200, json={"code": 0, "data": {"chunks": chunks}})
+
+    monkeypatch.setattr(ragflow_tools, "get_app_config", lambda: _config(max_total_chars=limit))
+    monkeypatch.setattr(ragflow_tools, "RAGFlowClient", partial(ragflow_tools.RAGFlowClient, transport=httpx.MockTransport(handler)))
+    content, artifact = await ragflow_tools._knowledge_search_entrypoint("return fees", SimpleNamespace(context={}))
+
+    sources = artifact["knowledge_sources"]["sources"]
+    assert [source["chunk_id"] for source in sources] == ["intro", expected_id]
+    source = sources[1]
+    assert source["text"] == (text if expected_id == "long" else "Returns cost $5.")
+    assert f"[citation:2](#knowledge-{source['id']})" in content
+    assert content.endswith(source["text"])
+    assert len(content) <= limit
+
+
 def test_task_command_preserves_child_source_artifact() -> None:
     from deerflow.tools.builtins.task_tool import _task_result_command
 
@@ -1265,3 +1305,56 @@ async def test_large_document_scope_batches_share_global_concurrency_limit() -> 
     assert error is None
     assert result == {item["dataset_id"]: item["document_ids"] for item in filters}
     assert peak == 4
+
+
+RAGFLOW_BOOLEAN_FIELDS = (
+    ("timeout", "a number"),
+    ("page_size", "an integer"),
+    ("similarity_threshold", "a number"),
+    ("vector_similarity_weight", "a number"),
+    ("top_k", "an integer"),
+    ("max_chars_per_chunk", "an integer"),
+    ("max_total_chars", "an integer"),
+)
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize(("field", "kind"), RAGFLOW_BOOLEAN_FIELDS)
+def test_ragflow_settings_reject_booleans(field: str, kind: str, value: bool) -> None:
+    with pytest.raises(ValidationError, match=f"{field} must be {kind}, not a boolean"):
+        ragflow_tools._RAGFlowRetrievalSettings.model_validate({field: value})
+
+
+def test_ragflow_settings_keep_numeric_values() -> None:
+    settings = ragflow_tools._RAGFlowRetrievalSettings.model_validate(
+        {
+            "timeout": 45,
+            "page_size": 20,
+            "similarity_threshold": 0.5,
+            "vector_similarity_weight": 0.6,
+            "top_k": 64,
+            "max_chars_per_chunk": 400,
+            "max_total_chars": 2000,
+        }
+    )
+    assert (settings.timeout, settings.page_size) == (45.0, 20)
+    assert (settings.similarity_threshold, settings.vector_similarity_weight) == (0.5, 0.6)
+    assert (settings.top_k, settings.max_chars_per_chunk, settings.max_total_chars) == (64, 400, 2000)
+
+
+def test_ragflow_boolean_setting_reports_invalid_configuration() -> None:
+    """A boolean in config.yaml must not silently become a single result at a one-second timeout."""
+    entry = ToolConfig(
+        name="knowledge_search",
+        group="knowledge",
+        use="deerflow.community.ragflow.tools:knowledge_search_tool",
+        base_url="http://ragflow.test",
+        api_key="ragflow-secret",
+        top_k=True,
+    )
+    app_config = SimpleNamespace(get_tool_config=lambda name: entry if name == "knowledge_search" else None)
+
+    settings, error = ragflow_tools._settings_or_error(app_config)
+
+    assert settings is None
+    assert error == "Error: Invalid RAGFlow settings for knowledge_search; check config.yaml."

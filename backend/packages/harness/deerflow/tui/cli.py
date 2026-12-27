@@ -10,6 +10,8 @@ and lazily imports the Textual app only when actually launching the UI, so the
 from __future__ import annotations
 
 import argparse
+import codecs
+import errno
 import json
 import os
 import sys
@@ -52,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deerflow",
         description="DeerFlow terminal workbench — a TUI over the embedded DeerFlow harness.",
-        epilog="Extension management: deerflow extensions --help",
+        epilog="List saved threads with 'deerflow threads list'. Manage extensions with 'deerflow extensions --help'.",
         add_help=True,
     )
     parser.add_argument("message", nargs="*", help="initial prompt for the TUI, or the message for --print, --json or --cli")
@@ -82,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cli", action="store_true", help="force headless/classic mode for one invocation")
     parser.add_argument("--continue", dest="continue_recent", action="store_true", help="resume the most recent thread")
-    parser.add_argument("--resume", dest="resume", metavar="THREAD", default=None, help="resume a thread by id or title")
+    parser.add_argument("--resume", dest="resume", metavar="THREAD", default=None, help="resume a thread by id or title (use --resume=THREAD for ids beginning with '-')")
     parser.add_argument(
         "--recursion-limit",
         type=_positive_int,
@@ -128,6 +130,8 @@ def plan_launch(
     args = parser.parse_args(_strip_chat(argv))
     positional = " ".join(args.message).strip() or None
     resume = args.resume
+    if resume is not None and not resume.strip():
+        parser.error("--resume requires a non-blank thread id or title")
     continue_recent = bool(args.continue_recent)
     headless_requested = args.print is not _UNSET or args.json is not _UNSET or args.cli
     if args.recursion_limit is not None and not headless_requested:
@@ -215,7 +219,9 @@ deerflow — DeerFlow terminal workbench
   deerflow --tui                force the terminal UI
   deerflow --tui-transparent    use the terminal's default background
   deerflow --continue           resume the most recent thread in the UI
-  deerflow --resume THREAD      resume a thread by id or title
+  deerflow --resume=THREAD     resume a thread by id or title
+  deerflow threads list         list saved threads for --resume
+  deerflow threads list --json  print the same list as one JSON document
   deerflow --print "question"   one-shot answer to stdout
   deerflow --json "question"    stream newline-delimited JSON events
   deerflow --recursion-limit N --print "question"
@@ -229,7 +235,7 @@ deerflow — DeerFlow terminal workbench
 
 def _resolve_message(plan: LaunchPlan) -> str:
     if plan.read_stdin:
-        return sys.stdin.read().strip()
+        return sys.stdin.read().rstrip()
     return plan.message or ""
 
 
@@ -245,6 +251,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from deerflow.extensions.cli import main as extensions_main
 
         return extensions_main(argv[1:])
+    if argv and argv[0] == "threads":
+        return _threads_main(argv[1:])
     plan = plan_launch(
         argv,
         stdin_isatty=sys.stdin.isatty(),
@@ -276,9 +284,44 @@ def _make_session():
     return open_session(persistence=False)
 
 
+def _replace_unencodable_stdout() -> None:
+    """Keep a redirected stdout from raising on characters it cannot encode.
+
+    Redirected or piped on Windows, stdout uses the ANSI code page (cp936,
+    cp1252, ...), which has no emoji and often no CJK, so printing such an
+    answer raised ``UnicodeEncodeError`` after the run had finished. Plain
+    text only: JSON output escapes instead, so a script never reads a ``?``
+    in place of the original character. Captured streams have no
+    ``reconfigure``.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="replace")
+
+
+def _json_dumps(payload: object) -> str:
+    """Escape non-ASCII unless stdout is UTF-8, so a JSON record stays lossless on any code page."""
+    try:
+        utf8 = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name in {"utf-8", "utf-8-sig"}
+    except LookupError:
+        utf8 = False
+    return json.dumps(payload, ensure_ascii=not utf8, default=str)
+
+
 def _error_text(exc: Exception) -> str:
     """One-line user-facing error, matching the TUI's AssistantError convention."""
     return str(exc) or type(exc).__name__
+
+
+_IS_WINDOWS = os.name == "nt"
+
+
+def _is_closed_pipe(exc: OSError) -> bool:
+    """Whether a stdout write failed because the reader has gone.
+
+    Windows can report this as ``EINVAL`` instead of raising BrokenPipeError.
+    """
+    return isinstance(exc, BrokenPipeError) or (_IS_WINDOWS and exc.errno == errno.EINVAL)
 
 
 def _silence_closed_stdout() -> None:
@@ -290,8 +333,9 @@ def _silence_closed_stdout() -> None:
     the descriptor is pointed somewhere harmless first.
     """
     try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
+        stdout_fd = sys.stdout.fileno()
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), stdout_fd)
     except (OSError, ValueError):
         pass
 
@@ -336,14 +380,17 @@ class _RunOutcome:
 def _report_json_error(error_text: str) -> int:
     print(f"Error: {error_text}", file=sys.stderr)
     try:
-        sys.stdout.write(json.dumps({"type": "error", "data": {"message": error_text}}, ensure_ascii=False, default=str) + "\n")
+        sys.stdout.write(_json_dumps({"type": "error", "data": {"message": error_text}}) + "\n")
         sys.stdout.flush()
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
     return 1
 
 
 def _run_print(plan: LaunchPlan) -> int:
+    _replace_unencodable_stdout()
     message = _resolve_message(plan)
     if not message:
         print("No message provided.", file=sys.stderr)
@@ -358,8 +405,10 @@ def _run_print(plan: LaunchPlan) -> int:
         print(f"Error: {_error_text(exc)}", file=sys.stderr)
         return 1
     try:
-        print(outcome.answer())
-    except BrokenPipeError:
+        print(outcome.answer(), flush=True)
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
         return 1
     if (error_text := outcome.error_text()) is not None:
@@ -380,12 +429,69 @@ def _run_json(plan: LaunchPlan) -> int:
         for event in session.client.stream(message, thread_id=thread_id, **_run_overrides(plan)):
             outcome.observe(event)
             payload = {"type": event.type, "data": event.data}
-            sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+            sys.stdout.write(_json_dumps(payload) + "\n")
             sys.stdout.flush()
     except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
         return _report_json_error(_error_text(exc))
     if (error_text := outcome.error_text()) is not None:
         return _report_json_error(error_text)
+    return 0
+
+
+def _format_thread_list(threads: list[dict]) -> str:
+    """Render a client thread listing as an id-first table."""
+    rows: list[tuple[str, str, str]] = []
+    for thread in threads:
+        if not isinstance(thread, dict):
+            continue
+        thread_id = str(thread.get("thread_id") or "")
+        updated = str(thread.get("updated_at") or "")
+        title = str(thread.get("title") or "(untitled)").replace("\n", " ").replace("\r", " ")
+        rows.append((thread_id, updated, title))
+    if not rows:
+        return "No threads found."
+    id_width = max(len("THREAD ID"), *(len(row[0]) for row in rows))
+    updated_width = max(len("UPDATED"), *(len(row[1]) for row in rows))
+    lines = [f"{'THREAD ID':<{id_width}}  {'UPDATED':<{updated_width}}  TITLE"]
+    lines.extend(f"{thread_id:<{id_width}}  {updated:<{updated_width}}  {title}" for thread_id, updated, title in rows)
+    return "\n".join(lines)
+
+
+def _threads_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="deerflow threads", description="List saved threads for --resume.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    list_parser = subparsers.add_parser("list", help="List saved threads, newest activity first")
+    list_parser.add_argument("--json", action="store_true", help="emit one JSON document with a thread_list array")
+    list_parser.add_argument("--limit", type=_positive_int, default=20, metavar="N", help="maximum number of threads to list (default: 20)")
+    args = parser.parse_args(argv)
+
+    try:
+        session = _make_session()
+        document = session.list_threads(limit=args.limit, sort_by="updated_at")
+    except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
+        print(f"Error: {_error_text(exc)}", file=sys.stderr)
+        return 1
+    threads = document.get("thread_list") if isinstance(document, dict) else None
+    if not isinstance(threads, list):
+        threads = []
+
+    if args.json:
+        payload = json.dumps({"thread_list": threads}, ensure_ascii=False, default=str)
+        try:
+            print(payload, flush=True)
+        except OSError as exc:
+            if not _is_closed_pipe(exc):
+                raise
+            _silence_closed_stdout()
+            return 1
+        return 0
+    try:
+        print(_format_thread_list(threads), flush=True)
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
+        _silence_closed_stdout()
+        return 1
     return 0
 
 

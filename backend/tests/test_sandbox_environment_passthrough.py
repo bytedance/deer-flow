@@ -42,7 +42,7 @@ def secret_env(monkeypatch):
 
 def _load(monkeypatch, tmp_path: Path, yaml_text: str) -> AppConfig:
     """Run the real parse -> resolve -> validate pipeline without touching process singletons."""
-    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, config, acp_agents: None))
+    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, config: None))
     path = tmp_path / "config.yaml"
     path.write_text(yaml_text, encoding="utf-8")
     return AppConfig._from_yaml_text(yaml_text, path, extensions=ExtensionsConfig(mcp_servers={}, skills={}))
@@ -70,7 +70,11 @@ sandbox:
 
     loaded = provider._load_config()
 
-    assert loaded["environment"] == _RESOLVED
+    expected = dict(_RESOLVED)
+    if class_name == "AioSandboxProvider":
+        expected["AIO_BASH_MAX_SESSIONS"] = "50"
+    assert loaded["environment"] == expected
+    assert app_config.sandbox.environment == _RESOLVED
 
 
 @pytest.mark.usefixtures("secret_env")

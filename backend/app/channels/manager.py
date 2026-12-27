@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
 import mimetypes
@@ -12,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape
@@ -21,15 +23,17 @@ from typing import Any, NamedTuple
 from urllib.parse import quote, urlparse
 
 import httpx
+from deerflow_extension_api.agent_runs import AgentRunError
 from fastapi import HTTPException
-from langgraph_sdk.errors import ConflictError
+from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
 from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
-from app.channels.capabilities import CHANNEL_CAPABILITIES
-from app.channels.commands import KNOWN_CHANNEL_COMMANDS
-from app.channels.connection_identity import lookup_thread_id
+from app.channels.catalog import get_channel_definition
+from app.channels.commands import FEISHU_TASK_START_SUBCOMMAND, KNOWN_CHANNEL_COMMANDS, is_feishu_task_command
+from app.channels.connection_identity import fallback_store_channel, lookup_thread_id
 from app.channels.dedupe_store import InboundDedupeStore, MemoryInboundDedupeStore
+from app.channels.goal_status import goal_reply_text, goal_status_text, is_active_goal_state
 from app.channels.message_bus import (
     HUMAN_INPUT_REQUEST_METADATA_KEY,
     HUMAN_INPUT_RESPONSE_METADATA_KEY,
@@ -42,6 +46,7 @@ from app.channels.message_bus import (
     ResolvedAttachment,
     cleanup_inbound_files,
 )
+from app.channels.reply_locale import ReplyLocaleResolver
 from app.channels.run_policy import CHANNEL_RUN_POLICY, ChannelRunPolicy
 from app.channels.store import ChannelStore
 from app.gateway.csrf_middleware import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, generate_csrf_token
@@ -54,6 +59,7 @@ from app.gateway.path_utils import resolve_outputs_confined_path
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.config.agents_config import list_custom_agents, load_agent_config
 from deerflow.config.paths import make_safe_user_id
+from deerflow.persistence.coordination.sql import TaskConflict
 from deerflow.runtime import END_SENTINEL, StreamBridge
 from deerflow.runtime.goal import parse_goal_command
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
@@ -65,6 +71,7 @@ from deerflow.skills.storage.skill_storage import SkillStorage
 from deerflow.trace_context import ensure_trace_context
 from deerflow.uploads.manager import apply_upload_sandbox_permits
 from deerflow.utils.file_io import await_drained
+from deerflow.utils.http_policy import control_plane_trust_env
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
 
 logger = logging.getLogger(__name__)
@@ -85,12 +92,13 @@ IN_PROCESS_CACHE_MAX_ENTRIES = 4096
 MAX_CHANNEL_AGENT_LIST_ITEMS = 50
 MAX_CHANNEL_AGENT_DESCRIPTION_CHARS = 120
 
-# Lead-agent recursion budget (LangGraph super-steps for the lead graph only).
-# This is independent of subagent depth: a `task()` dispatch runs the whole
-# subagent inside ONE lead tools-node step, and subagents enforce their own
-# limit via `subagents.max_turns` (see SubagentExecutor). Do not conflate this
-# 100 with the general-purpose subagent's max_turns.
-DEFAULT_RUN_CONFIG: dict[str, Any] = {"recursion_limit": 100}
+# No lead-agent recursion budget here: like Gateway API runs, IM runs get
+# the Gateway's configured top-level ``recursion_limit`` (clamped by
+# ``max_recursion_limit``) unless a session ``config.recursion_limit`` sets
+# one. The budget counts lead-graph super-steps only: a `task()` dispatch runs
+# the whole subagent inside ONE lead tools-node step, and subagents enforce
+# their own limit via `subagents.max_turns` (see SubagentExecutor).
+DEFAULT_RUN_CONFIG: dict[str, Any] = {}
 DEFAULT_RUN_CONTEXT: dict[str, Any] = {
     "thinking_enabled": True,
     "is_plan_mode": False,
@@ -115,10 +123,28 @@ THREAD_BUSY_MESSAGE = "This conversation is already processing another request. 
 # such policy: its request returns as soon as the run is pending.
 CHANNEL_RUN_ON_DISCONNECT = "continue"
 
+# Run admission is idempotent on this key: a redelivery that outlived the
+# inbound dedupe window (or a restart, or a fail-open dedupe store) gets the
+# run the Gateway already admitted instead of a second one. The digest names
+# the inbound dedupe key. The Gateway scopes an internal caller's key by
+# owner only, so a redelivery requested on the thread ``/new`` bound later
+# still meets the admitted run (a 409) instead of starting another one.
+IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
+_RUN_IDEMPOTENCY_KEY_PREFIX = "channel-inbound:v1:"
+# The Gateway reuses a keyed run only for an identical input, so a keyed
+# message's human message id is derived from the same key instead of uuid4.
+_HUMAN_MESSAGE_ID_NAMESPACE = uuid.UUID("5b7c1e0e-8f5a-4d43-9a63-0c5b2f1d7e21")
+# 409 details that name this message's own keyed run rather than another
+# active run: the redelivery's input differs (re-ingested attachments get new
+# names), or the run is live on a peer whose stream this instance cannot read.
+_ADMITTED_RUN_CONFLICT_DETAILS = ("Idempotency-Key already used", "is not active on this worker and cannot be streamed")
+ALREADY_ADMITTED_MESSAGE = "This message is already being processed. Its answer will appear in this conversation in DeerFlow."
+_LIVE_RUN_STATUSES = frozenset({"pending", "running"})
+
 
 @dataclass
 class _RunAdmission:
-    """How far one inbound message's run request got, for dedupe release.
+    """How far one inbound message's run request got, for dedupe and goal replies.
 
     ``requested`` flips right before the run request leaves the manager;
     ``confirmed`` once the Gateway proved it admitted the run (a run id, a
@@ -127,6 +153,7 @@ class _RunAdmission:
 
     requested: bool = False
     confirmed: bool = False
+    error: BaseException | None = None
 
 
 _RUN_ADMISSION: ContextVar[_RunAdmission | None] = ContextVar("deerflow_channel_run_admission", default=None)
@@ -137,9 +164,20 @@ _RUN_ADMISSION: ContextVar[_RunAdmission | None] = ContextVar("deerflow_channel_
 # status errors mean the Gateway never admitted it.
 _RUN_REQUEST_REACHED_GATEWAY_ERRORS = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
 
+# ``/goal from-chat`` makes the Gateway run a synthesis LLM call before it
+# answers, which routinely exceeds the 10s budget the other ``/goal`` calls
+# need for a checkpoint read/write — the live Feishu run timed out client-side
+# while the Gateway went on to save the goal. Keep connect/write/pool short so
+# a dead Gateway still fails fast, and extend only the read for the synthesis.
+_GOAL_FROM_CHAT_TIMEOUT = httpx.Timeout(10.0, read=120.0)
+
 
 class _RunFailedFrame(RuntimeError):
     """The stream's ``error`` frame: the run ended, so a retry is not a duplicate."""
+
+
+class _ConversationSwitched(RuntimeError):
+    """The chat no longer points at the thread whose goal was saved."""
 
 
 @contextmanager
@@ -170,6 +208,11 @@ def _note_run_confirmed() -> None:
     if (admission := _RUN_ADMISSION.get()) is not None:
         admission.requested = True
         admission.confirmed = True
+
+
+def _note_run_error(error: BaseException) -> None:
+    if (admission := _RUN_ADMISSION.get()) is not None:
+        admission.error = error
 
 
 # Recovery replies must say the turn was dropped: the run was rejected before
@@ -216,13 +259,12 @@ BOUND_IDENTITY_UNAVAILABLE_MESSAGE = "Channel connection verification is tempora
 #
 # At the boundary: a manual redelivery (e.g. GitHub's "Redeliver" button)
 # clicked *after* the TTL has elapsed, or any redelivery following a Gateway
-# restart, is no longer recognized as a duplicate — the key has already been
-# evicted, or never existed in the new process — so the agent runs again
-# and may repeat a real side effect (e.g. a duplicate PR comment on
-# GitHub). This is parity with every other IM channel's dedupe (same
-# mechanism, same TTL), not a channel-specific gap. True idempotency against
-# a late/manual redelivery would require persisting the dedupe key in
-# the database-backed ``ChannelStore`` instead, which is not implemented here.
+# restart, is no longer recognized as a duplicate here — the key has already
+# been evicted, or never existed in the new process. Its run request still
+# carries the ``Idempotency-Key`` derived from the same dedupe key, so the
+# Gateway hands back the run it admitted for the first delivery (whatever
+# its outcome) rather than running the turn again. Only messages without a
+# dedupe key (no stable provider message id or workspace) can still run twice.
 # Follow-up buffering for busy fire_and_forget threads (issue #4121 Slice 2).
 # A ConflictError on a channel opted into ChannelRunPolicy.buffer_followups_on_busy
 # buffers the triggering message per-thread instead of only logging it; a
@@ -277,6 +319,59 @@ _WECOM_MEDIA_COS_APPIDS = frozenset({"1258476243"})
 _WECOM_MEDIA_COS_HOST_RE = re.compile(r"^ww-aibot-img-(?P<appid>\d+)\.cos\.[a-z0-9-]+\.myqcloud\.com$")
 
 _METADATA_DROP_KEYS = frozenset({"raw_message", "ref_msg"})
+
+
+def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
+    """Build the short-lived client for Gateway control-plane calls.
+
+    A loopback Gateway must bypass ``HTTP_PROXY``, while an external one keeps
+    the environment proxy. The policy itself lives in
+    :mod:`deerflow.utils.http_policy` so this module never imports the sandbox
+    provider stack.
+    """
+    return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
+
+
+# Mirrors the client ``langgraph_sdk.get_client()`` builds, so the loopback path
+# below differs from it only in ``trust_env``.
+_LANGGRAPH_SDK_RETRIES = 5
+_LANGGRAPH_SDK_TIMEOUT = httpx.Timeout(connect=5, read=300, write=300, pool=5)
+
+
+def _make_langgraph_client(base_url: str, headers: Mapping[str, str]) -> Any:
+    """Build the ``langgraph_sdk`` async client used for channel run submission.
+
+    ``get_client()`` always builds ``httpx.AsyncHTTPTransport(retries=5)`` on an
+    ``httpx.AsyncClient`` that keeps ``trust_env`` at its default ``True`` and
+    exposes neither ``transport`` nor ``trust_env``, so a loopback Gateway would
+    still be sent through ``HTTP_PROXY``: control-plane calls are fixed but
+    ``runs.wait`` keeps hitting the proxy-generated error of #7876. Loopback and
+    private Gateways therefore get an explicit ``trust_env=False`` client handed
+    to the SDK; external Gateways keep the stock ``get_client()`` path.
+    """
+    from langgraph_sdk import __version__ as sdk_version
+    from langgraph_sdk import get_client
+
+    if control_plane_trust_env(base_url):
+        return get_client(url=base_url, headers=dict(headers))
+
+    try:  # langgraph-sdk keeps the async client in a private package since 0.3
+        from langgraph_sdk._async import LangGraphClient
+    except ImportError:  # older releases expose it directly on ``langgraph_sdk.client``
+        from langgraph_sdk.client import LangGraphClient
+
+    # ``get_client`` also folds an ``LANGGRAPH_API_KEY`` env var into the SDK
+    # headers; a control-plane Gateway authenticates with the internal auth
+    # headers above, so only those are forwarded here.
+    return LangGraphClient(
+        httpx.AsyncClient(
+            base_url=base_url,
+            transport=httpx.AsyncHTTPTransport(retries=_LANGGRAPH_SDK_RETRIES),
+            timeout=_LANGGRAPH_SDK_TIMEOUT,
+            headers={"User-Agent": f"langgraph-sdk-py/{sdk_version}", **headers},
+            trust_env=False,
+        )
+    )
 
 
 def _slim_metadata(meta: dict[str, Any]) -> dict[str, Any]:
@@ -536,8 +631,64 @@ def _is_thread_busy_error(exc: BaseException | None) -> bool:
     if exc is None:
         return False
     if isinstance(exc, ConflictError):
-        return True
+        return not _is_admitted_run_conflict(exc)
     return "already running a task" in str(exc)
+
+
+def _is_admitted_run_conflict(exc: BaseException | None) -> bool:
+    """True for a 409 about this message's own keyed run (see ``_ADMITTED_RUN_CONFLICT_DETAILS``)."""
+    return isinstance(exc, ConflictError) and any(detail in str(exc) for detail in _ADMITTED_RUN_CONFLICT_DETAILS)
+
+
+# The Gateway names a run that stopped at its step limit after LangGraph's
+# GraphRecursionError, in its stream error frame and its /wait error. The
+# message says the run stopped and lists the outputs it never presented.
+_STEP_LIMIT_ERROR_NAME = "GraphRecursionError"
+
+
+def _step_limit_text(error: Any) -> str | None:
+    """The message of a step-limit stream error frame or ``/wait`` error, else ``None``.
+
+    The SDK raises a ``/wait`` error envelope as ``Exception("<name>: <message>")``.
+    """
+    if isinstance(error, BaseException):
+        name, _, message = str(error).partition(": ")
+    elif isinstance(error, dict):
+        name, message = error.get("name"), error.get("message")
+    else:
+        return None
+    if name != _STEP_LIMIT_ERROR_NAME or not isinstance(message, str) or not message.strip():
+        return None
+    return message.strip()
+
+
+def _is_run_status_result(result: Any) -> bool:
+    """A ``/wait`` response carrying run status instead of thread state.
+
+    The Gateway answers a reused keyed run this way, because the thread head may
+    already belong to a later run. A fresh run that left no checkpoint looks the
+    same; both are resolved through ``_admitted_turn``.
+    """
+    return isinstance(result, dict) and "messages" not in result and isinstance(result.get("status"), str)
+
+
+def _turn_of_message(values: Any, message_id: str, *, thread_id: str | None = None) -> dict[str, Any] | None:
+    """Thread *values* cut after the turn that answered human message *message_id*.
+
+    The cut ends before the next visible human message, so the response, artifact
+    and clarification extractors (which read the turn after the last human
+    message) see this message's turn rather than a later run's.
+    """
+    if not isinstance(values, dict) or not isinstance(messages := values.get("messages"), list):
+        return None
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) and message.get("type") == "human" and message.get("id") == message_id:
+            end = next(
+                (later for later in range(index + 1, len(messages)) if isinstance(messages[later], dict) and messages[later].get("type") == "human" and not _is_hidden_human_control_message(messages[later], thread_id=thread_id)),
+                len(messages),
+            )
+            return {**values, "messages": messages[:end]}
+    return None
 
 
 def _is_model_allowlist_error(exc: BaseException | None) -> bool:
@@ -732,7 +883,7 @@ def _apply_explicit_model_choice(
         carrier["model_name"] = model_name
 
 
-def _extract_response_text(result: dict | list) -> str:
+def _extract_response_text(result: dict | list, *, thread_id: str | None = None) -> str:
     """Extract the last AI message text from a LangGraph runs.wait result.
 
     ``runs.wait`` returns the final state dict which contains a ``messages``
@@ -759,7 +910,7 @@ def _extract_response_text(result: dict | list) -> str:
 
         # Stop at the last human message — anything before it is a previous turn
         if msg_type == "human":
-            if _is_hidden_human_control_message(msg):
+            if _is_hidden_human_control_message(msg, thread_id=thread_id):
                 continue
             break
 
@@ -897,33 +1048,24 @@ def _thread_channel_metadata(msg: InboundMessage) -> dict[str, Any]:
 
 
 def _extract_text_content(content: Any) -> str:
-    """Extract text from a streaming payload content field."""
+    """Read visible assistant text. Reasoning blocks can also carry a text field."""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, Mapping):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-                else:
-                    nested = block.get("content")
-                    if isinstance(nested, str):
-                        parts.append(nested)
-        return "".join(parts)
-    if isinstance(content, Mapping):
-        for key in ("text", "content"):
-            value = content.get(key)
-            if isinstance(value, str):
-                return value
-    return ""
+    parts: list[str] = []
+    for block in content if isinstance(content, list) else (content,):
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, Mapping) and block.get("type") in (None, "text", "output_text"):
+            for key in ("text", "content"):
+                value = block.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+                    break
+    return "".join(parts)
 
 
 def _merge_stream_text(existing: str, chunk: str) -> str:
-    """Merge either delta text or cumulative text into a single snapshot."""
+    """Handle assistant payloads that may contain cumulative text."""
     if not chunk:
         return existing
     if not existing:
@@ -931,12 +1073,7 @@ def _merge_stream_text(existing: str, chunk: str) -> str:
     # Cumulative re-delivery: strictly longer and starts with existing.
     if len(chunk) > len(existing) and chunk.startswith(existing):
         return chunk
-    # Everything else is a delta — always append, even when the delta
-    # happens to match the buffer suffix (e.g. 'hel' + 'l') or equals
-    # the buffer (CJK reduplication: '谢' + '谢' = '谢谢'). Channels feed
-    # only delta ('messages-tuple') events to this function; 'values'
-    # snapshots are consumed via a separate branch, so a same-content
-    # delta (chunk == existing) still represents a fresh token to keep.
+    # Equal or suffix-matching text can still be a new token, e.g. '谢' + '谢'.
     return existing + chunk
 
 
@@ -1054,7 +1191,8 @@ def _accumulate_stream_text(
     if not isinstance(payload, Mapping):
         return None, current_message_id
 
-    if not _is_assistant_stream_type(_stream_payload_type(payload)):
+    payload_type = _stream_payload_type(payload)
+    if not _is_assistant_stream_type(payload_type):
         return None, current_message_id
 
     text = _extract_text_content(payload.get("content"))
@@ -1064,11 +1202,17 @@ def _accumulate_stream_text(
         return None, current_message_id
 
     message_id = _extract_stream_message_id(payload, metadata) or current_message_id or "__default__"
-    buffers[message_id] = _merge_stream_text(buffers.get(message_id, ""), text)
+    existing = buffers.get(message_id, "")
+    # AIMessageChunk is a delta even when it starts with the entire buffer ("1" + "12" = "112").
+    buffers[message_id] = existing + text if payload_type == "AIMessageChunk" else _merge_stream_text(existing, text)
+    # Keep formatting for the next token. Whitespace alone must not revive
+    # an earlier buffer after a values frame corrected that same message.
+    if text.isspace():
+        return None, message_id
     return buffers[message_id], message_id
 
 
-def _extract_artifacts(result: dict | list) -> list[str]:
+def _extract_artifacts(result: dict | list, *, thread_id: str | None = None) -> list[str]:
     """Extract artifact paths from the last AI response cycle only.
 
     Instead of reading the full accumulated ``artifacts`` state (which contains
@@ -1089,27 +1233,39 @@ def _extract_artifacts(result: dict | list) -> list[str]:
             continue
         # Stop at the last human message — anything before it is a previous turn
         if msg.get("type") == "human":
-            if _is_hidden_human_control_message(msg):
+            if _is_hidden_human_control_message(msg, thread_id=thread_id):
                 continue
             break
         # Look for AI messages with present_files tool calls
         if msg.get("type") == "ai":
+            message_paths: list[str] = []
             for tc in msg.get("tool_calls", []):
                 if isinstance(tc, dict) and tc.get("name") == "present_files":
                     args = tc.get("args", {})
                     paths = args.get("filepaths", [])
                     if isinstance(paths, list):
-                        artifacts.extend(p for p in paths if isinstance(p, str))
-    return artifacts
+                        message_paths.extend(p for p in paths if isinstance(p, str))
+            # The scan runs newest-first; prepend so earlier calls stay first.
+            artifacts[:0] = message_paths
+    # Match the ``merge_artifacts`` reducer: first-presented order, no repeats,
+    # so a file presented twice in one turn is uploaded once.
+    return list(dict.fromkeys(artifacts))
 
 
-def _is_hidden_human_control_message(msg: Mapping[str, Any]) -> bool:
+def _is_hidden_human_control_message(msg: Mapping[str, Any], *, thread_id: str | None = None) -> bool:
     """Distinguish internal control messages from real hidden user answers."""
     if msg.get("type") != "human":
         return False
 
     additional_kwargs = msg.get("additional_kwargs")
     if not isinstance(additional_kwargs, Mapping):
+        if additional_kwargs is not None:
+            logger.warning(
+                "Ignoring malformed message additional_kwargs for thread %s at row seq %s: expected a mapping, got %s",
+                thread_id or msg.get("thread_id", "<unknown>"),
+                msg.get("seq", "<unknown>"),
+                type(additional_kwargs).__name__,
+            )
         return False
 
     return additional_kwargs.get("hide_from_ui") is True and read_human_input_response(additional_kwargs) is None
@@ -1132,7 +1288,14 @@ def _unknown_command_reply(command: str | None = None) -> str:
     return f"Unknown command. Available commands: {available}"
 
 
-def _human_input_message_with_channel_response(content: str, *, metadata: Mapping[str, Any], original_content: str | None = None, files: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _human_input_message_with_channel_response(
+    content: str,
+    *,
+    metadata: Mapping[str, Any],
+    original_content: str | None = None,
+    files: list[dict[str, Any]] | None = None,
+    message_id: str | None = None,
+) -> dict[str, Any]:
     """``_human_input_message`` plus a channel-synthesized human-input answer.
 
     Card-driven channels (Feishu button clicks) carry the answer in inbound
@@ -1140,7 +1303,7 @@ def _human_input_message_with_channel_response(content: str, *, metadata: Mappin
     Gateway's human_input protocol, hidden from transcripts like Web card
     replies.
     """
-    message = _human_input_message(content, original_content=original_content, files=files)
+    message = _human_input_message(content, original_content=original_content, files=files, message_id=message_id)
     response = metadata.get(HUMAN_INPUT_RESPONSE_METADATA_KEY)
     if isinstance(response, Mapping):
         additional_kwargs = message.setdefault("additional_kwargs", {})
@@ -1149,11 +1312,12 @@ def _human_input_message_with_channel_response(content: str, *, metadata: Mappin
     return message
 
 
-def _human_input_message(content: str, *, original_content: str | None = None, files: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _human_input_message(content: str, *, original_content: str | None = None, files: list[dict[str, Any]] | None = None, message_id: str | None = None) -> dict[str, Any]:
     # The Gateway records run input as sent, but add_messages gives an id-less
     # message a fresh uuid in the checkpoint. A web client reconnecting to the
     # run rebuilds its input from both copies and can only match them by id.
-    message: dict[str, Any] = {"id": str(uuid.uuid4()), "role": "human", "content": content}
+    # A keyed inbound message passes an id derived from its idempotency key.
+    message: dict[str, Any] = {"id": message_id or str(uuid.uuid4()), "role": "human", "content": content}
     if original_content is not None and original_content != content or files:
         additional_kwargs: dict[str, Any] = {}
         if original_content is not None and original_content != content:
@@ -1207,6 +1371,13 @@ def _owner_headers(msg: InboundMessage) -> dict[str, str] | None:
     if not owner_user_id:
         return None
     return create_internal_auth_headers(owner_user_id=owner_user_id)
+
+
+def _run_request_headers(msg: InboundMessage, idempotency_key: str | None) -> dict[str, str] | None:
+    headers = dict(_owner_headers(msg) or {})
+    if idempotency_key:
+        headers[IDEMPOTENCY_KEY_HEADER] = idempotency_key
+    return headers or None
 
 
 def _safe_user_id_for_run(raw_user_id: str) -> str:
@@ -1323,7 +1494,11 @@ def _prepare_artifact_delivery(
     *,
     user_id: str | None = None,
 ) -> tuple[str, list[ResolvedAttachment]]:
-    """Resolve attachments and append filename fallbacks to the text response."""
+    """Resolve attachments and append filename fallbacks to the text response.
+
+    Blocking: every artifact is resolved through ``realpath`` and checked with
+    ``stat``, so the async reply paths call this through ``asyncio.to_thread``.
+    """
     attachments: list[ResolvedAttachment] = []
     if not artifacts:
         return response_text, attachments
@@ -1358,6 +1533,23 @@ def _make_inbound_file_sandbox_readable(file_path: Path) -> None:
     apply_upload_sandbox_permits(file_path, stat.S_IRGRP | stat.S_IROTH)
 
 
+async def _open_inbound_http_client() -> httpx.AsyncClient:
+    """Load TLS trust off-loop and close any client built after cancellation."""
+    construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient, timeout=httpx.Timeout(20.0)))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_late_client() -> None:
+            client = await construction
+            await client.aclose()
+
+        # Preserve the original cancellation even if construction or close fails.
+        with suppress(Exception, asyncio.CancelledError):
+            await await_drained(close_late_client())
+        raise
+
+
 async def _ingest_inbound_files(thread_id: str, msg: InboundMessage, *, user_id: str | None = None) -> list[dict[str, Any]]:
     try:
         return await _ingest_inbound_files_impl(thread_id, msg, user_id=user_id)
@@ -1388,7 +1580,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
 
     created: list[dict[str, Any]] = []
     file_reader = INBOUND_FILE_READERS.get(msg.channel_name, _read_http_inbound_file)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+    client: httpx.AsyncClient | None = None
+    try:
         for idx, f in enumerate(msg.files):
             if not isinstance(f, dict):
                 continue
@@ -1403,6 +1596,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
                 data = bytes(inline_content)
             else:
                 try:
+                    if client is None:
+                        client = await _open_inbound_http_client()
                     data = await file_reader(f, client)
                 except Exception as exc:
                     # Sanitized on purpose: the URL-bearing exception message
@@ -1462,12 +1657,16 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
 
             created.append(
                 {
-                    "filename": safe_name,
+                    # Report the returned path rather than the pre-scan claim.
+                    "filename": dest.name,
                     "size": len(data),
-                    "path": f"/mnt/user-data/uploads/{safe_name}",
+                    "path": f"/mnt/user-data/uploads/{dest.name}",
                     "is_image": ftype == "image",
                 }
             )
+    finally:
+        if client is not None:
+            await await_drained(client.aclose())
 
     return created
 
@@ -1496,6 +1695,8 @@ class ChannelManager:
         require_bound_identity: bool = False,
         inbound_dedupe_store: InboundDedupeStore | None = None,
         get_stream_bridge: Callable[[], StreamBridge | None] | None = None,
+        reply_locale: ReplyLocaleResolver | None = None,
+        dispatch_coordination_task: Callable[..., Awaitable[dict]] | None = None,
     ) -> None:
         if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency <= 0:
             raise ValueError("max_concurrency must be a positive integer")
@@ -1512,6 +1713,10 @@ class ChannelManager:
         self._channel_sessions = dict(channel_sessions or {})
         self._connection_repo = connection_repo
         self._require_bound_identity = require_bound_identity
+        self._dispatch_coordination_task = dispatch_coordination_task
+        # Language of the /goal replies; ChannelService passes the owner-aware
+        # resolver, and a directly built manager replies in en-US.
+        self._reply_locale = reply_locale or ReplyLocaleResolver()
         # Zero-arg accessor for the FastAPI app's StreamBridge singleton,
         # threaded in from app.py's lifespan via start_channel_service() ->
         # ChannelService.__init__ (mirrors how ScheduledTaskService gets a
@@ -1574,6 +1779,10 @@ class ChannelManager:
         # (pre-#4120 behavior). Multi-pod deployments inject a shared store so
         # duplicate deliveries landing on different pods are collapsed.
         self._inbound_dedupe_store = inbound_dedupe_store if inbound_dedupe_store is not None else MemoryInboundDedupeStore()
+        # Adapters claim the same key through the bus before platform side
+        # effects a duplicate must not repeat (Discord thread creation).
+        self.bus.set_inbound_claim(self._claim_inbound, self._release_inbound_claim)
+        self.bus.coordination_tasks_enabled = dispatch_coordination_task is not None
         # Per-thread follow-up buffers for busy fire_and_forget channels that
         # opted into ChannelRunPolicy.buffer_followups_on_busy (issue #4121
         # Slice 2). Keyed by thread_id -> OrderedDict[dedupe_key -> entry],
@@ -1589,6 +1798,17 @@ class ChannelManager:
         self._followup_watcher_tasks: set[asyncio.Task] = set()
 
     @staticmethod
+    def _notify_channel_thread_replaced(channel_name: str, old_thread_id: str) -> None:
+        """Tell the channel adapter that a thread was replaced (``/new``)."""
+        from .service import get_channel_service
+
+        service = get_channel_service()
+        if service:
+            channel = service.get_channel(channel_name)
+            if channel is not None:
+                channel.on_thread_replaced(old_thread_id)
+
+    @staticmethod
     def _channel_supports_streaming(channel_name: str) -> bool:
         from .service import get_channel_service
 
@@ -1597,7 +1817,8 @@ class ChannelManager:
             channel = service.get_channel(channel_name)
             if channel is not None:
                 return channel.supports_streaming
-        return CHANNEL_CAPABILITIES.get(channel_name, {}).get("supports_streaming", False)
+        definition = get_channel_definition(channel_name)
+        return definition is not None and definition.supports_streaming
 
     def _resolve_session_layer(self, msg: InboundMessage) -> tuple[dict[str, Any], dict[str, Any]]:
         channel_layer = _as_dict(self._channel_sessions.get(msg.channel_name))
@@ -1979,14 +2200,21 @@ class ChannelManager:
 
         self._maybe_spawn_followup_watcher(thread_id, result, carrier_msg)
 
-    async def _publish_progress_update(self, msg: InboundMessage, thread_id: str, text: str) -> None:
+    async def _publish_progress_update(self, msg: InboundMessage, thread_id: str, text: str, *, is_final: bool = False) -> None:
+        """Publish a turn update; progress by default, final for standalone replies.
+
+        A non-final outbound joins the run's stream: streaming channels update
+        the same message with later chunks (and the final answer), while QQ and
+        DingTalk card mode drop it before a stream exists. Callers that must
+        stay visible on every channel publish ``is_final=True``.
+        """
         await self.bus.publish_outbound(
             OutboundMessage(
                 channel_name=msg.channel_name,
                 chat_id=msg.chat_id,
                 thread_id=thread_id,
                 text=text,
-                is_final=False,
+                is_final=is_final,
                 thread_ts=msg.thread_ts,
                 connection_id=msg.connection_id,
                 owner_user_id=msg.owner_user_id,
@@ -2107,7 +2335,7 @@ class ChannelManager:
             if isinstance(override, int) and override > 0:
                 run_config["recursion_limit"] = override
             else:
-                run_config["recursion_limit"] = max(run_config.get("recursion_limit", 100), policy.default_recursion_limit)
+                run_config["recursion_limit"] = max(run_config.get("recursion_limit", 0), policy.default_recursion_limit)
 
         return assistant_id, run_config, run_context
 
@@ -2121,10 +2349,7 @@ class ChannelManager:
           ``ClarificationMiddleware`` would otherwise dead-end a webhook
           run waiting for a synchronous reply that only arrives as a
           later, separate webhook delivery.
-        * Channel-specific credentials provider — e.g. the GitHub channel
-          installs a token-mint callable so ``bash_tool`` can resolve a
-          fresh installation token on every invocation (longer than the
-          1h GitHub TTL).
+        * Optional channel-specific credentials provider.
 
         ``recursion_limit`` is applied inside :meth:`_resolve_run_params`
         instead because it lives on ``run_config`` (not ``run_context``)
@@ -2195,11 +2420,9 @@ class ChannelManager:
     def _get_client(self):
         """Return the ``langgraph_sdk`` async client, creating it on first use."""
         if self._client is None:
-            from langgraph_sdk import get_client
-
-            self._client = get_client(
-                url=self._langgraph_url,
-                headers={**create_internal_auth_headers(), **self._csrf_headers()},
+            self._client = _make_langgraph_client(
+                self._langgraph_url,
+                {**create_internal_auth_headers(), **self._csrf_headers()},
             )
         return self._client
 
@@ -2322,7 +2545,12 @@ class ChannelManager:
         logger.info("ChannelManager stopped")
 
     async def _discard_pending_inbound(self) -> int:
-        """Release attachments belonging to messages shutdown never dispatched."""
+        """Release attachments, and adapter dedupe claims, of messages shutdown never dispatched.
+
+        An adapter-claimed message (``dedupe_claimed``) recorded its dedupe key
+        before it was queued; dropped unprocessed, it must give the key back so
+        a redelivery on a peer is not refused for the rest of the TTL.
+        """
         discarded = 0
         while True:
             try:
@@ -2331,6 +2559,11 @@ class ChannelManager:
                 return discarded
             try:
                 await cleanup_inbound_files(msg.files)
+                if msg.dedupe_claimed:
+                    try:
+                        await self._release_inbound_dedupe_key(msg)
+                    except Exception:
+                        logger.exception("[Manager] failed to release the dedupe claim of a discarded inbound message")
             finally:
                 self.bus.inbound_task_done()
             discarded += 1
@@ -2359,8 +2592,9 @@ class ChannelManager:
                 try:
                     # Dedupe before logging "received" so a provider retrying an
                     # event N times does not log N accepts. Provider ack side
-                    # effects may still happen before this manager-level dedupe.
-                    if await self._is_duplicate_inbound(msg):
+                    # effects may still happen before this manager-level dedupe,
+                    # unless the adapter claimed the key ahead of them.
+                    if not msg.dedupe_claimed and await self._is_duplicate_inbound(msg):
                         continue
                     dedupe_recorded = self._inbound_dedupe_key(msg) is not None
                     logger.info(
@@ -2424,6 +2658,14 @@ class ChannelManager:
         if message_id is None:
             return None
 
+        if msg.channel_name == "discord":
+            # Message ids are global snowflakes. ``channel_id`` is where the
+            # message was posted, which every instance sees the same way;
+            # ``chat_id`` depends on this instance's thread tracking (a reply
+            # in an untracked thread is routed as an orphan). A direct message
+            # has no guild.
+            return ("discord", str(metadata.get("guild_id") or "dm"), str(metadata.get("channel_id") or msg.chat_id), message_id)
+
         # Fail closed: without a workspace/team/guild identifier we cannot tell two
         # workspaces apart (e.g. Slack channel ids are not globally unique), so
         # skip dedupe rather than risk collapsing distinct workspaces' messages.
@@ -2439,6 +2681,41 @@ class ChannelManager:
         if not workspace_id:
             return None
         return (msg.channel_name, str(workspace_id), msg.chat_id, message_id)
+
+    @staticmethod
+    def _run_idempotency_key(msg: InboundMessage) -> str | None:
+        """``Idempotency-Key`` for *msg*'s run, or ``None`` when it has no dedupe key."""
+        key = ChannelManager._inbound_dedupe_key(msg)
+        if key is None:
+            return None
+        digest = hashlib.sha256(json.dumps(list(key), ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        return f"{_RUN_IDEMPOTENCY_KEY_PREFIX}{digest}"
+
+    @staticmethod
+    def _human_message_id(msg: InboundMessage) -> str | None:
+        """Human message id stable across redeliveries of *msg*, or ``None`` when unkeyed."""
+        idempotency_key = ChannelManager._run_idempotency_key(msg)
+        return str(uuid.uuid5(_HUMAN_MESSAGE_ID_NAMESPACE, idempotency_key)) if idempotency_key else None
+
+    async def _claim_inbound(self, msg: InboundMessage) -> bool:
+        """Record *msg*'s dedupe key before the adapter's platform side effects.
+
+        Installed as the bus's inbound claim. ``False`` means another delivery
+        (a peer instance's session, an earlier redelivery) owns the message.
+        Once recorded, ``msg.dedupe_claimed`` tells the worker not to record
+        it again; the adapter copies the flag onto the message it publishes.
+        """
+        if self._inbound_dedupe_key(msg) is None:
+            return True
+        if await self._is_duplicate_inbound(msg):
+            return False
+        msg.dedupe_claimed = True
+        return True
+
+    async def _release_inbound_claim(self, msg: InboundMessage) -> None:
+        """Undo ``_claim_inbound`` for a message the adapter never handed off."""
+        if msg.dedupe_claimed:
+            await self._release_inbound_dedupe_key(msg)
 
     async def _is_duplicate_inbound(self, msg: InboundMessage) -> bool:
         key = self._inbound_dedupe_key(msg)
@@ -2560,11 +2837,15 @@ class ChannelManager:
             # Transient/unexpected failure: release the dedupe key so a provider
             # redelivery of the same message can recover instead of being dropped
             # for the dedupe TTL -- unless the run may already be executing.
+            # Decided from this error, before the reply, so a shutdown that
+            # cancels the reply cannot turn a rejected run into a kept key.
             # Stale /model pin admission failures are handled at the
             # run-creation sites, which know the selection the run used.
-            if not self._keep_dedupe_key_after(msg, exc):
-                await self._release_inbound_dedupe_key(msg)
-            await self._send_error(msg, "An internal error occurred. Please try again.")
+            await self._send_error_then_release_dedupe(
+                msg,
+                "An internal error occurred. Please try again.",
+                release=not self._keep_dedupe_key_after(msg, exc),
+            )
 
     # -- chat handling -----------------------------------------------------
 
@@ -2655,12 +2936,25 @@ class ChannelManager:
             return
 
         await self.store.set_thread_id(
-            msg.channel_name,
+            fallback_store_channel(msg.channel_name, msg.topic_id, self._connection_repo),
             msg.chat_id,
             thread_id,
             topic_id=msg.topic_id,
             user_id=msg.user_id,
         )
+
+    async def _claim_thread_id(self, msg: InboundMessage, thread_id: str) -> str:
+        """Bind *msg*'s conversation to *thread_id* unless bound already; return the bound thread."""
+        if msg.connection_id and msg.owner_user_id and self._connection_repo is not None:
+            return await self._connection_repo.claim_thread_id(
+                connection_id=msg.connection_id,
+                owner_user_id=msg.owner_user_id,
+                provider=msg.channel_name,
+                external_conversation_id=msg.chat_id,
+                external_topic_id=msg.topic_id,
+                thread_id=thread_id,
+            )
+        return await self.store.claim_thread_id(fallback_store_channel(msg.channel_name, msg.topic_id, self._connection_repo), msg.chat_id, thread_id, topic_id=msg.topic_id, user_id=msg.user_id)
 
     def _remember_thread_agent(self, thread_id: str, agent_name: str | None) -> None:
         if len(self._thread_agent_names) > IN_PROCESS_CACHE_MAX_ENTRIES:
@@ -2871,7 +3165,61 @@ class ChannelManager:
         *,
         agent_name: str | None = None,
     ) -> str:
-        """Create a new thread through Gateway and store the mapping."""
+        """Create a new thread through Gateway and rebind the conversation to it (``/new``)."""
+        thread_id, _ = await self._create_gateway_thread(client, msg, agent_name=agent_name)
+        await self._store_thread_id(msg, thread_id)
+        self._remember_thread_agent(thread_id, agent_name)
+        logger.info("[Manager] new thread created through Gateway: thread_id=%s for chat_id=%s topic_id=%s", thread_id, msg.chat_id, msg.topic_id)
+        return thread_id
+
+    async def _create_first_thread(self, client, msg: InboundMessage) -> tuple[str, bool]:
+        """Create the conversation's first thread unless another instance bound one first.
+
+        Returns ``(thread_id, created)``. Two instances that both missed the
+        lookup each create a Gateway thread; the binding is claimed
+        insert-if-absent, so the loser adopts the winner's thread (and deletes
+        the one it created, which nothing references) instead of overwriting
+        the binding and splitting the conversation.
+        """
+        thread_id, minted = await self._create_gateway_thread(client, msg)
+        bound = await self._claim_thread_id(msg, thread_id)
+        if bound != thread_id:
+            logger.info(
+                "[Manager] chat_id=%s topic_id=%s was bound to thread_id=%s concurrently; adopting it instead of thread_id=%s",
+                msg.chat_id,
+                msg.topic_id,
+                bound,
+                thread_id,
+            )
+            if minted:
+                await self._delete_unbound_thread(client, msg, thread_id)
+            return bound, False
+        self._remember_thread_agent(thread_id, None)
+        logger.info("[Manager] new thread created through Gateway: thread_id=%s for chat_id=%s topic_id=%s", thread_id, msg.chat_id, msg.topic_id)
+        return thread_id, True
+
+    async def _delete_unbound_thread(self, client, msg: InboundMessage, thread_id: str) -> None:
+        delete_kwargs: dict[str, Any] = {}
+        if owner_headers := _owner_headers(msg):
+            delete_kwargs["headers"] = owner_headers
+        try:
+            await client.threads.delete(thread_id, **delete_kwargs)
+        except Exception:
+            logger.warning("[Manager] failed to delete thread_id=%s after losing the conversation binding; it stays empty", thread_id, exc_info=True)
+
+    async def _create_gateway_thread(
+        self,
+        client,
+        msg: InboundMessage,
+        *,
+        agent_name: str | None = None,
+    ) -> tuple[str, bool]:
+        """Create a thread through Gateway; ``(thread_id, minted)``.
+
+        ``minted`` is False for a channel-supplied preferred id: ``POST
+        /threads`` returns an existing thread for it, which may hold history
+        and must never be deleted as a lost first-binding race.
+        """
         metadata = _thread_channel_metadata(msg)
         if agent_name is not None:
             metadata[CHANNEL_AGENT_METADATA_KEY] = agent_name
@@ -2937,14 +3285,8 @@ class ChannelManager:
                 preferred_thread_id,
                 exc.__class__.__name__,
             )
-            await self._store_thread_id(msg, preferred_thread_id)
-            self._remember_thread_agent(preferred_thread_id, agent_name)
-            return preferred_thread_id
-        thread_id = thread["thread_id"]
-        await self._store_thread_id(msg, thread_id)
-        self._remember_thread_agent(thread_id, agent_name)
-        logger.info("[Manager] new thread created through Gateway: thread_id=%s for chat_id=%s topic_id=%s", thread_id, msg.chat_id, msg.topic_id)
-        return thread_id
+            return preferred_thread_id, False
+        return thread["thread_id"], "thread_id" not in create_kwargs
 
     async def _get_or_create_thread(self, client, msg: InboundMessage) -> tuple[str, bool]:
         """Return ``(thread_id, created)``, creating a thread only if needed.
@@ -2954,7 +3296,8 @@ class ChannelManager:
         thread and then both create one — the second store silently overwrites
         the first, orphaning a Gateway thread and splitting the conversation.
         Serialize the create path per conversation and re-check inside the lock
-        so only the first message creates a thread and the rest reuse it.
+        so only the first message creates a thread and the rest reuse it; across
+        instances the binding claim in ``_create_first_thread`` converges them.
         """
         thread_id = await self._lookup_thread_id(msg)
         if thread_id:
@@ -2967,7 +3310,7 @@ class ChannelManager:
             thread_id = await self._lookup_thread_id(msg)
             if thread_id:
                 return thread_id, False
-            return await self._create_thread(client, msg), True
+            return await self._create_first_thread(client, msg)
 
     async def _update_thread_channel_metadata(self, client, msg: InboundMessage, thread_id: str) -> None:
         """Best-effort source metadata backfill for existing IM-created threads."""
@@ -2994,6 +3337,7 @@ class ChannelManager:
         extra_context: dict[str, Any] | None = None,
         *,
         bound_identity_checked: bool = False,
+        expected_thread_id: str | None = None,
     ) -> None:
         # Normal entry paths already run the bound-identity check in
         # _handle_message() or _handle_command(). Keep this default False so
@@ -3010,7 +3354,10 @@ class ChannelManager:
         # first message for the chat. topic_id may be None (e.g. Telegram
         # private chats) — the store handles this by using the "channel:chat_id"
         # key without a topic suffix.
-        thread_id, created = await self._get_or_create_thread(client, msg)
+        if expected_thread_id is None:
+            thread_id, created = await self._get_or_create_thread(client, msg)
+        else:
+            thread_id, created = expected_thread_id, False
         if not created:
             logger.info("[Manager] reusing thread: thread_id=%s for topic_id=%s", thread_id, msg.topic_id)
             await self._update_thread_channel_metadata(client, msg, thread_id)
@@ -3050,6 +3397,7 @@ class ChannelManager:
                 thread_id,
                 extra_context=extra_context,
                 storage_user_id=storage_user_id,
+                check_thread_binding=expected_thread_id is not None,
             )
         finally:
             self._finish_serialized_thread_run(
@@ -3067,9 +3415,13 @@ class ChannelManager:
         *,
         extra_context: dict[str, Any] | None = None,
         storage_user_id: str | None = None,
+        check_thread_binding: bool = False,
     ) -> None:
         if storage_user_id is None:
             storage_user_id = _channel_storage_user_id(msg)
+        # Derived before ``receive_file`` may rewrite the message.
+        idempotency_key = self._run_idempotency_key(msg)
+        human_message_id = self._human_message_id(msg)
 
         assistant_id, run_config, run_context = self._resolve_run_params(msg, thread_id)
         # The pin this run actually submits — stale-pin recovery compares the
@@ -3078,11 +3430,7 @@ class ChannelManager:
         pinned_model_value = run_context.get("model_name")
         expected_pin = pinned_model_value.strip() if isinstance(pinned_model_value, str) and pinned_model_value.strip() else None
 
-        # Apply per-channel policy: credentials provider (e.g. GitHub
-        # installation-token mint) and the non-interactive flag for
-        # webhook channels. Driven by CHANNEL_RUN_POLICY so each new
-        # webhook channel is a one-row registration, not a fresh
-        # if-branch here.
+        # Apply the run policy registered by the channel.
         policy = await self._apply_channel_policy(msg, run_context)
 
         # If the inbound message contains file attachments, let the channel
@@ -3101,7 +3449,12 @@ class ChannelManager:
 
         original_text = msg.text
         uploaded = await _ingest_inbound_files(thread_id, msg, user_id=storage_user_id)
-        human_message = _human_input_message_with_channel_response(msg.text, metadata=msg.metadata, original_content=original_text, files=uploaded or None)
+        human_message = _human_input_message_with_channel_response(msg.text, metadata=msg.metadata, original_content=original_text, files=uploaded or None, message_id=human_message_id)
+
+        # Metadata loading, queueing and file preparation may have awaited a
+        # /new. Keep the saved thread pinned and check its binding at handoff.
+        if check_thread_binding and await self._lookup_thread_id(msg) != thread_id:
+            raise _ConversationSwitched
 
         if self._channel_supports_streaming(msg.channel_name):
             await self._handle_streaming_chat(
@@ -3113,6 +3466,7 @@ class ChannelManager:
                 run_context,
                 human_message,
                 storage_user_id=storage_user_id,
+                idempotency_key=idempotency_key,
             )
             return
 
@@ -3123,8 +3477,8 @@ class ChannelManager:
             "multitask_strategy": "reject",
         }
         _apply_run_origin(run_kwargs, msg)
-        if owner_headers := _owner_headers(msg):
-            run_kwargs["headers"] = owner_headers
+        if request_headers := _run_request_headers(msg, idempotency_key):
+            run_kwargs["headers"] = request_headers
 
         if policy is not None and policy.fire_and_forget:
             # Fire-and-forget path: the channel does its own outbound
@@ -3152,24 +3506,31 @@ class ChannelManager:
                 # behaviorally identical to the previous bare ``await``.
                 result = await client.runs.create(thread_id, assistant_id, **run_kwargs)
             except Exception as exc:
+                _note_run_error(exc)
+                if _is_admitted_run_conflict(exc):
+                    # An earlier delivery's run; it posts its own outcome.
+                    _note_run_confirmed()
+                    logger.info("[Manager] run already admitted for this message: thread_id=%s (%s)", thread_id, exc)
+                    return
                 if _is_thread_busy_error(exc):
                     logger.warning("[Manager] thread busy (concurrent run rejected): thread_id=%s", thread_id)
                     if policy.buffer_followups_on_busy:
                         self._buffer_followup(thread_id, msg)
-                    else:
-                        # Swallowed like the generic handler would not be: release the
-                        # key so the provider's redelivery can retry once the thread
-                        # frees, instead of being dropped for the dedupe TTL.
-                        await self._release_inbound_dedupe_key(msg)
-                    await self._send_error(msg, THREAD_BUSY_MESSAGE)
+                    # Swallowed like the generic handler would not be: release the
+                    # key so the provider's redelivery can retry once the thread
+                    # frees, instead of being dropped for the dedupe TTL. A
+                    # buffered follow-up keeps it.
+                    await self._send_error_then_release_dedupe(msg, THREAD_BUSY_MESSAGE, release=not policy.buffer_followups_on_busy)
                     return
                 if recovery := await self._stale_pin_recovery(msg, exc, expected_pin=expected_pin, thread_id=thread_id):
-                    await self._send_error(msg, recovery.text)
-                    await self._release_inbound_dedupe_key(msg)
+                    await self._send_error_then_release_dedupe(msg, recovery.text)
                     return
                 raise
             _note_run_confirmed()
-            if policy.buffer_followups_on_busy:
+            # A redelivery gets an already-finished run back; its stream may be
+            # gone, so only a live run is worth watching.
+            status = result.get("status") if isinstance(result, dict) else None
+            if policy.buffer_followups_on_busy and (status is None or status in _LIVE_RUN_STATUSES):
                 self._maybe_spawn_followup_watcher(thread_id, result, msg)
             return
 
@@ -3184,23 +3545,41 @@ class ChannelManager:
                 **run_kwargs,
             )
         except Exception as exc:
+            _note_run_error(exc)
+            if _is_admitted_run_conflict(exc):
+                _note_run_confirmed()
+                logger.info("[Manager] run already admitted for this message: thread_id=%s (%s)", thread_id, exc)
+                await self._send_error(msg, ALREADY_ADMITTED_MESSAGE)
+                return
             if _is_thread_busy_error(exc):
                 logger.warning("[Manager] thread busy (concurrent run rejected): thread_id=%s", thread_id)
                 # Same reason as the fire-and-forget branch above: this error is
                 # handled here rather than re-raised, so release explicitly.
-                await self._release_inbound_dedupe_key(msg)
-                await self._send_error(msg, THREAD_BUSY_MESSAGE)
+                await self._send_error_then_release_dedupe(msg, THREAD_BUSY_MESSAGE)
+                return
+            if step_limit_text := _step_limit_text(exc):
+                _note_run_confirmed()
+                logger.warning("[Manager] run stopped at its step limit: thread_id=%s", thread_id)
+                # The run ended, as after a terminal error frame: release the key.
+                await self._send_error_then_release_dedupe(msg, step_limit_text)
                 return
             if recovery := await self._stale_pin_recovery(msg, exc, expected_pin=expected_pin, thread_id=thread_id):
-                await self._release_inbound_dedupe_key(msg)
-                await self._send_error(msg, recovery.text)
+                await self._send_error_then_release_dedupe(msg, recovery.text)
                 return
             raise
         _note_run_confirmed()
 
-        response_text = _extract_response_text(result)
+        if _is_run_status_result(result):
+            # A redelivery attached to the run admitted for the first delivery.
+            if result["status"] in _LIVE_RUN_STATUSES:
+                logger.info("[Manager] run already admitted for this message is still %s: thread_id=%s", result["status"], thread_id)
+                await self._send_error(msg, ALREADY_ADMITTED_MESSAGE)
+                return
+            result = await self._admitted_turn(client, msg, thread_id) or result
+
+        response_text = _extract_response_text(result, thread_id=thread_id)
         pending_clarification = _has_current_turn_clarification(result)
-        artifacts = _extract_artifacts(result)
+        artifacts = _extract_artifacts(result, thread_id=thread_id)
 
         logger.info(
             "[Manager] agent response received: thread_id=%s, response_len=%d, artifacts=%d",
@@ -3212,7 +3591,7 @@ class ChannelManager:
         # Reuse the storage owner cached at the top of _handle_chat so uploads and
         # artifact delivery always resolve to the same bucket, even if a future
         # channel.receive_file returns a rewritten InboundMessage.
-        response_text, attachments = _prepare_artifact_delivery(thread_id, response_text, artifacts, user_id=storage_user_id)
+        response_text, attachments = await asyncio.to_thread(_prepare_artifact_delivery, thread_id, response_text, artifacts, user_id=storage_user_id)
 
         if not response_text:
             if attachments:
@@ -3235,6 +3614,26 @@ class ChannelManager:
         logger.info("[Manager] publishing outbound message to bus: channel=%s, chat_id=%s", msg.channel_name, msg.chat_id)
         await self.bus.publish_outbound(outbound)
 
+    async def _admitted_turn(self, client, msg: InboundMessage, thread_id: str) -> dict[str, Any] | None:
+        """This message's turn from the thread's durable state, for a reused run.
+
+        A reused run's ``/wait`` answer carries no state, and its replayed
+        stream may be gone (``gap``). The keyed human message id locates the
+        turn the admitted run answered, even when later runs followed it.
+        """
+        message_id = self._human_message_id(msg)
+        if message_id is None:
+            return None
+        get_kwargs: dict[str, Any] = {}
+        if owner_headers := _owner_headers(msg):
+            get_kwargs["headers"] = owner_headers
+        try:
+            state = await client.threads.get_state(thread_id, **get_kwargs)
+        except Exception:
+            logger.warning("[Manager] failed to read thread state for an admitted run: thread_id=%s", thread_id, exc_info=True)
+            return None
+        return _turn_of_message(state.get("values") if isinstance(state, dict) else None, message_id, thread_id=thread_id)
+
     async def _handle_streaming_chat(
         self,
         client,
@@ -3245,6 +3644,7 @@ class ChannelManager:
         run_context: dict[str, Any],
         human_message: dict[str, Any],
         storage_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         logger.info("[Manager] invoking runs.stream(thread_id=%s, text_len=%d)", thread_id, len(msg.text or ""))
 
@@ -3252,10 +3652,14 @@ class ChannelManager:
         streamed_buffers: dict[str, str] = {}
         current_message_id: str | None = None
         latest_text = ""
+        text_after_values = False
+        stream_ended = False
         last_published_text = ""
         last_published_len = 0
         last_publish_at = 0.0
         stream_error: BaseException | None = None
+        step_limit_text: str | None = None
+        replay_gap = False
         pin_recovery_text: str | None = None
         pinned_model_value = run_context.get("model_name")
         expected_pin = pinned_model_value.strip() if isinstance(pinned_model_value, str) and pinned_model_value.strip() else None
@@ -3268,8 +3672,8 @@ class ChannelManager:
             "on_disconnect": CHANNEL_RUN_ON_DISCONNECT,
         }
         _apply_run_origin(stream_kwargs, msg)
-        if owner_headers := _owner_headers(msg):
-            stream_kwargs["headers"] = owner_headers
+        if request_headers := _run_request_headers(msg, idempotency_key):
+            stream_kwargs["headers"] = request_headers
 
         _note_run_requested()
         try:
@@ -3287,6 +3691,9 @@ class ChannelManager:
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
                     if accumulated_text:
                         latest_text = accumulated_text
+                        text_after_values = True
+                elif event == "end":
+                    stream_ended = True
                 elif event == "error":
                     error_data = data if isinstance(data, dict) else {}
                     logger.warning(
@@ -3298,12 +3705,17 @@ class ChannelManager:
                     # The v1 SDK yields backend errors as frames, not exceptions.
                     # Keep draining the stream and use the existing failure path.
                     stream_error = _RunFailedFrame("Agent run failed.")
+                    step_limit_text = _step_limit_text(error_data)
+                elif event == "gap":
+                    # A reused run whose events are no longer replayable.
+                    replay_gap = True
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
+                    text_after_values = False
                     # Clarification text is only in the values snapshot;
                     # publish it so the user sees the question mid-stream.
                     if _has_current_turn_clarification(data):
-                        clarification_text = _extract_response_text(data)
+                        clarification_text = _extract_response_text(data, thread_id=thread_id)
                         if clarification_text and clarification_text != latest_text:
                             latest_text = clarification_text
 
@@ -3336,7 +3748,10 @@ class ChannelManager:
                 last_publish_at = now
         except Exception as exc:
             stream_error = exc
-            if _is_thread_busy_error(exc):
+            if _is_admitted_run_conflict(exc):
+                _note_run_confirmed()
+                logger.info("[Manager] run already admitted for this message: thread_id=%s (%s)", thread_id, exc)
+            elif _is_thread_busy_error(exc):
                 logger.warning("[Manager] thread busy (concurrent run rejected): thread_id=%s", thread_id)
             else:
                 logger.exception("[Manager] streaming error: thread_id=%s", thread_id)
@@ -3347,20 +3762,35 @@ class ChannelManager:
                 pin_recovery = await self._stale_pin_recovery(msg, exc, expected_pin=expected_pin, thread_id=thread_id)
                 pin_recovery_text = pin_recovery.text if pin_recovery else None
         finally:
-            result = last_values if last_values is not None else {"messages": [{"type": "ai", "content": latest_text}]}
-            response_text = _extract_response_text(result)
+            if stream_error is not None:
+                _note_run_error(stream_error)
+            if replay_gap and last_values is None and not latest_text and stream_error is None:
+                last_values = await self._admitted_turn(client, msg, thread_id)
+            result = last_values if last_values is not None else {}
             pending_clarification = _has_current_turn_clarification(result)
-            artifacts = _extract_artifacts(result)
+            # Only the Gateway's end frame confirms completion. Cancellation
+            # and early EOF can both reach this point without a stream error.
+            if last_values is None or (stream_ended and text_after_values and not pending_clarification and stream_error is None and not replay_gap):
+                response_text = latest_text
+            else:
+                response_text = _extract_response_text(result, thread_id=thread_id)
+            artifacts = _extract_artifacts(result, thread_id=thread_id)
             # Reuse the storage owner resolved by _handle_chat so artifact delivery
             # matches the upload bucket and we avoid re-running _safe_user_id_for_run
             # (and its possible filesystem touch) on the streaming-error path.
-            response_text, attachments = _prepare_artifact_delivery(thread_id, response_text, artifacts, user_id=storage_user_id)
+            response_text, attachments = await asyncio.to_thread(_prepare_artifact_delivery, thread_id, response_text, artifacts, user_id=storage_user_id)
+            if step_limit_text:
+                # The last text is mid-task narration: say the run stopped, in
+                # place of the generic failure, so the user knows to continue.
+                response_text = f"{response_text}\n\n{step_limit_text}" if response_text else step_limit_text
 
             if not response_text:
                 if attachments:
                     response_text = _format_artifact_text([attachment.virtual_path for attachment in attachments])
                 elif stream_error:
-                    if _is_thread_busy_error(stream_error):
+                    if _is_admitted_run_conflict(stream_error):
+                        response_text = ALREADY_ADMITTED_MESSAGE
+                    elif _is_thread_busy_error(stream_error):
                         response_text = THREAD_BUSY_MESSAGE
                     else:
                         response_text = pin_recovery_text or "An error occurred while processing your request. Please try again."
@@ -3436,7 +3866,12 @@ class ChannelManager:
         if reply is None and command == "new":
             # Create a new thread through Gateway
             client = self._get_client()
+            old_thread_id = await self._lookup_thread_id(msg)
             await self._create_thread(client, msg)
+            # Retire pending interactive cards for the replaced thread so stale
+            # button clicks are correctly rejected instead of lingering.
+            if old_thread_id:
+                self._notify_channel_thread_replaced(msg.channel_name, old_thread_id)
             reply = "New conversation started."
         elif reply is None and command == "status":
             thread_id = await self._lookup_thread_id(msg)
@@ -3472,11 +3907,13 @@ class ChannelManager:
             reply = await self._handle_goal_command(msg, parts[1] if len(parts) > 1 else "")
             if reply is None:
                 return
+        elif reply is None and msg.channel_name == "feishu" and self._dispatch_coordination_task is not None and is_feishu_task_command(text):
+            reply = await self._handle_task_command(msg, parts[1] if len(parts) > 1 else "")
         elif reply is None and command == "help":
             reply = (
                 "Available commands:\n"
                 "/bootstrap — Start a bootstrap session (enables agent setup)\n"
-                "/goal [condition|clear] — Set, show, or clear an active goal\n"
+                "/goal [condition|clear|from-chat [hint]] — Set, show, clear, or compose the goal from the conversation\n"
                 "/new — Start a new conversation\n"
                 "/status — Show current thread info\n"
                 "/models — List available models\n"
@@ -3487,6 +3924,8 @@ class ChannelManager:
                 "/<skill-name> <task> — Activate an enabled skill for one turn\n"
                 "/help — Show this help"
             )
+            if msg.channel_name == "feishu" and msg.metadata.get("chat_type") == "p2p" and self._dispatch_coordination_task is not None:
+                reply += "\n/task start <objective> — Start a task and receive its result in this chat"
         elif reply is None:
             thread_id = await self._lookup_thread_id(msg)
             if thread_id:
@@ -3520,6 +3959,32 @@ class ChannelManager:
             metadata=_slim_metadata(msg.metadata),
         )
         await self.bus.publish_outbound(outbound)
+
+    async def _handle_task_command(self, msg: InboundMessage, args: str) -> str:
+        if msg.metadata.get("chat_type") != "p2p":
+            return "Tasks are available in bound Feishu private chats."
+        if self._dispatch_coordination_task is None:
+            return "Tasks are unavailable on this DeerFlow deployment."
+        parts = args.split(maxsplit=1)
+        if len(parts) != 2 or parts[0].lower() != FEISHU_TASK_START_SUBCOMMAND or not 0 < len(parts[1]) <= 16384:
+            return "Usage: /task start <objective> (up to 16,384 characters)"
+        request_id = self._run_idempotency_key(msg)
+        if request_id is None:
+            return "This message has no delivery ID. Send a new message to start the task."
+        try:
+            view = await self._dispatch_coordination_task(msg, request_id=request_id, objective=parts[1], notify_completion=True)
+        except AgentRunError as exc:
+            if exc.status_code == 403:
+                return "Your DeerFlow account or this private chat is not authorized to start tasks."
+            logger.warning("Feishu task submission failed (%s)", exc.status_code)
+            return "Could not start the task. Try again later."
+        except TaskConflict:
+            return "This message ID was already used to start a different task."
+        task = view["task"]
+        reply = f"Task ID: {task['id']}\nStatus: {task['status']}"
+        if view["authorization_required"]:
+            reply += "\nThis task requires authorization to continue."
+        return reply
 
     async def _handle_agent_command(self, msg: InboundMessage, args: str) -> str:
         """List owner-scoped agents or pin one to a fresh conversation."""
@@ -3717,6 +4182,27 @@ class ChannelManager:
             self._remember_thread_model(thread_id, name)
         return f"Model '{name}' selected. It applies to this conversation from the next message."
 
+    @staticmethod
+    def _is_goal_in_flight_error(error: Exception) -> bool:
+        """Recognize only the Gateway's known goal-write conflict, not arbitrary 409s."""
+        if not isinstance(error, httpx.HTTPStatusError) or error.response.status_code != 409:
+            return False
+        # POST (from-chat synthesis) saves the goal like PUT, so it carries the
+        # same "Set the goal ..." detail; recognizing it lets the IM reply reuse
+        # the busy wording for both the pre-check and the save-time race.
+        detail = {
+            "PUT": "Thread has a run in flight. Set the goal after the run finishes.",
+            "POST": "Thread has a run in flight. Set the goal after the run finishes.",
+            "DELETE": "Thread has a run in flight. Clear the goal after the run finishes.",
+        }.get(error.request.method)
+        if detail is None:
+            return False
+        try:
+            body = error.response.json()
+        except ValueError:
+            return False
+        return isinstance(body, Mapping) and body.get("detail") == detail
+
     async def _goal_request(
         self,
         method: str,
@@ -3724,15 +4210,60 @@ class ChannelManager:
         *,
         headers: dict[str, str],
         json: dict[str, Any] | None = None,
+        suffix: str = "",
+        timeout: float | httpx.Timeout = 10,
     ) -> dict[str, Any]:
-        async with httpx.AsyncClient() as http:
+        async with _make_gateway_client(self._gateway_url) as http:
             request = getattr(http, method.lower())
-            kwargs: dict[str, Any] = {"timeout": 10, "headers": {**headers, **self._csrf_headers()}}
+            kwargs: dict[str, Any] = {"timeout": timeout, "headers": {**headers, **self._csrf_headers()}}
             if json is not None:
                 kwargs["json"] = json
-            response = await request(f"{self._gateway_url}/api/threads/{quote(thread_id, safe='')}/goal", **kwargs)
+            response = await request(f"{self._gateway_url}/api/threads/{quote(thread_id, safe='')}/goal{suffix}", **kwargs)
             response.raise_for_status()
             return response.json() or {}
+
+    async def _goal_reply(self, msg: InboundMessage, key: str) -> str:
+        """A fixed ``/goal`` reply in the owner's language."""
+        return goal_reply_text(key, await self._reply_locale.locale_for(_effective_owner_user_id(msg)))
+
+    async def _goal_status_reply(self, msg: InboundMessage, thread_id: str | None, *, headers: dict[str, str]) -> str:
+        """``/goal`` with no argument: the goal's state, why it stopped, or that it was met."""
+        locale = await self._reply_locale.locale_for(_effective_owner_user_id(msg))
+        if not thread_id:
+            return goal_reply_text("none", locale)
+        try:
+            goal = (await self._goal_request("get", thread_id, headers=headers)).get("goal")
+            active = is_active_goal_state(goal)
+            # A met goal is cleared; its goal_outcome record stays in the thread
+            # state until the next goal change.
+            outcome = None if active else await self._goal_outcome(msg, thread_id)
+        except Exception:
+            logger.exception("Failed to fetch goal from gateway")
+            return goal_reply_text("fetch_failed", locale)
+        running = active and await self._thread_run_in_flight(msg, thread_id)
+        return goal_status_text(goal, outcome, running=running, locale=locale)
+
+    async def _thread_run_in_flight(self, msg: InboundMessage, thread_id: str) -> bool:
+        """Whether the thread's newest run is pending or running; False when unreadable."""
+        try:
+            page = await self._fetch_gateway_json(f"/api/threads/{quote(thread_id, safe='')}/runs/page?limit=1", msg=msg)
+        except Exception:
+            logger.warning("[Manager] failed to read the newest run for /goal: thread_id=%s", thread_id, exc_info=True)
+            return False
+        runs = page.get("data") if isinstance(page, Mapping) else None
+        newest = runs[0] if isinstance(runs, list) and runs else None
+        return isinstance(newest, Mapping) and newest.get("status") in ("pending", "running")
+
+    async def _goal_outcome(self, msg: InboundMessage, thread_id: str) -> Any:
+        """The thread's ``goal_outcome`` (its latest met goal), or None. Raises when unreadable."""
+        try:
+            state = await self._fetch_gateway_json(f"/api/threads/{quote(thread_id, safe='')}/state", msg=msg)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None  # no checkpoint yet, so no goal was ever met here
+            raise
+        values = state.get("values") if isinstance(state, Mapping) else None
+        return values.get("goal_outcome") if isinstance(values, Mapping) else None
 
     async def _handle_goal_command(self, msg: InboundMessage, args: str) -> str | None:
         command = parse_goal_command(args)
@@ -3740,39 +4271,141 @@ class ChannelManager:
         headers = _owner_headers(msg) or create_internal_auth_headers()
 
         if command.kind == "status":
-            if not thread_id:
-                return "No active goal."
-            try:
-                goal = (await self._goal_request("get", thread_id, headers=headers)).get("goal")
-            except Exception:
-                logger.exception("Failed to fetch goal from gateway")
-                return "Failed to fetch goal information."
-            return f"Goal: {goal.get('objective')}" if goal else "No active goal."
+            return await self._goal_status_reply(msg, thread_id, headers=headers)
 
         if command.kind == "clear":
             if not thread_id:
-                return "Goal cleared."
+                return await self._goal_reply(msg, "cleared")
             try:
                 await self._goal_request("delete", thread_id, headers=headers)
-            except Exception:
+            except Exception as exc:
+                if self._is_goal_in_flight_error(exc):
+                    return await self._goal_reply(msg, "busy")
                 logger.exception("Failed to clear goal through gateway")
-                return "Failed to clear goal."
-            return "Goal cleared."
+                return await self._goal_reply(msg, "clear_failed")
+            return await self._goal_reply(msg, "cleared")
+
+        if command.kind == "from_chat":
+            return await self._handle_goal_from_chat(msg, thread_id, guidance=command.objective, headers=headers)
 
         if not thread_id:
-            thread_id = await self._create_thread(self._get_client(), msg)
+            thread_id, _ = await self._create_first_thread(self._get_client(), msg)
 
         try:
             await self._goal_request("put", thread_id, headers=headers, json={"objective": command.objective})
-        except Exception:
+        except Exception as exc:
+            if self._is_goal_in_flight_error(exc):
+                return await self._goal_reply(msg, "busy")
             logger.exception("Failed to set goal through gateway")
-            return "Failed to set goal."
+            return await self._goal_reply(msg, "set_failed")
 
         from dataclasses import replace as _dc_replace
 
         chat_msg = _dc_replace(msg, text=command.objective, msg_type=InboundMessageType.CHAT)
         await self._handle_chat(chat_msg, bound_identity_checked=True)
         return None
+
+    async def _handle_goal_from_chat(self, msg: InboundMessage, thread_id: str | None, *, guidance: str, headers: dict[str, str]) -> str | None:
+        """``/goal from-chat``: synthesize an objective from the conversation, then start one run.
+
+        Unlike the literal ``set`` branch — which starts the run silently because
+        the user typed the objective — the objective here is model-synthesized,
+        so the user is shown what was saved before the run streams its output.
+        Saving and the busy/409 guard stay on the Gateway route; this only
+        reports the outcome and hands the saved objective to ``_handle_chat``.
+        Run handoff keeps this thread pinned and re-checks the binding after
+        confirmation delivery and preparation. Admission evidence distinguishes
+        rejected starts from requests whose response was lost.
+        """
+        if not thread_id:
+            return await self._goal_reply(msg, "from_chat_no_thread")
+
+        try:
+            result = await self._goal_request("post", thread_id, headers=headers, json={"guidance": guidance or None}, suffix="/from-chat", timeout=_GOAL_FROM_CHAT_TIMEOUT)
+        except Exception as exc:
+            return await self._goal_from_chat_error_reply(msg, exc)
+
+        goal = result.get("goal") if isinstance(result, Mapping) else None
+        objective = goal.get("objective") if isinstance(goal, Mapping) else None
+        if not isinstance(objective, str) or not objective.strip():
+            logger.warning("Goal from-chat returned no usable objective")
+            return await self._goal_reply(msg, "from_chat_failed")
+
+        from dataclasses import replace as _dc_replace
+
+        chat_msg = _dc_replace(msg, text=objective, msg_type=InboundMessageType.CHAT)
+        reply = None
+        may_be_running = False
+        with _run_admission_scope() as admission:
+            try:
+                if await self._lookup_thread_id(msg) != thread_id:
+                    raise _ConversationSwitched
+                locale = await self._reply_locale.locale_for(_effective_owner_user_id(msg))
+                try:
+                    # A separate final outbound keeps the saved objective visible
+                    # alongside the run's stream on every IM provider.
+                    await self._publish_progress_update(msg, thread_id, goal_reply_text("from_chat_saved", locale).format(objective=objective), is_final=True)
+                except Exception:
+                    logger.warning("Goal from-chat saved but the confirmation card failed", exc_info=True)
+                await self._handle_chat(chat_msg, bound_identity_checked=True, expected_thread_id=thread_id)
+            except _ConversationSwitched:
+                reply = (await self._goal_reply(msg, "from_chat_conversation_switched")).format(objective=objective)
+            except Exception as exc:
+                _note_run_error(exc)
+                logger.warning("Goal from-chat run handoff failed", exc_info=True)
+
+            if reply is None and admission.error is not None and not admission.confirmed:
+                error = admission.error
+                rejected = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                if isinstance(error, (httpx.HTTPStatusError, APIStatusError)):
+                    rejected = 400 <= error.response.status_code < 500
+                may_be_running = admission.requested and not rejected
+                reply = await self._goal_reply(msg, "from_chat_run_status_unknown" if may_be_running else "from_chat_saved_but_not_started")
+            if reply is not None:
+                # Use the saved thread even when its conversation binding cannot
+                # be read. Deliver the recovery advice before releasing dedupe.
+                await self._publish_progress_update(msg, thread_id, reply, is_final=True)
+                if admission.error is not None and not may_be_running:
+                    await self._release_inbound_dedupe_key(msg)
+        return None
+
+    async def _goal_from_chat_error_reply(self, msg: InboundMessage, exc: Exception) -> str:
+        """Map a from-chat Gateway error to the owner-language reply.
+
+        Only the known in-flight conflict, a client-side timeout, and the
+        structured synthesis outcomes (``unclear``, ``no_context``,
+        ``pending_clarification``, ``goal_changed``) get their own wording;
+        anything else degrades to the generic retry reply. The model's ``reason``
+        is never read here, and the Gateway does not log it verbatim either.
+        """
+        if self._is_goal_in_flight_error(exc):
+            return await self._goal_reply(msg, "busy")
+        if isinstance(exc, httpx.TimeoutException):
+            # The Gateway may finish synthesizing and save the goal after this
+            # client stops waiting, so the reply must not claim it failed.
+            logger.warning("Goal from-chat request timed out; the goal may still be saved", exc_info=True)
+            return await self._goal_reply(msg, "from_chat_timeout")
+        code = None
+        if isinstance(exc, httpx.HTTPStatusError):
+            try:
+                body = exc.response.json()
+            except ValueError:
+                body = None
+            detail = body.get("detail") if isinstance(body, Mapping) else None
+            if isinstance(detail, Mapping):
+                code = detail.get("code")
+        if code == "unclear":
+            return await self._goal_reply(msg, "from_chat_unclear")
+        if code == "no_context":
+            return await self._goal_reply(msg, "from_chat_no_context")
+        if code == "pending_clarification":
+            return await self._goal_reply(msg, "from_chat_pending_clarification")
+        if code == "goal_changed":
+            # The save's compare-and-swap found a newer checkpoint: another
+            # goal (or write) landed during synthesis, so nothing was saved.
+            return await self._goal_reply(msg, "from_chat_changed")
+        logger.warning("Goal from-chat failed through gateway", exc_info=True)
+        return await self._goal_reply(msg, "from_chat_failed")
 
     async def _fetch_gateway_json(self, path: str, *, msg: InboundMessage | None = None) -> dict[str, Any]:
         """GET a Gateway API path and return the parsed JSON body.
@@ -3781,7 +4414,7 @@ class ChannelManager:
         replies should catch and degrade (see ``_fetch_gateway``).
         """
         headers = _owner_headers(msg) if msg is not None else None
-        async with httpx.AsyncClient() as http:
+        async with _make_gateway_client(self._gateway_url) as http:
             resp = await http.get(
                 f"{self._gateway_url}{path}",
                 timeout=10,
@@ -3804,6 +4437,28 @@ class ChannelManager:
         return str(data)
 
     # -- error helper ------------------------------------------------------
+
+    async def _send_error_then_release_dedupe(self, msg: InboundMessage, error_text: str, *, release: bool = True) -> None:
+        """Send a failed run's reply, then release *msg*'s dedupe key if *release*.
+
+        The release comes after the reply, so a provider redelivery cannot
+        overtake it. The caller decides *release* from the run's own failure;
+        a reply that raises or is cancelled (shutdown cancels the worker while
+        the channel send is in flight) still releases, because the worker's
+        cancellation handler would otherwise read the cancellation as a
+        possibly admitted run and keep the key for the dedupe TTL.
+        """
+        try:
+            await self._send_error(msg, error_text)
+        except BaseException:
+            if release:
+                try:
+                    await self._release_inbound_dedupe_key(msg)
+                except Exception:
+                    logger.exception("[Manager] failed to release inbound dedupe key after a failed reply")
+            raise
+        if release:
+            await self._release_inbound_dedupe_key(msg)
 
     async def _send_error(self, msg: InboundMessage, error_text: str) -> None:
         outbound = OutboundMessage(

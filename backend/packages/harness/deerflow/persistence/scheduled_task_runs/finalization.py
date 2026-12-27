@@ -11,8 +11,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled
-from deerflow.scheduler.schedules import next_run_at
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
+from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -131,6 +131,13 @@ async def finalize_occurrence(
     # Copy and validate JSON before committing an evaluator result. Do not let
     # mutable in-memory evidence rewrite an already recorded occurrence.
     verdict = json.loads(json.dumps(goal_verdict)) if goal_verdict is not None else None
+    # The persisted verdict is a JSON column; a manual or legacy write can hold a
+    # non-object. A verdict the evaluator could not have produced is not a
+    # verdict: treat it as absent so recovery can still finalize the occurrence
+    # instead of failing on every pass. ``None`` below routes to the existing
+    # "no verdict" outcome.
+    if verdict is not None and not isinstance(verdict, dict):
+        verdict = None
     if status == "success" and occurrence.goal_objective is not None and (verdict is None or verdict.get("satisfied") is not True):
         status = "unmet"
         error = (verdict or {}).get("stand_down_reason") or "no_verdict"
@@ -150,12 +157,16 @@ async def finalize_occurrence(
         account_launch(task, occurrence, run_id)
     if not can_project(task, occurrence):
         return True
+    schedule_error = None
     if run_id is not None and task.last_run_id != run_id:
         launched_at = utc(occurrence.started_at or occurrence.scheduled_for)
         task.last_run_at = launched_at
         task.last_run_id = run_id
         task.last_thread_id = occurrence.thread_id
-        task.next_run_at = next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=launched_at)
+        # A manual recurring run is an extra trial. Keep the task's existing
+        # cadence; only scheduled runs and once-task boundary logic advance it.
+        if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
+            task.next_run_at, schedule_error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         if task.schedule_type != "once" and task.status == "running":
@@ -192,6 +203,7 @@ async def finalize_occurrence(
         task.last_error = AUTO_PAUSE_LAST_ERROR
         if not was_paused:
             events += ("task_paused",)
+    pause_unschedulable(task, schedule_error)
     task.updated_at = finished_at
     if observer is not None:
         await observer(session, task, occurrence, events=events)

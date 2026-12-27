@@ -6,10 +6,11 @@ import asyncio
 import io
 import json
 import logging
+import re
 import threading
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -28,11 +29,145 @@ from app.channels.message_bus import (
     OutboundMessage,
     ResolvedAttachment,
 )
+from deerflow.utils.atomic_write import publish_bytes_atomically
 from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
 _DISCORD_MAX_MESSAGE_LEN = 2000
+
+# Discord's client does not follow CommonMark for code blocks. A block starts
+# at a run of three backticks anywhere in a line, takes a language tag only when
+# a line break follows it directly, and ends at the next three backticks, even
+# right after the last code text. There are no tilde fences, and a longer run
+# does not nest a shorter one. A backslash escapes a backtick outside a block.
+# The pattern mirrors the client's code-block rule; a run with nothing but
+# line breaks before the next run opens no block. The client's parser turns
+# CRLF and a lone CR into LF first, so each counts as one line break here.
+_CODE_FENCE = "```"
+_LINE_BREAK = r"(?:\r\n?|\n)"
+_CODE_BLOCK_RE = re.compile(rf"```(?:([a-z0-9_+\-.#]+?){_LINE_BREAK})?{_LINE_BREAK}*([^\r\n][\s\S]*?){_LINE_BREAK}*```", re.IGNORECASE)
+_CODE_LANGUAGE_RE = re.compile(rf"([a-z0-9_+\-.#]+?){_LINE_BREAK}", re.IGNORECASE)
+_FENCE_OR_ESCAPE_RE = re.compile(r"\\[^0-9A-Za-z\s]|```")
+_CODE_FENCE_RE = re.compile(_CODE_FENCE)
+# Appended to a message that ends inside a block; the client drops the line
+# break before the closing run.
+_CODE_FENCE_CLOSE_LEN = len("\n" + _CODE_FENCE)
+
+
+class _CodeBlock(NamedTuple):
+    """A code block of the reply as Discord renders the whole reply."""
+
+    start: int  # index of the opening run
+    end: int | None  # index after the closing run; None when the reply never closes it
+    opener: str  # the opening run and its language tag, repeated to reopen the block
+
+
+def _code_blocks(text: str) -> list[_CodeBlock]:
+    """The code blocks of *text*, in order.
+
+    Parsed once over the whole reply: which run closes a block can depend on
+    text far past a split, so a single message cannot tell.
+    """
+    blocks: list[_CodeBlock] = []
+    pos = 0
+    while (match := _FENCE_OR_ESCAPE_RE.search(text, pos)) is not None:
+        start = match.start()
+        if match.group() != _CODE_FENCE:
+            pos = match.end()
+            continue
+        if (block := _CODE_BLOCK_RE.match(text, start)) is not None:
+            blocks.append(_CodeBlock(start, block.end(), _CODE_FENCE + (block.group(1) or "")))
+            pos = block.end()
+            continue
+        if text.find(_CODE_FENCE, start + len(_CODE_FENCE)) < 0:
+            language = _CODE_LANGUAGE_RE.match(text, start + len(_CODE_FENCE))
+            blocks.append(_CodeBlock(start, None, _CODE_FENCE + (language.group(1) if language else "")))
+            break
+        # An empty block is plain text; a later run may still open one.
+        pos = start + 1
+    return blocks
+
+
+def _block_at(blocks: list[_CodeBlock], index: int) -> _CodeBlock | None:
+    """The block that a cut of the reply at *index* falls inside."""
+    for block in blocks:
+        if block.start >= index:
+            break
+        if block.end is None or index < block.end:
+            return block
+    return None
+
+
+def _fence_is_carried(block: _CodeBlock | None) -> bool:
+    """Whether a split closes *block* and reopens it in the next message.
+
+    The added lines must leave most of the next message for content; a longer
+    language tag is split like plain text.
+    """
+    return block is not None and len(block.opener) + 1 + _CODE_FENCE_CLOSE_LEN <= _DISCORD_MAX_MESSAGE_LEN // 4
+
+
+def _close_code_block(piece: str) -> str:
+    return piece + ("" if piece.endswith("\n") else "\n") + _CODE_FENCE
+
+
+def _hard_split_point(text: str, start: int, budget: int) -> int:
+    """Cut *text* *budget* characters after *start*, moved back so it splits no backtick run, escape or CRLF.
+
+    Any of these cuts would change which runs open and close code blocks.
+    """
+    split_at = start + budget
+    while split_at > start and (text[split_at - 1] == "\\" or text[split_at - 1 : split_at + 1] in ("``", "\r\n")):
+        split_at -= 1
+    return split_at if split_at > start else start + budget
+
+
+def _line_split_point(text: str, start: int, budget: int) -> int:
+    """Where to end a message of *text* from *start* within *budget* characters, preferring a line break."""
+    split_at = text.rfind("\n", start, start + budget)
+    if split_at <= start:
+        return _hard_split_point(text, start, budget)
+    # Keep the delimiter on this chunk's tail so consecutive Discord messages
+    # reconstruct the original text exactly.
+    return split_at + 1
+
+
+def _next_split(text: str, start: int, budget: int, blocks: list[_CodeBlock]) -> tuple[int, _CodeBlock | None]:
+    """Where to end the message of *text* that starts at *start*, and the block open there.
+
+    *budget* is the room left after any reopened language tag.
+    """
+    split_at = _line_split_point(text, start, budget)
+    block = _block_at(blocks, split_at)
+    if not _fence_is_carried(block):
+        return split_at, block
+    # The cut falls inside a block, which this message closes and the next one
+    # reopens. Take the latest line end or closing run where this message's
+    # block holds code after its language tag and the reopened one will too. A
+    # block opening on the message's last line, or a cut just before the block's
+    # own closing run, would leave one of them empty: Discord shows an empty
+    # block as plain backticks, or its language tag as the code.
+    end = start + budget
+    candidates = {index + 1 for index in range(start, end) if text[index] == "\n"}
+    candidates.update(run.end() for run in _CODE_FENCE_RE.finditer(text, start, end))
+    for candidate in sorted(candidates, reverse=True):
+        block = _block_at(blocks, candidate)
+        if not _fence_is_carried(block):
+            return candidate, block
+        holds_code = text[max(start, block.start + len(block.opener)) : candidate].strip("\r\n")
+        next_holds_code = block.end is None or text[candidate : block.end - len(_CODE_FENCE)].strip("\r\n")
+        if candidate <= end - _CODE_FENCE_CLOSE_LEN and holds_code and next_holds_code:
+            return candidate, block
+    # The block's first line in this message does not fit: cut into it.
+    split_at = _hard_split_point(text, start, budget - _CODE_FENCE_CLOSE_LEN)
+    block = _block_at(blocks, split_at)
+    if _fence_is_carried(block) and block.start > start and not text[block.start + len(block.opener) : split_at].strip("\r\n"):
+        # The cut lands in the block's opening run or language tag, or before its
+        # first code: end the message before the opening run instead.
+        return block.start, None
+    return split_at, block
+
 
 # Bound for outbound work scheduled onto the Discord client's event loop.
 # Discord API calls normally return in well under a second; anything still
@@ -51,6 +186,10 @@ DISCORD_UPLOAD_TIMEOUT_SECONDS = 120.0
 DISCORD_MAX_INBOUND_FILE_BYTES = 25 * 1024 * 1024
 # Bot Authorization is only attached for these CDN host suffixes.
 DISCORD_CDN_HOST_SUFFIXES = frozenset({"discordapp.net", "discordapp.com", "discord.com"})
+
+
+class _NotClaimed(Exception):
+    """This delivery lost the message's dedupe claim: create no thread, publish nothing."""
 
 
 def _parse_discord_guild_id(entry: Any) -> int | None:
@@ -131,6 +270,12 @@ class DiscordChannel(Channel):
         # Uses a dedicated JSON file next to the channel store's state, separate from
         # the ChannelStore itself, which maps IM conversations to DeerFlow thread IDs.
         self._active_threads: dict[str, str] = {}
+        # Dedupe claims recorded for messages not yet committed to the bus, by
+        # Discord message id. Each is settled once: a commit hands it to the
+        # queue (the manager releases it if shutdown discards the message),
+        # every other outcome releases it, and stop() releases what is left.
+        self._unsettled_claims: dict[str, InboundMessage] = {}
+        self._unsettled_claims_lock = threading.Lock()
         # Reverse-lookup set for O(1) thread ID checks (avoids O(n) scan of _active_threads.values()).
         self._active_thread_ids: set[str] = set()
         # Lock protecting _active_threads and the JSON file from concurrent access.
@@ -217,7 +362,7 @@ class DiscordChannel(Channel):
                 if not self._thread_store_path.exists():
                     logger.debug("[Discord] no thread mappings file at %s", self._thread_store_path)
                 else:
-                    data = json.loads(self._thread_store_path.read_text())
+                    data = json.loads(self._thread_store_path.read_text(encoding="utf-8"))
                     self._active_threads.clear()
                     self._active_thread_ids.clear()
                     for channel_id, thread_id in data.items():
@@ -265,7 +410,10 @@ class DiscordChannel(Channel):
             try:
                 snapshot = dict(self._active_threads)
                 self._thread_store_path.parent.mkdir(parents=True, exist_ok=True)
-                self._thread_store_path.write_text(json.dumps(snapshot, indent=2))
+                # Publish through the shared helper: it fsyncs the staged bytes
+                # before the rename (so a machine crash cannot leave an empty
+                # mapping behind) and re-applies an existing file's mode.
+                publish_bytes_atomically(self._thread_store_path, json.dumps(snapshot, indent=2).encode("utf-8"))
             except Exception:
                 logger.exception("[Discord] failed to persist thread mappings")
 
@@ -351,6 +499,17 @@ class DiscordChannel(Channel):
         # raise a cross-loop RuntimeError.
         if discord_loop and discord_loop is not current_loop and not discord_loop.is_running():
             self._discard_ephemeral_tasks()
+
+        # Claims the stopped loop left unsettled: a release refused after intake
+        # closed, or a hand-off cancelled before it ran. None was committed.
+        with self._unsettled_claims_lock:
+            leftover = list(self._unsettled_claims.values())
+            self._unsettled_claims.clear()
+        for claim in leftover:
+            try:
+                await self.bus.release_inbound_claim(claim)
+            except Exception:
+                logger.warning("[Discord] failed to release the dedupe claim of uncommitted message %s", claim.metadata.get("message_id"), exc_info=True)
 
         self._client = None
         self._discord_loop = None
@@ -555,6 +714,25 @@ class DiscordChannel(Channel):
         task.add_done_callback(self._on_ack_reaction_task_done)
         return task
 
+    def _is_bot_thread(self, thread_obj) -> bool:
+        """Return whether ``thread_obj`` is a conversation thread of this bot.
+
+        That is the channel's currently mapped thread, whoever owns it, or a
+        thread this bot created. ``_active_threads`` keeps only the newest
+        thread of each channel, so a second mention replaces the mapping.
+        Discord records the bot as the owner of every thread it starts, which
+        keeps the earlier threads recognizable across replacements and
+        restarts. A thread a person started is not owned by the bot and still
+        needs a mention under ``mention_only``.
+        """
+        # Keep this check even though the bot owns every thread it maps: a store
+        # written under a previous bot token maps threads another account owns.
+        if str(thread_obj.id) in self._active_thread_ids:
+            return True
+        user = self._client.user if self._client else None
+        owner_id = getattr(thread_obj, "owner_id", None)
+        return user is not None and owner_id is not None and str(owner_id) == str(user.id)
+
     def _check_guild(self, guild) -> bool:
         if self._allowed_guilds is None:
             return True
@@ -651,6 +829,14 @@ class DiscordChannel(Channel):
         """Finish Discord routing while owning one bounded intake slot."""
         reservation_transferred = False
         files = files or []
+        # Every instance's session receives every MESSAGE_CREATE; the one that
+        # wins this message's dedupe claim is the only one to create a thread.
+        claim = self._make_inbound(
+            chat_id=str(message.channel.id),
+            user_id=str(message.author.id),
+            text="",
+            metadata={"guild_id": str(guild.id) if guild else None, "channel_id": str(message.channel.id), "message_id": str(message.id)},
+        )
         try:
             # --- Determine thread/channel routing and typing target ---
             thread_id = None
@@ -664,8 +850,10 @@ class DiscordChannel(Channel):
                 chat_id = str(thread_obj.parent_id or thread_obj.id)
                 typing_target = thread_obj
 
-                # If this is a known active thread, process normally
-                if thread_id in self._active_thread_ids:
+                # The mapped thread, and any thread this bot created, stays a
+                # conversation of its parent channel, even after a later mention
+                # opened a newer thread there.
+                if self._is_bot_thread(thread_obj):
                     inbound = self._make_inbound(
                         chat_id=chat_id,
                         user_id=str(message.author.id),
@@ -709,7 +897,7 @@ class DiscordChannel(Channel):
                     return
                 # mention_only + fresh @ → create new thread instead of routing to existing one
                 if self._mention_only and has_mention:
-                    thread_obj = await self._create_thread(message)
+                    thread_obj = await self._create_thread_once_claimed(message, claim)
                     if thread_obj is not None:
                         target_thread_id = str(thread_obj.id)
                         self._record_thread_mapping(channel_id, target_thread_id)
@@ -736,7 +924,7 @@ class DiscordChannel(Channel):
                 return
             elif self._mention_only and has_mention:
                 # First mention in this channel → create thread
-                thread_obj = await self._create_thread(message)
+                thread_obj = await self._create_thread_once_claimed(message, claim)
                 if thread_obj is not None:
                     target_thread_id = str(thread_obj.id)
                     self._record_thread_mapping(channel_id, target_thread_id)
@@ -753,7 +941,7 @@ class DiscordChannel(Channel):
                     typing_target = message.channel  # Type into the channel
             elif self._thread_mode:
                 # thread_mode but mention_only is False → create thread anyway for conversation grouping
-                thread_obj = await self._create_thread(message)
+                thread_obj = await self._create_thread_once_claimed(message, claim)
                 if thread_obj is None:
                     # Thread creation failed (disabled/permissions), fall back to channel replies
                     logger.info("[Discord] thread creation failed in channel %s, falling back to channel replies", channel_id)
@@ -787,15 +975,61 @@ class DiscordChannel(Channel):
                 },
             )
             inbound.topic_id = thread_id
+            inbound.dedupe_claimed = claim.dedupe_claimed
 
             handoff = self._publish_reserved(inbound, reservation, guild_id=str(guild.id) if guild else None)
             if handoff is None:
                 return
             reservation_transferred = True
             await self._acknowledge_after_handoff(message, handoff, typing_target=typing_target, chat_id=chat_id, thread_id=thread_id)
+        except _NotClaimed:
+            logger.info("[Discord] skipping message %s: another delivery claimed it, or the Gateway loop is stopping", message.id)
         finally:
             if not reservation_transferred:
                 reservation.release()
+                if claim.dedupe_claimed:
+                    # Refused once stop() closed cross-loop intake; stop() then releases it.
+                    message_id = claim.metadata["message_id"]
+                    self._submit_threadsafe_coroutine(self._release_unsettled_claim(message_id), self._main_loop, name="release_inbound_claim", msg_id=message_id)
+
+    async def _create_thread_once_claimed(self, message, claim: InboundMessage):
+        """``_create_thread`` after winning *claim*; raises ``_NotClaimed`` on a duplicate."""
+        if not claim.dedupe_claimed and not await self._claim_inbound(claim):
+            raise _NotClaimed
+        return await self._create_thread(message)
+
+    async def _claim_inbound(self, claim: InboundMessage) -> bool:
+        """Run ``MessageBus.claim_inbound`` on the Gateway loop, where the dedupe store's engine lives."""
+        future = self._submit_threadsafe_coroutine_future(self._claim_on_gateway_loop(claim), self._main_loop, name="claim_inbound", msg_id=claim.metadata.get("message_id"))
+        if future is None:
+            return False  # the Gateway loop is gone; the hand-off would be refused as well
+        try:
+            return await asyncio.shield(asyncio.wrap_future(future))
+        except asyncio.CancelledError:
+            if not future.cancelled():
+                raise
+            return False  # drained by stop()
+        except Exception:
+            # Fail open like the dedupe store itself: the worker still dedupes.
+            logger.warning("[Discord] inbound dedupe claim failed for message %s; continuing", claim.metadata.get("message_id"), exc_info=True)
+            return True
+
+    async def _claim_on_gateway_loop(self, claim: InboundMessage) -> bool:
+        claimed = await self.bus.claim_inbound(claim)
+        if claim.dedupe_claimed:
+            # Registered with the claim itself, so no later exit path can lose it.
+            with self._unsettled_claims_lock:
+                self._unsettled_claims[claim.metadata["message_id"]] = claim
+        return claimed
+
+    def _settle_claim(self, message_id: Any) -> InboundMessage | None:
+        """Take *message_id*'s unsettled claim, if any: the caller now decides its outcome."""
+        with self._unsettled_claims_lock:
+            return self._unsettled_claims.pop(str(message_id), None)
+
+    async def _release_unsettled_claim(self, message_id: Any) -> None:
+        if (claim := self._settle_claim(message_id)) is not None:
+            await self.bus.release_inbound_claim(claim)
 
     def _publish_reserved(self, inbound: InboundMessage, reservation: InboundReservation, *, guild_id: str | None) -> Future[bool] | None:
         """Transfer an already-reserved message to the Gateway loop.
@@ -876,9 +1110,22 @@ class DiscordChannel(Channel):
         *,
         guild_id: str | None,
     ) -> bool:
-        """Attach connection identity and commit the reservation on the Gateway loop."""
-        inbound = await self._attach_connection_identity(inbound, guild_id=guild_id)
-        return self._commit_reserved_inbound(reservation, inbound)
+        """Attach connection identity and commit the reservation on the Gateway loop.
+
+        A message that was claimed against inbound dedupe but never committed
+        gives its claim back, also when stop() cancels this task.
+        """
+        message_id = inbound.metadata.get("message_id")
+        try:
+            committed = self._commit_reserved_inbound(reservation, await self._attach_connection_identity(inbound, guild_id=guild_id))
+        except BaseException:
+            await await_drained(self._release_unsettled_claim(message_id))
+            raise
+        if committed:
+            self._settle_claim(message_id)
+        else:
+            await self._release_unsettled_claim(message_id)
+        return committed
 
     async def _attach_connection_identity(self, inbound: InboundMessage, guild_id: str | None = None) -> InboundMessage:
         return await attach_connection_identity(
@@ -909,34 +1156,35 @@ class DiscordChannel(Channel):
 
     async def _bind_connection_from_connect_code_on_main(self, message, code: str) -> bool:
         """Run the bind flow on the Gateway loop; replies go back through the Discord loop."""
-        state = await self._connection_repo.consume_oauth_state(provider="discord", state=code)
-        if state is None:
-            await self._run_on_discord_loop(self._send_connection_reply(message, "Discord connection code is invalid or expired."))
-            return True
-
         guild = getattr(message, "guild", None)
         channel = getattr(message, "channel", None)
         author = getattr(message, "author", None)
         user_id = str(getattr(author, "id", "") or "")
         if not user_id:
-            await self._run_on_discord_loop(self._send_connection_reply(message, "Discord connection could not be completed from this message."))
+            text = await self._connect_reply_text("incomplete")
+            await self._run_on_discord_loop(self._send_connection_reply(message, text))
             return True
 
         guild_id = str(getattr(guild, "id", "") or "") or None
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
+        message_id = getattr(message, "id", None)
+        confirmation = await self._connection_repo.confirm_binding(
             provider="discord",
+            state=code,
             external_account_id=user_id,
             external_account_name=getattr(author, "display_name", None) or getattr(author, "name", None),
             workspace_id=guild_id,
+            platform_event_id=str(message_id) if isinstance(message_id, int) and message_id > 0 else None,
             workspace_name=getattr(guild, "name", None) if guild is not None else None,
             metadata={
                 "guild_id": guild_id,
                 "channel_id": str(getattr(channel, "id", "") or ""),
             },
-            status="connected",
         )
-        await self._run_on_discord_loop(self._send_connection_reply(message, "Discord connected to DeerFlow."))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._run_on_discord_loop(self._send_connection_reply(message, text))
         return True
 
     @staticmethod
@@ -1225,23 +1473,33 @@ class DiscordChannel(Channel):
 
     @staticmethod
     def _split_text(text: str) -> list[str]:
+        """Split *text* into messages within Discord's length limit.
+
+        Splits prefer line breaks. A code block that a split cuts is closed at
+        the end of the message and reopened with its language tag at the start
+        of the next, so both halves render as code. Apart from those added
+        fences, the messages join back to *text*.
+        """
         if not text:
             return [""]
 
         chunks: list[str] = []
-        remaining = text
-        while len(remaining) > _DISCORD_MAX_MESSAGE_LEN:
-            split_at = remaining.rfind("\n", 0, _DISCORD_MAX_MESSAGE_LEN)
-            if split_at <= 0:
-                split_at = _DISCORD_MAX_MESSAGE_LEN
+        blocks = _code_blocks(text)
+        start = 0
+        reopen = ""  # the language tag line of a block carried into this message
+        while True:
+            budget = _DISCORD_MAX_MESSAGE_LEN - len(reopen)
+            if len(text) - start <= budget:
+                chunks.append(reopen + text[start:])
+                break
+            split_at, block = _next_split(text, start, budget, blocks)
+            chunk = reopen + text[start:split_at]
+            if _fence_is_carried(block):
+                chunks.append(_close_code_block(chunk))
+                reopen = f"{block.opener}\n"
             else:
-                # Keep the delimiter on this chunk's tail so consecutive
-                # Discord messages reconstruct the original text exactly.
-                split_at += 1
-            chunks.append(remaining[:split_at])
-            remaining = remaining[split_at:]
-
-        if remaining:
-            chunks.append(remaining)
+                chunks.append(chunk)
+                reopen = ""
+            start = split_at
 
         return chunks

@@ -14,6 +14,7 @@ import abc
 import copy
 import hashlib
 import importlib
+import itertools
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -39,6 +41,7 @@ from .paths import (
     agent_facts_directory,
     agent_metadata_directory,
     agent_usage_path,
+    agent_watermark_path,
     fact_file_path,
     memory_file_path,
     safe_user_id,
@@ -48,6 +51,11 @@ from .paths import (
 logger = logging.getLogger(__name__)
 
 DOCUMENT_VERSION = "2.0"
+# Parsed documents kept in process, least recently used first out. The cache
+# only saves a re-read: an evicted scope is read from its files again. Without
+# a cap every (user, agent) scope a process ever touched stayed in memory,
+# including scopes named only by a request's agent_name.
+MEMORY_CACHE_MAX_SCOPES = 256
 CORE_CATEGORIES = frozenset({"preference", "correction", "context", "goal", "behavior", "cognitive", "identity", "constraint", "decision", "other"})
 
 
@@ -72,13 +80,24 @@ class MemoryFactRevisionConflict(MemoryRevisionConflict):
 
 
 class RetrievalPort(Protocol):
-    """Storage-facing adapter implemented by the independent retrieval module."""
+    """Storage-facing adapter implemented by the independent retrieval module.
+
+    Contract for ``search``: return ``[]`` only when the query genuinely has no
+    matches. When the derived index cannot answer -- locked, corrupt, or its
+    schema drifted from this adapter -- raise ``sqlite3.DatabaseError`` so
+    the caller can log the outage and fall back to canonical Markdown facts.
+    Locked or drifted indexes raise the ``sqlite3.OperationalError`` subtype;
+    a corrupt file ("file is not a database") raises the broader base class.
+    An index failure must never be reported as "no matching memory".
+    """
 
     def upsert(self, fact: dict[str, Any], *, scope: dict[str, str | None], path: str) -> None: ...
 
     def remove(self, fact_id: str, *, scope: dict[str, str | None]) -> None: ...
 
-    def search(self, query: str, *, scopes: list[dict[str, str | None]], top_k: int, mode: str, filters: dict[str, Any] | None) -> list[dict[str, Any]]: ...
+    def search(self, query: str, *, scopes: list[dict[str, str | None]], top_k: int, mode: str, filters: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Return matches, or raise ``sqlite3.DatabaseError`` if the index is unavailable."""
+        ...
 
     def clear(self, *, scopes: list[dict[str, str | None]] | None = None) -> None: ...
 
@@ -145,7 +164,7 @@ def _normalize_legacy_import_fact(value: Any) -> dict[str, Any] | None:
     else:
         try:
             numeric_confidence = float(confidence)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             numeric_confidence = 0.5
     fact["confidence"] = min(1.0, max(0.0, numeric_confidence)) if math.isfinite(numeric_confidence) else 0.5
 
@@ -406,7 +425,12 @@ def _render_fact_markdown(fact: dict[str, Any]) -> bytes:
 
 def _parse_fact_markdown(path: Path) -> dict[str, Any]:
     try:
-        text = path.read_text(encoding="utf-8")
+        # ``utf-8-sig`` drops a leading BOM, matching ``_load_memory_file``.
+        # Facts are hand-editable ``.md`` files, so a Windows editor can add one;
+        # the ``startswith("---\n")`` check below would then read a valid fact as
+        # "missing YAML front matter" and raise MemoryStorageCorruption over an
+        # encoding artifact.
+        text = path.read_text(encoding="utf-8-sig")
         if not text.startswith("---\n"):
             raise ValueError("missing YAML front matter")
         front, body = text[4:].split("\n---\n", 1)
@@ -449,6 +473,11 @@ def _parse_listed_fact(path: Path) -> dict[str, Any] | None:
         if os.path.lexists(path):
             raise
         return None
+
+
+def _is_extraction_watermark(value: Any) -> bool:
+    """A persisted watermark is a non-empty list of strings (a message identity)."""
+    return isinstance(value, list) and bool(value) and all(isinstance(part, str) for part in value)
 
 
 def _fsync_parent_directory(directory: Path) -> None:
@@ -599,6 +628,26 @@ class MemoryStorage(abc.ABC):
     ) -> None:
         """Remove sidecar data for selected facts, or the whole scope."""
 
+    def get_extraction_watermark(
+        self,
+        thread_id: str,
+        *,
+        agent_name: str,
+        user_id: str | None = None,
+    ) -> list[str] | None:
+        """Return one thread's persisted extraction watermark; None = none kept."""
+        return None
+
+    def set_extraction_watermark(
+        self,
+        thread_id: str,
+        watermark: list[str] | None,
+        *,
+        agent_name: str,
+        user_id: str | None = None,
+    ) -> None:
+        """Persist one thread's extraction watermark (None drops it); optional."""
+
     def close(self) -> None:
         """Release optional storage resources."""
 
@@ -607,7 +656,7 @@ class FileMemoryStorage(MemoryStorage):
     def __init__(self, config: DeerMemConfig, retrieval: RetrievalPort | None = None):
         self._config = config
         self._retrieval = retrieval
-        self._memory_cache: dict[tuple[str | None, str | None], tuple[dict[str, Any], tuple[Any, ...]]] = {}
+        self._memory_cache: OrderedDict[tuple[str | None, str | None], tuple[dict[str, Any], tuple[Any, ...]]] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._scope_locks: weakref.WeakValueDictionary[tuple[str | None, str | None], threading.RLock] = weakref.WeakValueDictionary()
         self._retrieval_dirty_scopes: set[tuple[str | None, str | None]] = set()
@@ -645,6 +694,30 @@ class FileMemoryStorage(MemoryStorage):
         if not isinstance(value, expected_type):
             logger.warning("Ignoring DeerMem sidecar with invalid root type: %s", path)
             return expected_type()
+        return value
+
+    @staticmethod
+    def _read_watermark_sidecar(path: Path) -> dict[str, Any]:
+        """Read the watermark sidecar, raising when the file cannot be read.
+
+        Unlike ``_read_json_sidecar`` an ``OSError`` other than a missing file
+        propagates: the writer rewrites the whole file, and treating an
+        unreadable one as empty would replace every other thread's watermark.
+        Content that is not a JSON object holds no usable watermark, so it reads
+        as empty and the next write repairs it.
+        """
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            logger.warning("Ignoring malformed DeerMem watermark sidecar %s", path)
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("Ignoring DeerMem watermark sidecar with invalid root type: %s", path)
+            return {}
         return value
 
     def get_fact_usage(
@@ -861,9 +934,78 @@ class FileMemoryStorage(MemoryStorage):
             except OSError:
                 pass
 
+    def get_extraction_watermark(
+        self,
+        thread_id: str,
+        *,
+        agent_name: str,
+        user_id: str | None = None,
+    ) -> list[str] | None:
+        path = self._get_memory_file_path(agent_name, user_id=user_id)
+        key = self._cache_key(agent_name, user_id=user_id)
+        with (
+            self._scope_lock(key),
+            _process_file_lock(
+                path.parent / ".memory.lock",
+                float(getattr(self._config, "file_lock_timeout_seconds", 10)),
+            ),
+        ):
+            raw = self._read_watermark_sidecar(agent_watermark_path(path, agent_name))
+        value = raw.get(thread_id)
+        return list(value) if _is_extraction_watermark(value) else None
+
+    def set_extraction_watermark(
+        self,
+        thread_id: str,
+        watermark: list[str] | None,
+        *,
+        agent_name: str,
+        user_id: str | None = None,
+    ) -> None:
+        """Write through one thread's watermark without touching the manifest.
+
+        The sidecar is keyed by thread id and bounded by
+        ``watermark_max_keys`` (0 = unbounded). The advanced thread is
+        re-inserted last, so the cap drops the least-recently-advanced threads;
+        a dropped thread re-extracts one batch on its next turn. A sidecar that
+        cannot be read raises before anything is written, so the other threads'
+        watermarks survive.
+        """
+        path = self._get_memory_file_path(agent_name, user_id=user_id)
+        sidecar_path = agent_watermark_path(path, agent_name)
+        key = self._cache_key(agent_name, user_id=user_id)
+        with (
+            self._scope_lock(key),
+            _process_file_lock(
+                path.parent / ".memory.lock",
+                float(getattr(self._config, "file_lock_timeout_seconds", 10)),
+            ),
+        ):
+            raw = self._read_watermark_sidecar(sidecar_path)
+            watermarks = {other: value for other, value in raw.items() if other != thread_id and _is_extraction_watermark(value)}
+            if watermark is not None:
+                watermarks[thread_id] = list(watermark)
+            cap = self._config.watermark_max_keys
+            if cap > 0 and len(watermarks) > cap:
+                watermarks = dict(list(watermarks.items())[-cap:])
+            if watermarks:
+                _atomic_write(
+                    sidecar_path,
+                    json.dumps(watermarks, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+            else:
+                sidecar_path.unlink(missing_ok=True)
+
     @staticmethod
     def _cache_key(agent_name: str | None = None, *, user_id: str | None = None) -> tuple[str | None, str | None]:
         return (user_id, agent_name)
+
+    def _cache_document_locked(self, key: tuple[str | None, str | None], document: dict[str, Any], signature: tuple[Any, ...]) -> None:
+        """Store a scope's document as the most recent entry; the caller holds ``_cache_lock``."""
+        self._memory_cache[key] = (copy.deepcopy(document), signature)
+        self._memory_cache.move_to_end(key)
+        while len(self._memory_cache) > MEMORY_CACHE_MAX_SCOPES:
+            self._memory_cache.popitem(last=False)
 
     def _scope_lock(self, key: tuple[str | None, str | None]) -> threading.RLock:
         with self._cache_lock:
@@ -1230,14 +1372,21 @@ class FileMemoryStorage(MemoryStorage):
 
         scope = _scope_dict(user_id, agent_name)
         prepared: dict[str, tuple[dict[str, Any], dict[str, Any] | None, Path]] = {}
+        seen_ids: set[str] = set()
         for incoming in upserts:
             if not isinstance(incoming, dict):
                 raise ValueError("change_set.upserts must contain fact objects")
             candidate = copy.deepcopy(incoming)
             candidate["id"] = str(candidate.get("id") or f"fact_{uuid.uuid4().hex}")
             fact_id = candidate["id"]
-            if fact_id in prepared:
+            # Duplicate detection must consider every incoming id, not just the
+            # ones scheduled for a write: an unchanged entry (existing equals the
+            # normalized candidate) is skipped from `prepared`, so a duplicate
+            # after it would otherwise pass and the import outcome would depend
+            # on the order of the two entries.
+            if fact_id in seen_ids:
                 raise ValueError(f"Duplicate fact id {fact_id!r} in upserts")
+            seen_ids.add(fact_id)
             if agent_name is None:  # guarded above
                 raise ValueError("agent_name is required for fact repository changes")
             existing, fact_path = self._read_fact(path, fact_id, user_id=user_id, agent_name=agent_name)
@@ -1507,10 +1656,11 @@ class FileMemoryStorage(MemoryStorage):
         with self._cache_lock:
             cached = self._memory_cache.get(key)
             if cached is not None and cached[1] == signature:
+                self._memory_cache.move_to_end(key)
                 return copy.deepcopy(cached[0])
         document = self._read_document(path, agent_name, user_id=user_id)
         with self._cache_lock:
-            self._memory_cache[key] = (copy.deepcopy(document), signature)
+            self._cache_document_locked(key, document, signature)
         return copy.deepcopy(document)
 
     def reload(self, agent_name: str | None = None, *, user_id: str | None = None, _rebuild_retrieval: bool = True) -> dict[str, Any]:
@@ -1536,7 +1686,7 @@ class FileMemoryStorage(MemoryStorage):
         signature = self._scope_signature(path, agent_name)
         document = self._read_document(path, agent_name, user_id=user_id)
         with self._cache_lock:
-            self._memory_cache[key] = (copy.deepcopy(document), signature)
+            self._cache_document_locked(key, document, signature)
         if _rebuild_retrieval and agent_name is not None and self._retrieval is not None:
             self.rebuild_index([{"userId": user_id, "agentName": agent_name}])
         return copy.deepcopy(document)
@@ -1624,7 +1774,7 @@ class FileMemoryStorage(MemoryStorage):
                 if int(memory_file.get("revision") or 0) != pre_revision:
                     committed = (pre_revision, signature)
                 with self._cache_lock:
-                    self._memory_cache[key] = (copy.deepcopy(document), signature)
+                    self._cache_document_locked(key, document, signature)
         except MemoryRevisionConflict:
             raise
         except (OSError, ValueError, MemoryStorageCorruption) as exc:
@@ -2013,7 +2163,12 @@ class FileMemoryStorage(MemoryStorage):
         synced_signatures: dict[tuple[str | None, str | None], tuple[Any, ...]] = {}
         if scopes is None:
             root = Path(self._config.storage_path) if self._config.storage_path else memory_file_path(self._config).parent
-            candidates = root.glob("**/facts/**/*.md")
+            # Only the fact directories the scoped readers use: the legacy root
+            # bucket and each user's bucket. The host's default root is the
+            # runtime home, which also holds every thread's sandbox-writable
+            # workspace (users/{id}/threads/...), so a wider walk would index
+            # files a sandbox wrote as that user's memory.
+            candidates = itertools.chain(root.glob("agents/*/facts/**/*.md"), root.glob("users/*/agents/*/facts/**/*.md"))
             # One signature per manifest: every agent bucket of a user shares its
             # memory.json, and _scope_signature reads only that file.
             manifest_signatures: dict[Path, tuple[Any, ...]] = {}

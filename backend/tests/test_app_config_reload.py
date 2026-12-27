@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 import deerflow.config.app_config as app_config_module
 import deerflow.config.extensions_config as extensions_config_module
-from deerflow.config.acp_config import load_acp_config_from_dict
 from deerflow.config.agents_api_config import get_agents_api_config, load_agents_api_config_from_dict
 from deerflow.config.app_config import AppConfig, get_app_config, peek_loaded_app_config, reset_app_config
 from deerflow.config.checkpointer_config import get_checkpointer_config, load_checkpointer_config_from_dict
@@ -45,7 +44,6 @@ def _reset_config_singletons() -> None:
     load_guardrails_config_from_dict({})
     load_checkpointer_config_from_dict(None)
     load_stream_bridge_config_from_dict(None)
-    load_acp_config_from_dict({})
     reset_checkpointer()
     reset_store()
     reset_app_config()
@@ -221,6 +219,12 @@ def test_config_example_does_not_enable_empty_extensions_block_by_default():
     assert "extensions" not in config_data
 
 
+def test_config_example_persists_chat_history():
+    example = yaml.safe_load((Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8"))
+    assert example["database"]["backend"] == "sqlite"
+    assert example["run_events"]["backend"] == "db"
+
+
 def test_app_config_defaults_missing_database_to_sqlite(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     extensions_path = tmp_path / "extensions_config.json"
@@ -233,6 +237,7 @@ def test_app_config_defaults_missing_database_to_sqlite(tmp_path, monkeypatch):
 
     assert config.database.backend == "sqlite"
     assert config.database.sqlite_dir == ".deer-flow/data"
+    assert config.run_events.backend == "db"
 
 
 def test_app_config_preserves_config_yaml_extension_middlewares(tmp_path, monkeypatch):
@@ -595,6 +600,34 @@ def test_get_app_config_reloads_when_config_path_changes(tmp_path, monkeypatch):
         reset_app_config()
 
 
+def test_live_sqlite_level_edit_keeps_a_held_legacy_checkpointer_open(tmp_path, monkeypatch):
+    # The legacy ``checkpointer`` section inherits ``database.sqlite_synchronous``,
+    # which needs a restart. A reload that reset only the checkpointer singletons
+    # would close the connection that a TUI session still holds.
+    config_path = tmp_path / "config.yaml"
+    extensions_path = tmp_path / "extensions_config.json"
+    _write_extensions_config(extensions_path)
+    sections = {
+        "database": {"backend": "sqlite", "sqlite_dir": str(tmp_path / "db")},
+        "checkpointer": {"type": "sqlite", "connection_string": str(tmp_path / "legacy.db")},
+    }
+    _write_config_with_sections(config_path, sections)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    _reset_config_singletons()
+
+    try:
+        held = get_checkpointer()
+        sections["database"]["sqlite_synchronous"] = "full"
+        _write_config_with_sections(config_path, sections)
+
+        assert get_app_config().checkpointer.sqlite_synchronous == "full"
+        assert get_checkpointer() is held
+        assert held.conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        _reset_config_singletons()
+
+
 def test_get_app_config_resets_agents_api_config_when_section_removed(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     extensions_path = tmp_path / "extensions_config.json"
@@ -637,6 +670,7 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     _write_config_with_sections(
         config_path,
         {
+            "acp_agents": {"codex": {"command": "codex-acp", "description": "Codex CLI"}},
             "title": {"enabled": False, "max_words": 3},
             "summarization": {"enabled": True},
             "memory": {"enabled": False, "max_facts": 50},
@@ -653,7 +687,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     reset_app_config()
 
     try:
-        get_app_config()
+        previous = get_app_config()
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is False
         assert get_summarization_config().enabled is True
         assert get_memory_config().enabled is False
@@ -667,7 +702,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
         next_mtime = config_path.stat().st_mtime + 5
         os.utime(config_path, (next_mtime, next_mtime))
 
-        get_app_config()
+        assert get_app_config().acp_agents == {}
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is True
         assert get_summarization_config().enabled is False
         assert get_memory_config().enabled is True
@@ -1105,5 +1141,29 @@ def test_get_app_config_keeps_config_yaml_extension_override_after_extensions_re
         _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
 
         assert get_app_config().extensions.middlewares == ["pkg.from_yaml:YamlMiddleware"]
+    finally:
+        _reset_config_singletons()
+
+
+def test_middleware_scope_reloads_from_extensions_and_yaml_override(tmp_path, monkeypatch):
+    entry = {"class": "example:Observer", "kwargs": {"label": "observer"}, "apply_to": "lead"}
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=[entry])
+    try:
+        assert get_app_config().extensions.middlewares[0].apply_to == "lead"
+        _peer_writes_extensions(extensions_path, middlewares=[{**entry, "apply_to": "subagent"}])
+        assert get_app_config().extensions.middlewares[0].apply_to == "subagent"
+
+        config_path = tmp_path / "config.yaml"
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw["extensions"] = {"middlewares": [{**entry, "apply_to": "both"}]}
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        assert get_app_config().extensions.middlewares[0].apply_to == "both"
+
+        _peer_writes_extensions(extensions_path, middlewares=[entry])
+        assert get_app_config().extensions.middlewares[0].apply_to == "both"
+        raw["extensions"]["middlewares"][0]["apply_to"] = "invalid"
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        with pytest.raises(ValidationError, match="apply_to"):
+            AppConfig.from_file(str(config_path))
     finally:
         _reset_config_singletons()

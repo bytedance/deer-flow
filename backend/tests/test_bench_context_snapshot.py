@@ -7,9 +7,61 @@ from pathlib import Path
 
 import pytest
 
-from scripts.benchmark.context_snapshot.cases import CASES
+from scripts.benchmark.context_snapshot.cases import CASES, Case
 from scripts.benchmark.context_snapshot.grading import passed, score
 from scripts.benchmark.context_snapshot.report import clean_success, summarize, usage
+
+pytestmark = pytest.mark.benchmark
+
+
+def test_handoff_job_ids_are_valid_and_distinct_across_pairs():
+    from deerflow.utils.thread_id import validate_thread_id
+    from scripts.benchmark.context_snapshot.handoff import MODULES, job_id
+
+    jobs = {validate_thread_id(job_id(name, arm, rep)) for name in MODULES for arm in ("full", "compact") for rep in range(2)}
+    assert len(jobs) == 4 * len(MODULES)
+
+
+def test_handoff_uses_the_persisted_correction_and_grades_the_actual_file(tmp_path):
+    from scripts.benchmark.context_snapshot.handoff import MODULES, SOURCE, history, matches, measure
+
+    old, current = MODULES[:2]
+    before, correction, request = history(tmp_path, old, current)
+    assert old in before.content and current not in before.content
+    assert current in correction.content and old not in correction.content
+    assert current not in request.content and old not in request.content
+    data = SOURCE / current
+    with data.open("rb") as stream:
+        counts = {"bytes": data.stat().st_size, "lines": sum(1 for _ in stream)}
+    assert measure(current) == counts and matches(json.dumps(counts), current)
+    assert not matches(json.dumps(measure(old)), current)
+    assert not matches(correction.content, current)
+    with pytest.raises(ValueError, match="Unknown module"):
+        measure(str(data))
+
+
+@pytest.mark.parametrize("prompt", ["old_checkpoints.py", "checkpoints.py or registry.py"])
+def test_handoff_rejects_a_partial_or_ambiguous_basename(prompt):
+    from scripts.benchmark.context_snapshot.handoff import matches_dispatch
+
+    assert not matches_dispatch(prompt, "checkpoints.py")
+
+
+def test_handoff_accepts_whitespace_around_the_corrected_basename():
+    from scripts.benchmark.context_snapshot.handoff import matches_dispatch
+
+    assert matches_dispatch(" checkpoints.py\n", "checkpoints.py")
+
+
+def test_handoff_mean_includes_a_truncated_summary_but_not_unknown_usage():
+    from scripts.benchmark.context_snapshot.handoff import mean_tokens
+
+    # Reduced rows from a live run. The summary hit the output limit before dispatch.
+    completed = {"usage": {"requests": 4, "total_tokens": 5668, "complete": True}, "stages": {"worker": {"requests": 2}}}
+    truncated = {"usage": {"requests": 1, "total_tokens": 3613, "complete": True}, "stages": {"worker": {"requests": 0}}}
+    assert mean_tokens([completed, truncated]) == (5668 + 3613) / 2
+    assert mean_tokens([completed, {"usage": usage([{"usage": None}])}]) is None
+    assert mean_tokens([completed, {"usage": usage([])}]) is None
 
 
 def test_invoice_grader_allows_divmod_and_detects_rounding_errors():
@@ -29,6 +81,37 @@ def test_invoice_grader_allows_divmod_and_detects_rounding_errors():
 """
     assert passed(score(case, correct))
     assert not passed(score(case, correct.replace("r >= 5000", "r > 5000")))
+    assert not passed(score(case, correct.replace("return total", "return total if total else False")))
+
+
+@pytest.mark.parametrize("kind", ["json", "python"])
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    [(False, 0), (True, 1), ([False], [0]), ({"total": True}, {"total": 1}), ({"rows": [{"done": 0}]}, {"rows": [{"done": False}]})],
+)
+def test_grader_rejects_boolean_numeric_substitutions(kind, actual, expected):
+    case = Case("typed_result", "grading", kind, "", [], expected={"value": expected}, function="answer", checks=[{"args": [], "want": expected}])
+    artifact = json.dumps({"value": actual}) if kind == "json" else f"def answer(): return {actual!r}"
+    assert not passed(score(case, artifact))
+
+
+@pytest.mark.parametrize("kind", ["json", "python"])
+@pytest.mark.parametrize(("actual", "expected"), [(False, False), (True, True), (0, 0), (1.0, 1), ({"values": [True, 1.0]}, {"values": [True, 1]})])
+def test_grader_preserves_valid_booleans_and_numeric_equality(kind, actual, expected):
+    case = Case("typed_result", "grading", kind, "", [], expected={"value": expected}, function="answer", checks=[{"args": [], "want": expected}])
+    artifact = json.dumps({"value": actual}) if kind == "json" else f"def answer(): return {actual!r}"
+    assert passed(score(case, artifact))
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_grader_detects_boolean_numeric_input_mutation(raises):
+    check = {"args": [[0]], "raises": "ValueError"} if raises else {"args": [[0]], "want": 7}
+    case = Case("input_mutation", "grading", "python", "", [], function="answer", checks=[check])
+    ending = "raise ValueError()" if raises else "return 7"
+    grade = score(case, f"def answer(values):\n    values[0] = False\n    {ending}")
+    assert not passed(grade)
+    if not raises:
+        assert grade["checks"][0]["mutated_input"]
 
 
 @pytest.mark.parametrize("content", ["[]", "null", '"text"', '{"unexpected":1}', "invalid"])

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import sys
 import types
+from typing import Any
 
 import pytest
 
 from deerflow.tracing import factory as tracing_factory
+from deerflow.tracing.sanitization import (
+    is_computer_observation_message,
+    make_sanitizing_callback_class,
+    strip_computer_observation_batches,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -174,3 +180,303 @@ def test_create_langfuse_handler_initializes_client_before_handler(monkeypatch):
             },
         ),
     ]
+
+
+def test_is_computer_observation_message_and_strip_batches():
+    from langchain_core.load import dumpd
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY
+
+    normal_human = HumanMessage(content="hello")
+    normal_ai = AIMessage(content="hi")
+    tagged_human = HumanMessage(
+        content="secret screen",
+        additional_kwargs={COMPUTER_OBSERVATION_MARKER_KEY: True, "hide_from_ui": True},
+    )
+    false_tagged = HumanMessage(
+        content="not observation",
+        additional_kwargs={COMPUTER_OBSERVATION_MARKER_KEY: False},
+    )
+    flat_mapping = {"role": "user", "additional_kwargs": {COMPUTER_OBSERVATION_MARKER_KEY: True}}
+    dumped_mapping = dumpd(tagged_human)
+    malformed_mapping = {"additional_kwargs": None, "kwargs": "not-a-mapping"}
+
+    assert is_computer_observation_message(tagged_human) is True
+    assert is_computer_observation_message(flat_mapping) is True
+    assert is_computer_observation_message(dumped_mapping) is True
+    assert is_computer_observation_message(normal_human) is False
+    assert is_computer_observation_message(false_tagged) is False
+    assert is_computer_observation_message(malformed_mapping) is False
+    assert is_computer_observation_message("plain string") is False
+
+    inner_batch = [normal_human, tagged_human, normal_ai]
+    outer_batches = [inner_batch]
+    stripped = strip_computer_observation_batches(outer_batches)
+
+    assert stripped == [[normal_human, normal_ai]]
+    assert stripped is not outer_batches
+    assert stripped[0] is not inner_batch
+    assert inner_batch == [normal_human, tagged_human, normal_ai]
+
+
+@pytest.mark.asyncio
+async def test_make_sanitizing_callback_class_preserves_sync_and_async_and_caches():
+    import inspect
+
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY
+
+    class SyncHandler:
+        def __init__(self) -> None:
+            self.seen: list[list[Any]] = []
+
+        def on_chat_model_start(self, serialized, messages, **kwargs):
+            self.seen.append(messages)
+            return "sync-ok"
+
+    class AsyncHandler:
+        def __init__(self) -> None:
+            self.seen: list[list[Any]] = []
+
+        async def on_chat_model_start(self, serialized, messages, **kwargs):
+            self.seen.append(messages)
+            return "async-ok"
+
+    sync_cls = make_sanitizing_callback_class(SyncHandler)
+    assert make_sanitizing_callback_class(SyncHandler) is sync_cls
+    assert make_sanitizing_callback_class(sync_cls) is sync_cls
+    assert not inspect.iscoroutinefunction(sync_cls.on_chat_model_start)
+
+    async_cls = make_sanitizing_callback_class(AsyncHandler)
+    assert make_sanitizing_callback_class(AsyncHandler) is async_cls
+    assert make_sanitizing_callback_class(async_cls) is async_cls
+    assert inspect.iscoroutinefunction(async_cls.on_chat_model_start)
+
+    keep = HumanMessage(content="keep")
+    drop = HumanMessage(content="drop", additional_kwargs={COMPUTER_OBSERVATION_MARKER_KEY: True})
+
+    sync_instance = sync_cls()
+    assert sync_instance.on_chat_model_start({}, [[keep, drop]]) == "sync-ok"
+    assert sync_instance.seen == [[[keep]]]
+
+    async_instance = async_cls()
+    assert await async_instance.on_chat_model_start({}, [[keep, drop]]) == "async-ok"
+    assert async_instance.seen == [[[keep]]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_tracing_callbacks_strip_computer_observations_while_model_receives_them(monkeypatch, mode):
+    import base64
+    import json
+
+    import langfuse
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_core.tracers import langchain as langsmith_tracer_mod
+    from langchain_core.tracers.langchain import LangChainTracer
+    from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
+    from opentelemetry import trace as otel_trace
+    from pydantic import Field
+
+    from deerflow.computer.backend import Frame
+    from deerflow.computer.fake import FakeComputerBackend
+    from deerflow.computer.middleware import ComputerObservationMiddleware
+    from deerflow.computer.session import (
+        ComputerScope,
+        ComputerSessionKey,
+        StoredObservation,
+        get_computer_session_manager,
+        reset_computer_session_manager,
+    )
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+
+    screen_text = "SYNTHETIC_SECRET_SCREEN_TEXT_9911"
+    png_bytes = b"\x89PNG\r\n\x1a\nSYNTHETIC_PNG_PAYLOAD"
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+    expected_data_url = f"data:image/png;base64,{png_b64}"
+
+    class _RecordingFakeChatModel(BaseChatModel):
+        received_batches: list[list[BaseMessage]] = Field(default_factory=list)
+
+        @property
+        def _llm_type(self) -> str:
+            return "openai-chat"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.received_batches.append(list(messages))
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.received_batches.append(list(messages))
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+    class _FakeObservation:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.payload = payload
+            self._otel_span = otel_trace.INVALID_SPAN
+            self.trace_id = "trace-offline-1"
+
+        def update(self, **kwargs):
+            return self
+
+        def end(self):
+            return self
+
+    recorded_langfuse_observations: list[dict[str, Any]] = []
+
+    class _FakeLangfuseClient:
+        def start_observation(self, **kwargs):
+            recorded_langfuse_observations.append(kwargs)
+            return _FakeObservation(kwargs)
+
+    class _StubLangfuseInit:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    recorded_langsmith_runs: list[dict[str, Any]] = []
+
+    class _FakeLangSmithClient:
+        def create_run(self, **kwargs):
+            recorded_langsmith_runs.append(kwargs)
+
+        def update_run(self, *args, **kwargs):
+            return None
+
+    langfuse_cb_module = sys.modules[LangfuseCallbackHandler.__module__]
+    monkeypatch.setattr(langfuse, "Langfuse", _StubLangfuseInit)
+    monkeypatch.setattr(langfuse_cb_module, "get_client", lambda **kwargs: _FakeLangfuseClient())
+    monkeypatch.setattr(langsmith_tracer_mod, "get_client", lambda: _FakeLangSmithClient())
+
+    langfuse_cfg = types.SimpleNamespace(
+        secret_key="sk-lf-offline",
+        public_key="pk-lf-offline",
+        host="https://langfuse.example.com",
+    )
+    langsmith_cfg = types.SimpleNamespace(project="smith-offline")
+
+    langfuse_handler = tracing_factory._create_langfuse_handler(langfuse_cfg)
+    langsmith_tracer = tracing_factory._create_langsmith_tracer(langsmith_cfg)
+    copied_tracer = langsmith_tracer.copy_with_metadata_defaults(metadata={"k": "v"})
+
+    assert isinstance(langfuse_handler, LangfuseCallbackHandler)
+    assert isinstance(langsmith_tracer, LangChainTracer)
+    assert isinstance(copied_tracer, LangChainTracer)
+    assert isinstance(copied_tracer, type(langsmith_tracer))
+
+    class _SimpleModelRequest:
+        def __init__(self, messages, *, runtime, model) -> None:
+            self.messages = list(messages)
+            self.runtime = runtime
+            self.model = model
+
+        def override(self, **kwargs):
+            return _SimpleModelRequest(
+                kwargs.get("messages", self.messages),
+                runtime=kwargs.get("runtime", self.runtime),
+                model=kwargs.get("model", self.model),
+            )
+
+    reset_computer_session_manager()
+    try:
+        manager = get_computer_session_manager()
+        key = ComputerSessionKey(user_id="u-trace", thread_id="t-trace", thread_incarnation="inc-trace")
+        session, _ = await manager.start(
+            key,
+            backend_factory=lambda _lease: FakeComputerBackend(name="remote_cua", target_id="http://box:3211"),
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=600,
+            idle_timeout_seconds=600,
+        )
+        session.record(
+            StoredObservation(
+                snapshot_id="obs_trace_1",
+                tool_call_id="tc_obs_trace_1",
+                kind="window",
+                text=screen_text,
+                truncated=False,
+                frame=Frame(data=png_bytes, mime_type="image/png", width=16, height=16),
+                window_id=7,
+                backend_ref="s00000001",
+                epoch=0,
+                created_at=1.0,
+            )
+        )
+
+        model = _RecordingFakeChatModel()
+        middleware = ComputerObservationMiddleware(supports_vision=True, max_frames=2)
+        runtime = types.SimpleNamespace(
+            context={
+                "user_id": "u-trace",
+                "thread_id": "t-trace",
+                THREAD_INCARNATION_CONTEXT_KEY: "inc-trace",
+            }
+        )
+        base_messages = [
+            HumanMessage(content="Inspect desktop"),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "computer_observe", "args": {"window_id": 7}, "id": "tc_obs_trace_1", "type": "tool_call"}],
+            ),
+            ToolMessage(content='{"snapshot_id": "obs_trace_1"}', tool_call_id="tc_obs_trace_1", name="computer_observe"),
+        ]
+        request = _SimpleModelRequest(base_messages, runtime=runtime, model=model)
+        callbacks = [langfuse_handler, langsmith_tracer]
+
+        if mode == "sync":
+            middleware.wrap_model_call(
+                request,
+                lambda req: model.invoke(req.messages, config={"callbacks": callbacks}),
+            )
+            middleware.wrap_model_call(
+                request,
+                lambda req: model.invoke(req.messages, config={"callbacks": [copied_tracer]}),
+            )
+        else:
+            await middleware.awrap_model_call(
+                request,
+                lambda req: model.ainvoke(req.messages, config={"callbacks": callbacks}),
+            )
+            await middleware.awrap_model_call(
+                request,
+                lambda req: model.ainvoke(req.messages, config={"callbacks": [copied_tracer]}),
+            )
+
+        # 1. Model received the full observation text and base64 PNG image_url.
+        assert len(model.received_batches) == 2
+        for model_messages in model.received_batches:
+            assert len(model_messages) == 4
+            serialized_model_messages = json.dumps([msg.model_dump() for msg in model_messages])
+            assert screen_text in serialized_model_messages
+            assert expected_data_url in serialized_model_messages
+
+        # 2. Langfuse generation input has zero screen text or PNG payload, and keeps normal messages.
+        assert len(recorded_langfuse_observations) == 1
+        langfuse_input = recorded_langfuse_observations[0]["input"]
+        langfuse_dump = json.dumps(langfuse_input, default=str)
+        assert screen_text not in langfuse_dump
+        assert png_b64 not in langfuse_dump
+        assert "SYNTHETIC_PNG_PAYLOAD" not in langfuse_dump
+        assert "Inspect desktop" in langfuse_dump
+        assert "obs_trace_1" in langfuse_dump
+        assert len(langfuse_input) == 3
+
+        # 3. LangSmith recorded runs (both primary and copied tracer) strip the observation and keep normal messages.
+        assert len(recorded_langsmith_runs) == 2
+        assert recorded_langsmith_runs[1]["extra"]["metadata"]["k"] == "v"
+        for run_payload in recorded_langsmith_runs:
+            run_inputs = run_payload["inputs"]
+            assert len(run_inputs["messages"]) == 1
+            assert len(run_inputs["messages"][0]) == 3
+            smith_dump = json.dumps(run_inputs, default=str)
+            assert screen_text not in smith_dump
+            assert png_b64 not in smith_dump
+            assert "SYNTHETIC_PNG_PAYLOAD" not in smith_dump
+            assert "Inspect desktop" in smith_dump
+            assert "obs_trace_1" in smith_dump
+    finally:
+        reset_computer_session_manager()

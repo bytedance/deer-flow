@@ -112,19 +112,24 @@ async def submit(env):
     from deerflow.subagents.config import SubagentConfig
 
     tool = {t.name: t for t in tools_module.bind_batch_tools(env.service)}["batch_task"]
+    call_id = "submit-1"
+    tool_runtime = runtime()
+    tool_runtime.state = {"messages": [AIMessage(content="", id="ai-submit-1", tool_calls=[{"name": "batch_task", "id": call_id, "args": {}}])]}
     with pytest.MonkeyPatch.context() as patcher:
         patcher.setattr(tools_module, "get_available_subagent_names", lambda **kwargs: ["general-purpose"])
         patcher.setattr(tools_module, "get_subagent_config", lambda *args, **kwargs: SubagentConfig(name="general-purpose", description="Worker"))
         command = await tool.coroutine(
-            runtime=runtime(),
+            runtime=tool_runtime,
             title="Research",
             subagent_type="general-purpose",
-            tool_call_id="submit-1",
+            tool_call_id=call_id,
             items=[tools_module.BatchTaskItem(key="one", prompt="Private item prompt", acceptance_criteria=["Human review required"]), tools_module.BatchTaskItem(key="two", prompt="Second")],
             max_live_items=2,
             max_running_items=2,
         )
-    return command.update["messages"][0].additional_kwargs["subagent_batch_id"]
+    receipt = command.update["messages"][0]
+    assert receipt.status == "success", receipt.content
+    return receipt.additional_kwargs["subagent_batch_id"]
 
 
 async def read(service, batch_id, **args):
@@ -433,3 +438,31 @@ async def test_runtime_identity_is_not_a_model_argument(env):
     trusted.server_info = SimpleNamespace(user=SimpleNamespace(identity="user-1"))
     batch = await submit(env)
     assert (await read(env.service, batch, runtime=trusted))["status"] == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", ["sqlite", "postgres"], indirect=True)
+async def test_read_batch_item_never_serves_a_gapped_position(env):
+    """``read_batch_item`` must verify the returned row's position like its
+    browser sibling: ``list_items(offset=position)`` only equals position
+    while rows are dense, so a retention gap must yield ``None`` — not the
+    next item's report attributed to the wrong item key."""
+    from sqlalchemy import delete as sa_delete
+
+    from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
+
+    batch = await submit(env)
+    await complete(env, batch)
+    async with get_session_factory()() as session:
+        await session.execute(sa_delete(SubagentBatchItemRow).where(SubagentBatchItemRow.batch_id == batch, SubagentBatchItemRow.position == 0))
+        await session.commit()
+
+    # Without the position check this returned the surviving item's report
+    # attributed to the deleted item's position.
+    assert await env.service.read_batch_item(batch_id=batch, user_id="user-1", thread_id="thread-1", position=0) is None
+    # The browser projection already defends against gaps; keep them aligned.
+    assert await env.service.read_browser_batch_item(batch_id=batch, user_id="user-1", thread_id="thread-1", position=0) is None
+    # Positions past the gap never resolve to a shifted row either (OFFSET
+    # semantics): the survivor is only reachable from a fresh dense batch.
+    assert await env.service.read_batch_item(batch_id=batch, user_id="user-1", thread_id="thread-1", position=1) is None
+    assert await env.service.read_batch_item(batch_id=batch, user_id="user-1", thread_id="thread-1", position=2) is None

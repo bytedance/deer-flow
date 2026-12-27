@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,11 +32,12 @@ async def _close_persistence_engine():
     await close_engine()
 
 
-async def _make_repo(tmp_path) -> McpTaskRepository:
+async def _make_repo(tmp_path, *, database_clock: bool = False) -> McpTaskRepository:
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     session_factory = get_session_factory()
     assert session_factory is not None
-    return McpTaskRepository(session_factory)
+    lease_clock = None if database_clock else lambda now: now
+    return McpTaskRepository(session_factory, lease_clock=lease_clock)
 
 
 async def _create_working_task(
@@ -293,6 +294,113 @@ async def test_interleaved_reclaim_fences_inflight_notification_completion(tmp_p
 
     assert await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None) == before
     assert applied is False
+
+
+@pytest.mark.asyncio
+async def test_concurrent_notification_claims_return_one_owner(tmp_path, monkeypatch):
+    repo = await _make_repo(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    task_id = "concurrent-notification-claim"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    assert await repo.apply_snapshot(
+        task_id,
+        lease_owner="poller",
+        lease_token=poll[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+    claim_kwargs = {"now": now, "lease_seconds": 60, "limit": 1, "tracking_degraded_after_errors": 3}
+
+    async with _pause_claim_mutation(
+        monkeypatch,
+        repo.claim_notification_work(lease_owner="worker-a", **claim_kwargs),
+    ) as (paused_claim, resume):
+        winner = await asyncio.wait_for(repo.claim_notification_work(lease_owner="worker-b", **claim_kwargs), timeout=5)
+        assert len(winner) == 1
+        before_resume = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+        assert before_resume is not None
+        resume.set()
+        stale = await asyncio.wait_for(paused_claim, timeout=5)
+
+    # The paused claim read the row before worker-b won it; its write must not
+    # overwrite the winning owner, token or dispatch phase.
+    assert stale == []
+    stored = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_lease_owner"] == "worker-b"
+    assert stored["notification_lease_token"] == winner[0]["notification_lease_token"]
+    assert stored["notification_status"] == winner[0]["notification_status"]
+    assert stored["dispatch_version"] == winner[0]["dispatch_version"]
+
+
+@pytest.mark.asyncio
+async def test_stale_claim_does_not_bypass_deferred_next_notification(tmp_path, monkeypatch):
+    repo = await _make_repo(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    task_id = "deferred-notification-claim"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    assert await repo.apply_snapshot(
+        task_id,
+        lease_owner="poller",
+        lease_token=poll[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+    claim_kwargs = {"now": now, "lease_seconds": 60, "limit": 1, "tracking_degraded_after_errors": 3}
+    seeded = await repo.claim_notification_work(lease_owner="seed", **claim_kwargs)
+    assert len(seeded) == 1
+    # Release the phase-preserving claim back to a due state: the status stays
+    # ``claimed`` while the row becomes claimable again.
+    assert await repo.release_notification_lease(
+        task_id,
+        lease_owner="seed",
+        notification_lease_token=seeded[0]["notification_lease_token"],
+        next_notification_at=now - timedelta(seconds=1),
+        error=None,
+    )
+    deferred_until = now + timedelta(seconds=30)
+
+    async with _pause_claim_mutation(
+        monkeypatch,
+        repo.claim_notification_work(lease_owner="worker-a", **claim_kwargs),
+    ) as (paused_claim, resume):
+        winner = await asyncio.wait_for(repo.claim_notification_work(lease_owner="worker-b", **claim_kwargs), timeout=5)
+        assert len(winner) == 1
+        # Worker-b releases the claim without changing its phase, moving the
+        # next attempt into the future (retry/defer backoff).
+        assert await repo.release_notification_lease(
+            task_id,
+            lease_owner="worker-b",
+            notification_lease_token=winner[0]["notification_lease_token"],
+            next_notification_at=deferred_until,
+            error="backoff",
+        )
+        resume.set()
+        stale = await asyncio.wait_for(paused_claim, timeout=5)
+
+    # The paused reader saw a due claim; the backoff belongs to the winning
+    # worker, so the stale claim must not deliver the notification early.
+    assert stale == []
+    stored = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_lease_owner"] is None
+    assert datetime.fromisoformat(stored["next_notification_at"]) == deferred_until
 
 
 @pytest.mark.asyncio
@@ -2599,3 +2707,158 @@ async def test_late_snapshot_apply_after_same_worker_reclaim_is_fenced(tmp_path)
     assert stored is not None
     assert stored["lease_owner"] == "worker-same"
     assert stored["lease_token"] == reclaimed[0]["lease_token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["poll", "cancel"])
+async def test_control_lease_clock_uses_database_time_not_worker_clock(tmp_path, phase):
+    repo = await _make_repo(tmp_path, database_clock=True)
+    database_now = datetime.now(UTC)
+    slow_worker_now = database_now - timedelta(hours=1)
+    created_at = database_now - timedelta(hours=2)
+    task_id = f"task-clock-skew-{phase}"
+    await _create_working_task(repo, task_id=task_id, now=created_at)
+    if phase == "cancel":
+        await repo.request_cancel(
+            task_id,
+            user_id="user-1",
+            thread_id="thread-1",
+            thread_incarnation=None,
+            requested_at=created_at,
+        )
+
+    claim = repo.claim_due_tasks if phase == "poll" else repo.claim_cancel_requests
+    claimed = await claim(
+        now=slow_worker_now,
+        lease_owner="slow-worker",
+        lease_seconds=120,
+        limit=1,
+    )
+    assert [row["id"] for row in claimed] == [task_id]
+    lease_expires_at = datetime.fromisoformat(claimed[0]["lease_expires_at"])
+    if lease_expires_at.tzinfo is None:
+        lease_expires_at = lease_expires_at.replace(tzinfo=UTC)
+    assert lease_expires_at >= database_now + timedelta(seconds=100), "lease expiry must use the database clock"
+
+    # A worker whose clock is ahead must not steal a lease that is still live
+    # according to the database.
+    stolen = await claim(
+        now=database_now + timedelta(hours=1),
+        lease_owner="fast-worker",
+        lease_seconds=120,
+        limit=1,
+    )
+    assert stolen == []
+
+    # Simulate expiry in the database while the old worker's local clock is
+    # still behind. Renewal and snapshot writes must both fail closed.
+    token = claimed[0]["lease_token"]
+    async with repo._sf() as session:
+        await session.execute(update(McpTaskRow).where(McpTaskRow.id == task_id).values(lease_expires_at=database_now - timedelta(seconds=1)))
+        await session.commit()
+
+    renewed = await repo.renew_control_claim(
+        task_id,
+        phase=phase,
+        lease_owner="slow-worker",
+        lease_token=token,
+        now=slow_worker_now,
+        lease_seconds=120,
+    )
+    assert renewed is False
+
+    if phase == "poll":
+        applied = await repo.apply_snapshot(
+            task_id,
+            lease_owner="slow-worker",
+            lease_token=token,
+            status="completed",
+            result={"stale": True},
+            result_preview=None,
+            result_truncated=False,
+            result_artifact=None,
+            error=None,
+            input_required=None,
+            next_poll_at=None,
+            polled_at=slow_worker_now,
+        )
+    else:
+        applied = await repo.apply_cancel_snapshot(
+            task_id,
+            lease_owner="slow-worker",
+            lease_token=token,
+            status="cancelled",
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            result_artifact=None,
+            error=None,
+            input_required=None,
+            completed_at=slow_worker_now,
+        )
+    assert applied is False
+
+    stored = await repo.get(
+        task_id,
+        user_id="user-1",
+        thread_id="thread-1",
+        thread_incarnation=None,
+    )
+    assert stored["status"] == "working"
+    assert stored["lease_owner"] == "slow-worker"
+    assert stored["lease_token"] == token
+
+
+@pytest.mark.asyncio
+async def test_sqlite_cancel_claim_keeps_millisecond_precision_live_lease(tmp_path):
+    repo = await _make_repo(tmp_path, database_clock=True)
+    now = datetime.now(UTC)
+    task_id = "task-live-cancel-expiry"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    await repo.request_cancel(
+        task_id,
+        user_id="user-1",
+        thread_id="thread-1",
+        thread_incarnation=None,
+        requested_at=now,
+    )
+
+    token = "live-cancel-token"
+    async with repo._sf() as session:
+        await session.execute(
+            update(McpTaskRow)
+            .where(McpTaskRow.id == task_id)
+            .values(
+                lease_owner="current-cancel-worker",
+                lease_token=token,
+            )
+        )
+        # Store the database clock's millisecond representation, then freeze
+        # the claim predicate at that exact instant to exercise equality.
+        expiry = await session.scalar(text("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')"))
+        assert expiry is not None
+        await session.execute(
+            text("UPDATE mcp_tasks SET lease_expires_at = :expiry WHERE id = :task_id"),
+            {"expiry": expiry, "task_id": task_id},
+        )
+        await session.commit()
+
+    frozen_lease_time = datetime.fromisoformat(expiry).replace(tzinfo=UTC)
+    repo._lease_clock = lambda _: frozen_lease_time
+    claimed = await repo.claim_cancel_requests(
+        now=now,
+        lease_owner="reclaimer",
+        lease_seconds=60,
+        limit=1,
+    )
+    assert claimed == []
+
+    stored = await repo.get(
+        task_id,
+        user_id="user-1",
+        thread_id="thread-1",
+        thread_incarnation=None,
+    )
+    assert stored is not None
+    assert stored["lease_owner"] == "current-cancel-worker"
+    assert stored["lease_token"] == token

@@ -50,15 +50,23 @@ export function buildSidecarThreadMetadata(
 export function isSidecarThread(
   thread:
     | Pick<AgentThread, "metadata">
-    | { metadata?: Record<string, unknown> },
+    | { metadata?: Record<string, unknown> | null },
 ) {
   return thread.metadata?.[SIDECAR_METADATA_KEY] === true;
 }
 
-export function shouldShowInPrimaryThreadLists(
-  thread:
-    | Pick<AgentThread, "metadata">
-    | { metadata?: Record<string, unknown> },
-) {
-  return !isSidecarThread(thread);
+export function shouldShowInPrimaryThreadLists(thread: {
+  thread_id?: string;
+  metadata?: Record<string, unknown> | null;
+}) {
+  const origin = thread.metadata?.deerflow_origin;
+  const worker =
+    thread.thread_id?.startsWith("coord-worker-") &&
+    typeof origin === "object" &&
+    origin !== null &&
+    "kind" in origin &&
+    origin.kind === "extension" &&
+    "namespace" in origin &&
+    origin.namespace === "native-coordination";
+  return !worker && !isSidecarThread(thread);
 }

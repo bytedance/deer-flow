@@ -23,6 +23,7 @@ from pathlib import Path
 from deerflow.config.app_config import get_app_config
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.paths import Paths, get_paths
+from deerflow.persistence.thread_meta.directory_upgrade import classify_thread_directories, is_provisioner_thread_bucket
 
 logger = logging.getLogger(__name__)
 
@@ -45,21 +46,26 @@ def migrate_thread_dirs(
     """
     report: list[dict] = []
     legacy_threads = paths.base_dir / "threads"
+    if is_provisioner_thread_bucket(legacy_threads):
+        logger.info("Skipping %s: the provisioner manages thread files on this volume.", legacy_threads)
+        return report
     if not legacy_threads.exists():
         logger.info("No legacy threads directory found — nothing to migrate.")
         return report
 
-    for thread_dir in sorted(legacy_threads.iterdir()):
-        if not thread_dir.is_dir():
+    for thread_id, thread_dir, ambiguous in classify_thread_directories(legacy_threads, thread_owner_map, allow_unrecorded=True):
+        if ambiguous:
+            report.append({"thread_id": thread_id, "user_id": None, "action": f"preserved -> {thread_dir}"})
             continue
-        thread_id = thread_dir.name
         user_id = thread_owner_map.get(thread_id, "default")
-        dest = paths.base_dir / "users" / user_id / "threads" / thread_id
+        dest = paths.thread_dir(thread_id, user_id=user_id)
 
         entry = {"thread_id": thread_id, "user_id": user_id, "action": ""}
 
         if dest.exists():
-            conflicts_dir = paths.base_dir / "migration-conflicts" / thread_id
+            conflicts_dir = paths.base_dir / "migration-conflicts" / dest.name
+            if conflicts_dir.exists() and not dry_run:
+                raise FileExistsError(f"Cannot migrate {thread_dir}: {conflicts_dir} already exists")
             entry["action"] = f"conflict -> {conflicts_dir}"
             if not dry_run:
                 conflicts_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +306,7 @@ class OwnerMapUnavailable(RuntimeError):
 
 def _has_legacy_thread_dirs(paths: Paths) -> bool:
     legacy_threads = paths.base_dir / "threads"
-    return legacy_threads.is_dir() and any(entry.is_dir() for entry in legacy_threads.iterdir())
+    return legacy_threads.is_dir() and not is_provisioner_thread_bucket(legacy_threads) and any(entry.is_dir() for entry in legacy_threads.iterdir())
 
 
 def _build_owner_map_from_db(database: DatabaseConfig) -> dict[str, str]:
@@ -330,12 +336,12 @@ def _build_owner_map_from_db(database: DatabaseConfig) -> dict[str, str]:
         raise OwnerMapUnavailable(f"cannot open the configured database ({e.__class__.__name__}: {e})") from e
     try:
         with engine.connect() as conn:
-            rows = conn.execute(text("SELECT thread_id, user_id FROM threads_meta WHERE user_id IS NOT NULL")).all()
+            rows = conn.execute(text("SELECT thread_id, user_id FROM threads_meta")).all()
     except SQLAlchemyError as e:
         raise OwnerMapUnavailable(f"failed to query threads_meta ({e.__class__.__name__}: {getattr(e, 'orig', None) or e})") from e
     finally:
         engine.dispose()
-    return {thread_id: user_id for thread_id, user_id in rows}
+    return {thread_id: user_id or "default" for thread_id, user_id in rows}
 
 
 def main() -> int:

@@ -1,6 +1,7 @@
 import type { Folder, MdxFile, PageMapItem } from "nextra";
 import { getPageMap } from "nextra/page-map";
 import { cache } from "react";
+import { z } from "zod";
 
 import { getLangByLocale, type Locale } from "@/core/i18n/locale";
 
@@ -9,7 +10,40 @@ const RECENT_POST_LIMIT = 5;
 
 export type BlogLang = (typeof BLOG_LANGS)[number];
 
+const blogAuthorSchema = z.object({
+  name: z.string().trim().min(1),
+  url: z
+    .url({ protocol: /^https?$/ })
+    .optional()
+    .catch(undefined),
+  email: z.string().trim().pipe(z.email()).optional().catch(undefined),
+});
+
+export type BlogAuthor = z.infer<typeof blogAuthorSchema>;
+
+function parseAuthor(value: unknown): BlogAuthor[] {
+  const { data } = blogAuthorSchema.safeParse(value);
+  return data ? [data] : [];
+}
+
+export function getBlogAuthors(
+  frontMatter: Record<string, unknown> = {},
+): BlogAuthor[] {
+  const {
+    authors,
+    author: name,
+    authorUrl: url,
+    authorEmail: email,
+  } = frontMatter;
+  if (Array.isArray(authors)) {
+    const valid = authors.flatMap(parseAuthor);
+    if (valid.length) return valid;
+  }
+  return parseAuthor({ name, url, email });
+}
+
 export type BlogMetadata = {
+  authors: BlogAuthor[];
   date?: string;
   description?: string;
   item: MdxFile;
@@ -144,6 +178,7 @@ function collectLocalizedBlogPosts(
     posts.push({
       lang,
       metadata: {
+        authors: getBlogAuthors(item.frontMatter),
         date: item.frontMatter?.date,
         description:
           typeof item.frontMatter?.description === "string"

@@ -14,10 +14,11 @@ tests target.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 import tempfile
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ from deerflow.persistence.agents.base import (
     parse_agent_config,
 )
 from deerflow.runtime.user_context import DEFAULT_USER_ID
+from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,9 @@ class FileAgentStore(AgentStore):
         return paths.user_agent_dir(effective_user, name).exists() or paths.agent_dir(name).exists()
 
     def get_soul(self, name: str, *, user_id: str | None = None) -> str | None:
+        # Every other read/write method validates the name; without this, a
+        # ".." segment reaches resolve_agent_dir and escapes the user's tree.
+        name = validate_agent_name(name)
         agent_dir = resolve_agent_dir(name, user_id=user_id)
         soul_path = agent_dir / SOUL_FILENAME
         # resolve_agent_dir requires config.yaml; SOUL.md loading does not, so
@@ -113,16 +118,10 @@ class FileAgentStore(AgentStore):
         return agents
 
     def list_all(self) -> list[tuple[str, AgentConfig]]:
-        result: list[tuple[str, AgentConfig]] = []
-        for user_id, name in self._discover():
-            try:
-                result.append((user_id, self.get(name, user_id=user_id)))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
-        return result
+        return self.snapshot()[1]
 
     def create(self, name: str, config: dict, soul: str, *, user_id: str | None = None) -> None:
-        name = validate_agent_name(name)
+        name = validate_agent_name(name, for_creation=True)
         paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
         agent_dir = paths.user_agent_dir(effective_user, name)
@@ -146,10 +145,22 @@ class FileAgentStore(AgentStore):
             shutil.rmtree(agent_dir, ignore_errors=True)
             raise
 
-    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
+    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         name = validate_agent_name(name)
+        paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
-        agent_dir = _ac.get_paths().user_agent_dir(effective_user, name)
+        agent_dir = paths.user_agent_dir(effective_user, name)
+        if must_exist and not (agent_dir / "config.yaml").is_file():
+            raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
+        # ``update`` is an upsert: setup_agent and a first write mint a record.
+        # Apply the reserved-name rule only when neither layout already holds a
+        # definition. A memory-only directory is not an agent, and a directory
+        # that merely exists must not skip the check. Reads and edits of a
+        # legacy reserved name stay allowed because that definition is already
+        # on disk.
+        definition_dirs = (agent_dir, paths.agent_dir(name))
+        if not any((directory / "config.yaml").is_file() for directory in definition_dirs):
+            name = validate_agent_name(name, for_creation=True)
         pre_existing = agent_dir.exists()
         agent_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -180,15 +191,70 @@ class FileAgentStore(AgentStore):
         shutil.rmtree(agent_dir)
         return "deleted"
 
-    def signature(self) -> Hashable:
-        sig: list[tuple[str, str, float]] = []
-        for user_id, name in self._discover():
-            config = resolve_agent_dir(name, user_id=user_id) / "config.yaml"
+    def _scan(self) -> Iterator[tuple[str, str, bytes, bytes]]:
+        """Yield ``(user_id, name, digest, config_bytes)`` per readable agent, sorted.
+
+        The digest and the bytes to parse come from the same read, so a caller
+        that needs both a token and the parsed agents cannot mix two states.
+        Streaming one agent at a time lets ``signature()`` drop each config as
+        soon as it is hashed, instead of holding every agent's YAML for the
+        whole scan.
+        """
+        for user_id, name in sorted(self._discover()):
+            agent_dir = resolve_agent_dir(name, user_id=user_id)
+            digest = hashlib.sha256()
             try:
-                sig.append((user_id, name, config.stat().st_mtime))
-            except OSError:
+                config_bytes = (agent_dir / "config.yaml").read_bytes()
+            except OSError as e:
+                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
                 continue
-        return tuple(sig)
+            digest.update(config_bytes)
+            soul_path = agent_dir / SOUL_FILENAME
+            digest.update(b"\x00soul\x00")
+            try:
+                soul_bytes = soul_path.read_bytes()
+            except FileNotFoundError:
+                digest.update(b"\x00")
+            except OSError:
+                # Keep the agent's config digest with its own marker: list_all()
+                # still exposes this agent, and dropping the entry here would
+                # hide config edits from the cache token until the soul is
+                # readable again.
+                digest.update(b"\x02")
+            else:
+                digest.update(b"\x01")
+                digest.update(soul_bytes)
+            yield user_id, name, digest.digest(), config_bytes
+
+    def signature(self) -> Hashable:
+        # The GitHub registry uses this token to decide whether cached agent
+        # bindings are still current. File metadata alone is not sufficient:
+        # a rewrite can reuse the same mtime (coarse filesystem resolution,
+        # timestamp-preserving copy/restore) or keep the same byte length, and
+        # a SOUL.md-only edit never touches config.yaml. Digest the effective
+        # definition — config.yaml and SOUL.md contents — like the SQL store.
+        return tuple((user_id, name, digest) for user_id, name, digest, _ in self._scan())
+
+    def snapshot(self) -> tuple[Hashable, list[tuple[str, AgentConfig]]]:
+        """Return the change token and ``list_all()`` from the same file reads.
+
+        Both are derived from one ``_scan()``: the token hashes the exact
+        ``config.yaml``/``SOUL.md`` bytes the configs are parsed from, and an
+        agent whose config cannot be read stays out of both. A transient read
+        error therefore cannot cache one agent's binding under a token that
+        does not describe it (or under the empty token left by a skipped scan).
+        """
+        signature: list[tuple[str, str, bytes]] = []
+        agents: list[tuple[str, AgentConfig]] = []
+        for user_id, name, digest, config_bytes in self._scan():
+            signature.append((user_id, name, digest))
+            try:
+                validate_agent_name(name)
+                data = yaml.safe_load(config_bytes.decode("utf-8")) or {}
+                agents.append((user_id, parse_agent_config(data, name)))
+            except Exception as e:  # noqa: BLE001 — one bad agent must not hide the rest
+                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
+        return tuple(signature), agents
 
     # -- internals --
 
@@ -242,22 +308,29 @@ class FileAgentStore(AgentStore):
         try:
             if config is not None:
                 config_text = yaml.dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False)
-                config_tmp = _stage_temp(agent_dir / "config.yaml", config_text)
-                staged.append(config_tmp)
+                config_tmp = _stage_temp(agent_dir / "config.yaml", config_text, staged)
                 pending.append((config_tmp, agent_dir / "config.yaml"))
             if soul is not None:
-                soul_tmp = _stage_temp(agent_dir / SOUL_FILENAME, soul)
-                staged.append(soul_tmp)
+                soul_tmp = _stage_temp(agent_dir / SOUL_FILENAME, soul, staged)
                 pending.append((soul_tmp, agent_dir / SOUL_FILENAME))
             for tmp, target in pending:
                 tmp.replace(target)
                 staged.remove(tmp)
         finally:
             for tmp in staged:
-                tmp.unlink(missing_ok=True)
+                # A failing discard must not replace the error that aborted the
+                # publish, nor the result of a successful one.
+                cleanup_failed_atomic_write(tmp)
 
 
-def _stage_temp(target: Path, text: str) -> Path:
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, suffix=".tmp", delete=False) as f:
+def _stage_temp(target: Path, text: str, staged: list[Path]) -> Path:
+    # newline="" keeps the operator's/agent's bytes: the default text write
+    # translates LF into os.linesep, so SOUL.md and config.yaml landed with
+    # CRLF on Windows while every reader saw LF.
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=target.parent, suffix=".tmp", delete=False) as f:
+        # Register the path before writing: a failing ``write`` must still reach
+        # the caller's cleanup, or the staged file leaks with no attempt and no log.
+        path = Path(f.name)
+        staged.append(path)
         f.write(text)
-        return Path(f.name)
+        return path

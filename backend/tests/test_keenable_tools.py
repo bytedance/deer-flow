@@ -312,12 +312,12 @@ class TestWebSearchTool:
             (500, None),
         ],
     )
-    def test_http_error_returns_structured_error(self, status, hint, mock_config_with_key):
+    def test_http_error_returns_structured_error(self, status, hint, mock_config_with_key, caplog):
         mock_resp = MagicMock()
         mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
             str(status),
             request=MagicMock(),
-            response=MagicMock(status_code=status, text="boom"),
+            response=MagicMock(status_code=status, text="provider payload"),
         )
         patcher, _ = _patch_post(mock_resp)
         try:
@@ -330,6 +330,8 @@ class TestWebSearchTool:
         assert str(status) in parsed["error"]
         if hint:
             assert hint in parsed["error"]
+        # The response body is provider payload: it stays out of the logs.
+        assert "provider payload" not in caplog.text
 
     def test_network_exception_returns_error_json(self, mock_config_with_key):
         patcher, mock_client_cls = _patch_post(MagicMock())

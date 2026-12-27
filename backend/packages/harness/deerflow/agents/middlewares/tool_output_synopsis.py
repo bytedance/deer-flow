@@ -39,13 +39,18 @@ _JSON_STRUCTURE_DEPTH = 4
 # (e.g. 50+ MB log dumps) and prevents DoS via XML/YAML entity-expansion.
 _MAX_SYNOPSIS_INPUT_BYTES = 5_000_000
 
+# Each hint skips the indentation of one line with ``[^\S\n]*``. A ``\s*`` there
+# would cross newlines, so a run of blank lines was scanned again from every one
+# of its line starts: 20,000 blank lines of bash output took seconds to classify.
+# Skipping a newline never finds more, because the line holding the keyword has
+# its own line start.
 _CODE_HINTS = (
-    re.compile(r"^\s*(?:from\s+\S+\s+import|import\s+\S+)", re.MULTILINE),
-    re.compile(r"^\s*(?:class|def|async\s+def|function|export\s+function)\s+[A-Za-z_]\w*", re.MULTILINE),
+    re.compile(r"^[^\S\n]*(?:from\s+\S+\s+import|import\s+\S+)", re.MULTILINE),
+    re.compile(r"^[^\S\n]*(?:class|def|async\s+def|function|export\s+function)\s+[A-Za-z_]\w*", re.MULTILINE),
     # Require stronger signals for Rust/Java: `use ...;` (trailing semicolon),
     # `fn ...(` (parenthesised), `pub fn ...(`, `public class ...`.  Bare
     # `use <word>` or `fn <word>` misclassifies prose (e.g. "use the following …").
-    re.compile(r"^\s*(?:package\s+[A-Za-z_][\w.]*|use\s+[A-Za-z_][\w:]*\s*;|pub\s+fn\s+[A-Za-z_]\w*\s*\(|fn\s+[A-Za-z_]\w*\s*\(|public\s+class\s+[A-Za-z_]\w*)", re.MULTILINE),
+    re.compile(r"^[^\S\n]*(?:package\s+[A-Za-z_][\w.]*|use\s+[A-Za-z_][\w:]*\s*;|pub\s+fn\s+[A-Za-z_]\w*\s*\(|fn\s+[A-Za-z_]\w*\s*\(|public\s+class\s+[A-Za-z_]\w*)", re.MULTILINE),
 )
 
 

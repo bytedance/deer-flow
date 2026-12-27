@@ -5,7 +5,7 @@ Re-exports the public API of :mod:`~deerflow.runtime.runs` and
 directly from ``deerflow.runtime``.
 """
 
-from .checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
+from .checkpoint_state import CheckpointStateAccessor, CheckpointStateRead, CheckpointStateUnavailable, build_state_mutation_graph
 from .checkpointer import checkpointer_context, get_checkpointer, make_checkpointer, reset_checkpointer
 from .runs import (
     ORPHAN_RECOVERY_STOP_REASON,
@@ -14,6 +14,7 @@ from .runs import (
     ConflictError,
     DisconnectMode,
     RunContext,
+    RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
     RunManager,
     RunRecord,
@@ -33,6 +34,8 @@ from .stream_bridge import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridge,
 __all__ = [
     # checkpoint state
     "CheckpointStateAccessor",
+    "CheckpointStateRead",
+    "CheckpointStateUnavailable",
     "build_state_mutation_graph",
     # checkpointer
     "checkpointer_context",
@@ -45,6 +48,7 @@ __all__ = [
     "DisconnectMode",
     "ORPHAN_RECOVERY_STOP_REASON",
     "RunContext",
+    "RunIdempotencyKeyMismatch",
     "RunIdempotencyUnsupported",
     "RunManager",
     "RunRecord",

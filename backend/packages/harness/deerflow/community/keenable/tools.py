@@ -37,6 +37,7 @@ import os
 import httpx
 from langchain.tools import tool
 
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
@@ -73,14 +74,8 @@ def _get_api_key(tool_name: str = "web_search") -> str | None:
     falls back to the keyless endpoint.
     """
     config = get_app_config().get_tool_config(tool_name)
-    if config is not None:
-        api_key = (config.model_extra or {}).get("api_key")
-        if isinstance(api_key, str) and api_key.strip():
-            return api_key.strip()
-    env_key = os.getenv("KEENABLE_API_KEY")
-    if isinstance(env_key, str) and env_key.strip():
-        return env_key.strip()
-    return None
+    configured = resolve_api_key((config.model_extra or {}).get("api_key")) if config is not None else None
+    return configured or resolve_api_key(os.getenv("KEENABLE_API_KEY"))
 
 
 def _count_for_request(value: object) -> int:
@@ -187,7 +182,7 @@ def web_search_tool(query: str, max_results: int | None = None) -> str:
         data = _search(api_key, query, count)
     except httpx.HTTPStatusError as e:
         status = e.response.status_code
-        logger.error("Keenable API returned HTTP %s: %s", status, e.response.text)
+        logger.error("Keenable API returned HTTP %s", status)
         hint = _STATUS_HINTS.get(status)
         message = f"Keenable API error: HTTP {status}"
         if hint:

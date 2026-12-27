@@ -31,6 +31,12 @@ def _make_admin_user() -> User:
     return User(email="admin-test@example.com", password_hash="x", system_role="admin", id=uuid4())
 
 
+def _make_member_user() -> User:
+    from uuid import uuid4
+
+    return User(email="member-test@example.com", password_hash="x", system_role="user", id=uuid4())
+
+
 def _skill_content(name: str, description: str = "Demo skill") -> str:
     return f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"
 
@@ -150,6 +156,69 @@ def test_install_skill_archive_runs_security_scan(monkeypatch, tmp_path):
         }
     ]
     assert refresh_calls == [("refresh", "default")]
+
+
+@pytest.mark.parametrize("endpoint", ["thread", "upload"])
+@pytest.mark.parametrize("static_enabled", [True, False])
+@pytest.mark.parametrize("invalid_member", ["directory", "crc", "deflate", "encrypted", "unsupported_version"])
+def test_install_skill_archive_with_invalid_member_returns_400(monkeypatch, tmp_path, endpoint, static_enabled, invalid_member):
+    skills_root = tmp_path / "skills"
+    (skills_root / "custom").mkdir(parents=True)
+    archive = tmp_path / "dir-skill.skill"
+    compression = zipfile.ZIP_DEFLATED if invalid_member in {"deflate", "encrypted"} else zipfile.ZIP_STORED
+    with zipfile.ZipFile(archive, "w", compression=compression) as zf:
+        if invalid_member == "directory":
+            zf.writestr("dir-skill/SKILL.md/notes.md", "# Notes\n")
+        else:
+            zf.writestr("dir-skill/SKILL.md", _skill_content("dir-skill"))
+            zf.writestr("dir-skill/references/guide.md", b"a" * 8192 + b"corruption-marker " * 100)
+    if invalid_member == "crc":
+        data = archive.read_bytes()
+        assert data.count(b"corruption-marker") >= 1
+        archive.write_bytes(data.replace(b"corruption-marker", b"corruption-MARKER", 1))
+        with zipfile.ZipFile(archive) as zf:
+            assert zf.testzip() == "dir-skill/references/guide.md"
+    elif invalid_member == "deflate":
+        raw = bytearray(archive.read_bytes())
+        with zipfile.ZipFile(archive) as zf:
+            info = zf.getinfo("dir-skill/references/guide.md")
+        payload_offset = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra) + 1
+        raw[payload_offset] ^= 0xFF
+        archive.write_bytes(bytes(raw))
+    elif invalid_member == "encrypted":
+        raw = bytearray(archive.read_bytes())
+        raw[6] |= 1
+        cd_pos = raw.rfind(b"PK\x01\x02")
+        raw[cd_pos + 8] |= 1
+        archive.write_bytes(bytes(raw))
+    elif invalid_member == "unsupported_version":
+        raw = bytearray(archive.read_bytes())
+        cd_pos = raw.rfind(b"PK\x01\x02")
+        raw[cd_pos + 6] = 99
+        raw[cd_pos + 7] = 0
+        archive.write_bytes(bytes(raw))
+
+    from deerflow.config.paths import Paths
+
+    paths = Paths(base_dir=tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    storage = UserScopedSkillStorage("default", host_path=str(skills_root), app_config=SimpleNamespace(skill_scan=SimpleNamespace(enabled=static_enabled)))
+    monkeypatch.setattr(skills_router, "resolve_thread_virtual_path", lambda thread_id, path: archive)
+    monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: storage)
+    monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "default")
+
+    app = _make_test_app(SimpleNamespace())
+    with TestClient(app) as client:
+        if endpoint == "thread":
+            response = client.post("/api/skills/install", json={"thread_id": "thread-1", "path": "mnt/user-data/outputs/dir-skill.skill"})
+        else:
+            response = client.post("/api/skills/install/upload", files={"archive": (archive.name, archive.read_bytes(), "application/zip")})
+
+    # Invalid packages stay client errors for either endpoint and scan setting.
+    assert response.status_code == 400
+    assert response.json()["detail"] == ("Invalid skill: SKILL.md must be a file" if invalid_member == "directory" else "File is not a valid ZIP archive")
+    assert not _user_custom_dir(tmp_path, "default").joinpath("dir-skill").exists()
 
 
 def test_upload_skill_archive_installs_without_thread_workspace(monkeypatch, tmp_path):
@@ -516,6 +585,52 @@ def test_custom_skills_router_lifecycle(monkeypatch, tmp_path):
         assert refresh_calls == [("refresh", "default"), ("refresh", "default")]
 
 
+@pytest.mark.parametrize(
+    ("history_index", "expected_status", "expected_description"),
+    [
+        pytest.param(False, 422, "Current", id="false"),
+        pytest.param(True, 422, "Current", id="true"),
+        pytest.param("1", 200, "Previous", id="integer-string"),
+        pytest.param(1.0, 200, "Previous", id="integral-float"),
+        pytest.param(1.5, 422, "Current", id="fractional-float"),
+    ],
+)
+def test_custom_skill_rollback_validates_history_index(monkeypatch, tmp_path, history_index, expected_status, expected_description):
+    from deerflow.config.paths import Paths
+
+    skills_root = tmp_path / "skills"
+    custom_dir = _user_custom_dir(tmp_path, "default") / "demo-skill"
+    custom_dir.mkdir(parents=True)
+    current_content = _skill_content("demo-skill", "Current")
+    (custom_dir / "SKILL.md").write_text(current_content, encoding="utf-8")
+
+    config = SimpleNamespace(
+        skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
+        skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
+    )
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: Paths(base_dir=tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    monkeypatch.setattr("app.gateway.routers.skills.scan_skill_content", lambda *args, **kwargs: _async_scan("allow", "ok"))
+    monkeypatch.setattr("app.gateway.routers.skills.get_effective_user_id", lambda: "default")
+    monkeypatch.setattr("app.gateway.routers.skills.refresh_user_skills_system_prompt_cache_async", lambda _user_id: _async_scan("allow", "ok"))
+
+    storage = UserScopedSkillStorage("default", host_path=str(skills_root))
+    history_file = storage.get_skill_history_file("demo-skill")
+    history_file.parent.mkdir(parents=True, exist_ok=True)
+    history_file.write_text(
+        "\n".join(json.dumps({"action": "human_edit", "prev_content": _skill_content("demo-skill", description), "new_content": current_content}) for description in ("Earlier", "Previous")) + "\n",
+        encoding="utf-8",
+    )
+
+    app = _make_test_app(config)
+    with TestClient(app) as client:
+        response = client.post("/api/skills/custom/demo-skill/rollback", json={"history_index": history_index})
+
+    assert response.status_code == expected_status
+    assert (custom_dir / "SKILL.md").read_text(encoding="utf-8") == _skill_content("demo-skill", expected_description)
+
+
 def test_custom_skill_update_static_scan_failure_blocks_edit_before_llm(monkeypatch, tmp_path):
     skills_root = tmp_path / "skills"
     from deerflow.config.paths import Paths
@@ -778,6 +893,154 @@ def test_custom_skill_delete_preserves_history_and_allows_restore(monkeypatch, t
         assert refresh_calls == [("refresh", "default"), ("refresh", "default")]
 
 
+def _patch_demo_custom_skill_config(monkeypatch, tmp_path: Path) -> SimpleNamespace:
+    from deerflow.config.paths import Paths
+
+    custom_dir = _user_custom_dir(tmp_path, "default") / "demo-skill"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    (custom_dir / "SKILL.md").write_text(_skill_content("demo-skill"), encoding="utf-8")
+
+    config = SimpleNamespace(
+        skills=SimpleNamespace(get_skills_path=lambda: tmp_path / "skills", container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
+        skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
+    )
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: Paths(base_dir=tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    monkeypatch.setattr("app.gateway.routers.skills.get_effective_user_id", lambda: "default")
+    return config
+
+
+def _make_demo_custom_skill_app(monkeypatch, tmp_path: Path, *, user_factory=None) -> FastAPI:
+    return _make_test_app(_patch_demo_custom_skill_config(monkeypatch, tmp_path), user_factory=user_factory)
+
+
+@pytest.mark.parametrize(
+    ("skill_name", "detail"),
+    [
+        ("Bad_Name", "hyphen-case"),
+        ("a" * 65, "64 characters or fewer"),
+    ],
+)
+def test_custom_skill_history_rejects_invalid_name(monkeypatch, tmp_path, caplog, skill_name, detail):
+    """An invalid name is a 400 like delete and rollback, not a logged 500."""
+    import logging
+
+    app = _make_demo_custom_skill_app(monkeypatch, tmp_path)
+
+    with TestClient(app) as client, caplog.at_level(logging.ERROR, logger=skills_router.__name__):
+        response = client.get(f"/api/skills/custom/{skill_name}/history")
+
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+    assert "Failed to read history" not in caplog.text
+
+
+def test_custom_skill_delete_rejects_invalid_name_before_mutation_tail(monkeypatch, tmp_path, caplog):
+    """A malformed name is a 400 the drained delete tail never sees, so nothing is logged."""
+    import logging
+
+    app = _make_demo_custom_skill_app(monkeypatch, tmp_path)
+
+    with TestClient(app) as client, caplog.at_level(logging.ERROR, logger=skills_router.__name__):
+        response = client.delete("/api/skills/custom/Bad_Name")
+
+    assert response.status_code == 400
+    assert "hyphen-case" in response.json()["detail"]
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "history_bytes",
+    [
+        pytest.param(b"{not json\n", id="malformed-json"),
+        pytest.param(b'{"action": "human_edit", "prev_content": "\xff"}\n', id="non-utf8"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("method", "path", "body", "detail"),
+    [
+        ("GET", "/api/skills/custom/demo-skill/history", None, "Failed to read history:"),
+        ("POST", "/api/skills/custom/demo-skill/rollback", {"history_index": -1}, "Failed to roll back custom skill:"),
+    ],
+)
+def test_custom_skill_corrupt_history_record_stays_server_error(monkeypatch, tmp_path, method, path, body, detail, history_bytes):
+    """Only the name maps to 400: a corrupt history file (JSONDecodeError and UnicodeDecodeError are ValueErrors too) is a server fault."""
+    app = _make_demo_custom_skill_app(monkeypatch, tmp_path)
+    history_file = _user_custom_dir(tmp_path, "default") / ".history" / "demo-skill.jsonl"
+    history_file.parent.mkdir(parents=True, exist_ok=True)
+    history_file.write_bytes(history_bytes)
+
+    with TestClient(app) as client:
+        response = client.request(method, path, json=body)
+
+    assert response.status_code == 500
+    assert response.json()["detail"].startswith(detail)
+
+
+@pytest.mark.parametrize(
+    ("path", "detail"),
+    [
+        ("/api/skills", "Failed to load skills."),
+        ("/api/skills/custom", "Failed to list custom skills."),
+        ("/api/skills/demo-skill", "Failed to get skill."),
+    ],
+)
+def test_member_skill_reads_keep_load_error_text_out_of_500(monkeypatch, tmp_path, caplog, path, detail):
+    """Any signed-in user reaches these reads, so a load failure's host path stays in the server log."""
+    import logging
+
+    extensions_config = tmp_path / "extensions_config.json"
+    extensions_config.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_config))
+    app = _make_demo_custom_skill_app(monkeypatch, tmp_path, user_factory=_make_member_user)
+
+    with TestClient(app) as client, caplog.at_level(logging.ERROR, logger=skills_router.__name__):
+        response = client.get(path)
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": detail}
+    assert str(extensions_config) in caplog.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/skills",
+        "/api/skills/custom",
+        "/api/skills/demo-skill",
+        "/api/capabilities/installations/skills",
+    ],
+)
+def test_gateway_skill_reads_keep_load_error_text_out_of_500(monkeypatch, tmp_path, path):
+    """Drive the real Gateway app: capability discovery has no handler of its own, so its 500 body is TraceMiddleware's fixed fallback until a handler for the raised class or a changed fallback echoes the exception."""
+    import app.gateway.app as app_module
+    from deerflow.extensions import reset_loaded_extensions, reset_runtime_diagnostics
+
+    extensions_config = tmp_path / "extensions_config.json"
+    extensions_config.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_config))
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
+    config = _patch_demo_custom_skill_config(monkeypatch, tmp_path)
+    config.authorization = AuthorizationConfig(enabled=False)
+
+    def _no_config_yaml():
+        raise FileNotFoundError("config.yaml")
+
+    # create_app() reads only the plugin list from config.yaml; keep a local one out of the test.
+    monkeypatch.setattr(app_module, "get_app_config", _no_config_yaml)
+    try:
+        gateway = app_module.create_app()
+        gateway.dependency_overrides[get_config] = lambda: config
+        response = TestClient(gateway, raise_server_exceptions=False).get(path)
+    finally:
+        reset_loaded_extensions()
+        reset_runtime_diagnostics()
+
+    assert response.status_code == 500
+    assert str(tmp_path) not in response.text
+
+
 def test_custom_skill_delete_continues_when_history_write_is_readonly(monkeypatch, tmp_path):
     skills_root = tmp_path / "skills"
     from deerflow.config.paths import Paths
@@ -1006,12 +1269,15 @@ def test_public_skill_toggle_clears_all_users_cache(monkeypatch, tmp_path):
     assert persisted["skills"]["public-skill"]["enabled"] is False
 
 
-def test_public_skill_toggle_creates_missing_extensions_config(monkeypatch, tmp_path):
+def test_public_skill_toggle_creates_missing_extensions_config_at_project_root(monkeypatch, tmp_path):
     from deerflow.config.extensions_config import ExtensionsConfig
 
-    backend_dir = tmp_path / "backend"
-    backend_dir.mkdir()
+    # The working directory's parent is not the project root: the new file
+    # must land where resolution looks first, not next to the cwd.
+    backend_dir = tmp_path / "runtime" / "backend"
+    backend_dir.mkdir(parents=True)
     monkeypatch.chdir(backend_dir)
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(tmp_path))
     config_path = tmp_path / "extensions_config.json"
 
     def _load_skills(*, enabled_only: bool):
@@ -1047,6 +1313,7 @@ def test_public_skill_toggle_creates_missing_extensions_config(monkeypatch, tmp_
     assert json.loads(config_path.read_text(encoding="utf-8")) == {
         "skills": {"public-skill": {"enabled": False}},
     }
+    assert not (backend_dir.parent / "extensions_config.json").exists()
 
 
 def test_public_skill_toggle_rebuilds_projection_before_response(monkeypatch, tmp_path):
@@ -2008,8 +2275,8 @@ def test_custom_skill_mutation_lock_is_scoped_to_the_owning_user(tmp_path, monke
     two users that own disjoint custom-skill trees must not share the lock that
     also spans write_custom_skill's whole projection rebuild.
     """
-    from app.gateway.routers.skills import _custom_skill_mutation_lock
     from deerflow.config.paths import Paths
+    from deerflow.skills.mutation_lock import custom_skill_mutation_lock
 
     monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: Paths(base_dir=tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
@@ -2018,8 +2285,8 @@ def test_custom_skill_mutation_lock_is_scoped_to_the_owning_user(tmp_path, monke
     alice_second_instance = UserScopedSkillStorage("alice", host_path=str(tmp_path / "skills"))
     bob = UserScopedSkillStorage("bob", host_path=str(tmp_path / "skills"))
 
-    assert _custom_skill_mutation_lock(alice) is _custom_skill_mutation_lock(alice_second_instance)
-    assert _custom_skill_mutation_lock(alice) is not _custom_skill_mutation_lock(bob)
+    assert custom_skill_mutation_lock(alice) is custom_skill_mutation_lock(alice_second_instance)
+    assert custom_skill_mutation_lock(alice) is not custom_skill_mutation_lock(bob)
 
 
 def test_custom_skill_update_does_not_serialize_an_unrelated_user(monkeypatch, tmp_path):

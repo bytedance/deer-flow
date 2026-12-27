@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useLayoutEffect, type PropsWithChildren } from "react";
 import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
@@ -16,9 +17,16 @@ import { AuthProvider } from "@/core/auth/AuthProvider";
 import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { MODELS_QUERY_KEY } from "@/core/models/hooks";
+import type { Model } from "@/core/models/types";
 import { stageProjectAttachment } from "@/core/projects/composer-attach";
 import type { AttachProjectDocumentResult } from "@/core/projects/types";
-import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
+import { useThreadSettings } from "@/core/settings/hooks";
+import {
+  activatePreferences,
+  getBaseSettingsSnapshot,
+  resolveThreadContext,
+} from "@/core/settings/store";
 import {
   buildComposerDraftKey,
   readComposerDraft,
@@ -26,8 +34,7 @@ import {
 import { useThreadStream } from "@/core/threads/hooks";
 import type { UploadResponse } from "@/core/uploads/api";
 
-// Drives the real composer through the real sendMessage, as the chat pages
-// wire them, so a failed upload is observed where the user sees it.
+// Exercise the composer and the real sendMessage together up to the SDK boundary.
 
 const mocks = rs.hoisted(() => ({ submit: rs.fn(async () => undefined) }));
 
@@ -35,17 +42,6 @@ rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
   usePathname: () => "/workspace",
   useSearchParams: () => new URLSearchParams(),
-}));
-
-rs.mock("@/core/models/hooks", () => ({
-  useModels: () => ({
-    models: [],
-    tokenUsageEnabled: false,
-    isLoading: false,
-    isFetching: false,
-    error: null,
-    refetch: rs.fn(),
-  }),
 }));
 
 rs.mock("@langchain/langgraph-sdk/react", () => ({
@@ -88,9 +84,13 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function ChatComposer() {
+function ChatComposer(agent: {
+  draftAgentName?: string;
+  agentSkillsLoading?: boolean;
+}) {
+  const [settings] = useThreadSettings("thread-1");
   const { sendMessage, isUploading } = useThreadStream({
-    context: DEFAULT_LOCAL_SETTINGS.context,
+    context: settings.context,
     isMock: false,
     threadId: "thread-1",
   });
@@ -99,7 +99,9 @@ function ChatComposer() {
       threadId="thread-1"
       status="ready"
       disabled={isUploading}
-      context={{ mode: "flash" } as never}
+      context={settings.context}
+      {...agent}
+      onContextChange={(context) => resolveThreadContext("thread-1", context)}
       onSubmit={(message, options) =>
         sendMessage("thread-1", message, undefined, options)
       }
@@ -107,14 +109,17 @@ function ChatComposer() {
   );
 }
 
-function renderChat() {
-  return render(
+function renderChat(composer = <ChatComposer />, models: Model[] = []) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(MODELS_QUERY_KEY, {
+    models,
+    token_usage: { enabled: false },
+  });
+  const wrapper = ({ children }: PropsWithChildren) => (
     <I18nProvider initialLocale={DEFAULT_LOCALE}>
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
+      <QueryClientProvider client={client}>
         <AuthProvider
           initialUser={{
             id: "user-1",
@@ -127,20 +132,21 @@ function renderChat() {
           <ThreadContext.Provider
             value={{ thread: { messages: [] } as never, isMock: false }}
           >
-            <PromptInputProvider>
-              <ChatComposer />
-            </PromptInputProvider>
+            <PromptInputProvider>{children}</PromptInputProvider>
           </ThreadContext.Provider>
         </AuthProvider>
       </QueryClientProvider>
-    </I18nProvider>,
+    </I18nProvider>
   );
+  return render(composer, { wrapper });
 }
 
 let uploadAttempts = 0;
+let firstUploadResponse: () => Response;
 
 beforeEach(() => {
   uploadAttempts = 0;
+  firstUploadResponse = () => json({ detail: "disk full" }, 500);
   mocks.submit.mockClear();
   // happy-dom's File is not a Node Blob, so the composer's preview URL needs
   // a stand-in.
@@ -151,9 +157,10 @@ beforeEach(() => {
     if (/\/api\/threads\/[^/]+\/uploads$/.test(url)) {
       uploadAttempts += 1;
       return uploadAttempts === 1
-        ? json({ detail: "disk full" }, 500)
+        ? firstUploadResponse()
         : json(UPLOAD_RESPONSE);
     }
+    if (url.endsWith("/api/skills")) return json({ skills: [] });
     if (/\/runs(\?|$)/.test(url)) {
       return json([]);
     }
@@ -168,7 +175,75 @@ afterEach(() => {
   window.sessionStorage.clear();
 });
 
-it("retries a failed upload with the staged project attachment still attached", async () => {
+it("sends the resolved model and mode when Enter precedes the agent selection effect", async () => {
+  const preferences = activatePreferences(
+    { mode: "ultra", reasoning_effort: "medium" },
+    rs.fn(),
+  );
+  resolveThreadContext("thread-1", {
+    model_name: "limited",
+    mode: "flash",
+    reasoning_effort: undefined,
+  });
+
+  function AgentChat({ loading }: { loading: boolean }) {
+    // The first enabled render has committed, but the passive effect has
+    // not yet replaced the previous chat's Flash context.
+    useLayoutEffect(() => {
+      if (loading) return;
+      expect(getBaseSettingsSnapshot().context.mode).toBe("flash");
+      screen.getByRole("textbox").dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, [loading]);
+    return (
+      <ChatComposer draftAgentName="researcher" agentSkillsLoading={loading} />
+    );
+  }
+
+  try {
+    const { rerender } = renderChat(<AgentChat loading />, [
+      {
+        id: "capable",
+        name: "capable",
+        model: "capable",
+        display_name: "Capable",
+        supports_thinking: true,
+        supports_reasoning_effort: true,
+      },
+    ]);
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Plan my trip" },
+    });
+    rerender(<AgentChat loading={false} />);
+
+    await waitFor(() => expect(mocks.submit).toHaveBeenCalledTimes(1));
+    expect(mocks.submit).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        context: expect.objectContaining({
+          model_name: "capable",
+          mode: "ultra",
+          reasoning_effort: "medium",
+          mode_default_fields: ["thinking_enabled", "reasoning_effort"],
+          thinking_enabled: true,
+          is_plan_mode: true,
+          subagent_enabled: true,
+        }),
+      }),
+    );
+  } finally {
+    cleanup();
+    preferences.stop();
+  }
+});
+
+async function expectUploadRetryPreservesDraftAndAttachments() {
   stageProjectAttachment("thread-1", ATTACHMENT);
   const { container } = renderChat();
   await screen.findByTestId("project-attachment-chip");
@@ -180,7 +255,7 @@ it("retries a failed upload with the staged project attachment still attached", 
       files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
     },
   });
-  await screen.findByText("notes.txt");
+  await screen.findByTitle("notes.txt");
 
   fireEvent.submit(container.querySelector("form")!);
   await waitFor(() => expect(uploadAttempts).toBe(1));
@@ -191,6 +266,10 @@ it("retries a failed upload with the staged project attachment still attached", 
   );
 
   expect(mocks.submit).not.toHaveBeenCalled();
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(
+    "summarize it",
+  );
+  expect(screen.getByTitle("notes.txt")).toBeTruthy();
   expect(screen.getByTestId("project-attachment-chip")).toBeTruthy();
 
   fireEvent.submit(container.querySelector("form")!);
@@ -208,6 +287,109 @@ it("retries a failed upload with the staged project attachment still attached", 
     ATTACHMENT.virtual_path,
     "/mnt/user-data/uploads/notes.txt",
   ]);
+}
+
+it.each(["HTTP error", "unsuccessful HTTP 200"])(
+  "retries an upload after %s with the draft and staged project attachment still attached",
+  async (failure) => {
+    if (failure === "unsuccessful HTTP 200") {
+      firstUploadResponse = () =>
+        json({
+          success: false,
+          files: [],
+          message: "Successfully uploaded 0 file(s); skipped 1 unsafe file(s)",
+          skipped_files: ["notes.txt"],
+        });
+    }
+    await expectUploadRetryPreservesDraftAndAttachments();
+  },
+);
+
+it("retries a failed file independently, retains successful files and only sends after explicit submit", async () => {
+  const baseFetch = globalThis.fetch;
+  const attempts: string[] = [];
+  rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+    if (!String(input).endsWith("/uploads"))
+      return baseFetch(input as RequestInfo, init);
+    const file = (init!.body as FormData).get("files") as File;
+    attempts.push(file.name);
+    if (
+      file.name === "retry.txt" &&
+      attempts.filter((name) => name === file.name).length === 1
+    )
+      return json({}, 500);
+    return json({
+      ...UPLOAD_RESPONSE,
+      files: [
+        {
+          ...UPLOAD_RESPONSE.files[0],
+          filename: file.name,
+          virtual_path: `/mnt/user-data/uploads/${file.name}`,
+        },
+      ],
+    });
+  });
+  const { container } = renderChat();
+  fireEvent.change(screen.getByRole("textbox"), {
+    target: { value: "review both" },
+  });
+  fireEvent.change(document.querySelector('input[type="file"]')!, {
+    target: {
+      files: [new File(["a"], "success.txt"), new File(["b"], "retry.txt")],
+    },
+  });
+  await screen.findByTitle("retry.txt");
+  fireEvent.submit(container.querySelector("form")!);
+  const retry = await screen.findByRole("button", {
+    name: "Retry upload: retry.txt",
+  });
+  expect(mocks.submit).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Retry upload: retry.txt" }),
+    ).toBeNull(),
+  );
+  expect(mocks.submit).not.toHaveBeenCalled();
+  fireEvent.submit(container.querySelector("form")!);
+  await waitFor(() => expect(mocks.submit).toHaveBeenCalledTimes(1));
+  expect(attempts).toEqual(["success.txt", "retry.txt", "retry.txt"]);
+});
+
+it("cancels a single upload without submitting or losing the draft", async () => {
+  const baseFetch = globalThis.fetch;
+  let uploadSignal: AbortSignal | undefined;
+  rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+    if (!String(input).endsWith("/uploads"))
+      return baseFetch(input as RequestInfo, init);
+    uploadSignal = init!.signal!;
+    return new Promise<Response>((_, reject) =>
+      uploadSignal!.addEventListener(
+        "abort",
+        () => reject(new DOMException("Aborted", "AbortError")),
+        { once: true },
+      ),
+    );
+  });
+  const { container } = renderChat();
+  fireEvent.change(screen.getByRole("textbox"), {
+    target: { value: "keep this draft" },
+  });
+  fireEvent.change(document.querySelector('input[type="file"]')!, {
+    target: { files: [new File(["a"], "cancel.txt")] },
+  });
+  await screen.findByTitle("cancel.txt");
+  fireEvent.submit(container.querySelector("form")!);
+  await waitFor(() => expect(uploadSignal).toBeTruthy());
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Cancel upload: cancel.txt" }),
+  );
+  await screen.findByRole("button", { name: "Retry upload: cancel.txt" });
+  expect(uploadSignal!.aborted).toBe(true);
+  expect(mocks.submit).not.toHaveBeenCalled();
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(
+    "keep this draft",
+  );
 });
 
 it("keeps the draft through a failed upload and a busy /goal, then runs the goal's objective once", async () => {
@@ -242,7 +424,7 @@ it("keeps the draft through a failed upload and a busy /goal, then runs the goal
       files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
     },
   });
-  await screen.findByText("notes.txt");
+  await screen.findByTitle("notes.txt");
   await waitFor(() => expect(storedDraft()).toBe("summarize it"));
   submit();
   await waitFor(() => expect(uploadAttempts).toBe(1));
@@ -250,7 +432,9 @@ it("keeps the draft through a failed upload and a busy /goal, then runs the goal
   expect(textbox().value).toBe("summarize it");
   expect(storedDraft()).toBe("summarize it");
 
-  fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Remove attachment: notes.txt" }),
+  );
   fireEvent.change(textbox(), {
     target: { value: "/goal finish all tests" },
   });
