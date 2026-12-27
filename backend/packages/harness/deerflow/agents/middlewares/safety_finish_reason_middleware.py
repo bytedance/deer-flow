@@ -63,6 +63,7 @@ from deerflow.agents.middlewares.safety_termination_detectors import (
 )
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.runtime.events.catalog import MIDDLEWARE_SAFETY_TERMINATION_TAG
+from deerflow.runtime.runs.schemas import should_stamp_stop_reason
 from deerflow.utils.custom_events import aemit_custom_event, emit_custom_event
 from deerflow.utils.messages import message_content_to_text
 
@@ -197,7 +198,8 @@ class SafetyFinishReasonMiddleware(AgentMiddleware[AgentState]):
         tool_calls = [*(message.tool_calls or []), *(message.invalid_tool_calls or [])]
         suppressed_names = [tc.get("name") or "unknown" for tc in tool_calls]
         new_content = message.content
-        if tool_calls or not message_content_to_text(message.content or "").strip():
+        has_visible_answer = bool(message_content_to_text(message.content or "").strip())
+        if tool_calls or not has_visible_answer:
             template = _USER_FACING_MESSAGE if tool_calls else _USER_FACING_EMPTY_MESSAGE
             explanation = template.format(
                 reason_field=termination.reason_field,
@@ -223,6 +225,7 @@ class SafetyFinishReasonMiddleware(AgentMiddleware[AgentState]):
         # it). Then stamp the observability record.
         kwargs = dict(getattr(cleared, "additional_kwargs", None) or {})
         kwargs[SAFETY_TERMINATION_MARKER] = {
+            "has_visible_answer": has_visible_answer,
             "detector": termination.detector,
             "reason_field": termination.reason_field,
             "reason_value": termination.reason_value,
@@ -395,7 +398,7 @@ class SafetyFinishReasonMiddleware(AgentMiddleware[AgentState]):
         # Stamp stop_reason so the worker can surface this capped completion
         # alongside loop_capped / token_capped (#4176).
         ctx = getattr(runtime, "context", None)
-        if isinstance(ctx, dict):
+        if should_stamp_stop_reason(ctx, SAFETY_CAPPED_STOP_REASON):
             ctx["stop_reason"] = SAFETY_CAPPED_STOP_REASON
         # Re-observing a terminal message must not replace its original
         # suppression record or emit another event. Still stamp this runtime.

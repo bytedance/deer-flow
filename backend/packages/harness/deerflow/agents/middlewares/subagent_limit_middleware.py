@@ -17,6 +17,7 @@ from deerflow.config.subagents_config import (
     clamp_subagent_concurrency,
     clamp_total_subagents_per_run,
 )
+from deerflow.runtime.runs.schemas import should_stamp_stop_reason
 from deerflow.subagents.executor import MAX_CONCURRENT_SUBAGENTS
 
 logger = logging.getLogger(__name__)
@@ -173,8 +174,9 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
         # Stamp stop_reason when the total per-run cap is exhausted so the
         # worker surfaces this capped completion alongside loop_capped /
         # token_capped / safety_capped (#4176).
-        if remaining_total == 0 and isinstance(getattr(runtime, "context", None), dict):
-            runtime.context["stop_reason"] = "subagent_limit_capped"
+        ctx = getattr(runtime, "context", None)
+        if remaining_total == 0 and should_stamp_stop_reason(ctx, "subagent_limit_capped"):
+            ctx["stop_reason"] = "subagent_limit_capped"
 
         # Replace the AIMessage with truncated tool_calls (same id triggers replacement)
         content = _append_text(last_msg.content, _TOTAL_LIMIT_STOP_MSG) if remaining_total == 0 else None
