@@ -46,8 +46,13 @@ Migration `0069_batch_recovery` follows `0068_coordination_parent_thread` and ad
 nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
 Stop batch workers during the metadata upgrade and upgrade all workers before
 enabling this policy. Downgrade is refused while conservative work or unknown
-outcomes remain outstanding, before changing the schema or version stamp.
-Once those guards pass, the standard Alembic `downgrade -1` returns to
+outcomes remain outstanding. On SQLite and PostgreSQL, a refusal rolls back
+the entire online Alembic command, including any earlier table drops and
+version updates in that command. For example, a refused downgrade from
+`0070_group_shared_agents` to `0068_coordination_parent_thread` preserves group
+memberships, agent shares and the original version. A separate successful
+downgrade to `0069_batch_recovery` commits the removal of those tables.
+Once those guards pass, `downgrade -1` from `0069_batch_recovery` returns to
 `0068_coordination_parent_thread`, removing only recovery columns while preserving
 upstream tables, reports, item retry generations and provider backoff, and the
 coordination parent-thread metadata and indexes. Startup can safely upgrade that
