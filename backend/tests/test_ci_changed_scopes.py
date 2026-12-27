@@ -203,8 +203,33 @@ def test_backend_code_names_no_frontend_path_outside_the_backend_scope() -> None
     # Preserve the narrow website exception if a future backend test or
     # script starts naming a blog path. A dynamic child below that directory
     # also counts as a dependency; don't silently broaden the skip.
-    blog_paths = {(source, path) for source, path in named if path.startswith((*scopes_module.BLOG_POST_PREFIXES, scopes_module.BLOG_IMAGE_PREFIX))}
+    blog_prefixes = (*scopes_module.BLOG_POST_PREFIXES, scopes_module.BLOG_IMAGE_PREFIX)
+    blog_paths = {(source, path) for source, path in named if any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in blog_prefixes)}
     assert not blog_paths, "review docs-only eligibility before adding backend reads of blog content"
+
+
+@pytest.mark.parametrize(
+    ("locale", "directory", "should_reject"),
+    [("en", "posts", True), ("zh", "posts", True), ("en", "posts_archive", False)],
+)
+def test_blog_dependency_guard_detects_directory_globs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locale: str, directory: str, should_reject: bool) -> None:
+    source = tmp_path / "backend/tests/test_blog_consumer.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        f'POSTS = ROOT / "frontend" / "src" / "content" / "{locale}" / "{directory}"\nfor post in POSTS.glob("*.mdx"):\n    post.read_text()\n',
+        encoding="utf-8",
+    )
+    post = tmp_path / "frontend" / "src" / "content" / locale / directory / "article.mdx"
+    post.parent.mkdir(parents=True)
+    post.write_text("example", encoding="utf-8")
+    monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "NAMED_BUT_NOT_READ", set())
+
+    if should_reject:
+        with pytest.raises(AssertionError, match="review docs-only eligibility"):
+            test_backend_code_names_no_frontend_path_outside_the_backend_scope()
+    else:
+        test_backend_code_names_no_frontend_path_outside_the_backend_scope()
 
 
 # --- docs-only eligibility is independent of the existing read scopes ---------
