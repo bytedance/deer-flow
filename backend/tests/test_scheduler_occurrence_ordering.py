@@ -10,7 +10,7 @@ import asyncio
 import os
 import uuid
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
@@ -29,6 +29,7 @@ from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
 from deerflow.runtime.runs.manager import RunRecord
 from deerflow.runtime.runs.schemas import DisconnectMode, RunStatus
+from deerflow.scheduler import schedules
 
 pytestmark = pytest.mark.asyncio
 
@@ -118,6 +119,7 @@ def _service(tasks, occurrences, launcher, multi):
         queue_timeout_seconds=10,
         multi_instance=multi,
         run_lease_grace_seconds=0,
+        own_stop_available=False,
     )
 
 
@@ -138,6 +140,103 @@ def _completion(run_id, launch_args, status, error=None):
         metadata=launch_args["metadata"],
         error=error,
     )
+
+
+@pytest.mark.parametrize(("old_offset", "scenario"), [(1, "legacy-long-running"), (13, "early-completion"), (1, "recovery"), (0, "recovery")])
+async def test_fixed_cron_keeps_one_occurrence_after_timezone_rule_change(occurrence_databases, monkeypatch, set_launch_db_time, run_lease_clock, old_offset, scenario):
+    factories, multi = occurrence_databases
+    # Two versions of the same zone, independent of the host timezone database.
+    # With +13 the UTC cursor falls on the preceding date and the old
+    # local date cannot be recovered by choosing the nearest 09:30.
+    zone = timezone(timedelta(hours=old_offset))
+    monkeypatch.setattr(schedules, "ZoneInfo", lambda name: zone)
+    spec = {"cron": "30 9 * * *"}
+    later = datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
+    tomorrow = later + timedelta(days=1)
+    due = later - timedelta(hours=old_offset)
+    run_lease_clock.current = due - timedelta(hours=2)
+    for module in ("app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    await ScheduledTaskRepository(factories[0]).create(
+        task_id="daily",
+        user_id="user-order",
+        thread_id="thread-order",
+        context_mode="reuse_thread",
+        assistant_id=None,
+        title="Morning report",
+        prompt="test",
+        schedule_type="cron",
+        schedule_spec=spec,
+        timezone="Test/Shift",
+        next_run_at=schedules.next_run_at("cron", spec, "Test/Shift", now=run_lease_clock.current),
+        max_runs=2,
+    )
+    if scenario == "legacy-long-running":
+        # An in-place upgrade leaves existing UTC cursors without an offset.
+        async with factories[0].begin() as session:
+            row = await session.get(ScheduledTaskRow, "daily")
+            row.cron_cursor_local = None
+
+    zone = UTC
+    tasks = ScheduledTaskRepository(factories[1])
+    runs = ScheduledTaskRunRepository(factories[1])
+    launches = []
+    completed_cursors = []
+    reported_start = due - timedelta(seconds=1)
+
+    async def launch(**kwargs):
+        record = _completion(f"run-{len(launches)}", kwargs, RunStatus.success)
+        launches.append(record)
+        if scenario == "recovery" and len(launches) == 1:
+            # The run was admitted on a different clock. Lose the launch
+            # response after persisting it, before the scheduler accounts it.
+            durable = RunRepository(factories[2])
+            await durable.put(record.run_id, thread_id=record.thread_id, user_id=record.user_id, status="success", metadata=record.metadata, created_at=reported_start.isoformat())
+            raise asyncio.CancelledError
+        if scenario == "early-completion":
+            await service.handle_run_completion(record)
+            completed_cursors.append((await tasks.get_internal("daily"))["next_run_at"])
+        return {"run_id": record.run_id, "thread_id": record.thread_id}
+
+    service = _service(tasks, runs, launch, multi)
+
+    async def poll(now):
+        run_lease_clock.current = now
+        set_launch_db_time(now)
+        await service.run_once(now=now)
+
+    await poll(due - timedelta(seconds=1))
+    assert not launches
+    admitted = due if scenario == "recovery" else due + timedelta(minutes=5)
+    if scenario == "recovery":
+        with pytest.raises(asyncio.CancelledError):
+            await poll(admitted)
+        await poll(admitted + timedelta(seconds=6))
+        assert datetime.fromisoformat((await tasks.get_internal("daily"))["last_run_at"]) == reported_start
+    else:
+        await poll(admitted)
+    assert len(launches) == 1
+    if scenario == "early-completion":
+        assert completed_cursors == [tomorrow.isoformat()]
+    elif scenario == "legacy-long-running":
+        run_lease_clock.current = later + timedelta(seconds=1)
+        await service.handle_run_completion(launches[0])
+    await poll(later + timedelta(minutes=1))
+    assert len(launches) == 1
+    first = await tasks.get("daily", user_id="user-order")
+    assert first["run_count"] == 1 and first["status"] == "enabled"
+    assert datetime.fromisoformat(first["next_run_at"]) == tomorrow
+    assert await tasks.automatic_runs_used_for(["daily"]) == {"daily": 1}
+
+    await poll(tomorrow)
+    assert len(launches) == 2
+    if scenario != "early-completion":
+        await service.handle_run_completion(launches[1])
+    history = await runs.list_by_task("daily")
+    assert sorted((row["status"], datetime.fromisoformat(row["scheduled_for"])) for row in history) == [("success", admitted), ("success", tomorrow)]
+    final = await tasks.get("daily", user_id="user-order")
+    assert final["status"] == "completed" and final["run_count"] == 2 and final["next_run_at"] is None
+    assert (await tasks.get_internal("daily"))["cron_cursor_local"] is None
 
 
 @pytest.mark.parametrize("interrupt_before_parent", [True, False], ids=["restart-after-revival", "late-completion-callback"])

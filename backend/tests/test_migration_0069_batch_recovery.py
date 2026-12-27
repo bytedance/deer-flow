@@ -16,7 +16,7 @@ from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.model import UserGroupRow, UserRow
 
-HEAD = "0070_group_shared_agents"
+HEAD = "0071_scheduled_cron_cursor"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISIONS = ("0067_batch_item_provider_backoff", UPSTREAM_HEAD)

@@ -3,17 +3,39 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm.attributes import flag_modified
 
-from deerflow.scheduler.schedules import pauses_unschedulable
+from deerflow.scheduler.schedules import cron_cursor_local, pauses_unschedulable, stored_next_run_at
+from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
     from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
     from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
 
 logger = logging.getLogger(__name__)
+
+
+def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, rescheduled: bool = False, protect_terminal: bool = False) -> None:
+    """Write both halves of the cursor together, preserving a trial or no-op edit."""
+    if not rescheduled and next_at is not None and task.next_run_at is not None and coerce_iso(next_at) == coerce_iso(task.next_run_at):
+        return
+    local = cron_cursor_local(task.schedule_type, task.schedule_spec, task.timezone, next_at)
+    # A fast completion can exhaust the limit before the launch returns.
+    # Keep the fixed-time cursor cleared in that case.
+    if protect_terminal and task.status == "completed" and local is not None:
+        return
+    task.next_run_at = next_at
+    task.cron_cursor_local = local
+
+
+def advance_schedule(task: ScheduledTaskRow, *, now: datetime) -> str | None:
+    """Apply the same cursor transition as a launch when projecting a stored occurrence."""
+    next_at, error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=now, previous=task.next_run_at, previous_local=task.cron_cursor_local)
+    set_next_run(task, next_at)
+    return error
 
 
 def can_project(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:

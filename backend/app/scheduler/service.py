@@ -641,6 +641,8 @@ class ScheduledTaskService:
             task["schedule_spec"],
             task["timezone"],
             now=now,
+            previous=task.get("next_run_at"),
+            previous_local=task.get("cron_cursor_local"),
         )
 
     @staticmethod

@@ -15,7 +15,7 @@ from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable, run_metadata_links_occurrence, run_metadata_matches_occurrence
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, advance_schedule, can_project, once_run_still_scheduled, pause_unschedulable, run_metadata_links_occurrence, run_metadata_matches_occurrence
 from deerflow.persistence.scheduled_tasks.model import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -24,7 +24,7 @@ from deerflow.persistence.scheduled_tasks.model import (
 )
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
@@ -252,12 +252,7 @@ class ScheduledTaskRunRepository:
         # cadence while repairing launch bookkeeping after a crash.
         schedule_error = None
         if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger):
-            task.next_run_at, schedule_error = stored_next_run_at(
-                task.schedule_type,
-                task.schedule_spec,
-                task.timezone,
-                now=launched_at,
-            )
+            schedule_error = advance_schedule(task, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         task.updated_at = datetime.now(UTC)
@@ -789,18 +784,11 @@ class ScheduledTaskRunRepository:
                         else:
                             schedule_error = None
                             if row.trigger == "manual":
-                                next_at = task.next_run_at
                                 task_status = task.status or "enabled"
                             else:
-                                next_at, schedule_error = stored_next_run_at(
-                                    task.schedule_type,
-                                    task.schedule_spec,
-                                    task.timezone,
-                                    now=now,
-                                )
+                                schedule_error = advance_schedule(task, now=now)
                                 task_status = "failed" if task.schedule_type == "once" else "enabled"
                             task.status = task_status
-                            task.next_run_at = next_at
                             task.last_thread_id = row.thread_id
                             task.last_error = error
                             task.lease_owner = None
@@ -855,17 +843,10 @@ class ScheduledTaskRunRepository:
                 schedule_error = None
                 if row.trigger == "manual":
                     task_status = task.status or "enabled"
-                    next_at = task.next_run_at
                 else:
                     task_status = "failed" if task.schedule_type == "once" else "enabled"
-                    next_at, schedule_error = stored_next_run_at(
-                        task.schedule_type,
-                        task.schedule_spec,
-                        task.timezone,
-                        now=now,
-                    )
+                    schedule_error = advance_schedule(task, now=now)
                 task.status = task_status
-                task.next_run_at = next_at
                 task.last_run_at = now
                 task.last_run_id = None
                 task.last_thread_id = row.thread_id
