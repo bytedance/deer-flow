@@ -550,6 +550,20 @@ def test_bootstrap_hitl_tools_fail_closed_without_resume_support(model_control_a
     # this assembly test pins the bootstrap's gate and policy binding.
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("checkpointed", "interactive", "expected"), [(True, True, True), (False, True, False), (True, False, False)])
+async def test_bootstrap_approvals_require_checkpointed_interactive_host(model_control_assembly, checkpointed, interactive, expected):
+    from deerflow.approvals.middleware import APPROVAL_RUNTIME_KEY, ToolApprovalMiddleware
+    from deerflow.approvals.runtime import ApprovalRuntime
+
+    app_config, *_ = model_control_assembly
+    app_config.hitl_approval.enabled = True
+    bridge = ApprovalRuntime(None, scope=("owner", "thread", "incarnation"), run_id="run", mode="ask", timeout=5, record=None, interactive=interactive, checkpointed=checkpointed)
+    assembly = lead_agent_module._make_lead_agent({"context": {"is_bootstrap": True, APPROVAL_RUNTIME_KEY: bridge}}, app_config=app_config)
+    hitl = next(middleware for middleware in assembly["middleware"] if isinstance(middleware, ToolApprovalMiddleware))
+    assert hitl.supports_resume is expected
+
+
 def test_make_lead_agent_attaches_tracing_callbacks_at_graph_root(monkeypatch):
     """Regression guard: tracing handlers must be appended to
     ``config["callbacks"]`` (graph invocation root), and every in-graph

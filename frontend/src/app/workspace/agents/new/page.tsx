@@ -40,11 +40,17 @@ import {
 import { useI18n } from "@/core/i18n/hooks";
 import {
   buildHumanInputResponseText,
+  type HitlApprovalRequest,
+  type HitlApprovalResponse,
   type HumanInputRequest,
   type HumanInputResponse,
 } from "@/core/messages/human-input";
 import { safeLocalStorage } from "@/core/settings/local";
-import { getToolResultStatus, useThreadStream } from "@/core/threads/hooks";
+import {
+  getToolResultStatus,
+  useThreadMetadata,
+  useThreadStream,
+} from "@/core/threads/hooks";
 import { uuid } from "@/core/utils/uuid";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -101,8 +107,20 @@ export default function NewAgentPage() {
 
   const threadId = useMemo(() => uuid(), []);
 
-  const { thread, sendMessage } = useThreadStream({
+  const metadata = useThreadMetadata(threadId, { enabled: step === "chat" });
+  const {
+    thread,
+    sendMessage,
+    approvalRequests,
+    hasPendingApproval,
+    submitHitlApproval,
+  } = useThreadStream({
     threadId: undefined,
+    displayThreadId: threadId,
+    restInterrupts: metadata.data?.interrupts,
+    restInterruptsLoading: metadata.isLoading,
+    restInterruptsError: metadata.isError,
+    restInterruptsUpdatedAt: metadata.dataUpdatedAt,
     context: {
       mode: "flash",
       is_bootstrap: true,
@@ -234,14 +252,14 @@ export default function NewAgentPage() {
   const handleChatSubmit = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || thread.isLoading) return;
+      if (!trimmed || thread.isLoading || hasPendingApproval) return;
       await sendMessage(
         threadId,
         { text: trimmed, files: [] },
         { agent_name: agentName },
       );
     },
-    [agentName, sendMessage, thread.isLoading, threadId],
+    [agentName, hasPendingApproval, sendMessage, thread.isLoading, threadId],
   );
 
   const handleSubmitHumanInput = useCallback(
@@ -273,11 +291,33 @@ export default function NewAgentPage() {
     [agentName, sendMessage, threadId],
   );
 
+  const handleSubmitApproval = useCallback(
+    async (request: HitlApprovalRequest, responses: HitlApprovalResponse[]) => {
+      const saving = request.actions.some(
+        (action) =>
+          action.tool_name === "setup_agent" &&
+          responses.some(
+            (response) =>
+              response.tool_call_id === action.tool_call_id &&
+              response.option_id !== "reject",
+          ),
+      );
+      const attempt = saving ? ++saveAttempt.current : null;
+      if (saving) setSetupAgentStatus("requested");
+      const accepted = await submitHitlApproval(threadId, request, responses);
+      if (!accepted && attempt === saveAttempt.current)
+        setSetupAgentStatus("idle");
+      return accepted;
+    },
+    [submitHitlApproval, threadId],
+  );
+
   const handleSaveAgent = useCallback(async () => {
     if (
       !agentName ||
       agent ||
       thread.isLoading ||
+      hasPendingApproval ||
       setupAgentStatus !== "idle"
     ) {
       return;
@@ -307,6 +347,7 @@ export default function NewAgentPage() {
   }, [
     agent,
     agentName,
+    hasPendingApproval,
     sendMessage,
     setupAgentStatus,
     t.agents.saveCommandMessage,
@@ -340,7 +381,7 @@ export default function NewAgentPage() {
               onSelect={() => void handleSaveAgent()}
               disabled={[
                 Boolean(agent),
-                thread.isLoading,
+                thread.isLoading || hasPendingApproval,
                 setupAgentStatus !== "idle",
               ].some(Boolean)}
             >
@@ -427,6 +468,17 @@ export default function NewAgentPage() {
                 className={cn("size-full", showSaveHint ? "pt-4" : "pt-10")}
                 threadId={threadId}
                 thread={thread}
+                approvalRequests={approvalRequests}
+                onSubmitApproval={handleSubmitApproval}
+                approvalMetadataLoading={
+                  hasPendingApproval && approvalRequests.length === 0
+                }
+                approvalMetadataError={
+                  hasPendingApproval &&
+                  approvalRequests.length === 0 &&
+                  metadata.isError
+                }
+                onReloadApprovalMetadata={() => metadata.refetch()}
                 onSubmitHumanInput={
                   agentName ? handleSubmitHumanInput : undefined
                 }
@@ -459,16 +511,18 @@ export default function NewAgentPage() {
                   </div>
                 ) : (
                   <PromptInput
-                    disabled={thread.isLoading}
+                    disabled={thread.isLoading || hasPendingApproval}
                     onSubmit={({ text }) => void handleChatSubmit(text)}
                   >
                     <PromptInputTextarea
                       autoFocus
                       placeholder={t.agents.createPageSubtitle}
-                      disabled={thread.isLoading}
+                      disabled={thread.isLoading || hasPendingApproval}
                     />
                     <PromptInputFooter className="justify-end">
-                      <PromptInputSubmit disabled={thread.isLoading} />
+                      <PromptInputSubmit
+                        disabled={thread.isLoading || hasPendingApproval}
+                      />
                     </PromptInputFooter>
                   </PromptInput>
                 )}

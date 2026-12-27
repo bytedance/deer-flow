@@ -18,6 +18,8 @@ const mocks = rs.hoisted(() => ({
   getAgent: rs.fn(),
   checkAgentName: rs.fn(),
   sendMessage: rs.fn(),
+  pending: false,
+  submitHitlApproval: rs.fn(),
   toastError: rs.fn(),
   toastSuccess: rs.fn(),
   onFinish: undefined as ((state: { messages: Message[] }) => void) | undefined,
@@ -34,18 +36,46 @@ rs.mock("@/core/agents/api", () => ({
 }));
 rs.mock("@/core/threads/hooks", () => ({
   ...rs.requireActual("@/core/threads/hooks"),
+  useThreadMetadata: () => ({ data: null, isLoading: false, isError: false }),
   useThreadStream: (options: { onFinish: typeof mocks.onFinish }) => {
     mocks.onFinish = options.onFinish;
     return {
       thread: { isLoading: false, messages: [], values: {} },
       sendMessage: mocks.sendMessage,
+      submitHitlApproval: mocks.submitHitlApproval,
+      hasPendingApproval: mocks.pending,
+      approvalRequests: mocks.pending ? [pendingRequest] : [],
     };
   },
 }));
 rs.mock("@/components/workspace/artifacts", () => ({
   ArtifactsProvider: ({ children }: PropsWithChildren) => <>{children}</>,
 }));
-rs.mock("@/components/workspace/messages", () => ({ MessageList: () => null }));
+const pendingRequest = {
+  request_id: "review-1",
+  actions: [{ tool_name: "setup_agent", tool_call_id: "setup-1" }],
+};
+const approval = [{ option_id: "approve", tool_call_id: "setup-1" }];
+rs.mock("@/components/workspace/messages", () => ({
+  MessageList: ({
+    approvalRequests = [],
+    onSubmitApproval,
+  }: {
+    approvalRequests?: (typeof pendingRequest)[];
+    onSubmitApproval?: (
+      request: typeof pendingRequest,
+      responses: typeof approval,
+    ) => Promise<boolean>;
+  }) =>
+    approvalRequests.map((request) => (
+      <button
+        key={request.request_id}
+        onClick={() => void onSubmitApproval?.(request, approval)}
+      >
+        Review draft
+      </button>
+    )),
+}));
 // Keep Save interactions accessible without depending on menu positioning.
 rs.mock("@/components/ui/dropdown-menu", () => ({
   DropdownMenu: ({ children }: PropsWithChildren) => <>{children}</>,
@@ -181,6 +211,8 @@ beforeEach(() => {
   mocks.toastError.mockReset();
   mocks.toastSuccess.mockReset();
   mocks.onFinish = undefined;
+  mocks.pending = false;
+  mocks.submitHitlApproval.mockReset().mockResolvedValue(true);
   messages = [];
 });
 
@@ -190,6 +222,24 @@ afterEach(() => {
 });
 
 describe("New-Agent Save read-back ownership", () => {
+  it("routes the pending setup decision to the existing thread without a second save command", async () => {
+    mocks.pending = true;
+    await openSetup();
+    const initialSends = mocks.sendMessage.mock.calls.length;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Review draft" }));
+    });
+    expect(mocks.submitHitlApproval).toHaveBeenCalledWith(
+      mocks.sendMessage.mock.calls[0]![0],
+      pendingRequest,
+      approval,
+    );
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(initialSends);
+    mocks.getAgent.mockResolvedValueOnce(savedAgent);
+    await finish("success");
+    expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
+  });
+
   it.each(["missing", "found"] as const)(
     "ignores an older %s read-back while a newer Save is requested",
     async (outcome) => {

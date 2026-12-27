@@ -1400,7 +1400,14 @@ def _assemble_lead_agent(
             app_config=resolved_app_config,
             authorization_provider=_authz_provider,
         )
-        _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=False, model_name=model_name)
+        # Only the host that will attach a checkpointer can advertise resume.
+        # Standalone bootstrap calls and unattended runs must still fail closed.
+        from deerflow.approvals.middleware import APPROVAL_RUNTIME_KEY
+        from deerflow.approvals.runtime import ApprovalRuntime
+
+        approval_runtime = runtime_context.get(APPROVAL_RUNTIME_KEY) if isinstance(runtime_context, Mapping) else None
+        can_resume = isinstance(approval_runtime, ApprovalRuntime) and approval_runtime.checkpointed and approval_runtime.interactive
+        _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=can_resume, model_name=model_name)
         system_prompt = apply_prompt_template(
             subagent_enabled=subagent_enabled,
             max_concurrent_subagents=max_concurrent_subagents,

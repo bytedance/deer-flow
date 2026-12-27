@@ -1633,6 +1633,7 @@ async def run_agent(
                 timeout=hitl_config.child_approval_timeout_seconds,
                 record=record,
                 journal=journal,
+                checkpointed=checkpointer is not None and not hitl_resume_escape,
                 interactive=resolve_run_interaction_policy({"context": runtime_ctx}).allows_clarification and origin_kind_of(record.metadata) is None,
             )
             runtime_ctx["__tool_approval_runtime"] = approval_runtime

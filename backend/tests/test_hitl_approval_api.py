@@ -17,6 +17,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from starlette.testclient import TestClient
 from support.str_replace import read_then_replace
 from test_runtime_lifecycle_e2e import (  # noqa: F401
+    _build_fake_setup_agent_model,
     _create_thread,
     _preserve_process_config_singletons,
     _register_user,
@@ -276,6 +277,46 @@ def _run_tool_result_call_ids(client, tid, run_id):
     rows = client.get(f"/api/threads/{tid}/runs/{run_id}/messages").json()
     rows = rows["data"] if isinstance(rows, dict) else rows
     return [row["content"]["tool_call_id"] for row in rows if row.get("event_type") == "llm.tool.result"]
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_bootstrap_save_waits_for_exact_setup_decision(isolated_app, isolated_deer_flow_home, decision):  # noqa: F811
+    from deerflow.persistence.agents.file import FileAgentStore
+
+    policy = get_app_config().hitl_approval
+    policy.enabled = True
+    policy.default_mode = "ask"
+    policy.tools = ["setup_agent"]
+    name = "reviewed-agent"
+    context = {"agent_name": name, "is_bootstrap": True}
+    model = _build_fake_setup_agent_model(name)()
+    with (
+        patch(_MODEL_PATCH, return_value=model),
+        patch.object(FileAgentStore, "update", autospec=True, side_effect=FileAgentStore.update) as writes,
+        TestClient(isolated_app) as client,
+    ):
+        csrf = _register_user(client)
+        owner = client.get("/api/v1/auth/me").json()["id"]
+        tid = _create_thread(client, csrf)
+        proposal = _run(client, csrf, tid, _run_body(context=context))
+        assert proposal.status_code == 200, proposal.text
+        state = _wait_for_approval(client, tid)
+        action = next(item["value"]["actions"][0] for group in state["interrupts"].values() for item in group)
+        assert action["tool_name"] == "setup_agent"
+        soul = isolated_deer_flow_home / "users" / owner / "agents" / name / "SOUL.md"
+        assert not soul.exists()
+        writes.assert_not_called()
+        _wait_run_status(client, tid, proposal.json()["run_id"], "waiting_for_input")
+        response = {"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": decision}
+        resumed = _run(client, csrf, tid, {"context": context, "command": {"resume": {"responses": [response]}}})
+        assert resumed.status_code == 200, resumed.text
+        assert _wait_run_terminal(client, tid, resumed.json()["run_id"])["status"] == "success"
+        if decision == "approve":
+            writes.assert_called_once()
+            assert soul.read_text(encoding="utf-8") == action["args"]["soul"]
+        else:
+            writes.assert_not_called()
+            assert not soul.exists()
 
 
 def test_approval_pause_then_approve_executes(isolated_app):
