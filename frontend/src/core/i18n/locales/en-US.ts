@@ -158,10 +158,16 @@ export const enUS: Translations = {
     intro:
       "Each Bot has its own conversation, memory and files, separate from regular chats.",
     local: "Local Bot Host · Single-user preview",
+    ownerDesk: "Bot Host · Private to your account",
+    denied:
+      "Your session ended or your account changed. Reload the page and sign in again.",
+    notEnrolled:
+      "Your account is not authorized on Bot Host, or your session ended. Reload the page, or ask the operator to enroll your account.",
+    held: "This Bot is paused because Bot Host cannot verify its owner. Your messages stay queued. Ask the operator to renew the authorization.",
     privacy:
-      "Instructions are saved locally and sent to the model. Do not include secrets.",
+      "Instructions are saved on the Bot Host and sent to the model. Do not include secrets.",
     disabled:
-      "Bots require a local single-user workspace with the Bot Host integration enabled.",
+      "Bots are not enabled in this workspace. Ask the operator to connect Bot Host.",
     offline:
       "Cannot reach Bot Host. Check the local service and allowed workspace origin.",
     retry: "Retry",

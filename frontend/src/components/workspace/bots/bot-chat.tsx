@@ -16,7 +16,14 @@ import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { type ChatTransportScope, getAPIClient } from "@/core/api/api-client";
-import { type Bot, history, retryBot, sendMessage } from "@/core/bots/api";
+import {
+  type Bot,
+  catalogKey,
+  hideIfDenied,
+  history,
+  retryBot,
+  sendMessage,
+} from "@/core/bots/api";
 import { useI18n } from "@/core/i18n/hooks";
 
 import { BotAvatar } from "./bot-avatar";
@@ -32,7 +39,8 @@ function RetryQueue({ url, bot }: { url: string; bot: Bot }) {
     mutationFn: () => retryBot(url, bot),
     retry: false,
     networkMode: "always",
-    onSettled: () => client.invalidateQueries({ queryKey: ["bots", url] }),
+    onError: (error) => hideIfDenied(client, url, error),
+    onSettled: () => client.invalidateQueries({ queryKey: catalogKey(url) }),
   });
   if (retry.isSuccess)
     return (
@@ -129,7 +137,10 @@ function StreamAttempt({
     threadId: "bot-" + scope.bot,
     throttle: true,
     reconnectOnMount: false,
-    onError: () => setDisconnected(true),
+    onError: (error) => {
+      hideIfDenied(cache, scope.apiUrl, error);
+      setDisconnected(true);
+    },
     thread: {
       data: [],
       isLoading: false,
@@ -261,11 +272,19 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
   const {
     t: { bots },
   } = useI18n();
+  const client = useQueryClient();
   const [draft, setDraft] = useState("");
   const timeline = useRef<HTMLDivElement>(null);
   const messages = useQuery({
     queryKey: ["bot-history", url, bot.bot, bot.route],
-    queryFn: ({ signal }) => history(url, bot, signal),
+    queryFn: async ({ signal }) => {
+      try {
+        return await history(url, bot, signal);
+      } catch (error) {
+        hideIfDenied(client, url, error);
+        throw error;
+      }
+    },
     refetchInterval: (query) => {
       const pending = query.state.data?.find((turn) => turn.reply === null);
       return pending && !pending.run_id && bot.phase !== "blocked" ? 500 : 2000;
@@ -277,6 +296,7 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
     mutationFn: ({ id, text }: { id: string; text: string }) =>
       sendMessage(url, bot, id, text),
     retry: false,
+    onError: (error) => hideIfDenied(client, url, error),
   });
   const readingAt = useRef<number | null>(null);
   const follow = useCallback(() => {
@@ -360,6 +380,11 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
           </div>
         ))}
       </div>
+      {bot.held && !blocked && (
+        <p className="text-muted-foreground text-sm" role="status">
+          {bots.held}
+        </p>
+      )}
       {(blocked || send.isError || messages.isError) && (
         <p className="text-destructive text-sm" role="alert">
           {blocked

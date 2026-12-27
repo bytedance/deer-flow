@@ -6,7 +6,7 @@ import {
   RunsClient,
 } from "@langchain/langgraph-sdk/client";
 
-import { postToDesk } from "../bots/api";
+import { isOwnerDesk, postToDesk } from "../bots/api";
 import { getLangGraphBaseURL } from "../config";
 import { isHiddenFromUIMessage } from "../messages/utils";
 import { isStaticWebsiteOnly } from "../static-mode";
@@ -705,7 +705,12 @@ function createBotClient({
   seq,
   runId,
 }: Extract<ChatTransportScope, { kind: "bot" }>): LangGraphClient {
-  const path = `/threads/bot-${bot}/runs/${runId}/stream`;
+  const target = new URL(`${apiUrl}/threads/bot-${bot}/runs/${runId}/stream`);
+  const allowed =
+    isOwnerDesk(apiUrl) ||
+    (target.origin === apiUrl &&
+      target.hostname === "127.0.0.1" &&
+      target.protocol === "http:");
   return new LangGraphClient({
     apiUrl,
     apiKey: null,
@@ -714,11 +719,10 @@ function createBotClient({
       async fetch(input, init) {
         const url = new URL(String(input));
         if (
+          !allowed ||
           init?.method !== "GET" ||
-          url.origin !== apiUrl ||
-          url.hostname !== "127.0.0.1" ||
-          url.protocol !== "http:" ||
-          url.pathname !== path
+          url.origin !== target.origin ||
+          url.pathname !== target.pathname
         ) {
           throw new Error("Only the assigned Bot Run may be joined");
         }

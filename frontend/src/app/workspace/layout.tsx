@@ -23,18 +23,25 @@ export default async function WorkspaceLayout({
   const locale = await detectLocaleServer();
   const result = await getServerSideUser();
 
+  const deskMode = isAuthDisabledMode()
+    ? "local"
+    : process.env.DEER_FLOW_INTERNAL_BOT_DESK_URL?.trim()
+      ? "owner"
+      : null;
+
   let content: React.ReactNode;
 
   switch (result.tag) {
-    case "authenticated":
+    case "authenticated": {
       content = (
         <AuthProvider initialUser={result.user}>
-          <BotDeskProvider value={isAuthDisabledMode()}>
+          <BotDeskProvider value={deskMode}>
             <WorkspaceContent>{children}</WorkspaceContent>
           </BotDeskProvider>
         </AuthProvider>
       );
       break;
+    }
     case "needs_setup":
       redirect("/setup");
     case "system_setup_required":
@@ -54,7 +61,9 @@ export default async function WorkspaceLayout({
       // stays false here to avoid double-mounting.
       content = (
         <GatewayOfflineFallback>
-          <WorkspaceContent gatewayUnavailable>{children}</WorkspaceContent>
+          <BotDeskProvider value={deskMode}>
+            <WorkspaceContent gatewayUnavailable>{children}</WorkspaceContent>
+          </BotDeskProvider>
         </GatewayOfflineFallback>
       );
       break;

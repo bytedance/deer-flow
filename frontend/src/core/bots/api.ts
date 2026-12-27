@@ -1,4 +1,7 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
+
+import { readCsrfCookie } from "../api/fetcher";
 
 export const avatars = {
   bot: "🤖",
@@ -59,6 +62,7 @@ const profile = registration.extend({
   retry_token: z.string().optional(),
   policy: policy.nullable().default(null),
   deleting: z.boolean().default(false),
+  held: z.boolean().default(false),
 });
 const turn = z.object({
   seq: z.number().int().positive(),
@@ -78,17 +82,56 @@ export class BotDeskError extends Error {
   }
 }
 
+export const OWNER_DESK_PATH = "/bot-desk/";
+
+export function isOwnerDesk(url: string): boolean {
+  return (
+    typeof window !== "undefined" &&
+    url.startsWith(window.location.origin + OWNER_DESK_PATH)
+  );
+}
+
+export function isDenied(url: string, error: unknown): error is BotDeskError {
+  return (
+    isOwnerDesk(url) &&
+    error instanceof BotDeskError &&
+    (error.status === 401 || error.status === 403)
+  );
+}
+
+export const catalogKey = (url: string) => ["bots", url];
+
+export async function readCatalog(url: string, signal: AbortSignal) {
+  try {
+    return await listBots(url, signal);
+  } catch (error) {
+    if (isDenied(url, error)) return null;
+    throw error;
+  }
+}
+
+export function hideIfDenied(client: QueryClient, url: string, error: unknown) {
+  if (!isDenied(url, error)) return;
+  const queryKey = catalogKey(url);
+  void client.cancelQueries({ queryKey });
+  client.setQueryData(queryKey, null);
+}
+
 export async function postToDesk(
   url: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Response> {
+  const owner = isOwnerDesk(url);
   const response = await fetch(url, {
     method: "POST",
-    credentials: "omit",
+    credentials: owner ? "same-origin" : "omit",
     redirect: "error",
     referrerPolicy: "no-referrer",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(owner ? { "X-CSRF-Token": readCsrfCookie() ?? "" } : {}),
+    },
     body: JSON.stringify(body),
     signal,
   });

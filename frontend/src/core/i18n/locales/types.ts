@@ -123,6 +123,10 @@ export interface Translations {
     hint: string;
     intro: string;
     local: string;
+    ownerDesk: string;
+    denied: string;
+    notEnrolled: string;
+    held: string;
     privacy: string;
     disabled: string;
     offline: string;

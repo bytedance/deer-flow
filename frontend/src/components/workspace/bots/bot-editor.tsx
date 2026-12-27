@@ -8,8 +8,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import {
   type Bot,
+  catalogKey,
   deleteBot,
   getOptions,
+  hideIfDenied,
+  isDenied,
   type Options,
   type Policy,
   saveBot,
@@ -35,8 +38,10 @@ export function RemoveBot({ url, bot }: { url: string; bot: Bot }) {
   const remove = useMutation({
     mutationFn: () => deleteBot(url, bot),
     retry: false,
-    onSuccess: () => router.replace(home),
-    onSettled: () => client.invalidateQueries({ queryKey: ["bots", url] }),
+    onError: (error) => hideIfDenied(client, url, error),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: catalogKey(url) });
+    },
   });
   return (
     <div className="space-y-3 border-t py-5">
@@ -57,7 +62,11 @@ export function RemoveBot({ url, bot }: { url: string; bot: Bot }) {
             <Button
               variant="destructive"
               disabled={remove.isPending}
-              onClick={() => remove.mutate()}
+              onClick={() =>
+                remove.mutate(undefined, {
+                  onSuccess: () => router.replace(home),
+                })
+              }
             >
               {bots.confirm}
             </Button>
@@ -152,7 +161,11 @@ function Profile({
     mutationFn: () =>
       saveBot(url, name.trim(), instructions.trim(), policy, bot),
     retry: false,
-    onSettled: () => client.invalidateQueries({ queryKey: ["bots", url] }),
+    onError: (error) => {
+      const unenrolled = !bot && isDenied(url, error) && error.status === 403;
+      if (!unenrolled) hideIfDenied(client, url, error);
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: catalogKey(url) }),
   });
   const blocked = bot?.phase === "blocked";
   const locked =
@@ -302,7 +315,11 @@ function Profile({
         )}
         {save.isError && (
           <p role="alert" className="text-destructive text-sm">
-            {bot ? bots.saveFailed : bots.failed}
+            {isDenied(url, save.error)
+              ? bots.notEnrolled
+              : bot
+                ? bots.saveFailed
+                : bots.failed}
           </p>
         )}
         <Button
@@ -327,9 +344,17 @@ export function BotEditor({ url, bot }: Props) {
   const {
     t: { bots },
   } = useI18n();
+  const client = useQueryClient();
   const options = useQuery({
     queryKey: ["bot-options", url],
-    queryFn: ({ signal }) => getOptions(url, signal),
+    queryFn: async ({ signal }) => {
+      try {
+        return await getOptions(url, signal);
+      } catch (error) {
+        hideIfDenied(client, url, error);
+        throw error;
+      }
+    },
     retry: false,
     gcTime: 0,
   });

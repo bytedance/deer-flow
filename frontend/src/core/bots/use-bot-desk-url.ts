@@ -7,8 +7,12 @@ import { useAuth } from "@/core/auth/AuthProvider";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { env } from "@/env";
 
-const SingleUserContext = createContext(false);
-export const BotDeskProvider = SingleUserContext.Provider;
+import { OWNER_DESK_PATH } from "./api";
+
+export type BotDeskMode = "local" | "owner" | null;
+
+const BotDeskContext = createContext<BotDeskMode>(null);
+export const BotDeskProvider = BotDeskContext.Provider;
 
 const subscribe = () => () => undefined;
 const serverSnapshot = () => null;
@@ -26,13 +30,20 @@ function localDeskUrl() {
   return `http://127.0.0.1:${port}`;
 }
 
+const workspaceOrigin = () => window.location.origin;
+
 export function useBotDeskUrl(): string | null {
-  const singleUser = useContext(SingleUserContext);
+  const mode = useContext(BotDeskContext);
   const { user } = useAuth();
-  const url = useSyncExternalStore(subscribe, localDeskUrl, serverSnapshot);
-  return singleUser &&
-    user?.id === AUTH_DISABLED_USER.id &&
-    !isStaticWebsiteOnly()
-    ? url
+  const local = useSyncExternalStore(subscribe, localDeskUrl, serverSnapshot);
+  const origin = useSyncExternalStore(
+    subscribe,
+    workspaceOrigin,
+    serverSnapshot,
+  );
+  if (!mode || !user || isStaticWebsiteOnly()) return null;
+  if (mode === "local") return user.id === AUTH_DISABLED_USER.id ? local : null;
+  return origin && user.id !== AUTH_DISABLED_USER.id
+    ? `${origin}${OWNER_DESK_PATH}${encodeURIComponent(user.id)}`
     : null;
 }

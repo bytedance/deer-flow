@@ -55,19 +55,255 @@ afterEach(() => {
   navigation.desk = null;
 });
 
-function workspace(query: string) {
+function workspace(query: string, desk = url) {
   const client = new QueryClient();
   navigation.params = new URLSearchParams(query);
   render(
     <QueryClientProvider client={client}>
-      <BotWorkspace url={url} />
+      <BotWorkspace url={desk} />
     </QueryClientProvider>,
   );
   return client;
 }
 
-async function previewHandoff() {
-  navigation.desk = url;
+const ownerDesk = window.location.origin + "/bot-desk/alice";
+
+test("the owner desk gets the session and CSRF token, and shows a held Bot", async () => {
+  document.cookie = "csrf_token=synthetic";
+  const requests: [string, RequestInit | undefined][] = [];
+  globalThis.fetch = async (input, init) => {
+    requests.push([String(input), init]);
+    return Response.json(
+      input === ownerDesk + "/bots" ? [{ ...bot, held: true }] : [],
+    );
+  };
+  workspace("bot=bot-1", ownerDesk);
+  await screen.findByText(enUS.bots.held);
+  expect(screen.getByText(enUS.bots.ownerDesk)).toBeTruthy();
+  await waitFor(() => expect(requests.length).toBeGreaterThan(1));
+  for (const [target, init] of requests) {
+    expect(target.startsWith(ownerDesk + "/")).toBe(true);
+    expect(init?.credentials).toBe("same-origin");
+    expect(new Headers(init?.headers).get("X-CSRF-Token")).toBe("synthetic");
+  }
+  const client = getAPIClient({
+    kind: "bot",
+    apiUrl: ownerDesk,
+    bot: "bot-1",
+    route: "desk-1",
+    seq: 1,
+    runId: "run-1",
+  });
+  requests.length = 0;
+  await expect(
+    client.runs.joinStream("bot-other", "run-1").next(),
+  ).rejects.toThrow();
+  expect(requests).toHaveLength(0);
+  globalThis.fetch = async (input) => {
+    requests.push([String(input), undefined]);
+    return new Response("event: end\ndata: null\n\n", {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+  await client.runs.joinStream("bot-bot-1", "run-1").next();
+  expect(requests[0]?.[0]).toBe(ownerDesk + "/stream");
+});
+
+test.each([401, 403])(
+  "HTTP %i from the owner desk hides Bots that were already shown",
+  async (status) => {
+    let answer = 200;
+    globalThis.fetch = async (input) => {
+      if (answer !== 200) return new Response(null, { status: answer });
+      return Response.json(
+        input === ownerDesk + "/bots"
+          ? [bot]
+          : [{ seq: 1, text: "private question", reply: "private reply" }],
+      );
+    };
+    const client = workspace("bot=bot-1", ownerDesk);
+    await screen.findByText("private reply");
+    for (const refusal of [status, 503]) {
+      answer = refusal;
+      await act(() => client.invalidateQueries({ queryKey: ["bots"] }));
+      await screen.findByText(enUS.bots.denied);
+      expect(screen.queryByText("private question")).toBeNull();
+      expect(screen.queryByText(bot.display_name)).toBeNull();
+      expect(screen.queryByText(bot.instructions)).toBeNull();
+    }
+    answer = 200;
+    fireEvent.click(screen.getByText(enUS.bots.retry));
+    await screen.findByText("private reply");
+    expect(screen.queryByText(enUS.bots.denied)).toBeNull();
+  },
+);
+
+const deniedRequests = [
+  ["/history", 401],
+  ["/history", 403],
+  ["/options", 401],
+  ["/options", 403],
+  ["/stream", 401],
+  ["/stream", 403],
+  ["/send", 401],
+  ["/send", 403],
+  ["/update", 403],
+  ["/delete", 403],
+] as const;
+
+test.each(deniedRequests)(
+  "%s answering %i hides the Bot until a newer catalog succeeds",
+  async (path, status) => {
+    let refused = false;
+    let catalogAnswer = () => Promise.resolve(Response.json([bot]));
+    const streams: string[] = [];
+    let refuseStream!: () => void;
+    globalThis.fetch = async (input) => {
+      const target = String(input).slice(ownerDesk.length);
+      if (target === "/bots") return catalogAnswer();
+      if (target === "/stream") {
+        streams.push(target);
+        return new Promise<Response>((resolve) => {
+          refuseStream = () => resolve(new Response(null, { status }));
+        });
+      }
+      if (refused && target === path) return new Response(null, { status });
+      if (target === "/options") return Response.json(catalog);
+      return Response.json([
+        {
+          seq: 1,
+          text: "private question",
+          reply: path === "/stream" ? null : "private reply",
+          run_id: "run-1",
+        },
+      ]);
+    };
+    const editing = ["/options", "/update", "/delete"].includes(path);
+    const client = workspace(
+      editing ? "bot=bot-1&edit=1" : "bot=bot-1",
+      ownerDesk,
+    );
+    if (editing) await screen.findByDisplayValue(bot.display_name);
+    else await screen.findByText("private question");
+    let answerStale!: (response: Response) => void;
+    catalogAnswer = () =>
+      new Promise((resolve) => {
+        answerStale = resolve;
+      });
+    void client.invalidateQueries({ queryKey: ["bots", ownerDesk] });
+    await waitFor(() => expect(answerStale).toBeTruthy());
+    const olderCatalog = answerStale;
+    refused = true;
+    if (path === "/history")
+      void client.invalidateQueries({ queryKey: ["bot-history", ownerDesk] });
+    if (path === "/options")
+      void client.invalidateQueries({ queryKey: ["bot-options", ownerDesk] });
+    if (path === "/stream") {
+      await waitFor(() => expect(streams).toHaveLength(1));
+      refuseStream();
+    }
+    if (path === "/send") {
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "hello" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: enUS.bots.send }));
+    }
+    if (path === "/update") fireEvent.click(screen.getByText(enUS.bots.save));
+    if (path === "/delete") {
+      fireEvent.click(screen.getByText(enUS.bots.remove));
+      fireEvent.click(screen.getByText(enUS.bots.confirm));
+    }
+    const expectHidden = () => {
+      expect(screen.getByText(enUS.bots.denied)).toBeTruthy();
+      expect(screen.queryByText(/private/)).toBeNull();
+      expect(screen.queryByText(bot.display_name)).toBeNull();
+      expect(screen.queryByDisplayValue(bot.display_name)).toBeNull();
+      expect(screen.queryByDisplayValue(bot.instructions)).toBeNull();
+    };
+    await screen.findByText(enUS.bots.denied);
+    expectHidden();
+    olderCatalog(Response.json([bot]));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expectHidden();
+    catalogAnswer = async () => new Response(null, { status: 503 });
+    await act(() =>
+      client.invalidateQueries({ queryKey: ["bots", ownerDesk] }),
+    );
+    expectHidden();
+    if (path === "/stream") {
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 700)));
+      expect(streams).toHaveLength(1);
+    }
+    refused = false;
+    catalogAnswer = async () => Response.json([bot]);
+    fireEvent.click(screen.getByText(enUS.bots.retry));
+    if (editing) await screen.findByDisplayValue(bot.display_name);
+    else await screen.findByText("private question");
+    expect(screen.queryByText(enUS.bots.denied)).toBeNull();
+  },
+);
+
+test("the local desk treats HTTP 403 as an outage and keeps the conversation", async () => {
+  let refused = false;
+  globalThis.fetch = async (input) => {
+    if (refused) return new Response(null, { status: 403 });
+    return Response.json(
+      input === url + "/bots"
+        ? [bot]
+        : [{ seq: 1, text: "local question", reply: "local reply" }],
+    );
+  };
+  const client = workspace("bot=bot-1");
+  await screen.findByText("local reply");
+  refused = true;
+  await act(() => client.invalidateQueries());
+  await screen.findByText(enUS.bots.offline);
+  expect(screen.getByText("local reply")).toBeTruthy();
+  expect(screen.queryByText(enUS.bots.denied)).toBeNull();
+});
+
+test.each([
+  ["/bots", 401],
+  ["/bots", 403],
+  ["/handoff", 401],
+  ["/handoff", 403],
+])(
+  "handoff drops Bot names and the excerpt when %s answers %i",
+  async (path, status) => {
+    let refused = false;
+    globalThis.fetch = async (input) =>
+      refused && input === ownerDesk + path
+        ? new Response(null, { status })
+        : Response.json([bot]);
+    await previewHandoff(ownerDesk);
+    refused = true;
+    fireEvent.click(screen.getByText(enUS.bots.handoffSend));
+    await screen.findByText(enUS.bots.denied);
+    expect(screen.queryByText(new RegExp(bot.display_name))).toBeNull();
+    expect(screen.queryByText("<b>Approved</b>")).toBeNull();
+    expect(screen.queryByText(enUS.bots.retry)).toBeNull();
+    expect(screen.queryByText(enUS.bots.handoffSend)).toBeNull();
+  },
+);
+
+test("creation explains an account that is not enrolled on the host", async () => {
+  globalThis.fetch = async (input) => {
+    if (input === ownerDesk + "/options") return Response.json(catalog);
+    if (input === ownerDesk + "/create")
+      return new Response(null, { status: 403 });
+    return Response.json([]);
+  };
+  workspace("create=1", ownerDesk);
+  fireEvent.change(await screen.findByLabelText(enUS.bots.name), {
+    target: { value: "Reader" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: enUS.bots.create }));
+  await screen.findByText(enUS.bots.notEnrolled);
+  expect(navigation.replace).not.toHaveBeenCalled();
+});
+
+async function previewHandoff(desk = url) {
+  navigation.desk = desk;
   const view = render(<BotHandoff key="one" />);
   fireEvent.click(screen.getByRole("button", { name: enUS.bots.handoff }));
   const excerpt = await screen.findByLabelText<HTMLTextAreaElement>(
@@ -411,6 +647,35 @@ test("an active Bot cannot save, and deletion requires explicit confirmation", a
   );
   expect(deletes).toEqual([JSON.stringify({ bot: bot.bot, route: bot.route })]);
 });
+
+test.each([true, false])(
+  "a finished deletion navigates without the catalog, only while its page is open: %s",
+  async (open) => {
+    let deleted = false;
+    let finish!: (response: Response) => void;
+    globalThis.fetch = async (input) => {
+      if (input === url + "/options") return Response.json(catalog);
+      if (input === url + "/delete")
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      if (deleted) return new Promise<Response>(() => undefined);
+      return Response.json([bot]);
+    };
+    const client = workspace("bot=bot-1&edit=1");
+    fireEvent.click(await screen.findByText(enUS.bots.remove));
+    fireEvent.click(screen.getByText(enUS.bots.confirm));
+    await waitFor(() => expect(finish).toBeTruthy());
+    if (!open) cleanup();
+    deleted = true;
+    finish(Response.json({ deleting: bot.bot }));
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expect(navigation.replace.mock.calls).toEqual(
+      open ? [["/workspace/bots"]] : [],
+    );
+  },
+);
 
 test.each([true, false])(
   "blocked profile editing requires a confirmed exit: %s",

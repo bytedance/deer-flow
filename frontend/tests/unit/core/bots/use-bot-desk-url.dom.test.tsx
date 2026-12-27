@@ -24,8 +24,26 @@ const { happyDOM } = window as unknown as {
 const originalUrl = window.location.href;
 
 function SingleUser({ children }: { children: ReactNode }) {
-  return <BotDeskProvider value={true}>{children}</BotDeskProvider>;
+  return <BotDeskProvider value="local">{children}</BotDeskProvider>;
 }
+
+function Owned({ children }: { children: ReactNode }) {
+  return <BotDeskProvider value="owner">{children}</BotDeskProvider>;
+}
+
+test("owner mode names the signed-in viewer on the same origin, and never the auth-disabled user", () => {
+  happyDOM.setURL("https://deerflow.example/workspace/bots");
+  const { result, rerender } = renderHook(useBotDeskUrl, { wrapper: Owned });
+  expect(result.current).toBeNull();
+  for (const id of ["alice", "bob"]) {
+    state.user = { id };
+    rerender();
+    expect(result.current).toBe("https://deerflow.example/bot-desk/" + id);
+  }
+  state.user = null;
+  rerender();
+  expect(result.current).toBeNull();
+});
 
 beforeEach(() => {
   happyDOM.setURL("http://localhost:2026/workspace/bots");

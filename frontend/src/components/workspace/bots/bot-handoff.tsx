@@ -15,7 +15,13 @@ import {
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { type Bot, BotDeskError, handoff, listBots } from "@/core/bots/api";
+import {
+  type Bot,
+  BotDeskError,
+  handoff,
+  isDenied,
+  listBots,
+} from "@/core/bots/api";
 import { useBotDeskUrl } from "@/core/bots/use-bot-desk-url";
 import { useI18n } from "@/core/i18n/hooks";
 
@@ -152,6 +158,7 @@ function HandoffContent({
     | "sending"
     | "changed"
     | "rejected"
+    | "denied"
     | "unknown"
     | "sent"
   >("ready");
@@ -159,6 +166,11 @@ function HandoffContent({
   const target = targets?.find((item) => item.route === route);
   const pending = status === "sending";
   const uncertain = status === "unknown";
+  function hideDenied() {
+    setTargets(undefined);
+    setPreview(undefined);
+    setStatus("denied");
+  }
   useEffect(() => {
     const request = new AbortController();
     active.current = request;
@@ -170,8 +182,9 @@ function HandoffContent({
         (items) => {
           if (!request.signal.aborted) setTargets(items);
         },
-        () => {
-          if (!request.signal.aborted) setStatus("offline");
+        (error: unknown) => {
+          if (!request.signal.aborted)
+            setStatus(isDenied(url, error) ? "denied" : "offline");
         },
       )
       .finally(() => {
@@ -212,7 +225,9 @@ function HandoffContent({
       setStatus(receipt.bot === target.bot ? "sent" : "unknown");
     } catch (error) {
       if (request.signal.aborted) return;
-      if (
+      if (isDenied(url, error)) {
+        hideDenied();
+      } else if (
         attempted &&
         error instanceof BotDeskError &&
         (error.status === 400 || error.status === 409)
@@ -294,9 +309,9 @@ function HandoffContent({
         <Skeleton className="h-28" />
       ) : null}
       {status === "sent" && <p role="status">{bots.handoffDone}</p>}
-      {status === "rejected" && (
+      {(status === "rejected" || status === "denied") && (
         <p role="alert" className="text-destructive text-sm">
-          {bots.handoffRejected}
+          {status === "denied" ? bots.denied : bots.handoffRejected}
         </p>
       )}
       {(status === "offline" || status === "changed" || uncertain) && (
