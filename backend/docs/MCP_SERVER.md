@@ -175,19 +175,23 @@ tools with their published configuration and refreshes a cached graph when
 a selected deployment endpoint changes, even under the same name. Removing
 and re-adding a selected stdio server through the Gateway or another
 `DeerFlowClient` also refreshes the graph on the next turn, even if the
-connection settings are identical. If that reinstall happens between
-discovery and graph assembly, the client tries once to rediscover the
-affected tools in the same turn. It never replays a tool call. If the
-refresh fails or another reinstall invalidates it, the client omits
-the stale tools and leaves the graph uncached for the next turn.
-If a selected deployment server fails discovery, the client can still use
-healthy tools immediately. Later turns retry only selected missing servers.
-Readers share a retry and recheck installation IDs after waiting. If an edit
-interrupts discovery, only tools with matching configurations and session
-bindings remain available for that turn. An unselected failure
-does not prevent graph reuse. Selected personal connection changes and
-retries after incomplete discovery take effect on the next turn. A successful empty tool
-list and a connection omitted by policy both allow reuse. For privileged
+connection settings are identical.
+
+If a shared server's configuration or stdio generation changes between
+successful discovery and graph assembly, the client tries once to rediscover
+the affected tools in the same turn. Only servers still selected and eligible
+for shared discovery participate. Readers of the same catalog share that
+attempt even if it fails, and recheck installation IDs after waiting.
+The client never replays a tool call.
+
+Refreshing changed tools takes priority over retrying an earlier discovery
+failure. If discovery fails or another edit interrupts it, the client keeps
+only tools with matching configurations and session bindings. An incomplete
+graph stays uncached so the next turn can retry missing selected servers.
+An unselected failure does not prevent graph reuse. Selected personal
+connection changes and retries after incomplete discovery take effect on
+the next turn. A successful empty tool list and a connection omitted by
+policy both allow reuse. For privileged
 connections the client checks current access before reuse and rebuilds
 when the authorized catalog changes. Tool calls still check access.
 

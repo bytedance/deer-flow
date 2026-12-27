@@ -120,15 +120,21 @@ class _ServerToolCacheEntry:
 _RetrySelection = Callable[["ExtensionsConfig"], frozenset[str] | None]
 
 
+def _shared_server_names(config: "ExtensionsConfig") -> list[str]:
+    """Keep declaration order and leave per-user discovery to its own path."""
+    return [name for name, server in config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+
+
 class _PublishedTools(list[BaseTool]):
     """Keep the source revision with the list even after cache replacement."""
 
     def __init__(self, tools: list[BaseTool], config: "ExtensionsConfig", groups: Mapping[str, ServerDiscoveryResult]) -> None:
         super().__init__(tools)
-        # Keep the opaque generation separate from the settings digest so a
-        # reinstall can be distinguished from a change of endpoint.
+        # A successful empty group still covers its server. Keep only opaque
+        # generations and digests, never connection details, on the returned list.
         self._generations = catalog_lifecycle_tokens(config)
         self._servers = {name: self._revision(config, name) for name in groups}
+        self._refresh_attempts: set[str] = set()
         # Readers that observed the same failure share one retry per server.
         self.failures: dict[str, object] = {}
 
@@ -137,10 +143,17 @@ class _PublishedTools(list[BaseTool]):
         snapshot = _server_config_snapshot(config.mcp_servers[name])
         return hashlib.sha256((_interceptors_snapshot(config) + snapshot).encode()).digest()
 
-    def reinstalled_servers(self, config: "ExtensionsConfig") -> frozenset[str]:
-        generations = catalog_lifecycle_tokens(config)
-        candidates = self._servers.keys() & generations.keys()
-        return frozenset(name for name in candidates if self._generations.get(name) != generations[name] and self._servers[name] == self._revision(config, name))
+    def changed_servers(self, config: "ExtensionsConfig") -> frozenset[str]:
+        candidates = self._servers.keys() & _shared_server_names(config)
+        return frozenset(candidates - self.covered_servers(config, candidates))
+
+    def claim_refresh(self, names: frozenset[str]) -> frozenset[str]:
+        # A total failure publishes nothing. Readers holding the same old
+        # catalog must still share that attempt, even after the owner exits.
+        with _init_condition:
+            pending = names - self._refresh_attempts
+            self._refresh_attempts.update(pending)
+            return pending
 
     def covered_servers(self, config: "ExtensionsConfig", names: set[str]) -> set[str]:
         generations = catalog_lifecycle_tokens(config)
@@ -1127,7 +1140,7 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
             if retired_before_claim is not None:
                 retired_before_claim.close_all_sync()
 
-        enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+        enabled_names = _shared_server_names(loaded_config)
         if retry is None:
             pending = set(enabled_names)
         if retry_selection is not None:
@@ -1260,7 +1273,7 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
             else:
                 _server_tool_cache = pending_entries
                 if retry is None and retry_selection is not None and any(name not in pending and name not in candidate_groups for name in enabled_names):
-                    # A scoped refresh can skip other reinstalled servers. Keep
+                    # A scoped refresh can skip other changed servers. Keep
                     # validated entries for this reader without publishing an
                     # incomplete selection as the shared catalog.
                     return []
@@ -1408,29 +1421,33 @@ def get_deployment_catalog(config: "ExtensionsConfig", *, retry_selection: _Retr
     with _init_condition:
         failures = _mcp_tools_cache.failures if isinstance(_mcp_tools_cache, _PublishedTools) else {}
     tools = get_cached_mcp_tools()
-    if isinstance(tools, _PublishedTools):
-        if failures and retry_selection is not None:
+    if not isinstance(tools, _PublishedTools):
+        return config, tools
+
+    published = tools
+    config = _read_assembly_config()
+    if retry_selection is not None:
+        # Retrying an old failure can discard the publication on an edit. Check
+        # its successful servers first, then spend at most one recovery attempt.
+        def refresh_selection(current: "ExtensionsConfig") -> frozenset[str]:
+            changed = published.changed_servers(current)
+            if not changed:
+                return changed
+            selected = retry_selection(current)
+            return changed if selected is None else changed & selected
+
+        if refresh_selection(config):
+            # Claim only after waiting and rechecking the current selection.
+            tools = _get_cached_mcp_tools(retry_selection=lambda current: published.claim_refresh(refresh_selection(current)))
+            config = _read_assembly_config()
+        elif failures:
             selected = retry_selection(config)
-            retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and tools.failures.get(name) is token}
+            retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and published.failures.get(name) is token}
             if retry:
                 tools = _get_cached_mcp_tools(retry, retry_selection)
-        config = _read_assembly_config()
-        if retry_selection is not None and isinstance(tools, _PublishedTools):
-            published = tools
-
-            # Recheck both the settings and the selection if we had to wait.
-            def refresh_selection(current: "ExtensionsConfig") -> frozenset[str]:
-                reinstalled = published.reinstalled_servers(current)
-                if not reinstalled:
-                    return reinstalled
-                selected = retry_selection(current)
-                return reinstalled if selected is None else reinstalled & selected
-
-            if refresh_selection(config):
-                tools = _get_cached_mcp_tools(retry_selection=refresh_selection)
                 config = _read_assembly_config()
-        if not isinstance(tools, _PublishedTools):
-            tools = _retained_tools(config)
+    if not isinstance(tools, _PublishedTools):
+        tools = _retained_tools(config)
     return config, tools
 
 
@@ -1438,7 +1455,9 @@ def select_deployment_tools(tools: list[BaseTool], config: "ExtensionsConfig", s
     """Match only the requested shared servers against the exact publication."""
     from deerflow.capabilities.runtime import filter_mcp_server_names
 
-    expected = {name for name, server in config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
+    expected = set(_shared_server_names(config))
+    if selected is not None:
+        expected.intersection_update(selected)
     if not isinstance(tools, _PublishedTools):
         # Lazy initialization returns a plain empty list on total failure.
         return list(tools), bool(tools) or not expected

@@ -101,8 +101,9 @@ def parse_mcp_lifecycle(raw_config: Mapping[str, Any] | None) -> McpLifecycleLed
         return None
     try:
         return McpLifecycleLedger.model_validate(raw_config[LIFECYCLE_KEY])
-    except Exception as exc:  # noqa: BLE001 - any parse failure is unverifiable
-        raise InvalidMcpLifecycle("mcpLifecycle is present but invalid") from exc
+    except Exception:  # noqa: BLE001 - any parse failure is unverifiable
+        # Validation errors can include resolved environment values in the traceback.
+        raise InvalidMcpLifecycle("mcpLifecycle is present but invalid") from None
 
 
 def catalog_lifecycle_tokens(config) -> dict[str, str]:

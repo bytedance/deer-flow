@@ -358,6 +358,102 @@ def _fingerprint(servers: dict, name: str) -> str:
     return normalized_connection_fingerprint(build_servers_config(ExtensionsConfig.model_validate({"mcpServers": servers}))[name])
 
 
+def test_invalid_lifecycle_keeps_resolved_values_out_of_assembly_logs(discovery_cache, monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    from deerflow.tools.tools import get_available_tools
+
+    marker = "synthetic-log-marker"
+    monkeypatch.setenv("FAKE_MCP_MARKER", marker)
+    _write_config(discovery_cache, {"A": _stdio("A")}, tokens={"A": "$FAKE_MCP_MARKER"})
+    assert ExtensionsConfig.from_file().model_extra["mcpLifecycle"]["servers"]["A"] == marker
+    discovery = _install(monkeypatch, _Discovery())
+    status = {}
+    with caplog.at_level(logging.WARNING):
+        get_available_tools(app_config=SimpleNamespace(tools=[], models=[]), mcp_user_id=None, mcp_discovery_status=status)
+    assert status["complete"] is False
+    assert not discovery.calls
+    assert "mcpLifecycle" in caplog.text
+    assert marker not in caplog.text
+
+
+def _assemble_catalog(config):
+    current, tools = cache_module.get_deployment_catalog(config, retry_selection=lambda _: None)
+    return cache_module.select_deployment_tools(tools, current, None, retry_missing=True)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_readers_share_one_refresh_after_reinstall(discovery_cache, monkeypatch, offline):
+    from concurrent.futures import ThreadPoolExecutor
+
+    servers = {"A": _stdio("A")}
+    _write_config(discovery_cache, servers, tokens={"A": "1" * 32})
+    config = ExtensionsConfig.from_file()
+    discovery = _install(monkeypatch, _Discovery())
+    discover = cache_module.get_cached_mcp_tools
+    original = discover()
+    if offline:
+        discovery.fail.add("A")
+
+    def reinstall():
+        _write_config(discovery_cache, servers, tokens={"A": "2" * 32})
+
+    readers = threading.Barrier(2, action=reinstall, timeout=10)
+    queued = threading.Event()
+    wait_for = cache_module._init_condition.wait_for
+
+    def read_before_reinstall():
+        tools = discover()
+        assert tools is original
+        readers.wait()
+        return tools
+
+    def observe_wait(*args, **kwargs):
+        queued.set()
+        return wait_for(*args, **kwargs)
+
+    async def wait_for_peer(_pool):
+        await asyncio.to_thread(queued.wait, 10)
+
+    discovery.before_return["A"] = wait_for_peer
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as workers:
+        patch.setattr(cache_module, "get_cached_mcp_tools", read_before_reinstall)
+        patch.setattr(cache_module._init_condition, "wait_for", observe_wait)
+        results = list(workers.map(_assemble_catalog, [config, config]))
+
+    assert queued.is_set()
+    assert discovery.calls == [("A",), ("A",)]
+    expected = ([], False) if offline else (["A"], True)
+    for tools, complete in results:
+        assert (_names(tools), complete) == expected
+        assert original[0] not in tools
+    discovery.fail.clear()
+    recovered, complete = _assemble_catalog(ExtensionsConfig.from_file())
+    assert complete and _names(recovered) == ["A"]
+    assert len(discovery.calls) == (3 if offline else 2)
+
+
+def test_previous_failure_does_not_mask_reinstall_before_retry(discovery_cache, monkeypatch):
+    servers = {"A": _stdio("A"), "B": _stdio("B")}
+    _write_config(discovery_cache, servers, tokens={"A": "1" * 32})
+    config = ExtensionsConfig.from_file()
+    discovery = _install(monkeypatch, _Discovery(fail={"B"}))
+    discover = cache_module.get_cached_mcp_tools
+    original = discover()
+    assert _names(original) == ["A"]
+
+    def reinstall_after_read():
+        tools = discover()
+        _write_config(discovery_cache, servers, tokens={"A": "2" * 32})
+        return tools
+
+    monkeypatch.setattr(cache_module, "get_cached_mcp_tools", reinstall_after_read)
+    tools, complete = _assemble_catalog(config)
+    assert _names(tools) == ["A"] and tools[0] is not original[0]
+    assert not complete
+    assert discovery.calls == [("A", "B"), ("A",)]
+
+
 @pytest.mark.asyncio
 async def test_unchanged_server_is_reused_by_identity(discovery_cache, monkeypatch):
     """Changing A re-discovers only A; B keeps its exact tool object and binding."""

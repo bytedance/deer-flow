@@ -132,6 +132,7 @@ def agent_mcp_transport(monkeypatch):
     transport = SimpleNamespace(
         tool_names=("submit_job", "poll_job", "cancel_job", "search"),
         calls=calls,
+        call_hosts=[],
         token_clients=token_clients,
         token_forms=token_forms,
         discoveries=discoveries,
@@ -174,6 +175,7 @@ def agent_mcp_transport(monkeypatch):
             assert len(request.headers.get_list("authorization")) == 1
             name, authorization = message["params"]["name"], request.headers["authorization"]
             calls.append((name, authorization))
+            transport.call_hosts.append(request.url.host)
             assert authorization.startswith("Bearer research-client") or authorization == "Bearer discovery-secret"
             remote_id = f"remote-{len(calls)}" if name == "submit_job" else message["params"].get("arguments", {}).get("task_id", "remote-1")
             if name == "poll_job":

@@ -1702,7 +1702,7 @@ class TestClientMcpSelection:
         assert turn(chosen, companion=personal) is graph and not discovery_session.listed
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("edit", ["collision", "unrelated", "reinstall", "move", "excluded", "during", "disabled", "after"])
+    @pytest.mark.parametrize("edit", ["collision", "unrelated", "reinstall", "replace-after", "move", "excluded", "during", "disabled", "after"])
     def test_mixed_selection_uses_current_installations(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
         from deerflow.mcp import cache, user_tools
 
@@ -1740,12 +1740,12 @@ class TestClientMcpSelection:
             discovery_session.listed.clear()
             assert turn(chosen) is first
             assert not discovery_session.listed
-        elif edit in {"reinstall", "during", "disabled", "after"}:
+        elif edit in {"reinstall", "replace-after", "during", "disabled", "after"}:
             discover = cache.get_cached_mcp_tools
 
             def replace_during_discovery():
-                prior = discover() if edit == "after" else None
-                if edit == "reinstall":
+                prior = discover() if edit in {"after", "replace-after"} else None
+                if edit in {"reinstall", "replace-after"}:
                     shared.update(url="https://other.example", capability={"id": "other"})
                     save()
                 elif edit == "disabled":
@@ -1757,6 +1757,8 @@ class TestClientMcpSelection:
 
             with patch.object(cache, "get_cached_mcp_tools", side_effect=replace_during_discovery):
                 first = turn(chosen if edit in {"during", "after"} else None)
+            if edit == "replace-after":
+                assert shared["url"] not in discovery_session.listed
         else:
             first = turn(chosen)
             shared.update(url="https://edited.example")
@@ -1764,7 +1766,7 @@ class TestClientMcpSelection:
             chosen = ("personal_shared_search", shared["url"])
             assert turn(chosen) is not first
 
-        if edit in {"collision", "reinstall", "disabled"}:
+        if edit in {"collision", "reinstall", "replace-after", "disabled"}:
             turn()
             shared.update(url=chosen[1], capability={"id": "shared"})
             save()
@@ -2355,7 +2357,36 @@ class TestClientMcpSelection:
         assert turn() is refreshed
 
     @pytest.mark.no_auto_user
-    def test_reinstall_refresh_respects_selection_without_hiding_other_servers(self, offline_client, discovery_session, monkeypatch):
+    @pytest.mark.parametrize("transport", ["http", "sse"])
+    def test_endpoint_change_after_discovery_calls_only_new_host(self, offline_client, agent_mcp_transport, monkeypatch, transport):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.mcp import cache
+
+        client, path = offline_client
+        server = {"type": transport, "url": f"https://old.example/{transport}", "headers": {"Authorization": "Bearer research-client-fixture"}}
+        path.write_text(json.dumps({"mcpServers": {"work": server}}), encoding="utf-8", newline="\n")
+        peer = DeerFlowClient(model_name="offline")
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+        discover = cache.get_cached_mcp_tools
+
+        def move_after_discovery():
+            tools = discover()
+            peer.update_mcp_config({"work": {**server, "url": f"https://new.example/{transport}"}})
+            return tools
+
+        with patch.object(cache, "get_cached_mcp_tools", side_effect=move_after_discovery):
+            client.chat("search")
+        assert agent_mcp_transport.call_hosts == ["new.example"]
+        refreshed = client._agent
+        assert refreshed is not None
+        client.chat("search")
+        assert client._agent is refreshed
+        assert agent_mcp_transport.call_hosts == ["new.example", "new.example"]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("edit", ["reinstall", "command", "description"])
+    def test_refresh_respects_selection_without_hiding_other_servers(self, offline_client, discovery_session, monkeypatch, edit):
         from _agent_e2e_helpers import build_single_tool_call_model
 
         from deerflow.mcp import cache
@@ -2369,13 +2400,17 @@ class TestClientMcpSelection:
         peer = DeerFlowClient(model_name="offline")
         discover = cache.get_cached_mcp_tools
 
-        def reinstall_both():
+        def edit_both():
             tools = discover()
-            peer.update_mcp_config({})
+            if edit == "reinstall":
+                peer.update_mcp_config({})
+            else:
+                for name, server in servers.items():
+                    server[edit] = f"new-{name}"
             peer.update_mcp_config(servers)
             return tools
 
-        with patch.object(cache, "get_cached_mcp_tools", side_effect=reinstall_both):
+        with patch.object(cache, "get_cached_mcp_tools", side_effect=edit_both):
             client.chat("search")
         assert discovery_session.calls == [("search", None)]
         assert len(discovery_session.listed) == 3  # Both initially, only work on refresh.
