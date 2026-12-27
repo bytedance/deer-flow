@@ -196,7 +196,8 @@ sends the frozen messages first, followed by queued inputs in sequence order.
 Input receipts follow the replacement Run. Until it is admitted the inputs
 are pending. Starting the Run atomically clears eligibility for this retry. A started
 worker can continue from its own pending checkpoint. Without a safe
-continuation, the task fails and queued inputs remain unadmitted. Pending
+continuation, the task fails and queued inputs remain unadmitted. The thread
+input list reports these as `not_applied` so the chat stops polling. Pending
 approvals still require an explicit response. Recovery finishes outstanding
 cancellations without replaying the cancelled work.
 

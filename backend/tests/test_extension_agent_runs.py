@@ -3350,7 +3350,10 @@ async def test_worker_restart_without_checkpoint(worker_gateway, monkeypatch, ph
         await asyncio.wait_for(parked.wait(), 10)
         assert (await state.run_store.get(run_id, user_id=owner))["status"] == ("running" if phase == "running" else "pending")
         if queued:
-            (await client.post(f"{url}/inputs", json={"request_id": "language", "content": followup})).raise_for_status()
+            thread_url = f"/api/threads/{first['assignment']['thread_id']}"
+            payload = {"request_id": "language", "mode": "queue", "text": followup}
+            posted = (await client.post(f"{thread_url}/runs/{run_id}/inputs", json=payload)).raise_for_status().json()
+            assert posted["status"] == "pending"
         await state.coordination_workers.close()
         if phase == "remote-cancel":
             assert await state.run_store.request_cancel(run_id, action="interrupt") == "interrupt"
@@ -3380,6 +3383,15 @@ async def test_worker_restart_without_checkpoint(worker_gateway, monkeypatch, ph
         assert requests == []
         [receipt] = (await client.get(f"{url}/inputs")).raise_for_status().json()
         assert receipt["status"] == "not_admitted"
+    if queued:
+        inputs = (await client.get(f"{thread_url}/inputs")).raise_for_status().json()
+        assert inputs["active_run_id"] is None
+        [item] = inputs["items"]
+        assert item["message_id"] == posted["message_id"]
+        if phase == "pending":
+            assert item["status"] == "applied" and item["run_id"] == final["execution"]["run_id"]
+        else:
+            assert item["status"] == "not_applied" and "run_id" not in item
 
 
 @pytest.mark.asyncio

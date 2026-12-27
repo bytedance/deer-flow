@@ -1075,7 +1075,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             results = [(row.to_dict(), run) for row, run in (await session.execute(query)).all() if row.request_id.count(":") >= 2]
             execution = await session.scalar(self._latest(task_id))
             active = execution.run_id if task.status == TaskStatus.RUNNING and execution and execution.status == "running" else None
-            return list(reversed(results)), active, task.status in (TaskStatus.CANCELLING, TaskStatus.CANCELLED)
+            return list(reversed(results)), active, task.status
 
     async def run_for_input(self, owner, task_id, sequence):
         async with self._sessions() as session:
