@@ -430,14 +430,16 @@ function TaskForm({
     reuse || state.assistantId !== DEFAULT_ASSISTANT_ID,
   );
   const timeZone = state.schedule.timezone || browserTimeZone();
-  // Keep an unsupported schedule out of the editor. Other edits can still
-  // omit its timing fields, but a copy would have to submit them.
   const [unsupported] = useState(() => {
     const zone = initial.state.schedule.timezone;
     return !!zone && !timeZoneFormatter(zone);
   });
+  // Intervals are elapsed seconds and the server interprets cron expressions.
+  // Only one-time runs and end times need a local conversion in this form.
+  const unavailableRunAt =
+    unsupported && state.schedule.schedule_type === "once";
   const cannotCopy =
-    mode === "duplicate" && (unsupported || state.endAtLocal === null);
+    mode === "duplicate" && (unavailableRunAt || state.endAtLocal === null);
 
   const applyRecipe = (recipe: Recipe) => {
     const labels = st.recipes[recipe.titleKey];
@@ -570,16 +572,18 @@ function TaskForm({
           <legend className="mb-1.5 text-sm font-medium">
             {st.form.schedule}
           </legend>
-          {unsupported ? (
+          {unsupported && (
             <p role="status" className="text-sm">
               {fill(st.fields.unsupportedTimezone, { tz: timeZone })}
             </p>
-          ) : (
+          )}
+          {!unavailableRunAt && (
             <ScheduledTaskScheduleInput
               key={scheduleNonce}
               initial={scheduleInitial}
               onChange={(value) => set("schedule", value)}
               scheduleTypeLocked={editing}
+              timezoneUnavailable={unsupported}
               minIntervalSeconds={minIntervalSeconds}
             />
           )}

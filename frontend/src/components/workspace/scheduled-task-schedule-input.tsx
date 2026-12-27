@@ -69,11 +69,13 @@ export function ScheduledTaskScheduleInput({
   initial,
   onChange,
   scheduleTypeLocked = false,
+  timezoneUnavailable = false,
   minIntervalSeconds,
 }: {
   initial: ScheduleValue;
   onChange: (value: ScheduleValue) => void;
   scheduleTypeLocked?: boolean;
+  timezoneUnavailable?: boolean;
   /** Server floor for intervals (`/api/features`); the default when unknown. */
   minIntervalSeconds?: number;
 }) {
@@ -97,7 +99,9 @@ export function ScheduledTaskScheduleInput({
     () => initial.timezone || browserTimeZone(),
   );
   // Retain the saved spelling even after switching to another zone.
-  const [timezones] = useState(() => timezoneOptions(timezone));
+  const [timezones] = useState(() =>
+    timezoneUnavailable ? null : timezoneOptions(timezone),
+  );
   const [runAtLocal, setRunAtLocal] = useState(() =>
     initial.schedule_type === "once" && initial.schedule_spec.run_at
       ? (utcToZonedLocalInput(
@@ -267,6 +271,7 @@ export function ScheduledTaskScheduleInput({
           <Button
             variant={scheduleType === "once" ? "default" : "outline"}
             size="sm"
+            disabled={timezoneUnavailable}
             aria-pressed={scheduleType === "once"}
             onClick={() => setScheduleType("once")}
           >
@@ -465,22 +470,24 @@ export function ScheduledTaskScheduleInput({
         />
       )}
 
-      <Select value={timezone} onValueChange={setTimezone}>
-        <SelectTrigger
-          aria-label={labels.fields.timezone}
-          className="w-full"
-          data-testid="schedule-timezone"
-        >
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {timezones.map((tzOption) => (
-            <SelectItem key={tzOption} value={tzOption}>
-              {tzOption}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      {timezones && (
+        <Select value={timezone} onValueChange={setTimezone}>
+          <SelectTrigger
+            aria-label={labels.fields.timezone}
+            className="w-full"
+            data-testid="schedule-timezone"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {timezones.map((tzOption) => (
+              <SelectItem key={tzOption} value={tzOption}>
+                {tzOption}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
 
       {invalidOnceTime && (
         <p role="alert" className="text-destructive text-sm">

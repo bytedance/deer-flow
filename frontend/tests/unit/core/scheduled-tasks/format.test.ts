@@ -10,6 +10,7 @@ import {
   formatTaskTime,
   formatWithViewerTime,
 } from "@/core/scheduled-tasks/format";
+import { timezoneOptions } from "@/core/scheduled-tasks/timezones";
 
 // 2026-10-06 12:00 in Asia/Shanghai (a Tuesday).
 const NOW = new Date("2026-10-06T04:00:00Z");
@@ -161,6 +162,20 @@ describe("display zone", () => {
 
   afterEach(() => {
     rs.restoreAllMocks();
+  });
+
+  it("deduplicates UTC and keeps a missing alias only for its own task", () => {
+    const zones = ["UTC", "Europe/London"];
+    rs.spyOn(Intl, "supportedValuesOf").mockReturnValue([...zones, "UTC"]);
+    expect(timezoneOptions("US/Eastern")).toEqual([...zones, "US/Eastern"]);
+    expect(timezoneOptions("Not/AZone")).toEqual(zones);
+  });
+
+  it("keeps UTC and the saved alias when the browser returns no zones", () => {
+    rs.spyOn(Intl, "supportedValuesOf").mockReturnValue([]);
+    expect(timezoneOptions("US/Pacific")).toEqual(
+      expect.arrayContaining(["UTC", "Asia/Shanghai", "US/Pacific"]),
+    );
   });
 
   function mockViewerTimeZone(timeZone: string) {

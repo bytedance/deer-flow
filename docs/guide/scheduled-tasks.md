@@ -8,9 +8,11 @@ The timezone picker always includes UTC. It keeps a saved name such as
 `US/Eastern` if your browser recognizes it, even when the browser omits that
 alias from its list. You can switch away and select it again.
 
-If the browser does not recognize a saved timezone, you can still edit
-the task's title and instructions. Use a browser that supports the timezone
-to edit its schedule or end time, or to make a copy.
+If your browser does not recognize a saved timezone, you can still edit the
+title, instructions, interval or cron expression. The task keeps its original
+timezone and end time. You can also copy an interval or cron task without an
+end time. To edit or copy a one-time schedule or an end time, use a browser
+that supports the saved timezone.
 
 An unchanged one-time execution time can still be saved within `scheduler.min_once_delay_seconds` of its run. New execution times and reactivated finished tasks must satisfy that minimum delay.
 

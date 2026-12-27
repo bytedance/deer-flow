@@ -1342,7 +1342,7 @@ export const enUS: Translations = {
         "This local time does not exist in the selected timezone. Choose another time.",
       timezone: "Timezone",
       unsupportedTimezone:
-        "This browser doesn’t support {tz}. To change times or copy the task, use a browser that supports this timezone.",
+        "This browser doesn’t support {tz}. Use a browser that supports this timezone to edit or copy one-time schedules and end times.",
       intervalAmount: "Every",
       intervalUnit: "Interval unit",
       intervalUnitSeconds: "seconds",

@@ -1248,7 +1248,7 @@ export const zhCN: Translations = {
       invalidRunAt: "所选时区中不存在这个本地时间，请选择其他时间。",
       timezone: "时区",
       unsupportedTimezone:
-        "当前浏览器不支持 {tz}。如需更改执行计划、结束时间或复制任务，请使用支持该时区的浏览器。",
+        "当前浏览器不支持 {tz}。如需编辑或复制单次执行计划或结束时间，请使用支持该时区的浏览器。",
       intervalAmount: "每",
       intervalUnit: "间隔单位",
       intervalUnitSeconds: "秒",
