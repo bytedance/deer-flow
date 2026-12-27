@@ -85,6 +85,9 @@ jobs:
       - name: Check every label applied by triage.yml is declared in labels.yml
         run: python scripts/check_label_declarations.py
 
+      - name: Check review-routing dry-run planner
+        run: node --test .github/tests/review-routing.test.cjs
+
   lint-backend:
     needs: changes
     if: needs.changes.outputs.backend == 'true'

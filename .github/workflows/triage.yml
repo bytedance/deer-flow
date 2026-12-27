@@ -57,8 +57,11 @@ jobs:
     concurrency:
       group: triage-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: true
+    outputs:
+      routing_context: ${{ steps.labels.outputs.routing_context }}
     steps:
       - name: Apply PR labels from live state
+        id: labels
         uses: actions/github-script@v8
         with:
           script: |
@@ -99,6 +102,19 @@ jobs:
             const areaLabels = AREA_RULES
               .filter(([, res]) => res.some(re => m(re)))
               .map(([label]) => label);
+
+            // Routing uses the same rules, but also considers old rename paths.
+            // Preserve existing label behavior and bind the report to the live file list.
+            const routingPaths = files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean));
+            const routingAreas = AREA_RULES
+              .filter(([, res]) => res.some(re => routingPaths.some(path => re.test(path))))
+              .map(([label]) => label);
+            const fingerprint = require('node:crypto').createHash('sha256')
+              .update(JSON.stringify(files.map(f => JSON.stringify([f.filename, f.previous_filename || ''])).sort()))
+              .digest('hex');
+            core.setOutput('routing_context', JSON.stringify({
+              head: pr.head?.sha, base: pr.base?.sha, fingerprint, areas: routingAreas,
+            }));
 
             // ---- size: additions+deletions, excluding lockfiles/snapshots ----
             const EXCLUDE_SIZE = /(^|\/)(uv\.lock|pnpm-lock\.yaml|package-lock\.json)$|\.snap$/;
@@ -169,6 +185,39 @@ jobs:
             core.info(`area=[${areaLabels.join(',')}] ${sizeLabel} ${riskLabel} churn=${churn} ` +
               `validation=${desired.has('needs-validation')} ` +
               `(+${toAdd.join(',') || '-'} / -${toRemove.join(',') || '-'})`);
+
+  # ── PR: advisory review routing (read-only, no requests) ───────────────────
+  review-routing-dry-run:
+    # Advisory: a reporting failure must not affect existing triage checks.
+    continue-on-error: true
+    needs: pr-labels
+    if: needs.pr-labels.outputs.routing_context != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Checkout trusted base only
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Plan review routing without sending requests
+        uses: actions/github-script@v8
+        env:
+          ROUTING_CONTEXT: ${{ needs.pr-labels.outputs.routing_context }}
+        with:
+          script: |
+            const { dryRun } = require(process.env.GITHUB_WORKSPACE + '/scripts/review_routing.cjs');
+            const config = require(process.env.GITHUB_WORKSPACE + '/.github/review-routing.json');
+            const result = await dryRun({
+              github, context, core, config,
+              routingContext: JSON.parse(process.env.ROUTING_CONTEXT),
+            });
+            await core.summary.addHeading('Review routing (dry run)')
+              .addCodeBlock(JSON.stringify(result, null, 2), 'json').write();
 
   # ── PR: reviewing label on a maintainer's human review ─────────────────────
   reviewing:

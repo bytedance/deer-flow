@@ -403,7 +403,7 @@ Promise.all([200, 404, 403].map(replay));
     assert result.returncode == 0, result.stderr
 
 
-def replay_area_labels(changes: list[list[str]]) -> list[list[str]]:
+def replay_area_labels(changes: list[list[str | dict]], *, routing: bool = False) -> list[list[str]]:
     """Run the workflow's own ``AREA_RULES`` over each path list, using Node.
 
     The area labels are produced by JavaScript inside the workflow, so a Python
@@ -418,16 +418,17 @@ def replay_area_labels(changes: list[list[str]]) -> list[list[str]]:
             "-e",
             """
 const { readFileSync } = require('node:fs');
-const { script, changes } = JSON.parse(readFileSync(0, 'utf8'));
+const { script, changes, routing } = JSON.parse(readFileSync(0, 'utf8'));
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const applyLabels = new AsyncFunction('github', 'context', 'core', script);
 
 async function replay(paths) {
   const labels = [];
+  let routingAreas;
   const github = {
     paginate: (list) => list(),
     rest: {
-      pulls: { listFiles: () => paths.map(filename => ({ filename })) },
+      pulls: { listFiles: () => paths.map(file => typeof file === "string" ? { filename: file } : file) },
       issues: {
         listLabelsOnIssue: () => [],
         addLabels: (request) => { labels.push(...request.labels); },
@@ -435,14 +436,16 @@ async function replay(paths) {
     },
   };
   const context = { repo: { owner: 'test', repo: 'test' }, payload: { pull_request: { number: 1 }, action: 'synchronize' } };
-  await applyLabels(github, context, { info() {} });
-  return labels.filter(label => label.startsWith('area:'));
+  await applyLabels(github, context, { info() {}, setOutput(name, value) {
+    if (name === "routing_context") routingAreas = JSON.parse(value).areas;
+  } });
+  return routing ? routingAreas : labels.filter(label => label.startsWith('area:'));
 }
 
 Promise.all(changes.map(replay)).then(labels => console.log(JSON.stringify(labels)));
 """,
         ],
-        input=json.dumps({"script": script, "changes": changes}),
+        input=json.dumps({"script": script, "changes": changes, "routing": routing}),
         capture_output=True,
         encoding="utf-8",
         check=False,
@@ -450,3 +453,26 @@ Promise.all(changes.map(replay)).then(labels => console.log(JSON.stringify(label
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
+
+
+def test_review_routing_is_advisory_and_uses_only_trusted_base():
+    jobs = yaml.safe_load(checker.TRIAGE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    routing = jobs["review-routing-dry-run"]
+    assert routing["needs"] == "pr-labels"
+    assert routing["continue-on-error"] is True
+    assert routing["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "issues": "read",
+    }
+    checkout = routing["steps"][0]
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert jobs["pr-labels"]["outputs"]["routing_context"] == "${{ steps.labels.outputs.routing_context }}"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Workflow replay requires Node.js")
+def test_review_routing_includes_old_rename_path_without_changing_labels():
+    changes = [[{"filename": "docs/new.md", "previous_filename": "backend/packages/harness/deerflow/sandbox/old.py"}]]
+    assert replay_area_labels(changes) == [["area:docs"]]
+    assert set(replay_area_labels(changes, routing=True)[0]) == {"area:docs", "area:sandbox"}
