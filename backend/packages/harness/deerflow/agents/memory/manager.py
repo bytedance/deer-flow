@@ -22,9 +22,11 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import os
 import sys
 import threading
+import time
 import weakref
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
@@ -706,11 +708,23 @@ class MemoryManager(BaseModel):
         """
 
     def close(self) -> None:
-        """Release backend resources during graceful process shutdown.
+        """Release backend resources during graceful shutdown or cache disposal.
 
         Backends that own external resources may override this hook. The
         default is intentionally a no-op for lightweight or third-party
         implementations.
+
+        Disposal contract: Gateway graceful shutdown invokes bounded
+        :meth:`shutdown_flush` before ``close()`` on both the active singleton
+        and any cached isolated-snapshot managers. Non-Gateway disposal paths
+        (snapshot replacement in :func:`get_memory_manager`,
+        :func:`close_memory_manager` without ``flush_timeout``,
+        :func:`reset_memory_manager`, and isolated-snapshot GC finalization)
+        invoke ``close()`` directly without ``shutdown_flush()`` so GC and
+        hot-swap paths never block on synchronous LLM calls. Backends that
+        buffer writes should avoid silently discarding committed pending work
+        in ``close()`` (or callers owning an isolated snapshot can pass
+        ``flush_timeout`` to :func:`close_memory_manager` for a bounded drain).
         """
         return None
 
@@ -1524,23 +1538,76 @@ def detach_memory_manager(manager: Any) -> bool:
     return detached
 
 
-def close_memory_manager(*, extensions: LoadedExtensions | None = None) -> bool:
+def detach_isolated_memory_managers(*, exclude: Any = None) -> list[MemoryManager]:
+    """Atomically detach and return all cached isolated-snapshot managers.
+
+    Detaches each entry's weakref finalizer under ``_manager_lock`` so a caller
+    taking ownership for graceful shutdown (bounded ``shutdown_flush`` followed
+    by ``close``) cannot race GC finalization or concurrent disposal into a
+    flush-after-close or double-close. Any entry whose manager is identical to
+    ``exclude`` is left untouched.
+    """
+    detached: list[MemoryManager] = []
+    seen_ids: set[int] = set()
+    deferred: list[MemoryManager] = []
+    with _manager_lock:
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            for snap_id, entry in list(_snapshot_memory_managers.items()):
+                if exclude is not None and entry.manager is exclude:
+                    continue
+                popped = _snapshot_memory_managers.pop(snap_id, None)
+                if popped is None:
+                    continue
+                popped.finalizer.detach()
+                mgr_id = id(popped.manager)
+                if mgr_id not in seen_ids:
+                    seen_ids.add(mgr_id)
+                    detached.append(popped.manager)
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                deferred.extend(_pending_closes)
+                _pending_closes.clear()
+    for pending in deferred:
+        _close_manager_best_effort(pending)
+    return detached
+
+
+def close_memory_manager(
+    *,
+    extensions: LoadedExtensions | None = None,
+    flush_timeout: float | None = None,
+) -> bool:
     """Detach and best-effort close a cached memory manager.
 
     When ``extensions`` is omitted, detaches and closes the process-wide
     singleton cached for the active deployment. When ``extensions`` is
     provided, detaches and closes the manager cached for that snapshot (whether
-    held in the isolated snapshot cache or as the active singleton). Returns
-    ``True`` if a cached manager was detached for disposal.
+    held in the isolated snapshot cache or as the active singleton). When
+    ``flush_timeout`` is a positive finite number, performs a bounded
+    best-effort :meth:`MemoryManager.shutdown_flush` before calling ``close()``;
+    ``0.0`` skips flushing and closes immediately, and invalid values raise
+    ``ValueError`` before mutating any cache. Returns ``True`` if a cached
+    manager was detached for disposal.
     """
     global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    validated_timeout: float | None = None
+    if flush_timeout is not None:
+        if isinstance(flush_timeout, bool) or not isinstance(flush_timeout, (int, float)) or not math.isfinite(flush_timeout) or flush_timeout < 0:
+            raise ValueError(f"flush_timeout must be a finite non-negative number, got {flush_timeout!r}")
+        validated_timeout = float(flush_timeout)
+
     detached: list[MemoryManager] = []
+    detached_ids: set[int] = set()
+    deferred_closes: list[MemoryManager] = []
     disposed_any = False
     with _manager_lock:
         _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
         try:
             if extensions is None:
                 if _memory_manager is not None:
+                    detached_ids.add(id(_memory_manager))
                     detached.append(_memory_manager)
                     _memory_manager = None
                     _memory_manager_extensions = None
@@ -1551,9 +1618,13 @@ def close_memory_manager(*, extensions: LoadedExtensions | None = None) -> bool:
                 if entry is not None and entry.snapshot_ref() is extensions:
                     _snapshot_memory_managers.pop(snap_id, None)
                     entry.finalizer.detach()
-                    detached.append(entry.manager)
+                    if id(entry.manager) not in detached_ids:
+                        detached_ids.add(id(entry.manager))
+                        detached.append(entry.manager)
                 if _memory_manager is not None and _memory_manager_extensions is extensions:
-                    detached.append(_memory_manager)
+                    if id(_memory_manager) not in detached_ids:
+                        detached_ids.add(id(_memory_manager))
+                        detached.append(_memory_manager)
                     _memory_manager = None
                     _memory_manager_extensions = None
                     _memory_judge_signature = None
@@ -1561,10 +1632,33 @@ def close_memory_manager(*, extensions: LoadedExtensions | None = None) -> bool:
         finally:
             _lock_state.depth -= 1
             if _lock_state.depth == 0 and _pending_closes:
-                detached.extend(_pending_closes)
+                deferred_closes.extend(_pending_closes)
                 _pending_closes.clear()
-    for manager in detached:
-        _close_manager_best_effort(manager)
+
+    closed_ids: set[int] = set()
+    try:
+        deadline = (time.monotonic() + validated_timeout) if validated_timeout is not None and validated_timeout > 0.0 else None
+        for manager in detached:
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining > 0.0:
+                    shutdown_flush = getattr(manager, "shutdown_flush", None)
+                    if callable(shutdown_flush):
+                        try:
+                            shutdown_flush(remaining)
+                        except Exception:
+                            logger.warning("Failed to flush memory manager during disposal", exc_info=True)
+            closed_ids.add(id(manager))
+            _close_manager_best_effort(manager)
+    finally:
+        for manager in detached:
+            if id(manager) not in closed_ids:
+                closed_ids.add(id(manager))
+                _close_manager_best_effort(manager)
+        for pending in deferred_closes:
+            if id(pending) not in closed_ids:
+                closed_ids.add(id(pending))
+                _close_manager_best_effort(pending)
     return disposed_any
 
 
@@ -1572,7 +1666,9 @@ def reset_memory_manager() -> None:
     """Clear and best-effort close cached managers and the backend registry.
 
     The next :func:`get_memory_manager` call re-reads the config and re-scans
-    backends. Use this in tests or when switching backends at runtime.
+    backends. Because evicted managers are closed immediately, callers must not
+    retain or reuse manager references obtained before a reset; intended for
+    tests or controlled runtime switches with no active references.
     """
     global _memory_manager, _memory_manager_extensions, _backends_cache, _memory_judge_signature
     detached: list[MemoryManager] = []

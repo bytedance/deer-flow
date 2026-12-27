@@ -1006,3 +1006,101 @@ def test_bind_agent_build_extensions_reuses_isolated_manager_without_closing_pro
         reset_runtime_diagnostics()
         reset_memory_manager()
         reset_loaded_extensions()
+
+
+def test_close_memory_manager_optional_flush_timeout() -> None:
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    from deerflow.agents.memory import close_memory_manager
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    events: dict[str, list[object]] = {"A": [], "B": [], "C": []}
+
+    class _FlushableMem(MemoryManager):
+        tag: str = "?"
+
+        def __init__(self, *, tag: str, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode, tag=tag)
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(tag=str(backend_config.get("tag", "?")), backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def shutdown_flush(self, timeout: float = 30.0) -> bool:
+            events[self.tag].append(("flush", timeout))
+            return True
+
+        def close(self) -> None:
+            events[self.tag].append("close")
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            return _FlushableMem(tag=tag, backend_config=dict(backend_config), mode=mode)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_flush_close", _FlushableMem, factory=_factory)
+        return reg.build()
+
+    snap_b = _build_snapshot("ext-b:install", "B")
+    snap_a = _build_snapshot("ext-a:install", "A")
+    snap_c = _build_snapshot("ext-c:install", "C")
+
+    try:
+        reset_memory_manager()
+        set_memory_config(MemoryConfig(manager_class="ext_flush_close"))
+        set_loaded_extensions(snap_b)
+
+        mgr_b = get_memory_manager()
+        mgr_a = get_memory_manager(extensions=snap_a)
+        mgr_c = get_memory_manager(extensions=snap_c)
+
+        # Default close_memory_manager skips shutdown_flush (non-blocking disposal contract).
+        assert close_memory_manager(extensions=snap_c) is True
+        assert events["C"] == ["close"]
+
+        # Passing flush_timeout drains bounded shutdown_flush before close().
+        assert close_memory_manager(extensions=snap_a, flush_timeout=2.5) is True
+        assert len(events["A"]) == 2
+        assert isinstance(events["A"][0], tuple) and events["A"][0][0] == "flush"
+        assert 0.0 < events["A"][0][1] <= 2.5
+        assert events["A"][1] == "close"
+
+        # Process-global B remains open and untouched; re-fetching A constructs a new instance.
+        assert events["B"] == []
+        assert get_memory_manager() is mgr_b
+        assert get_memory_manager(extensions=snap_a) is not mgr_a
+        assert get_memory_manager(extensions=snap_c) is not mgr_c
+
+        # Invalid flush_timeout fails BEFORE mutating any cache or closing any manager.
+        for bad_timeout in (-1.0, float("nan"), float("inf"), True, "5"):
+            with pytest.raises(ValueError, match="flush_timeout"):
+                close_memory_manager(flush_timeout=bad_timeout)  # type: ignore[arg-type]
+        assert get_memory_manager() is mgr_b
+        assert events["B"] == []
+
+        # flush_timeout=0.0 skips shutdown_flush and closes immediately.
+        mgr_a_2 = get_memory_manager(extensions=snap_a)
+        events["A"].clear()
+        assert close_memory_manager(extensions=snap_a, flush_timeout=0.0) is True
+        assert events["A"] == ["close"]
+        assert get_memory_manager(extensions=snap_a) is not mgr_a_2
+
+        # Active singleton supports flush_timeout and still closes even if shutdown_flush raises.
+        def _boom_flush(_timeout: float) -> bool:
+            events["B"].append("flush_error")
+            raise RuntimeError("flush failed")
+
+        object.__setattr__(mgr_b, "shutdown_flush", _boom_flush)
+        assert close_memory_manager(flush_timeout=1.0) is True
+        assert events["B"] == ["flush_error", "close"]
+        assert get_memory_manager() is not mgr_b
+    finally:
+        reset_memory_manager()
+        reset_loaded_extensions()

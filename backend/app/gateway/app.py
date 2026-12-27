@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import math
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager, suppress
 from typing import Any
@@ -320,25 +322,65 @@ async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]]
 async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
     """Resolve, drain, and close memory within the caller's cancellation shield.
 
-    Backend ``close()`` overrides must be quick or internally bounded: unlike
+    Drains and closes both the active process-wide singleton and any cached
+    isolated-snapshot managers within the shared ``shutdown_flush`` budget.
+    Isolated managers are atomically detached before flushing so concurrent GC
+    finalizers cannot close them mid-flush or double-close them. Backend
+    ``close()`` overrides must be quick or internally bounded: unlike
     ``shutdown_flush``, close has no host timeout and is drained even on cancellation.
     """
     manager = None
+    isolated_managers: list[Any] = []
     try:
         app_cfg: AppConfig = await asyncio.to_thread(get_app_config)
         if app_cfg.memory.enabled:
             from deerflow.agents.memory import get_memory_manager
+            from deerflow.agents.memory.manager import detach_isolated_memory_managers
 
-            manager = await asyncio.to_thread(get_memory_manager)
             flush_timeout = app_cfg.memory.shutdown_flush_timeout_seconds
-            completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
-            if completed:
-                logger.info("Memory queue flush completed within %.1fs", flush_timeout)
-            else:
-                logger.warning(
-                    "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
-                    flush_timeout,
-                )
+            budget = float(flush_timeout) if isinstance(flush_timeout, (int, float)) and not isinstance(flush_timeout, bool) and math.isfinite(flush_timeout) else None
+            deadline = (time.monotonic() + max(0.0, budget)) if budget is not None else None
+            try:
+                manager = await asyncio.to_thread(get_memory_manager)
+            except Exception:
+                logger.exception("Failed to flush memory queue on shutdown")
+
+            # Atomically claim exclusive ownership of any isolated-snapshot
+            # managers BEFORE the primary flush begins so snapshot GC during the
+            # flush window cannot close them out from under shutdown.
+            isolated_managers = await asyncio.to_thread(detach_isolated_memory_managers, exclude=manager)
+
+            if manager is not None:
+                try:
+                    completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
+                    if completed:
+                        logger.info("Memory queue flush completed within %.1fs", flush_timeout)
+                    else:
+                        logger.warning(
+                            "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                            flush_timeout,
+                        )
+                except Exception:
+                    logger.exception("Failed to flush memory queue on shutdown")
+
+            for iso_manager in isolated_managers:
+                remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
+                if remaining <= 0.0:
+                    logger.warning(
+                        "Memory queue flush budget exhausted before flushing isolated backend %s; remaining updates may be lost",
+                        type(iso_manager).__name__,
+                    )
+                    continue
+                try:
+                    completed = await asyncio.to_thread(iso_manager.shutdown_flush, remaining)
+                    if not completed:
+                        logger.warning(
+                            "Isolated memory backend %s queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                            type(iso_manager).__name__,
+                            remaining,
+                        )
+                except Exception:
+                    logger.exception("Failed to flush isolated memory backend %s on shutdown", type(iso_manager).__name__)
     except Exception:
         logger.exception("Failed to flush memory queue on shutdown")
     finally:
@@ -354,6 +396,15 @@ async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
                 await asyncio.to_thread(_detach_and_close)
             except Exception:
                 logger.exception("Failed to close memory backend on shutdown")
+
+        for iso_manager in isolated_managers:
+            iso_close = getattr(iso_manager, "close", None)
+            if not callable(iso_close):
+                continue
+            try:
+                await asyncio.to_thread(iso_close)
+            except Exception:
+                logger.exception("Failed to close isolated memory backend %s on shutdown", type(iso_manager).__name__)
 
 
 async def _run_startup_trash_sweep(app: FastAPI, startup_config) -> None:

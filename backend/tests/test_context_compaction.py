@@ -830,3 +830,167 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
     assert captured["skip_memory_flush"] is expected_skip
     if checkpoint_metadata == {}:
         assert "checkpoint carries no agent binding" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_routes_memory_flush_to_bound_extension_snapshot(monkeypatch):
+    """Manual /compact pre-compaction memory flush must target the run/app snapshot
+    instead of falling back to the process-wide memory manager."""
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    from deerflow.agents.memory import MemoryManager, get_memory_manager, reset_memory_manager
+    from deerflow.agents.middlewares import summarization_middleware as sm_module
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.summarization_config import SummarizationConfig
+    from deerflow.extensions import (
+        ExtensionRegistry,
+        bind_agent_build_extensions,
+        reset_loaded_extensions,
+        set_loaded_extensions,
+    )
+
+    flushes: dict[str, list[str]] = {"A": [], "B": []}
+
+    class _FlushScopedMem(MemoryManager):
+        tag: str = "?"
+
+        def __init__(self, *, tag: str, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode, tag=tag)
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(tag=str(backend_config.get("tag", "?")), backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            flushes[self.tag].append(f"add:{thread_id}")
+
+        def add_nowait(self, thread_id, messages, *, agent_name=None, user_id=None):
+            flushes[self.tag].append(f"flush:{thread_id}")
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+    class _FakeSummaryModel:
+        _llm_type = "fake-chat"
+        profile = {"max_input_tokens": 100000}
+
+        def with_config(self, **_kwargs):
+            return self
+
+        def invoke(self, _messages, config=None):
+            return AIMessage(content="Compact summary")
+
+        async def ainvoke(self, _messages, config=None):
+            return AIMessage(content="Compact summary")
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            return _FlushScopedMem(tag=tag, backend_config=dict(backend_config), mode=mode)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_compact_mem", _FlushScopedMem, factory=_factory)
+        return reg.build()
+
+    snap_a = _build_snapshot("ext-a:install", "A")
+    snap_b = _build_snapshot("ext-b:install", "B")
+    orig_mem = get_memory_config()
+    mem_cfg = MemoryConfig(enabled=True, manager_class="ext_compact_mem")
+    app_cfg = AppConfig(
+        models=[ModelConfig(name="default-model", display_name="Default", use="x:y", model="m")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=mem_cfg,
+        summarization=SummarizationConfig(enabled=True),
+    )
+
+    monkeypatch.setattr(sm_module, "_build_summary_model", lambda _candidates, _cfg: (_FakeSummaryModel(), "default-model"))
+
+    messages = [
+        HumanMessage(content="Remember I use pytest everywhere", id="m1"),
+        AIMessage(content="Noted.", id="m2"),
+        HumanMessage(content="Now let's review the latest diff", id="m3"),
+        AIMessage(content="Sure, let's look.", id="m4"),
+        HumanMessage(content="Latest turn", id="m5"),
+    ]
+    metadata = {CHECKPOINT_AGENT_NAME_METADATA_KEY: DEFAULT_AGENT_NAME_METADATA_VALUE}
+
+    try:
+        reset_memory_manager()
+        set_memory_config(mem_cfg)
+        set_loaded_extensions(snap_b)
+        assert get_memory_manager().tag == "B"
+
+        # 1. Explicit extensions=snap_a routes pre-compaction flush strictly to A.
+        result_explicit = await compact_thread_context(
+            _FakeAccessor({"messages": list(messages)}, metadata=metadata),
+            "thread-explicit",
+            keep=("messages", 1),
+            app_config=app_cfg,
+            user_id="user-1",
+            extensions=snap_a,
+        )
+        assert result_explicit.compacted is True
+
+        # 2. Implicit bind_agent_build_extensions(snap_a) also routes strictly to A.
+        with bind_agent_build_extensions(snap_a):
+            result_bound = await compact_thread_context(
+                _FakeAccessor({"messages": list(messages)}, metadata=metadata),
+                "thread-bound",
+                keep=("messages", 1),
+                app_config=app_cfg,
+                user_id="user-1",
+            )
+        assert result_bound.compacted is True
+
+        assert flushes["B"] == []
+        assert flushes["A"] == ["flush:thread-explicit", "flush:thread-bound"]
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+        reset_loaded_extensions()
+
+
+@pytest.mark.asyncio
+async def test_threads_compact_route_forwards_app_extensions_snapshot(monkeypatch):
+    """POST /api/threads/{id}/compact must pass request.app.state.extensions to compact_thread_context."""
+    from contextlib import asynccontextmanager
+
+    from app.gateway.routers import threads as threads_router
+    from deerflow.extensions import ExtensionRegistry
+    from deerflow.runtime.context_compaction import ThreadCompactionResult
+
+    loaded = ExtensionRegistry().build()
+    captured: dict[str, object] = {}
+
+    @asynccontextmanager
+    async def _noop_reserve(*_args, **_kwargs):
+        yield
+
+    async def _fake_compact(accessor, thread_id, **kwargs):
+        captured["thread_id"] = thread_id
+        captured.update(kwargs)
+        return ThreadCompactionResult(thread_id=thread_id, compacted=True, removed_message_count=2, preserved_message_count=1, summary_updated=True, checkpoint_id="ckpt-2", total_tokens=10)
+
+    monkeypatch.setattr(threads_router, "build_checkpoint_state_mutation_accessor", lambda *_a, **_kw: (object(), {}))
+    monkeypatch.setattr("app.gateway.hitl_approval.reject_new_run_when_approval_pending", AsyncMock())
+    monkeypatch.setattr(threads_router, "reserve_checkpoint_write", _noop_reserve)
+    monkeypatch.setattr(threads_router, "prepare_share_copy_compaction", AsyncMock(return_value=True))
+    monkeypatch.setattr(threads_router, "compact_thread_context", _fake_compact)
+    monkeypatch.setattr(threads_router, "get_effective_user_id", lambda: "u1")
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(extensions=loaded)))
+    body = threads_router.ThreadCompactRequest(force=True)
+    response = await threads_router.compact_thread.__wrapped__("thread-route", body, request)
+
+    assert response.compacted is True
+    assert captured["extensions"] is loaded
+
+    # Absent or non-LoadedExtensions state values must not be forwarded.
+    captured.clear()
+    request_no_ext = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(extensions=object())))
+    response_no_ext = await threads_router.compact_thread.__wrapped__("thread-route", body, request_no_ext)
+    assert response_no_ext.compacted is True
+    assert "extensions" not in captured

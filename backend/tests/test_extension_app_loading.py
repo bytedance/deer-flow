@@ -655,3 +655,220 @@ async def test_gateway_consecutive_lifespans_evict_closed_manager_and_construct_
         set_memory_config(orig_mem)
         reset_memory_manager()
         reset_loaded_extensions()
+
+
+@pytest.mark.asyncio
+async def test_gateway_lifespan_shutdown_flushes_and_closes_isolated_snapshot_managers(monkeypatch) -> None:
+    """Gateway shutdown must drain and close cached isolated-snapshot managers
+    alongside the process-wide singleton within the shared flush timeout budget."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import MemoryManager, get_memory_manager, reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import reset_loaded_extensions, set_loaded_extensions
+
+    events: dict[str, list[object]] = {"primary": [], "isolated": []}
+
+    class _TrackedShutdownMem(MemoryManager):
+        tag: str = "?"
+        closed: bool = False
+
+        def __init__(self, *, tag: str, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode, tag=tag)
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(tag=str(backend_config.get("tag", "?")), backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def warm(self):
+            events[self.tag].append("warm")
+            return True
+
+        def shutdown_flush(self, timeout: float = 30.0) -> bool:
+            assert not self.closed, "shutdown_flush called after close"
+            events[self.tag].append(("flush", timeout))
+            return True
+
+        def close(self) -> None:
+            self.closed = True
+            events[self.tag].append("close")
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            return _TrackedShutdownMem(tag=tag, backend_config=dict(backend_config), mode=mode)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_iso_shutdown", _TrackedShutdownMem, factory=_factory)
+        return reg.build()
+
+    @asynccontextmanager
+    async def _noop_runtime(_app, _cfg):
+        yield
+
+    orig_mem = get_memory_config()
+    snap_primary = _build_snapshot("ext-primary:install", "primary")
+    snap_isolated = _build_snapshot("ext-isolated:install", "isolated")
+    set_loaded_extensions(snap_primary)
+
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=True, manager_class="ext_iso_shutdown", shutdown_flush_timeout_seconds=5.0),
+    )
+    app = app_module.FastAPI()
+    app.state.extensions = snap_primary
+    app.state.extension_diagnostics = []
+    fake_channel_service = MagicMock()
+    fake_channel_service.get_status.return_value = {}
+
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr(app_module, "langgraph_runtime", _noop_runtime)
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+    monkeypatch.setattr(app_module.auth, "close_oidc_service", AsyncMock())
+    monkeypatch.setattr("app.channels.service.start_channel_service", AsyncMock(return_value=fake_channel_service))
+    monkeypatch.setattr("app.channels.service.stop_channel_service", AsyncMock())
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+        async with app_module.lifespan(app):
+            mgr_primary = get_memory_manager()
+            mgr_isolated = get_memory_manager(extensions=snap_isolated)
+            assert mgr_primary.tag == "primary"
+            assert mgr_isolated.tag == "isolated"
+
+        assert events["primary"][0] == "warm"
+        assert isinstance(events["primary"][1], tuple) and events["primary"][1][0] == "flush"
+        assert events["primary"][2] == "close"
+
+        assert len(events["isolated"]) == 2
+        assert isinstance(events["isolated"][0], tuple) and events["isolated"][0][0] == "flush"
+        assert 0.0 < events["isolated"][0][1] <= 5.0
+        assert events["isolated"][1] == "close"
+
+        assert mgr_primary.closed is True
+        assert mgr_isolated.closed is True
+        assert get_memory_manager() is not mgr_primary
+        assert get_memory_manager(extensions=snap_isolated) is not mgr_isolated
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+        reset_loaded_extensions()
+
+
+@pytest.mark.asyncio
+async def test_gateway_shutdown_detaches_isolated_manager_before_primary_flush_preventing_gc_double_close(monkeypatch) -> None:
+    """If an isolated snapshot is garbage-collected while the primary manager's
+    shutdown_flush is running, shutdown must still flush it once and close it
+    exactly once (never flush-after-close or double-close)."""
+    import gc
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import MemoryManager, get_memory_manager, reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import reset_loaded_extensions, set_loaded_extensions
+
+    iso_holder: list[object] = []
+    iso_events: list[str] = []
+
+    class _RaceTestMem(MemoryManager):
+        tag: str = "?"
+        closed: bool = False
+
+        def __init__(self, *, tag: str, backend_config: dict, mode: str = "middleware") -> None:
+            super().__init__(backend_config=backend_config, mode=mode, tag=tag)
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(tag=str(backend_config.get("tag", "?")), backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def shutdown_flush(self, timeout: float = 30.0) -> bool:
+            if self.tag == "primary":
+                # Drop the last strong reference to the isolated snapshot mid-flush and force GC.
+                iso_holder.clear()
+                gc.collect()
+            else:
+                assert not self.closed, "isolated manager was closed by GC before shutdown_flush ran"
+                iso_events.append("flush")
+            return True
+
+        def close(self) -> None:
+            if self.tag == "isolated":
+                assert not self.closed, "isolated manager was double-closed"
+                iso_events.append("close")
+            self.closed = True
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            return _RaceTestMem(tag=tag, backend_config=dict(backend_config), mode=mode)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_gc_race", _RaceTestMem, factory=_factory)
+        return reg.build()
+
+    @asynccontextmanager
+    async def _noop_runtime(_app, _cfg):
+        yield
+
+    orig_mem = get_memory_config()
+    snap_primary = _build_snapshot("ext-primary:install", "primary")
+    iso_holder.append(_build_snapshot("ext-isolated:install", "isolated"))
+    set_loaded_extensions(snap_primary)
+
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=True, manager_class="ext_gc_race", shutdown_flush_timeout_seconds=5.0),
+    )
+    app = app_module.FastAPI()
+    app.state.extensions = snap_primary
+    app.state.extension_diagnostics = []
+    fake_channel_service = MagicMock()
+    fake_channel_service.get_status.return_value = {}
+
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr(app_module, "langgraph_runtime", _noop_runtime)
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+    monkeypatch.setattr(app_module.auth, "close_oidc_service", AsyncMock())
+    monkeypatch.setattr("app.channels.service.start_channel_service", AsyncMock(return_value=fake_channel_service))
+    monkeypatch.setattr("app.channels.service.stop_channel_service", AsyncMock())
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+        async with app_module.lifespan(app):
+            get_memory_manager(extensions=iso_holder[0])
+        assert iso_events == ["flush", "close"]
+    finally:
+        iso_holder.clear()
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+        reset_loaded_extensions()

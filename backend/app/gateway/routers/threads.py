@@ -72,6 +72,7 @@ from deerflow.agents.thread_state import THREAD_STATE_REDUCER_FIELDS
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
+from deerflow.extensions import LoadedExtensions
 from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError
 from deerflow.runtime import ThreadOperationKind, serialize_channel_values_for_api
@@ -2022,6 +2023,7 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
             # Migrate an older share copy under this reservation before its
             # copied turns can reach the memory flush.
             memory_flush = await prepare_share_copy_compaction(request, thread_id, accessor, read_config, as_node="manual_compaction", metadata_timeout=_THREAD_METADATA_SETUP_TIMEOUT_SECONDS)
+            app_extensions = getattr(request.app.state, "extensions", None)
             result = await compact_thread_context(
                 accessor,
                 thread_id,
@@ -2031,6 +2033,7 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
                 agent_name=body.agent_name,
                 model_name=body.model_name,
                 memory_flush=memory_flush,
+                **({"extensions": app_extensions} if isinstance(app_extensions, LoadedExtensions) else {}),
             )
     except ConflictError:
         raise HTTPException(status_code=409, detail="Thread has a run in flight. Compact after the run finishes.") from None
