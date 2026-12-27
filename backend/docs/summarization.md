@@ -273,6 +273,10 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Avoid repeating completed actions
 - Return only the extracted context
 - Preserve current user requirements, literal approval phrases, conditions for acting, and later revisions
+- Label retained decisions, preferences and recommendations inline in every section. For example, `[tool result] Recommended B` records a suggestion. Only an explicit user choice warrants `[user message] Chose B`.
+- Carry the labels forward when summarizing again. Use `[source unclear]` when the source cannot be established, including from an older or shortened summary.
+
+These labels describe conversation history, not authorization. A custom `summary_prompt` replaces the built-in prompt, including these instructions.
 
 ## How It Works
 
@@ -296,11 +300,14 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Uses approximate token counting based on character count
 - For Anthropic models: ~3.3 characters per token
 - For other models: Uses LangChain's default estimation
-- For `VllmChatModel` using Chat Completions: History and token-based retention
-  estimates include the assistant reasoning replayed to vLLM. A non-null `reasoning` field takes
-  precedence over `reasoning_content`, including when it is empty. This applies
-  to both automatic and manual compaction. The estimate is approximate and
-  leaves the summary prompt and its trimming budget unchanged.
+- For Chat Completions, automatic and manual compaction include replayed
+  reasoning in the history and token-based retention estimates. The DeepSeek,
+  MiMo, MiniMax and StepFun patched adapters replay only `reasoning_content`.
+  With `VllmChatModel`, a non-null `reasoning` takes precedence over
+  `reasoning_content`, even when empty. A LangChain v1 reasoning block is
+  excluded from the estimate because Chat Completions drops it before replay.
+  If bound model options select the Responses API, no Chat Completions replay
+  cost is added. The summary prompt and its trimming budget stay unchanged.
 - Can be customized with a custom `token_counter` function
 
 ### Message Preservation

@@ -474,7 +474,7 @@ class CoordinationWorkers:
 
         event = await self.repo.wakeup_event(owner, task_id, event_key)
         if event is None:
-            await self.repo.suppress_wakeup(owner, task_id, event_key, attempt)
+            # A resume can still roll back. Only reconciliation retires stale events under the tree lock.
             return
         task = await self.repo.get(owner, task_id)
         waiting_for_input = event["event"] == "waiting_for_input"
@@ -545,7 +545,9 @@ class CoordinationWorkers:
                     # Recovery keeps an accepted reply across a temporary delete reservation or grant
                     # rotation. Direct rejections and stale replies roll back for an explicit retry.
                     if not (recovering and (str(exc) == PARENT_DELETING or await self._refresh_rotated_authority(owner, task_id, grant_id) is not None)):
-                        if not await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                        if await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                            self._recovery_wakeup.set()
+                        else:
                             logger.warning(
                                 "Declined rollback of unadmitted resume execution %s for task %s after %s rejection",
                                 execution["id"],
