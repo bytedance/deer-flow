@@ -5,6 +5,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   type RenderOptions,
   screen,
   waitFor,
@@ -23,6 +24,7 @@ import {
   buildComposerDraftKey,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
+import { useThreadTokenUsage } from "@/core/threads/hooks";
 
 rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
@@ -127,6 +129,7 @@ function renderComposer({
   });
   return {
     ...rendered,
+    queryClient,
     waitForConfig: () =>
       waitFor(() =>
         expect(queryClient.getQueryData(["suggestionsConfig"])).toMatchObject({
@@ -593,6 +596,101 @@ describe("InputBox follow-up suggestions", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(textarea.value).toBe(text);
   });
+});
+
+describe("InputBox /compact usage refresh", () => {
+  it.each([
+    { compacted: false, pendingRead: "initial", refreshed: false },
+    { compacted: false, pendingRead: "ordinary", refreshed: false },
+    { compacted: false, pendingRead: "ordinary", refreshed: true },
+    { compacted: false, pendingRead: "overlap", refreshed: false },
+    { compacted: true, pendingRead: "initial", refreshed: false },
+    { compacted: true, pendingRead: "initial", refreshed: true },
+    { compacted: true, pendingRead: "ordinary", refreshed: false },
+    { compacted: true, pendingRead: "overlap", refreshed: false },
+    { compacted: true, pendingRead: "overlap", refreshed: true },
+  ])(
+    "keeps totals and expires only obsolete context (compacted=$compacted, pending=$pendingRead, refreshed=$refreshed)",
+    async ({ compacted, pendingRead, refreshed }) => {
+      const initial = pendingRead === "initial";
+      const overlap = pendingRead === "overlap";
+      const context = {
+        token_count: 1000,
+        max_context_tokens: 4000,
+        percentage: 25,
+      };
+      const usage = (total: number, percentage = 25) =>
+        Response.json({
+          thread_id: "thread-1",
+          total_tokens: total,
+          context_usage: { ...context, percentage },
+        });
+      const pending = deferred<Response>();
+      const older = deferred<Response>();
+      const replies = [
+        ...(initial ? [] : [usage(100)]),
+        ...(overlap ? [older.promise] : []),
+        pending.promise,
+        ...(initial && !compacted
+          ? []
+          : [refreshed ? usage(192, 10) : new Response(null, { status: 503 })]),
+        usage(201, 12),
+      ];
+      const fetchMock = mockCommandRequests();
+      const fallback = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        if (url.endsWith("/token-usage")) return replies.shift()!;
+        if (url.endsWith("/compact")) return Response.json({ compacted });
+        return fallback(input, init);
+      });
+      const { container, queryClient } = renderComposer({ onSubmit: rs.fn() });
+      const { result } = renderHook(() => useThreadTokenUsage("thread-1"), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClient}>
+            {children}
+          </QueryClientProvider>
+        ),
+      });
+      if (!initial)
+        await waitFor(() =>
+          expect(result.current.data?.total_tokens).toBe(100),
+        );
+      if (overlap) void result.current.refetch();
+      const read = initial ? undefined : result.current.refetch();
+      submitForm(container, "/compact");
+      await waitFor(() => {
+        expect(container.querySelector("textarea")?.value).toBe("");
+        expect(replies).toHaveLength(1);
+      });
+      if (refreshed) {
+        await waitFor(() =>
+          expect(result.current.data?.total_tokens).toBe(192),
+        );
+      } else if (compacted && !initial) {
+        await waitFor(() =>
+          expect(result.current.data?.context_usage).toBeNull(),
+        );
+      }
+      await act(async () => {
+        pending.resolve(usage(144));
+        await read;
+        older.resolve(usage(110));
+      });
+      await waitFor(() =>
+        expect(result.current.data?.total_tokens).toBe(refreshed ? 192 : 144),
+      );
+      expect(result.current.data?.context_usage?.percentage).toBe(
+        refreshed ? 10 : compacted ? undefined : 25,
+      );
+      await act(async () => {
+        await result.current.refetch();
+      });
+      await waitFor(() =>
+        expect(result.current.data?.context_usage?.percentage).toBe(12),
+      );
+    },
+  );
 });
 
 describe("InputBox send gating (runs:create)", () => {

@@ -2083,38 +2083,112 @@ export function invalidateStoppedThreadCaches(
   client: QueryClient,
   threadId: string | null | undefined,
   isMock = false,
+  source: "completion" | "refresh" = "completion",
 ) {
   invalidateStoppedThreadViews(client, threadId, isMock);
-  if (threadId && !isMock) void refreshSettledUsage(client, threadId);
+  if (threadId && !isMock) void refreshSettledUsage(client, threadId, source);
 }
 
 export const STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS = 1500;
 
+function usageQuery(client: QueryClient, threadId: string | undefined) {
+  return client
+    .getQueryCache()
+    .find({ queryKey: threadTokenUsageQueryKey(threadId) });
+}
+
+// The query owns overlapping requests, even across changes of observer.
+type UsageReads = {
+  pending: Set<AbortController>;
+  zeros?: WeakSet<object>;
+  checkpoint: number;
+};
+const usageReads = new WeakMap<Query, UsageReads>();
+
+function readsFor(query: Query): UsageReads {
+  let reads = usageReads.get(query);
+  if (!reads) {
+    reads = { pending: new Set(), checkpoint: 0 };
+    usageReads.set(query, reads);
+  }
+  return reads;
+}
+
+function startSettlement(query: Query) {
+  // Only reads started after completion can confirm a tracked zero.
+  readsFor(query).zeros ??= new WeakSet();
+}
+
+async function readSettledUsage(
+  query: Query | undefined,
+  threadId: string,
+  signal: AbortSignal,
+) {
+  const reads = query && readsFor(query);
+  const { zeros, checkpoint } = reads ?? {};
+  const usage = await fetchThreadTokenUsage(threadId, { signal });
+  if (usage && usage.thread_id !== threadId)
+    throw new Error("Mismatched thread usage");
+  if (usage?.context_usage && reads?.checkpoint !== checkpoint)
+    usage.context_usage = null;
+  if (usage?.total_tokens === 0) zeros?.add(usage);
+  return usage;
+}
+
+export function refreshUsageAfterCompaction(
+  client: QueryClient,
+  threadId: string,
+  compacted: boolean,
+) {
+  const query = usageQuery(client, threadId);
+  if (compacted && query) {
+    // A checkpoint write expires the context stamp but leaves cumulative
+    // usage valid, including totals still on their way from the Gateway.
+    const reads = readsFor(query);
+    reads.checkpoint++;
+    client.setQueryData<ThreadTokenUsageResponse | null>(
+      threadTokenUsageQueryKey(threadId),
+      (previous) => {
+        if (!previous?.context_usage) return;
+        const cleared = { ...previous, context_usage: null };
+        if (reads.zeros?.has(previous)) reads.zeros.add(cleared);
+        return cleared;
+      },
+    );
+  }
+  return refreshSettledUsage(
+    client,
+    threadId,
+    compacted ? "compacted" : "refresh",
+  );
+}
+
 // React Query normally owns the read. On overlap a refetch would cancel a
 // warm request or join a stalled first load. Keep the older answer usable
 // until a later request actually succeeds.
-const pendingUsageReads = new WeakMap<Query, Set<AbortController>>();
-
 async function refreshSettledUsage(
   client: QueryClient,
   threadId: string,
-  final = false,
+  source: "completion" | "final" | "refresh" | "compacted",
 ) {
   const queryKey = threadTokenUsageQueryKey(threadId);
   const filters = { queryKey, exact: true };
   const cache = client.getQueryCache();
   const query = cache.find(filters);
+  if (query && source === "completion") startSettlement(query);
+  // An initial GET can predate a checkpoint write or miss the final update.
+  // In either case joining it would swallow the only fresh read.
+  const needsFreshRead = source === "final" || source === "compacted";
   if (
     !query?.isActive() ||
     query.state.fetchStatus !== "fetching" ||
-    (!final && query.state.data === undefined)
+    (!needsFreshRead && query.state.data === undefined)
   ) {
     return client.invalidateQueries(filters);
   }
 
   const original = query.promise;
-  const reads = pendingUsageReads.get(query) ?? new Set<AbortController>();
-  pendingUsageReads.set(query, reads);
+  const reads = readsFor(query).pending;
   const read = new AbortController();
   reads.add(read);
   const unsubscribe = cache.subscribe((event) => {
@@ -2130,15 +2204,10 @@ async function refreshSettledUsage(
       read.abort();
   });
   try {
-    const usage = await fetchThreadTokenUsage(threadId, {
-      signal: read.signal,
-    }).catch(() => undefined);
-    if (
-      read.signal.aborted ||
-      usage === undefined ||
-      (usage && usage.thread_id !== threadId)
-    )
-      return;
+    const usage = await readSettledUsage(query, threadId, read.signal).catch(
+      () => undefined,
+    );
+    if (read.signal.aborted || usage === undefined) return;
     // A newer read can still be pending when this one finishes.
     for (const older of reads) {
       if (older === read) break;
@@ -2162,16 +2231,15 @@ function scheduleFinalRefresh(
   threadId: string,
   source: "stop" | "stream",
 ) {
-  const query = client
-    .getQueryCache()
-    .find({ queryKey: threadTokenUsageQueryKey(threadId) });
+  const query = usageQuery(client, threadId);
   if (!query) return;
+  startSettlement(query);
   const pending = finalRefreshes.get(query);
   if (pending) clearTimeout(pending.timer);
   const stopped = source === "stop" || pending?.stopped === true;
   const timer = setTimeout(() => {
     finalRefreshes.delete(query);
-    if (query.isActive()) void refreshSettledUsage(client, threadId, true);
+    if (query.isActive()) void refreshSettledUsage(client, threadId, "final");
   }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
   finalRefreshes.set(query, { timer, stopped });
   if (stopped) return;
@@ -2881,7 +2949,12 @@ export function useThreadStream({
         localTurnAnchorRef.current = null;
         tasksRef.current = {};
         setTasks({});
-        invalidateStoppedThreadCaches(queryClient, threadIdRef.current, isMock);
+        invalidateStoppedThreadCaches(
+          queryClient,
+          threadIdRef.current,
+          isMock,
+          "refresh",
+        );
         toast.warning(t.conversation.streamReplayGap);
         return;
       }
@@ -2946,7 +3019,7 @@ export function useThreadStream({
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadIdRef.current),
         });
-        void refreshSettledUsage(queryClient, threadIdRef.current);
+        void refreshSettledUsage(queryClient, threadIdRef.current, "refresh");
       }
     },
     onFinish(state, run) {
@@ -3260,7 +3333,12 @@ export function useThreadStream({
       (endedRunIds.length > 0 ||
         (previousRunId !== null && previousRunId !== knownActiveRunId))
     ) {
-      invalidateStoppedThreadCaches(queryClient, onStreamThreadId, isMock);
+      invalidateStoppedThreadCaches(
+        queryClient,
+        onStreamThreadId,
+        isMock,
+        "refresh",
+      );
     }
   }, [
     isMock,
@@ -3997,7 +4075,7 @@ export function useThreadStream({
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadId),
         });
-        void refreshSettledUsage(queryClient, threadId);
+        void refreshSettledUsage(queryClient, threadId, "completion");
         return true;
       } catch (error) {
         setOptimisticMessages([]);
@@ -4950,8 +5028,10 @@ export function useThreadTokenUsage(
       if (!threadId) {
         return null;
       }
-      return fetchThreadTokenUsage(threadId, { signal });
+      return readSettledUsage(usageQuery(client, threadId), threadId, signal);
     },
+    // Identical payloads from different turns have different provenance.
+    structuralSharing: false,
     enabled: enabled && Boolean(threadId),
     retry: false,
     refetchOnWindowFocus: false,
@@ -4964,7 +5044,8 @@ export function useThreadTokenUsage(
     data,
     // Opening the context ring must not cancel a pending settlement.
     refetch: () => {
-      if (threadId && enabled) return refreshSettledUsage(client, threadId);
+      if (threadId && enabled)
+        return refreshSettledUsage(client, threadId, "refresh");
     },
   };
 }
@@ -5015,6 +5096,8 @@ export function useActiveThreadTokenUsage(
       if (!observed) {
         polled.current = activeId;
         setTrackedThread(undefined);
+        const query = usageQuery(queryClient, threadId);
+        if (query) readsFor(query).zeros = undefined;
       }
       // A failed poll invalidates the live number, not an earlier confirmation
       // that this run is tracked. Hiding the number also stops only the poll.
@@ -5027,9 +5110,22 @@ export function useActiveThreadTokenUsage(
     setTrackedThread(undefined);
   }, [activeId, active.data, current, queryClient, streaming, threadId]);
 
-  // Only a tracked turn can distinguish a settled zero from missing usage.
-  if (!streaming && threadId && trackedThread === threadId)
-    return settled ?? null;
+  if (
+    !streaming &&
+    threadId &&
+    trackedThread === threadId &&
+    settled?.totalTokens === 0
+  ) {
+    const query = usageQuery(queryClient, threadId);
+    const data = query?.state.data;
+    if (
+      query &&
+      data &&
+      typeof data === "object" &&
+      usageReads.get(query)?.zeros?.has(data)
+    )
+      return settled;
+  }
   // A cached result (including data retained on error) can belong to an earlier run.
   return current ? active.data : null;
 }

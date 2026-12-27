@@ -5,7 +5,7 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, render, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
 import { TokenUsageIndicator } from "@/components/workspace/token-usage-indicator";
@@ -271,6 +271,16 @@ function mountUsage(show = true) {
     active: () => requests.filter((r) => r.active).at(-1)!,
     check: (total: number | string) =>
       expect(getByRole("button").textContent).toBe("Tokens" + total),
+    checkMenu: async (total: number) => {
+      fireEvent.keyDown(getByRole("button"), { key: "Enter", code: "Enter" });
+      await tick(10);
+      const counters = getByRole("menu").querySelectorAll(".font-mono");
+      expect(Array.from(counters, (node) => node.textContent)).toEqual([
+        String(total),
+        "0",
+        String(total),
+      ]);
+    },
     stop: () => stopThreadAndInvalidateCaches(client, () => undefined, "A"),
     notify: () => invalidateStoppedThreadCaches(client, "A"),
     finish: async () => {
@@ -639,6 +649,64 @@ test("active usage follows visibility and ignores late responses after switching
     rs.unstubAllGlobals();
     rs.useRealTimers();
   }
+});
+
+test.each([
+  ["failed", 68],
+  ["late history", 68],
+  ["foreign", 68],
+  ["immediate", 0],
+  ["delayed", 0],
+  ["manual", 0],
+] as const)(
+  "only a current settlement confirms a cached zero (%s)",
+  async (source, total) => {
+    const view = mountUsage();
+    view.first.reply(0);
+    view.active().reply(160, 200, true);
+    await view.tick();
+    view.check(160);
+    if (source === "late history") void view.refetch();
+    const prior = view.latest();
+    if (source === "delayed") await view.stop();
+    else view.notify();
+    const immediate = view.latest();
+    expect(immediate).not.toBe(prior);
+    immediate.reply(0, source === "immediate" ? 200 : 503);
+    await view.tick();
+    const final = await view.finish();
+    view.check(source === "immediate" ? 0 : 68);
+    if (source === "foreign") final.reply(0, 200, undefined, "B");
+    else final.reply(0, source === "delayed" ? 200 : 503);
+    await view.tick();
+    if (source === "late history") prior.reply(0);
+    if (source === "manual") {
+      void view.refetch();
+      view.latest().reply(0);
+    }
+    await view.tick();
+    view.check(total);
+    await view.checkMenu(total);
+  },
+);
+
+test("a late zero from the previous turn cannot settle the next one", async () => {
+  const view = mountUsage();
+  view.first.reply(0);
+  view.active().reply(160);
+  await view.tick();
+  const previous = await view.finish();
+  view.update(true);
+  view.active().reply(208);
+  await view.tick();
+  view.check(208);
+  view.notify();
+  view.latest().reply(null, 503);
+  const final = await view.finish();
+  final.reply(null, 503);
+  previous.reply(0);
+  await view.tick();
+  view.check(68);
 });
 
 rs.mock("@langchain/langgraph-sdk/react", () => ({

@@ -134,12 +134,12 @@ import {
   type ComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
-import type { SendMessageOptions } from "@/core/threads/hooks";
-import type { RunInputMode } from "@/core/threads/run-inputs";
 import {
-  threadTokenUsageQueryKey,
-  type ContextUsageBreakdown,
-} from "@/core/threads/token-usage";
+  refreshUsageAfterCompaction,
+  type SendMessageOptions,
+} from "@/core/threads/hooks";
+import type { RunInputMode } from "@/core/threads/run-inputs";
+import type { ContextUsageBreakdown } from "@/core/threads/token-usage";
 import { textOfMessage } from "@/core/threads/utils";
 import {
   formatUploadSize,
@@ -1590,9 +1590,7 @@ export function InputBox({
       promptHistoryDraftRef.current = "";
 
       void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
-      void queryClient.invalidateQueries({
-        queryKey: threadTokenUsageQueryKey(threadId),
-      });
+      void refreshUsageAfterCompaction(queryClient, threadId, result.compacted);
 
       if (result.compacted) {
         toast.success(t.inputBox.compactSuccess);
