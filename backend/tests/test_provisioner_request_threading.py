@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +47,8 @@ def test_provisioner_reports_crash_loop_for_named_sandbox_container(monkeypatch,
         status=SimpleNamespace(phase=phase, container_statuses=[status]),
     )
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda _id: "http://sandbox.test")
+    core.read_namespaced_service.return_value = _node_port_service("test")
+    core.read_namespaced_service.return_value.metadata.annotations = {"deer-flow/pod-uid": "pod-generation"}
     provisioner_result = provisioner_module.get_sandbox("test")
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: SimpleNamespace(status_code=200, ok=True, json=provisioner_result.model_dump))
 
@@ -57,11 +59,9 @@ def test_presence_checks_pod_without_requiring_service_or_access_url(monkeypatch
     core = MagicMock()
     core.read_namespaced_pod.return_value = SimpleNamespace(metadata=SimpleNamespace(uid="pod-generation"), status=SimpleNamespace(phase="Pending"))
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    access_url = MagicMock(side_effect=AssertionError("Service readiness cannot attest Pod absence"))
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", access_url)
 
     assert provisioner_module.sandbox_presence("sandbox-id").model_dump() == {"sandbox_id": "sandbox-id", "exists": True, "container_id": "pod-generation"}
-    access_url.assert_not_called()
+    core.read_namespaced_service.assert_not_called()
     core.read_namespaced_pod.assert_called_once_with("sandbox-sandbox-id", provisioner_module.K8S_NAMESPACE)
 
 
@@ -222,6 +222,41 @@ def test_sandbox_capability_allowlist_matches_local_docker_backend(provisioner_m
 
     assert docker_caps, "no --cap-add flags found in local_backend.py; update this guard's extraction"
     assert pod_caps == docker_caps, f"provisioner allowlist {sorted(pod_caps)} drifted from local Docker allowlist {sorted(docker_caps)}"
+
+
+@pytest.mark.parametrize(
+    ("delay", "period", "expected_delay", "expected_period"),
+    [(None, None, 5, 5), ("0", None, 0, 5), (None, "2", 5, 2), ("1", "1", 1, 1)],
+)
+def test_sandbox_readiness_timing(monkeypatch, request, delay, period, expected_delay, expected_period):
+    for key, value in (("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", delay), ("SANDBOX_READINESS_PERIOD_SECONDS", period)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", "9090")
+    module = request.getfixturevalue("provisioner_module")
+    spec = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_pod("sandbox-1", "thread-1"))["spec"]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    probe = {"httpGet": {"path": "/v1/sandbox", "port": 9090}, "timeoutSeconds": 3, "failureThreshold": 3}
+    assert sandbox["readinessProbe"] == {**probe, "initialDelaySeconds": expected_delay, "periodSeconds": expected_period}
+    assert sandbox["livenessProbe"] == {**probe, "initialDelaySeconds": 10, "periodSeconds": 10}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", "-1"),
+        ("SANDBOX_READINESS_INITIAL_DELAY_SECONDS", ""),
+        ("SANDBOX_READINESS_PERIOD_SECONDS", "0"),
+        ("SANDBOX_READINESS_PERIOD_SECONDS", "1.5"),
+        ("SANDBOX_READINESS_PERIOD_SECONDS", "2147483648"),
+    ],
+)
+def test_invalid_sandbox_readiness_rejected_at_startup(monkeypatch, request, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=name):
+        request.getfixturevalue("provisioner_module")
 
 
 @pytest.mark.parametrize("port", ["1", "80", "1023"])
@@ -404,8 +439,7 @@ def test_bash_capacity_already_exists_race_reads_winning_pod(monkeypatch, provis
     monkeypatch.setattr(provisioner_module, "core_v1", core)
     # First observation misses the existing Service. The Pod creation loses
     # to a peer's default-capacity Pod, so requested capacity is not evidence.
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     with pytest.raises(provisioner_module.HTTPException) as error:
         provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(sandbox_id="sandbox-existing", max_bash_sessions=72))
@@ -420,7 +454,6 @@ def test_service_failure_after_pod_already_exists_keeps_concurrent_creators_pod(
     # concurrent creator (409), then the Service create fails for an unrelated
     # reason. The Pod belongs to the winner; rolling it back would tear down
     # a sandbox another Gateway is waiting on.
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500)))
     delete_pod = MagicMock()
@@ -436,7 +469,6 @@ def test_service_failure_after_pod_already_exists_keeps_concurrent_creators_pod(
 def test_pod_creation_failure_reports_without_rollback(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=500)))
     create_service = MagicMock()
     monkeypatch.setattr(core, "create_namespaced_service", create_service)
@@ -454,7 +486,6 @@ def test_pod_creation_failure_reports_without_rollback(monkeypatch, provisioner_
 def test_service_failure_rolls_back_the_pod_this_request_created(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500)))
     delete_pod = MagicMock()
     monkeypatch.setattr(core, "delete_namespaced_pod", delete_pod)
@@ -474,7 +505,7 @@ def test_service_failure_rolls_back_the_pod_this_request_created(monkeypatch, pr
 def test_service_failure_keeps_pod_and_original_error_when_absence_check_transports(monkeypatch, provisioner_module, caplog):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
+    monkeypatch.setattr(provisioner_module, "_read_service_endpoint", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500, reason="service broke")))
     # A read timeout surfaces as a urllib3 transport error, not an ApiException.
     transport_error = urllib3.exceptions.MaxRetryError(None, "/services/sandbox-sandbox-transport-svc", "read timed out")
@@ -494,8 +525,7 @@ def test_service_failure_keeps_pod_and_original_error_when_absence_check_transpo
 def test_pod_race_adoption_marks_the_pod_before_reporting_running(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_response = provisioner_module._sandbox_response
 
@@ -533,9 +563,9 @@ def test_pod_race_pre_adoption_keeps_the_pod_when_a_rollback_runs_during_the_url
         # the rollback keeps the Pod.
         marks_seen_during_wait.append(dict(core.pod_annotations.get("sandbox-existing", {})))
         provisioner_module._delete_pod_unless_adopted("sandbox-existing", expected_uid="pod-sandbox-existing-0")
-        return "http://sandbox"
+        return _node_port_service("sandbox-existing"), "http://sandbox"
 
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", access_url)
+    monkeypatch.setattr(provisioner_module, "_read_service_endpoint", access_url)
     response = provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(sandbox_id="sandbox-existing"))
     assert response.status == "Running"
     assert core.deleted_pods == []
@@ -547,8 +577,7 @@ def test_pod_race_pre_adoption_keeps_the_pod_when_a_rollback_runs_during_the_url
 def test_pod_race_pre_adoption_failure_does_not_block_the_final_adoption(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_patch = core.patch_namespaced_pod
     patch_calls = 0
@@ -572,8 +601,7 @@ def test_pod_race_pre_adoption_failure_does_not_block_the_final_adoption(monkeyp
 def test_pod_race_pre_adoption_read_failure_does_not_block_the_final_adoption(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_read = core.read_namespaced_pod
     read_calls = 0
@@ -597,8 +625,7 @@ def test_pod_race_pre_adoption_read_failure_does_not_block_the_final_adoption(mo
 def test_pod_race_pre_adoption_read_transport_error_does_not_block_the_final_adoption(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_read = core.read_namespaced_pod
     read_calls = 0
@@ -622,8 +649,7 @@ def test_pod_race_pre_adoption_read_transport_error_does_not_block_the_final_ado
 def test_pod_race_pre_adoption_patch_transport_error_does_not_block_the_final_adoption(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_patch = core.patch_namespaced_pod
     patch_calls = 0
@@ -647,8 +673,7 @@ def test_pod_race_pre_adoption_patch_transport_error_does_not_block_the_final_ad
 def test_adoption_mark_failure_reports_instead_of_running(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     monkeypatch.setattr(core, "patch_namespaced_pod", MagicMock(side_effect=ApiException(status=404, reason="gone")))
     with pytest.raises(provisioner_module.HTTPException) as error:
@@ -754,8 +779,7 @@ def test_fast_path_mark_preserves_other_annotations(monkeypatch, provisioner_mod
 def test_pod_race_adoption_does_not_report_a_terminating_pod_without_requirements(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     # No capacity requirement is sent, so _sandbox_response returns the phase
     # as data instead of raising. A create still must not report it as ready.
@@ -770,8 +794,7 @@ def test_pod_race_adoption_does_not_report_a_terminating_pod_without_requirement
 def test_pod_race_adoption_does_not_report_running_when_the_pod_started_terminating(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_response = provisioner_module._sandbox_response
 
@@ -790,8 +813,7 @@ def test_pod_race_adoption_does_not_report_running_when_the_pod_started_terminat
 def test_pod_race_adoption_does_not_report_running_when_the_pod_was_replaced(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     original_response = provisioner_module._sandbox_response
 
@@ -865,7 +887,6 @@ def test_fast_path_adoption_mark_failure_reports_instead_of_running(monkeypatch,
 def test_rollback_keeps_pod_adopted_after_its_read_before_the_delete(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500)))
     original_delete = core.delete_namespaced_pod
 
@@ -886,7 +907,6 @@ def test_rollback_keeps_pod_adopted_after_its_read_before_the_delete(monkeypatch
 def test_rollback_keeps_pod_when_adoption_lands_before_its_read(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500)))
     original_read = core.read_namespaced_pod
 
@@ -909,7 +929,6 @@ def test_rollback_keeps_pod_when_adoption_lands_before_its_read(monkeypatch, pro
 def test_rollback_delete_transport_error_keeps_original_service_error(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500, reason="service broke")))
     transport_error = urllib3.exceptions.MaxRetryError(None, "/pods/sandbox-sandbox-delete-transport", "timed out")
     monkeypatch.setattr(core, "delete_namespaced_pod", MagicMock(side_effect=transport_error))
@@ -1044,7 +1063,7 @@ def test_create_sweep_skips_the_requested_sandbox(monkeypatch, provisioner_modul
 def test_service_failure_keeps_pod_when_service_committed_despite_the_error(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
+    core.ready_after_service_reads["sandbox-svc-committed"] = 2
     # The Service write commits even though the create call reports an error.
     # A peer can already serve this Pod through it, so it must not be rolled
     # back.
@@ -1062,7 +1081,7 @@ def test_service_failure_keeps_pod_when_service_committed_despite_the_error(monk
 def test_service_failure_keeps_pod_when_service_state_is_unknown(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: None)
+    monkeypatch.setattr(provisioner_module, "_read_service_endpoint", lambda *_a, **_kw: None)
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=500)))
     # The read-back also fails, so absence cannot be confirmed.
     monkeypatch.setattr(core, "read_namespaced_service", MagicMock(side_effect=ApiException(status=500)))
@@ -1078,8 +1097,7 @@ def test_service_failure_keeps_pod_when_service_state_is_unknown(monkeypatch, pr
 def test_double_already_exists_race_reads_winner_without_rollback(monkeypatch, provisioner_module):
     core = _RecordingCoreV1(event_loop_thread_id=-1)
     monkeypatch.setattr(provisioner_module, "core_v1", core)
-    reads = iter([None, "http://sandbox"])
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: next(reads))
+    core.ready_after_service_reads["sandbox-existing"] = 2
     monkeypatch.setattr(core, "create_namespaced_pod", MagicMock(side_effect=ApiException(status=409)))
     monkeypatch.setattr(core, "create_namespaced_service", MagicMock(side_effect=ApiException(status=409)))
     delete_pod = MagicMock()
@@ -1088,6 +1106,117 @@ def test_double_already_exists_race_reads_winner_without_rollback(monkeypatch, p
     assert response.status == "Running"
     assert core.created_pods == []
     delete_pod.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["new", "pod-race", "stale-service", "replacement", "existing-legacy", "existing-stale"])
+def test_create_preserves_service_creation_proof(monkeypatch, provisioner_kubernetes, path):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = provisioner_kubernetes
+    mod = state.module
+    sid = "binding-cold"
+    monkeypatch.setattr(mod, "SANDBOX_SERVICE_TYPE", "NodePort")
+    pod = state.api_client.sanitize_for_serialization(mod._build_pod(sid, sid))
+    pod["metadata"]["uid"] = "pod-existing"
+    pod["status"] = {
+        "phase": "Running",
+        "conditions": [{"type": "Ready", "status": "True"}],
+        "containerStatuses": [{"name": "sandbox", "image": "sandbox", "imageID": "sandbox", "ready": True, "restartCount": 0}],
+    }
+    service = state.api_client.sanitize_for_serialization(mod._build_service(sid, pod_uid="retired"))
+    service["metadata"].update(uid="service-a", resourceVersion="1")
+    service["metadata"]["annotations"]["peer/note"] = "keep"
+    service["spec"]["ports"][0]["nodePort"] = 31001
+    state.pod = deepcopy(pod) if path in {"pod-race", "existing-legacy", "existing-stale"} else None
+    state.service = deepcopy(service) if path in {"stale-service", "existing-legacy", "existing-stale"} else None
+    if path == "existing-legacy":
+        del state.service["metadata"]["annotations"]["deer-flow/pod-uid"]
+    original_annotations = deepcopy(state.service["metadata"]["annotations"]) if state.service else None
+    state.created_pod = False
+    state.replaced = False
+    root = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}"
+    pod_path = f"{root}/pods/{mod._pod_name(sid)}"
+    service_path = f"{root}/services/{mod._svc_name(sid)}"
+
+    def dispatch(method, request_path, body):
+        if method == "GET":
+            if request_path == service_path:
+                if path == "replacement" and state.created_pod and not state.replaced:
+                    state.pod["metadata"]["uid"] = "pod-successor"
+                    state.replaced = True
+                resource = state.service
+            elif request_path == pod_path:
+                resource = state.pod
+            elif request_path == f"{root}/services":
+                return 200, {"kind": "ServiceList", "items": [state.service] if state.service else []}
+            else:
+                assert request_path == f"{root}/pods"
+                return 200, {"kind": "PodList", "items": []}
+            return (200, resource) if resource else (404, {"kind": "Status"})
+        if method == "POST" and request_path == f"{root}/pods":
+            if state.pod:
+                return 409, {"kind": "Status"}
+            state.pod = deepcopy(body)
+            state.pod["metadata"]["uid"] = "pod-created"
+            state.pod["status"] = deepcopy(pod["status"])
+            state.created_pod = True
+            return 201, state.pod
+        if method == "POST" and request_path == f"{root}/services":
+            if state.service:
+                return 409, {"kind": "Status"}
+            state.service = deepcopy(body)
+            state.service["metadata"].update(uid="service-a", resourceVersion="1")
+            state.service["spec"]["ports"][0]["nodePort"] = 31001
+            return 201, state.service
+        assert method == "PATCH" and request_path == pod_path, (method, request_path, body)
+        assert body["metadata"]["uid"] == state.pod["metadata"]["uid"]
+        state.pod["metadata"].setdefault("annotations", {}).update(body["metadata"]["annotations"])
+        return 200, state.pod
+
+    state.dispatch = dispatch
+    created = mod.create_sandbox(mod.CreateSandboxRequest(sandbox_id=sid))
+    assert created.container_id == state.pod["metadata"]["uid"]
+    assert created.service_pod_uid == (created.container_id if path == "new" else None)
+    assert not any(method in {"PATCH", "PUT", "DELETE"} and request_path == service_path for method, request_path, _ in state.calls)
+    if original_annotations is not None:
+        assert state.service["metadata"]["annotations"] == original_annotations
+    for method, request_path, body in state.calls:
+        if method == "POST" and request_path == f"{root}/services":
+            assert (body["metadata"].get("annotations") or {}).get("deer-flow/pod-uid") == ("pod-created" if state.created_pod else None)
+    if path == "replacement":
+        assert state.replaced
+
+    requests_seen = []
+
+    def send(adapter, request, **kwargs):
+        requests_seen.append((request.method, request.url))
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = 200
+        if request.url == f"http://provisioner:8002/api/sandboxes/{sid}":
+            payload = mod.get_sandbox(sid).model_dump()
+        else:
+            assert request.url == f"{created.sandbox_url}/v1/sandbox"
+            payload = {}
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    cold_start = len(state.calls)
+    if path == "new":
+        candidate = backend.discover(sid)
+        assert candidate is not None and candidate.generation == created.container_id
+        backend.probe_discovered(candidate)
+        backend.recheck_discovered(candidate)
+        assert len(requests_seen) == 3
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError, match="Service binding is unverified"):
+            backend.discover(sid)
+        assert len(requests_seen) == 1
+    assert all(method == "GET" for method, _, _ in state.calls[cold_start:])
 
 
 def test_service_already_exists_keeps_the_pod_this_request_created(monkeypatch, provisioner_module):
@@ -1216,8 +1345,16 @@ def test_list_sandboxes_raises_on_invalid_capacity_metadata(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
-async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeypatch, tmp_path, provisioner_module, async_acquire):
+@pytest.mark.parametrize(
+    ("async_acquire", "reset_grace"),
+    [
+        pytest.param(False, False, id="sync"),
+        pytest.param(True, False, id="async"),
+        pytest.param(False, True, id="sync-reset-grace"),
+        pytest.param(True, True, id="async-reset-grace"),
+    ],
+)
+async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeypatch, tmp_path, provisioner_module, async_acquire, reset_grace):
     """Discovery failure must not bypass ownership; a later safe retry replaces."""
     from test_sandbox_orphan_reconciliation import _make_provider_for_reconciliation, _make_shared_ownership_store
 
@@ -1236,6 +1373,34 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
     monkeypatch.setattr(provisioner_module, "core_v1", core)
     deleted_under_lease = []
     discovery_failed = False
+    original_read_service = core.read_namespaced_service
+    original_read_pod = core.read_namespaced_pod
+
+    def read_service(*args):
+        service = original_read_service(*args)
+        service.metadata.annotations = {"deer-flow/pod-uid": core._pod_uid(sid)}
+        service.metadata.uid = "service-a"
+        service.metadata.resource_version = "1"
+        service.spec.selector = {"sandbox-id": sid}
+        return service
+
+    def read_pod(*args):
+        pod = original_read_pod(*args)
+        pod.status.conditions = [SimpleNamespace(type="Ready", status="True")]
+        pod.status.container_statuses = [SimpleNamespace(name="sandbox", ready=True)]
+        return pod
+
+    original_delete_service = core.delete_namespaced_service
+
+    def delete_service(name, namespace, body):
+        assert body.preconditions.uid == "service-a"
+        assert body.preconditions.resource_version == "1"
+        original_delete_service(name, namespace)
+
+    monkeypatch.setattr(core, "read_namespaced_service", read_service)
+    monkeypatch.setattr(core, "read_namespaced_pod", read_pod)
+    monkeypatch.setattr(core, "delete_namespaced_service", delete_service)
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: SimpleNamespace(status_code=200))
 
     def response(status, payload):
         result = requests.Response()
@@ -1248,18 +1413,21 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
         if not discovery_failed:
             discovery_failed = True
             return response(503, {"detail": "temporarily unavailable"})
-        return response(200, provisioner_module.get_sandbox(sid).model_dump())
-
-    def post(_url, *, json, **_kwargs):
         try:
-            result = provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(**json))
+            result = provisioner_module.sandbox_presence(sid) if _url.endswith("/presence") else provisioner_module.get_sandbox(sid)
+            return response(200, result.model_dump())
         except provisioner_module.HTTPException as exc:
             return response(exc.status_code, {"detail": exc.detail})
-        return response(200, result.model_dump())
 
-    def delete(_url, **_kwargs):
+    def post(_url, *, json, **_kwargs):
+        assert deleted_under_lease, "a failed status read must not start a create"
+        return response(200, provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(**json)).model_dump())
+
+    def delete(url, **kwargs):
+        assert url.endswith(f"/{sid}/recovery")
+        assert kwargs["params"] == {"pod_uid": core._pod_uid(sid)}
         deleted_under_lease.append((shared.owner(sid), old._ownership.claim(sid)))
-        return response(200, provisioner_module.destroy_sandbox(sid))
+        return response(200, provisioner_module.destroy_sandbox_generation(sid, **kwargs["params"]))
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(requests, "post", post)
@@ -1279,21 +1447,41 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
         return await asyncio.to_thread(new._discover_or_create_with_lock, "thread-a", sid, user_id="user-a")
 
     try:
-        with pytest.raises(RuntimeError, match="409"):
+        with pytest.raises(provider_mod.SandboxRecoveryDeferredError):
             await acquire()
         assert core.pod_shell_capacities[sid] == 10
         assert core.created_pods == []
         assert sid in core.service_sandboxes
         assert shared.owner(sid) == "old-gateway"
 
-        with pytest.raises(provider_mod.SandboxPolicyReplacementDeferredError):
+        with pytest.raises(provider_mod.SandboxRecoveryDeferredError):
             await acquire()
         old._ownership.release(sid)
-        with pytest.raises(provider_mod.SandboxPolicyReplacementDeferredError):
+        with pytest.raises(provider_mod.SandboxRecoveryDeferredError):
             await acquire()
         assert deleted_under_lease == []
 
         new._unowned_since[sid] = (time.time() - compute_lease_ttl(new._ownership_config) - 1, core.pod_uids[sid])
+        if reset_grace:
+            reserve = new._reserve_untracked_teardown
+
+            def reserve_then_reset(sandbox_id, *, grace_epoch=None):
+                assert grace_epoch is not None
+                assert reserve(sandbox_id, grace_epoch=grace_epoch)
+                with new._lock:
+                    new._clear_grace_locked(sandbox_id)
+                return True
+
+            monkeypatch.setattr(new, "_reserve_untracked_teardown", reserve_then_reset)
+            with pytest.raises(provider_mod.SandboxRecoveryDeferredError, match="recovery grace was reset"):
+                await acquire()
+            assert deleted_under_lease == []
+            assert core.created_pods == []
+            assert core.pod_shell_capacities[sid] == 10
+            assert shared.owner(sid) is None
+            assert sid not in new._local_teardown
+            return
+
         assert await acquire() == sid
         assert deleted_under_lease == [("new-gateway", False)]
         assert core.created_pods == [sid]
@@ -1355,9 +1543,10 @@ async def test_quarantined_pod_cleanup_recovers_after_partial_delete(monkeypatch
 
     def read_service(*args):
         service = original_read_service(*args)
-        service.metadata.uid = "service-uid"
-        service.metadata.resource_version = "1"
-        service.metadata.annotations = {"deer-flow/pod-uid": old_info.container_id}
+        if not core.created_pods:
+            service.metadata.uid = "service-uid"
+            service.metadata.resource_version = "1"
+            service.metadata.annotations = {"deer-flow/pod-uid": old_info.container_id}
         return service
 
     def delete_service(*args, body=None):
@@ -1455,6 +1644,7 @@ class _RecordingCoreV1:
         self.ready_after_service_reads = ready_after_service_reads or {}
         self.service_read_failures = service_read_failures or {}
         self.service_read_counts: dict[str, int] = {}
+        self.services: dict[str, object] = {}
         self.created_pods: list[str] = []
         self.created_pod_specs: dict[str, object] = {}
         self.created_services: list[str] = []
@@ -1494,7 +1684,7 @@ class _RecordingCoreV1:
         ready_after_reads = self.ready_after_service_reads.get(sandbox_id, 1)
         if sandbox_id not in self.service_sandboxes or self.service_read_counts[sandbox_id] < ready_after_reads:
             raise ApiException(status=404)
-        return _node_port_service(sandbox_id)
+        return deepcopy(self.services.setdefault(sandbox_id, _node_port_service(sandbox_id)))
 
     def read_namespaced_pod(self, _name: str, _namespace: str):
         self._record_k8s_call()
@@ -1505,11 +1695,12 @@ class _RecordingCoreV1:
         return SimpleNamespace(
             metadata=SimpleNamespace(
                 uid=self._pod_uid(sandbox_id),
+                labels={"sandbox-id": sandbox_id},
                 resource_version=str(self.pod_resource_versions.get(sandbox_id, 0)),
                 annotations=dict(self.pod_annotations.get(sandbox_id, {})),
                 deletion_timestamp=datetime.now(UTC) if sandbox_id in self.terminating_pods else None,
             ),
-            status=SimpleNamespace(phase="Running"),
+            status=SimpleNamespace(phase="Running", conditions=[SimpleNamespace(type="Ready", status="True")], container_statuses=[SimpleNamespace(name="sandbox", ready=True)]),
             spec=self.created_pod_specs[sandbox_id].spec
             if sandbox_id in self.created_pod_specs
             else SimpleNamespace(
@@ -1563,8 +1754,13 @@ class _RecordingCoreV1:
         sandbox_id = service.metadata.labels["sandbox-id"]
         self.created_services.append(sandbox_id)
         self.service_sandboxes.add(sandbox_id)
+        stored = deepcopy(service)
+        stored.metadata.uid = f"service-{sandbox_id}"
+        stored.metadata.resource_version = "1"
+        stored.spec.ports[0].node_port = 32123
+        self.services[sandbox_id] = stored
 
-    def delete_namespaced_service(self, _name: str, _namespace: str) -> None:
+    def delete_namespaced_service(self, _name: str, _namespace: str, body=None) -> None:
         self._record_k8s_call()
         self.service_sandboxes.discard(_sandbox_id_from_service_name(_name))
 
@@ -1593,8 +1789,8 @@ class _RecordingCoreV1:
 
 def _node_port_service(sandbox_id: str):
     return SimpleNamespace(
-        metadata=SimpleNamespace(labels={"sandbox-id": sandbox_id}),
-        spec=SimpleNamespace(ports=[SimpleNamespace(name="http", port=8080, node_port=32123)]),
+        metadata=SimpleNamespace(uid=f"service-{sandbox_id}", resource_version="1", labels={"app": "deer-flow-sandbox", "sandbox-id": sandbox_id}, annotations={}, deletion_timestamp=None),
+        spec=SimpleNamespace(selector={"sandbox-id": sandbox_id}, ports=[SimpleNamespace(name="http", port=8080, node_port=32123)]),
     )
 
 
@@ -1748,6 +1944,63 @@ def test_create_sandbox_route_threads_custom_skills_root_into_pod(
     assert {f"/custom-skills/{category}" for category in categories} <= mount_paths
 
 
+@pytest.mark.parametrize(("existing", "next_error"), [(True, 404), (True, 503), (False, 503)], ids=["service-disappears", "repeat-transient", "new-transient"])
+def test_create_uses_first_usable_service_snapshot(monkeypatch, provisioner_kubernetes, existing, next_error):
+    """Losing a successful Service read must not turn into a missing Pod or a failed create."""
+    state = provisioner_kubernetes
+    mod = state.module
+    monkeypatch.setattr(mod, "SANDBOX_SERVICE_TYPE", "NodePort")
+    sid = "snapshot"
+    root = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}"
+    service_path = f"{root}/services/{mod._svc_name(sid)}"
+    pod_path = f"{root}/pods/{mod._pod_name(sid)}"
+    pod = state.api_client.sanitize_for_serialization(mod._build_pod(sid, sid))
+    pod["metadata"]["uid"] = "pod-a"
+    pod["status"] = {"phase": "Running"}
+    service = state.api_client.sanitize_for_serialization(mod._build_service(sid, pod_uid="pod-a"))
+    service["spec"]["ports"][0]["nodePort"] = 31001
+    state.service = service if existing else None
+    state.served = False
+
+    def dispatch(method, path, body):
+        if method == "GET" and path == service_path:
+            if state.served:
+                return next_error, {"kind": "Status"}
+            if not state.service:
+                return 404, {"kind": "Status"}
+            state.served = True
+            return 200, state.service
+        if method == "GET" and path == pod_path:
+            return 200, pod
+        if method == "PATCH" and path == pod_path:
+            assert body["metadata"]["uid"] == "pod-a"
+            return 200, pod
+        if method == "GET" and path in (f"{root}/pods", f"{root}/services"):
+            return 200, {"items": []}
+        if method == "POST" and path == f"{root}/pods":
+            assert not existing, "a Service error cannot authorize a Pod create"
+            return 201, pod
+        assert (method, path) == ("POST", f"{root}/services")
+        assert not existing, "a repeated create must not replace a lost Service"
+        assert body["metadata"]["annotations"]["deer-flow/pod-uid"] == "pod-a"
+        state.service = service
+        return 201, service
+
+    state.dispatch = dispatch
+    response = mod.create_sandbox(mod.CreateSandboxRequest(sandbox_id=sid))
+    assert response.status == "Running"
+    assert response.sandbox_url == mod._sandbox_url(sid, node_port=31001)
+    assert response.service_pod_uid == response.container_id == "pod-a"
+    calls = [(method, path) for method, path, _ in state.calls]
+    assert calls.count(("GET", service_path)) == (1 if existing else 2)
+    assert calls.count(("GET", pod_path)) == 1
+    assert [path for method, path in calls if method == "POST"] == ([] if existing else [f"{root}/pods", f"{root}/services"])
+    # The very next read encounters the fault, outside the completed create.
+    with pytest.raises(ApiException) as error:
+        mod.core_v1.read_namespaced_service(mod._svc_name(sid), mod.K8S_NAMESPACE)
+    assert error.value.status == next_error
+
+
 def test_create_sandbox_retries_transient_service_read_errors(monkeypatch: pytest.MonkeyPatch, provisioner_module) -> None:
     fake_core_v1 = _RecordingCoreV1(
         event_loop_thread_id=-1,
@@ -1767,6 +2020,7 @@ def test_create_sandbox_retries_transient_service_read_errors(monkeypatch: pytes
 
     assert response.status == "Running"
     assert response.sandbox_url == provisioner_module._sandbox_url("sandbox-transient", node_port=32123)
+    assert fake_core_v1.service_read_failures["sandbox-transient"] == []
     assert fake_core_v1.service_read_counts["sandbox-transient"] == 3
 
 

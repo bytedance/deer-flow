@@ -7,6 +7,9 @@ RAGFlow supplies them. These are retrieval-time snapshots retained with the
 conversation, including sources forwarded by ordinary `task` subagents; they
 remain inspectable after reloading the conversation. An excerpt is not a live
 copy of the full document: changes in RAGFlow do not rewrite past evidence.
+When a chunk is blank or only its citation header and a truncation marker
+would fit, `knowledge_search` skips it and tries the next result. A shorter
+document title can leave room for the excerpt.
 Missing source records are shown as unavailable rather than turned into guessed
 links. Source snapshots do not add a knowledge-management page or expose the
 RAGFlow API key. Durable batch exports and standalone Markdown files do not

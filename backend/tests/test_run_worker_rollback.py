@@ -3249,6 +3249,7 @@ def test_build_runtime_context_ignores_caller_audit_attribution_and_recorders():
         "__run_loop_detection_recorder": object(),
         "__run_tool_promotion_recorder": object(),
         "__run_tool_progress_recorder": object(),
+        "__run_guardrail_recorder": object(),
     }
 
     ctx = _build_runtime_context("thread-1", "run-1", caller_context)

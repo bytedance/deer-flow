@@ -30,6 +30,22 @@ export interface PluginManifest {
     required?: string[];
   };
 }
+export interface ComputerUseBlockerStatus {
+  code: string;
+  message: string;
+}
+/** Projection of the Gateway's Computer Use setup status for the Capability Center panel. */
+export interface ComputerUseInstallationStatus {
+  backend: string | null;
+  ready: boolean;
+  blockers: ComputerUseBlockerStatus[];
+  pinned_driver_version: string;
+  /** Follows the Capability Center install guards, not the agent's computer_install gate. */
+  host_install_available: boolean;
+  host_install_refusal: string | null;
+  /** The listing never probes native permissions; null means "not checked". */
+  permissions: Record<string, boolean | null>;
+}
 export interface CapabilityInstallation {
   id: string;
   plugin_id: string | null;
@@ -46,6 +62,8 @@ export interface CapabilityInstallation {
   health: string;
   category: string | null;
   icon: string | null;
+  /** Present only on the computer_use adapter's item. */
+  computer_use?: ComputerUseInstallationStatus | null;
 }
 export interface InstallationList {
   items: CapabilityInstallation[];

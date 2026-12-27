@@ -11,11 +11,20 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from deerflow.runtime.visible_conversation import VisibleMessage, project_visible_message
+
 if TYPE_CHECKING:
     from deerflow.runtime.events.store.base import RunEventStore
     from deerflow.runtime.runs.manager import RunManager
 
 logger = logging.getLogger(__name__)
+
+
+def project_visible_event_message(row: dict[str, Any]) -> VisibleMessage | None:
+    """Apply canonical message semantics after the caller's event-row filters."""
+
+    message = row.get("content")
+    return project_visible_message(message) if isinstance(message, Mapping) else None
 
 
 async def read_visible_message_page(

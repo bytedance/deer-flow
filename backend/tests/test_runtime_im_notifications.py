@@ -218,6 +218,86 @@ async def test_human_input_request_check_precedes_success_and_never_emits_false_
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("event", "run_options"),
+    [
+        pytest.param("run_completed", {}, id="task"),
+        pytest.param("run_completed", {"goal_verdict": {"satisfied": True}}, id="goal"),
+        pytest.param("run_failed", {"status": RunStatus.error}, id="failure"),
+        pytest.param("human_input_requested", {"human_input_request": {"tool_call_id": "call-1", "question": "Proceed?"}}, id="input"),
+    ],
+)
+@pytest.mark.parametrize(("push", "enabled", "expected"), [(True, True, ["staff"]), (True, False, []), (False, True, [])])
+async def test_dingtalk_runtime_notifications_need_both_preferences_and_a_private_binding(env, event, run_options, push, enabled, expected):
+    from unittest.mock import AsyncMock
+
+    from deerflow.persistence.channel_connections import ChannelConnectionRepository
+
+    sessions, preferences, deliveries, service = env
+    connections = ChannelConnectionRepository(sessions)
+    for target, workspace, kind in [("staff", None, "1"), ("member", "group", "2")]:
+        await connections.upsert_connection(owner_user_id="alice", provider="dingtalk", external_account_id=target, workspace_id=workspace, metadata={"conversation_type": kind, "robot_code": "robot"})
+    await preferences.patch("alice", {"feishu": False, "wecom": False, "wechat": False, "qq": False, "dingtalk": push, event: enabled})
+    await service.handle_run_completion(_make_run(**run_options))
+    async with sessions() as session:
+        rows = (await session.scalars(select(NotificationDeliveryRow))).all()
+        assert [(row.provider, row.target, row.event) for row in rows] == [("dingtalk", target, event) for target in expected]
+
+    send = AsyncMock()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=deliveries,
+        resolve_channel=lambda _: SimpleNamespace(send_notification_for_owner=send),
+        resolve_connections=connections.list_connections,
+        resolve_notification_preferences=preferences.get,
+        resolve_notification_event_preferences=preferences.get_event_preferences,
+        resolve_human_input_pending=lambda _: True,
+    )
+    await worker.run_once(now=datetime.now(UTC))
+    assert [call.kwargs["target"] for call in send.await_args_list] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_dingtalk_runtime_notice_ends_when_its_binding_is_replaced(env, monkeypatch, reconnect):
+    from unittest.mock import AsyncMock
+
+    from app.channels.dingtalk import DingTalkChannel
+    from app.channels.message_bus import MessageBus
+    from deerflow.persistence.channel_connections import ChannelConnectionRepository
+
+    sessions, preferences, deliveries, service = env
+    connections = ChannelConnectionRepository(sessions)
+
+    async def bind():
+        return await connections.upsert_connection(owner_user_id="alice", provider="dingtalk", external_account_id="staff", metadata={"conversation_type": "1", "robot_code": "robot"})
+
+    binding = await bind()
+    await preferences.patch("alice", {"dingtalk": True, "run_completed": True})
+    await service.handle_run_completion(_make_run())
+    if reconnect:
+        assert await connections.disconnect_connection(connection_id=binding["id"], owner_user_id="alice")
+        assert (await bind())["id"] == binding["id"]
+
+    channel = DingTalkChannel(MessageBus(), {"connection_repo": connections})
+    channel._running = True
+    channel._client_id = "robot"
+    send = AsyncMock()
+    monkeypatch.setattr(channel, "_send_p2p_message", send)
+    worker = NotificationDeliveryWorker(
+        delivery_repo=deliveries,
+        resolve_channel=lambda _: channel,
+        resolve_connections=connections.list_connections,
+        resolve_notification_preferences=preferences.get,
+        resolve_notification_event_preferences=preferences.get_event_preferences,
+    )
+    await worker.run_once(now=datetime.now(UTC))
+    async with sessions() as session:
+        row = (await session.scalars(select(NotificationDeliveryRow).where(NotificationDeliveryRow.provider == "dingtalk"))).one()
+    assert send.await_count == (0 if reconnect else 1)
+    assert (row.status, row.attempts) == ("failed" if reconnect else "sent", 0)
+
+
+@pytest.mark.anyio
 async def test_ordinary_run_completed_and_explicit_group_target_selection(env):
     sessions, preferences, _, service = env
     await preferences.patch("alice", {"run_completed": True})
@@ -500,8 +580,7 @@ async def test_sqlite_lock_owner_materializes_rows_and_serializes_opt_out(env):
     from deerflow.persistence.user.im_notifications import ImNotificationPreferenceRow
 
     sessions, preferences, _, service = env
-    # Before any patch, get_in_session(lock_owner=True) on SQLite materializes the 4 provider rows
-    # so SQLite acquires an immediate write lock on the transaction's first statement.
+    # Materializing the defaults first acquires the SQLite writer lock.
     async with sessions() as session, session.begin():
         locked = await ImNotificationPreferencesRepository.get_in_session(
             session,
@@ -510,10 +589,11 @@ async def test_sqlite_lock_owner_materializes_rows_and_serializes_opt_out(env):
             include_events=True,
         )
         assert locked["feishu"] is True
+        assert locked["dingtalk"] is False
         assert locked["run_completed"] is False
     async with sessions() as session:
         bob_rows = (await session.scalars(select(ImNotificationPreferenceRow).where(ImNotificationPreferenceRow.owner_user_id == "bob"))).all()
-        assert len(bob_rows) == 4
+        assert {row.provider: row.enabled for row in bob_rows} == {"feishu": True, "wecom": True, "wechat": True, "qq": True, "dingtalk": False}
 
     await preferences.patch("alice", {"run_completed": True})
     await asyncio.gather(

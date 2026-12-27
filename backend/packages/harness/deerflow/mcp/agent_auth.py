@@ -22,7 +22,7 @@ from deerflow.config.mcp_agent_auth_config import BindingId, DefinitionDigest, M
 from deerflow.mcp.headers import apply_header_overrides, header_spellings
 from deerflow.mcp.oauth import OAuthTokenManager
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +175,7 @@ def capture_agent_authority(app_config: Any, *, user_id: str, agent_config: Agen
 def runtime_agent_authority(runtime: Any) -> AgentMcpAuthority | None:
     context = getattr(runtime, "context", None)
     authority = context.get(AGENT_AUTH_CONTEXT_KEY) if isinstance(context, Mapping) else None
-    if isinstance(authority, AgentMcpAuthority) and authority.user_id == resolve_runtime_user_id(runtime):
+    if isinstance(authority, AgentMcpAuthority) and authority.user_id == resolve_runtime_owner(runtime):
         return authority
     return None
 

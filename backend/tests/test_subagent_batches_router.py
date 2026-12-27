@@ -43,12 +43,6 @@ def _batch(**overrides):
 class Repository:
     def __init__(self) -> None:
         self.batch = _batch()
-        self.items = [
-            {"id": "item-1", "batch_id": "batch-1", "item_key": "one", "status": "succeeded", "result": "done"},
-            {"id": "item-2", "batch_id": "batch-1", "item_key": "two", "status": "failed", "error": "bad"},
-        ]
-        self.include_result_calls = []
-        self.limits = []
 
     async def get_batch(self, batch_id, *, user_id):
         if batch_id != self.batch["id"] or user_id != self.batch["user_id"]:
@@ -58,15 +52,6 @@ class Repository:
     async def list_by_thread(self, thread_id, *, user_id, limit):
         assert (thread_id, user_id, limit) == ("thread-1", "user-1", 20)
         return [self.batch]
-
-    async def list_items(self, batch_id, *, user_id, offset=0, limit=100, status=None, include_result=False):
-        assert batch_id == "batch-1" and user_id == "user-1"
-        self.include_result_calls.append(include_result)
-        self.limits.append(limit)
-        values = self.items
-        if status is not None:
-            values = [item for item in values if item["status"] == status]
-        return values[offset : offset + limit]
 
 
 def _request(repo, *, available=True, service=None):
@@ -226,42 +211,41 @@ async def test_cancel_requires_running_worker_and_exact_owner(monkeypatch, conti
 
 
 @pytest.mark.asyncio
-async def test_jsonl_export_streams_item_results(monkeypatch) -> None:
-    repo = Repository()
+async def test_jsonl_export_reads_full_results_in_small_pages(monkeypatch, batch_repository) -> None:
+    repo = batch_repository
+    await create_batch(repo, count=25)
+    async with get_session_factory().begin() as session:
+        await session.execute(update(SubagentBatchItemRow).values(result="done", status="succeeded"))
+        # A gap across the page boundary must not skip or duplicate rows.
+        await session.execute(update(SubagentBatchItemRow).where(SubagentBatchItemRow.position >= 9).values(position=SubagentBatchItemRow.position + 100))
     monkeypatch.setattr(subagent_batches, "get_current_user", AsyncMock(return_value="user-1"))
+    response = await subagent_batches.export_batch_results.__wrapped__(thread_id="thread-1", batch_id="batch-1", request=_request(repo))
+    queries = []
 
-    response = await subagent_batches.export_batch_results.__wrapped__(
-        thread_id="thread-1",
-        batch_id="batch-1",
-        request=_request(repo),
-    )
-    payload = b"".join([chunk async for chunk in response.body_iterator]).decode()
-    rows = [json.loads(line) for line in payload.splitlines()]
+    def record_query(conn, cursor, statement, parameters, context, executemany):
+        queries.append(statement)
 
-    assert [row["id"] for row in rows] == ["item-1", "item-2"]
-    assert rows[0]["result"] == "done"
-    assert repo.include_result_calls and all(repo.include_result_calls)
+    engine = get_engine().sync_engine
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+        rows = []
+        async for line in response.body_iterator:
+            # A row can hold 2M characters. Fetch ten at a time, one query per page.
+            assert len(queries) == len(rows) // 10 + 1
+            rows.append(json.loads(line))
+    finally:
+        event.remove(engine, "before_cursor_execute", record_query)
+
+    assert [row["position"] for row in rows] == [*range(9), *range(109, 125)]
+    assert all(row["result"] == "done" and "prompt" not in row for row in rows)
+    assert len(queries) == 3
 
 
 @pytest.mark.asyncio
-async def test_jsonl_export_reads_full_results_in_small_pages(monkeypatch) -> None:
-    # A full row can hold max_result_chars of report plus as much evidence
-    # JSON, up to 2M characters at the config ceiling; 500-row pages
-    # materialized hundreds of MB per request before the first line streamed.
-    repo = Repository()
-    repo.items = [{"id": f"item-{index}", "batch_id": "batch-1", "status": "succeeded", "result": str(index)} for index in range(25)]
-    monkeypatch.setattr(subagent_batches, "get_current_user", AsyncMock(return_value="user-1"))
-
-    response = await subagent_batches.export_batch_results.__wrapped__(
-        thread_id="thread-1",
-        batch_id="batch-1",
-        request=_request(repo),
-    )
-    payload = b"".join([chunk async for chunk in response.body_iterator]).decode()
-
-    assert [json.loads(line)["id"] for line in payload.splitlines()] == [f"item-{index}" for index in range(25)]
-    assert max(repo.limits) <= 10
-    assert len(repo.limits) > 2
+async def test_export_page_checks_owner_and_thread(batch_repository):
+    await create_batch(batch_repository)
+    for user, thread in [("other", "thread-1"), ("user-1", "other")]:
+        assert await batch_repository.list_export_page("batch-1", user_id=user, thread_id=thread, after_position=0, limit=10) == []
 
 
 class _RetryStatus(Enum):

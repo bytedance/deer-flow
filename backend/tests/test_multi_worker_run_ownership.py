@@ -1125,7 +1125,7 @@ async def test_heartbeat_skips_runs_not_owned_by_this_worker():
 
 
 @pytest.mark.anyio
-async def test_staged_terminal_run_keeps_lease_through_worker_finalization():
+async def test_staged_terminal_run_keeps_lease_through_worker_finalization(run_lease_clock):
     """A worker finalizing a staged success must keep its lease renewed.
 
     With an event store the worker stages the terminal status locally and
@@ -1168,22 +1168,23 @@ async def test_staged_terminal_run_keeps_lease_through_worker_finalization():
     record.task = task
 
     try:
-        await asyncio.wait_for(finalizing.wait(), timeout=1)
+        await asyncio.wait_for(finalizing.wait(), timeout=10)
         assert record.status == RunStatus.success
         assert (await store.get(record.run_id))["status"] == "running"
 
-        # Shrink the confirmed lease so it lapses during the test; only a
-        # heartbeat renewal can keep the peer from claiming the row.
-        near_expiry = (datetime.now(UTC) + timedelta(milliseconds=50)).isoformat()
-        record.lease_expires_at = near_expiry
-        store._runs[record.run_id]["lease_expires_at"] = near_expiry
+        # Keep the receipt blocked as the heartbeat renews the lease and
+        # the peer checks the row just past the original deadline.
+        initial_expiry = datetime.fromisoformat(record.lease_expires_at)
+        run_lease_clock.track_loop()
+        run_lease_clock.current = initial_expiry - timedelta(seconds=5)
         await owner._renew_leases()
-        await asyncio.sleep(0.1)
+        await run_lease_clock.advance_past(initial_expiry)
 
         assert await peer.reconcile_orphaned_inflight_runs(error="orphaned") == []
+        assert datetime.fromisoformat(record.lease_expires_at) > run_lease_clock.current
     finally:
         release.set()
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=10)
 
     assert record.ownership_lost is False
     assert record.terminal_commit_pending is False
@@ -2943,20 +2944,20 @@ async def test_cancellation_during_terminal_receipt_cannot_commit_staged_success
     bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
     record.task = asyncio.create_task(run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None, event_store=ReceiptStore()), agent_factory=lambda **kwargs: Agent(), graph_input={}, config={}))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 5)
         assert record.status == RunStatus.success
         assert await store.request_cancel(record.run_id, action="interrupt") == "interrupt"
         await manager._renew_leases()
         assert record.abort_event.is_set()
         release.set()
-        await asyncio.wait_for(record.task, 1)
+        await asyncio.wait_for(record.task, 5)
         assert not record.ownership_lost
         assert record.status == RunStatus.interrupted
         assert (await store.get(record.run_id))["status"] == "interrupted"
         bridge.publish_end.assert_awaited_once()
     finally:
         release.set()
-        await asyncio.wait_for(asyncio.gather(record.task, return_exceptions=True), 1)
+        await asyncio.wait_for(asyncio.gather(record.task, return_exceptions=True), 5)
 
 
 # ---------------------------------------------------------------------------

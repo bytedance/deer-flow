@@ -150,6 +150,34 @@ class TestAcceptanceCriteriaSystemNote:
         assert "verifiable handles" in note
 
 
+class TestAcceptanceCriteriaBounds:
+    """The documented bounds must reach the model, not only the normalizer.
+
+    ``normalize_acceptance_criteria`` silently cuts a criterion to
+    ``MAX_CRITERION_CHARS`` and drops the entries past
+    ``MAX_ACCEPTANCE_CRITERIA``. Every model-facing entry point therefore
+    has to declare and enforce the bound, so the model gets a message it can
+    correct instead of a shortened checklist it never asked for.
+    """
+
+    def test_task_schema_declares_the_documented_bounds(self) -> None:
+        schema = task_tool.tool_call_schema.model_json_schema()
+        criteria = schema["properties"]["acceptance_criteria"]
+        array_schema = next(part for part in criteria["anyOf"] if part.get("type") == "array")
+
+        assert array_schema["maxItems"] == MAX_ACCEPTANCE_CRITERIA
+        assert array_schema["items"]["maxLength"] == MAX_CRITERION_CHARS
+
+    def test_task_tool_docstring_states_the_bounds(self) -> None:
+        """The model reads the bound in the argument description, so it has to
+        be there rather than only in the tool summary."""
+        schema = task_tool.tool_call_schema.model_json_schema()
+        description = schema["properties"]["acceptance_criteria"].get("description") or ""
+
+        assert f"at most {MAX_ACCEPTANCE_CRITERIA} criteria" in description
+        assert f"at most {MAX_CRITERION_CHARS} characters" in description
+
+
 class TestTaskToolContract:
     def test_schema_exposes_optional_acceptance_criteria(self) -> None:
         schema = task_tool.tool_call_schema.model_json_schema()

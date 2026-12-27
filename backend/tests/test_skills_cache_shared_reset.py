@@ -979,3 +979,171 @@ async def test_skill_manage_tool_drains_write_refresh_and_publish_across_cancell
     assert agent_skill_tool.events == [("refresh", _AGENT_USER), ("publish", _AGENT_USER)]
     assert _marker_payload(shared_config)["user_id"] == _AGENT_USER
     assert await asyncio.to_thread(agent_skill_tool.skill_file.read_text, encoding="utf-8") == edited
+
+
+# --------------------------------------------------------------------------- #
+# Embedded client: update_skill publishes the same marker as the route
+# --------------------------------------------------------------------------- #
+
+_CLIENT_USER = "default"
+_CLIENT_SKILL = "demo-skill"
+
+
+@pytest.fixture()
+def embedded_client(custom_skill_app, monkeypatch: pytest.MonkeyPatch):
+    """A ``DeerFlowClient`` on the same config directory, paths and user.
+
+    It reads the same user-scoped custom skill ``custom_skill_app`` puts on
+    disk, so an SDK toggle is a real mutation of the state a peer process
+    shares rather than a mock of it.
+    """
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.database_config import DatabaseConfig
+
+    config = custom_skill_app.config
+    config.database = DatabaseConfig(backend="memory")
+    config.token_usage = SimpleNamespace(enabled=False)
+    config.tool_search = SimpleNamespace(enabled=False)
+    config.models = []
+    config.authorization = AuthorizationConfig(enabled=False)
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.client.get_effective_user_id", lambda: _CLIENT_USER)
+    return DeerFlowClient()
+
+
+def _prime_client_cache(config) -> None:
+    """Warm the per-config cache the way a first agent turn would."""
+    prompt_module.get_enabled_skills_for_config(config, user_id=_CLIENT_USER)
+    with prompt_module._enabled_skills_lock:
+        assert (id(config), _CLIENT_USER) in prompt_module._enabled_skills_by_config_cache, "the test needs a warmed cache to observe its retirement"
+
+
+def _client_cache_retired(config) -> bool:
+    with prompt_module._enabled_skills_lock:
+        return (id(config), _CLIENT_USER) not in prompt_module._enabled_skills_by_config_cache
+
+
+def test_update_skill_invalidates_local_cache_and_publishes_user_scoped_marker(shared_config, embedded_client, custom_skill_app) -> None:
+    """A custom-skill toggle retires this process's cache and tells peers.
+
+    The embedded SDK used to invalidate locally only, so a Gateway process
+    sharing the config directory kept serving the previous enablement.
+    """
+    _prime_client_cache(custom_skill_app.config)
+
+    result = embedded_client.update_skill(_CLIENT_SKILL, enabled=False)
+
+    assert result["enabled"] is False
+    assert _client_cache_retired(custom_skill_app.config), "the publisher must not wait for its own marker to retire its cache"
+    assert _marker_payload(shared_config)["user_id"] == _CLIENT_USER
+
+
+def test_update_skill_public_toggle_invalidates_global_cache_and_publishes_global_marker(shared_config, embedded_client, custom_skill_app) -> None:
+    """PUBLIC enablement is shared state, so the reset carries no user scope."""
+    _write_public_skill(custom_skill_app.skills_root, "public-demo", "Shared skill")
+    shared_config.path.write_text(json.dumps({"mcpServers": {}, "skills": {"public-demo": {"enabled": True}}}), encoding="utf-8")
+    reset_extensions_config()
+    with prompt_module._enabled_skills_lock:
+        version_before = prompt_module._enabled_skills_refresh_version
+
+    result = embedded_client.update_skill("public-demo", enabled=False)
+
+    assert result["enabled"] is False
+    assert json.loads(shared_config.path.read_text(encoding="utf-8"))["skills"]["public-demo"]["enabled"] is False
+    with prompt_module._enabled_skills_lock:
+        assert prompt_module._enabled_skills_refresh_version > version_before, "a PUBLIC toggle retires the global prompt cache"
+        assert not prompt_module._enabled_skills_by_config_cache
+    assert "user_id" not in _marker_payload(shared_config)
+
+
+def test_peer_gateway_observing_update_skill_marker_retires_its_own_skill_cache(shared_config, embedded_client, custom_skill_app, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The embedded toggle reaches a peer through the existing marker channel.
+
+    Process A is the embedded client; process B is this module's tracker and
+    caches, polled by the same ``_check_shared_skills_cache_reset`` every skill
+    lookup runs. No second process and no second channel.
+    """
+    _prime_client_cache(custom_skill_app.config)
+    resolve_config_path = prompt_module.resolve_shared_config_path
+    marker = prompt_module.SKILLS_CACHE_RESET_MARKER
+
+    def _publish_from_process_a(*, user_id=None, local_cache_invalidated=True):
+        # A different Gateway process writes the marker; nothing here has
+        # refreshed process B's caches, so no own generation is recorded.
+        return marker.publish(resolve_config_path(), user_id=user_id)
+
+    monkeypatch.setattr(prompt_module, "publish_skills_cache_reset", _publish_from_process_a)
+    assert prompt_module._skills_cache_reset_tracker.poll() is None, "process B adopts the current marker before the change"
+
+    embedded_client.update_skill(_CLIENT_SKILL, enabled=False)
+
+    # update_skill already retired this process's own cache locally, so re-warm
+    # an entry after the toggle to make the peer observation's retirement
+    # observable. The clock has not advanced yet, so the lookup's poll stays
+    # throttled and the marker is not consumed before the assertion below.
+    _prime_client_cache(custom_skill_app.config)
+    shared_config.clock.advance(shared_reset_marker_module.DEFAULT_POLL_INTERVAL_SECONDS)
+
+    # _check_shared_skills_cache_reset owns the single poll that observes the
+    # marker and applies it, so record that poll's result rather than polling a
+    # second time (which the tracker would throttle/ignore after recording).
+    observed: list[SharedResetChange | None] = []
+    real_poll = prompt_module._skills_cache_reset_tracker.poll
+
+    def _recording_poll() -> SharedResetChange | None:
+        change = real_poll()
+        observed.append(change)
+        return change
+
+    monkeypatch.setattr(prompt_module._skills_cache_reset_tracker, "poll", _recording_poll)
+    prompt_module._check_shared_skills_cache_reset()
+
+    assert observed == [SharedResetChange(user_ids=frozenset({_CLIENT_USER}), generation=_marker_payload(shared_config)["generation"])]
+    assert _client_cache_retired(custom_skill_app.config)
+    assert _marker_payload(shared_config)["user_id"] == _CLIENT_USER
+
+
+def test_update_skill_publication_failure_keeps_the_applied_toggle(shared_config, embedded_client, monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    """A marker that cannot be written must not turn an applied toggle into an error."""
+
+    def _explode(**_kwargs):
+        raise prompt_module.SkillCacheResetPublishError("marker write failed")
+
+    monkeypatch.setattr(prompt_module, "publish_skills_cache_reset", _explode)
+
+    with caplog.at_level("WARNING", logger="deerflow.client"):
+        result = embedded_client.update_skill(_CLIENT_SKILL, enabled=False)
+
+    assert result["enabled"] is False
+    assert not _marker_path(shared_config).exists()
+    assert [record.message for record in caplog.records if record.name == "deerflow.client"] == ["Skill state changed, but the shared skill cache reset could not be published"]
+
+
+def test_update_skill_failed_local_invalidation_still_publishes_and_applies_own_reset(shared_config, embedded_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the local refresh fails, the publisher must apply its own reset.
+
+    ``local_cache_invalidated=False`` keeps the publisher from recording the
+    publication as its own generation, so its next lookup retires the stale
+    cache instead of trusting a refresh that never happened.
+    """
+
+    def _explode(*_args, **_kwargs):
+        raise RuntimeError("cache backend unavailable")
+
+    published: list[tuple[str | None, bool]] = []
+    real_publish = prompt_module.publish_skills_cache_reset
+
+    def _publish(*, user_id=None, local_cache_invalidated=True):
+        published.append((user_id, local_cache_invalidated))
+        return real_publish(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+
+    monkeypatch.setattr(prompt_module, "invalidate_user_skill_cache", _explode)
+    monkeypatch.setattr(prompt_module, "publish_skills_cache_reset", _publish)
+    assert prompt_module._skills_cache_reset_tracker.poll() is None, "the publisher adopts the current marker first"
+
+    result = embedded_client.update_skill(_CLIENT_SKILL, enabled=False)
+
+    assert result["enabled"] is False
+    assert published == [(_CLIENT_USER, False)]
+    shared_config.clock.advance(shared_reset_marker_module.DEFAULT_POLL_INTERVAL_SECONDS)
+    assert prompt_module._skills_cache_reset_tracker.poll() == SharedResetChange(user_ids=frozenset({_CLIENT_USER}), generation=_marker_payload(shared_config)["generation"])
