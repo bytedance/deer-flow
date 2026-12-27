@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
+from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -357,6 +358,9 @@ def test_responses_api_receives_changed_artifact_rows_while_the_checkpoint_keeps
 
     assert payloads[1]["previous_response_id"] == "resp_1"
     second_input = json.dumps(payloads[1]["input"])
+    # The delta rule is already in the chain before the first delta is sent.
+    first_system = next(item["content"] for item in payloads[0]["input"] if item.get("role") == "system")
+    assert '"Artifact handle changes" adds or replaces only the listed handles.' in first_system
     assert ARTIFACT_RENDER_UPDATE_HEADING in second_input
     assert "art_00000002" in second_input
     assert "art_00000001" not in second_input
@@ -536,6 +540,130 @@ def test_responses_api_preserves_legacy_checkpoint_protocol_and_chain():
     assert "art_00000001" in third and "art_00000002" in third and "art_00000003" in third
     assert payloads[3]["previous_response_id"] == "resp_3"
     assert "artifact_updates" not in agent.get_state(config).values["durable_context_snapshot"]
+
+
+def test_responses_api_does_not_send_deltas_when_snapshot_started_without_artifact_contract():
+    """A snapshot created while injection was off stays on the full-list protocol (#9392)."""
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    @tool
+    def write_file(path: str) -> str:
+        """Write a file."""
+        return path
+
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "b.txt")
+    config = {"configurable": {"thread_id": "durable-delta-injection-late"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        off = create_agent(model, tools=[write_file], middleware=[DurableContextMiddleware(inject_tool_artifacts=False)], state_schema=ThreadState, checkpointer=saver)
+        off.invoke({"messages": [HumanMessage(content="Turn 1")], "summary_text": "Kept summary"}, config)
+        on = create_agent(model, tools=[write_file], middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        on.invoke({"messages": [HumanMessage(content="Turn 2")], "summary_text": "Kept summary", "tool_artifacts": [a]}, config)
+        on.invoke({"messages": [HumanMessage(content="Turn 3")], "summary_text": "Kept summary", "tool_artifacts": [a, b]}, config)
+        snapshot = on.get_state(config).values["durable_context_snapshot"]
+
+    assert "previous_response_id" not in payloads[0]
+    assert "Artifact handle changes" not in json.dumps(payloads[0]["input"])
+    assert payloads[1]["previous_response_id"] == "resp_1"
+    assert payloads[2]["previous_response_id"] == "resp_2"
+    for payload in payloads[1:]:
+        sent = json.dumps(payload["input"])
+        assert ARTIFACT_RENDER_HEADING in sent
+        assert ARTIFACT_RENDER_UPDATE_HEADING not in sent
+    assert "artifact_updates" not in snapshot
+
+
+@pytest.mark.parametrize("turn3_returns_response_id", [False, True], ids=["plain-reply", "responses-api"])
+def test_responses_api_replay_without_response_id_does_not_resume_old_chain(turn3_returns_response_id):
+    """A replay reply without a usable resp_ id must not let older ids chain (#9392)."""
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "beta.person@example.test.txt")
+    c = artifact("art_00000003", "c.txt")
+    masked = redact_text(b["display_name"], policy)
+    assert masked != b["display_name"]
+    config = {"configurable": {"thread_id": f"durable-redaction-replay-{turn3_returns_response_id}"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        original = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        original.invoke({"messages": [HumanMessage(content="Turn 1")], "tool_artifacts": [a]}, config)
+        original.invoke({"messages": [HumanMessage(content="Turn 2")], "tool_artifacts": [a, b]}, config)
+        assert payloads[1]["previous_response_id"] == "resp_1"
+        assert "beta.person@example.test" in json.dumps(payloads[1]["input"])
+
+        plain = None
+        turn3_model = model
+        if not turn3_returns_response_id:
+            plain = RecordingModel(responses=[AIMessage(content="plain reply")])
+            turn3_model = plain
+        redacting = create_agent(turn3_model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True, pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+        redacting.invoke({"messages": [HumanMessage(content="Turn 3")], "tool_artifacts": [a, b, c]}, config)
+        if plain is not None:
+            visible = "\n".join(str(message.content) for message in plain.received[-1])
+            assert "beta.person@example.test" not in visible
+            assert masked in visible
+
+        redacting_responses = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True, pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+        redacting_responses.invoke({"messages": [HumanMessage(content="Turn 4")], "tool_artifacts": [a, b, c]}, config)
+        redacting_responses.invoke({"messages": [HumanMessage(content="Turn 5")], "tool_artifacts": [a, b, c]}, config)
+
+    if not turn3_returns_response_id:
+        # Turn 3 used a plain model, so the third HTTP payload is turn 4.
+        assert "previous_response_id" not in payloads[2]
+        sent = json.dumps(payloads[2]["input"])
+        assert "beta.person@example.test" not in sent
+        assert masked in sent
+        assert payloads[3]["previous_response_id"] == "resp_3"
+    else:
+        assert "previous_response_id" not in payloads[2]
+        sent = json.dumps(payloads[2]["input"])
+        assert "beta.person@example.test" not in sent
+        assert masked in sent
+        assert payloads[3]["previous_response_id"] == "resp_3"
+        assert "beta.person@example.test" not in json.dumps(payloads[3]["input"])
 
 
 def test_responses_api_keeps_chaining_across_successive_artifact_updates():

@@ -78,6 +78,11 @@ _DURABLE_CONTEXT_SECTIONS_KEY = "durable_context_sections"
 # tell a benign re-projection (same bytes the provider holds, so the chain stays
 # valid) from a real rewrite (a policy or compaction change, which must replay).
 _DURABLE_CONTEXT_WIRE_DIGEST_KEY = "durable_context_wire_digest"
+# Marker on the model reply of a replay that did not establish a new response
+# chain (no usable ``resp_`` id). Older response ids still in history point at
+# pre-replay history, so the next request must replay again until a reply with
+# a usable id establishes the corrected chain.
+_DURABLE_CONTEXT_CHAIN_STALE_KEY = "durable_context_chain_stale"
 # Snapshot-pinned artifact projection protocol. New snapshots opt into
 # handle-level deltas; snapshots created before the field existed stay on the
 # full-list protocol and the original contract, so upgrading an existing thread
@@ -422,6 +427,14 @@ def _recorded_wire_digest(message: object) -> str | None:
     return raw if isinstance(raw, str) else None
 
 
+def _response_chain_id(message: object) -> str | None:
+    """The OpenAI response id a message can chain to, if any."""
+    if not isinstance(message, AIMessage):
+        return None
+    response_id = (message.response_metadata or {}).get("id")
+    return response_id if isinstance(response_id, str) and response_id.startswith("resp_") else None
+
+
 def _has_response_chain(messages: list[AnyMessage]) -> bool:
     """True when a message still carries an OpenAI ``resp_`` response id.
 
@@ -429,13 +442,46 @@ def _has_response_chain(messages: list[AnyMessage]) -> bool:
     that follow it. Anything inserted before the chained reply (the frozen
     anchor after the system prompt) is therefore never sent on that request.
     """
-    for message in messages:
-        if not isinstance(message, AIMessage):
-            continue
-        response_id = (message.response_metadata or {}).get("id")
-        if isinstance(response_id, str) and response_id.startswith("resp_"):
-            return True
+    return any(_response_chain_id(message) is not None for message in messages)
+
+
+def _has_stale_response_chain(messages: list[AnyMessage]) -> bool:
+    """True when the latest assistant reply failed to establish a new chain.
+
+    A replay clears response ids on the request copy. If its reply carries no
+    usable ``resp_`` id (e.g. the model was switched away from the Responses
+    API), older ids still in history would resume the pre-replay history, so
+    the next request has to replay again instead of chaining to them.
+    """
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return bool((message.response_metadata or {}).get(_DURABLE_CONTEXT_CHAIN_STALE_KEY))
     return False
+
+
+def _response_establishes_chain(response: object) -> bool:
+    """True when the model reply carries a usable ``resp_`` id for chaining."""
+    if isinstance(response, ExtendedModelResponse):
+        return _response_establishes_chain(response.model_response)
+    if isinstance(response, AIMessage):
+        return _response_chain_id(response) is not None
+    result = getattr(response, "result", None)
+    return isinstance(result, (list, tuple)) and any(_response_chain_id(message) is not None for message in result)
+
+
+def _mark_response_chain_stale(response: object) -> object:
+    """Mark a reply that established no chain so the next request replays."""
+    if isinstance(response, AIMessage):
+        if _response_chain_id(response) is not None:
+            return response
+        metadata = dict(response.response_metadata or {})
+        metadata[_DURABLE_CONTEXT_CHAIN_STALE_KEY] = True
+        return response.model_copy(update={"response_metadata": metadata})
+    if isinstance(response, ModelResponse):
+        return replace(response, result=[_mark_response_chain_stale(message) for message in response.result])
+    if isinstance(response, ExtendedModelResponse):
+        return replace(response, model_response=_mark_response_chain_stale(response.model_response))
+    return response
 
 
 def is_durable_context_data(message: object) -> TypeGuard[HumanMessage]:
@@ -504,7 +550,7 @@ def _apply_to_history(messages: list[AnyMessage], pending: list[AnyMessage]) -> 
     return [*messages, *pending]
 
 
-def _with_persisted_messages(response, pending: list[AnyMessage], anchor_write: dict | None, wire_refreshes: Collection[AnyMessage] = ()):
+def _with_persisted_messages(response, pending: list[AnyMessage], anchor_write: dict | None, wire_refreshes: Collection[AnyMessage] = (), replayed: bool = False):
     """Return *response* with the durable-context writes folded in.
 
     Update messages are prepended to the model's own message write rather than
@@ -513,6 +559,9 @@ def _with_persisted_messages(response, pending: list[AnyMessage], anchor_write: 
     request. Prepending keeps the persisted history in the request's order.
     Wire refreshes are replacements (same id) of re-projected durable messages;
     the messages reducer swaps them in place without changing message order.
+    A replay only persists those refreshes when its reply carries a usable
+    response id; otherwise the reply is marked stale and the refreshes are
+    dropped so the next request replays instead of chaining to older history.
     The frozen snapshot rides a command — it is not history, just the stable
     copy the request re-sends.
     """
@@ -520,6 +569,9 @@ def _with_persisted_messages(response, pending: list[AnyMessage], anchor_write: 
         # Duck-typed handler results (tests, simple wrappers): nothing to fold
         # into; the request itself already carries the messages.
         return response
+    if replayed and not _response_establishes_chain(response):
+        wire_refreshes = ()
+        response = _mark_response_chain_stale(response)
     writes = [*wire_refreshes, *pending]
     if writes:
         if isinstance(response, AIMessage):
@@ -919,7 +971,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             or not all(isinstance(name, str) and isinstance(digest, str) for name, digest in snapshot["sections"].items())
             or not (snapshot.get(_ARTIFACT_UPDATES_KEY) is None or isinstance(snapshot.get(_ARTIFACT_UPDATES_KEY), str))
         ):
-            snapshot = {"content": _render_data_block(sections, replace=True) if sections else "", "sections": digests, _ARTIFACT_UPDATES_KEY: _ARTIFACT_UPDATES_BY_HANDLE}
+            snapshot = {"content": _render_data_block(sections, replace=True) if sections else "", "sections": digests}
             anchor_write = snapshot
         anchor_message = None
         if snapshot.get("content"):
@@ -992,7 +1044,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             return True
         return any("goal" in _recorded_section_digests(message) for message in messages if is_durable_context_data(message))
 
-    def _prepare_request(self, request: ModelRequest) -> tuple[ModelRequest, list[AnyMessage], dict | None, list[AnyMessage]]:
+    def _prepare_request(self, request: ModelRequest) -> tuple[ModelRequest, list[AnyMessage], dict | None, list[AnyMessage], bool]:
         """Build this call's request, returning what has to be written back to state.
 
         Runs inside ``wrap_model_call`` on purpose: summarization and skill
@@ -1005,6 +1057,14 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         state = request.state or {}
         history = list(request.messages)
         anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime)
+        if anchor_write is not None:
+            # Only a snapshot created while the delta contract actually rides
+            # this request may use handle-level deltas: a chained continuation
+            # skips system messages placed before the prior response, so the
+            # provider would never receive the handle replacement rule.
+            contract_rides = bool(request.tools or anchor is not None or pending or any(is_durable_context_data(message) for message in history))
+            if self._inject_tool_artifacts and contract_rides:
+                anchor_write = {**anchor_write, _ARTIFACT_UPDATES_KEY: _ARTIFACT_UPDATES_BY_HANDLE}
         snapshot = anchor_write if anchor_write is not None else state.get("durable_context_snapshot")
         artifact_deltas = isinstance(snapshot, dict) and snapshot.get(_ARTIFACT_UPDATES_KEY) == _ARTIFACT_UPDATES_BY_HANDLE
         # Project the anchor and the history under the current policy. Only the
@@ -1043,8 +1103,10 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         # rewrite: compare each projection to the recorded wire digest and keep
         # the response chain when they match. A policy change, a visibility switch
         # or a compaction that drops an update changes the bytes and still replays.
-        rewrote_history = anchor_write is None and projected_anchor is not anchor
-        if not rewrote_history and anchor_write is not None and anchor is not None and _has_response_chain(projected_history):
+        had_response_chain = _has_response_chain(projected_history)
+        stale_chain = _has_stale_response_chain(projected_history)
+        rewrote_history = stale_chain or (anchor_write is None and projected_anchor is not anchor)
+        if not rewrote_history and anchor_write is not None and anchor is not None and had_response_chain:
             # A newly built (or rebuilt) anchor over an existing provider chain
             # would land after the system prompt but before the chained reply,
             # so the adapter that resumes from the last response id would never
@@ -1066,6 +1128,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             # Responses API continuations use the provider's stored history.
             # Clear the chain on this request so it sends the projected history.
             projected_history = [without_response_chain_id(message) for message in projected_history]
+        replayed = rewrote_history and had_response_chain
         wire_refreshes: list[AnyMessage] = []
         if rewrote_history:
             # The replay sends each re-projected durable message in its new form,
@@ -1107,7 +1170,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
                 content=self._contract_text(goal_present=self._goal_present_for_contract(state, placed, projected_anchor), artifact_deltas=artifact_deltas and self._inject_tool_artifacts),
                 additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "durable_context"),
             )
-        return request.override(messages=insert_after_leading_system_messages(placed, [message for message in (contract, projected_anchor) if message is not None])), pending, anchor_write, wire_refreshes
+        return request.override(messages=insert_after_leading_system_messages(placed, [message for message in (contract, projected_anchor) if message is not None])), pending, anchor_write, wire_refreshes, replayed
 
     @override
     def wrap_model_call(
@@ -1115,8 +1178,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        prepared, pending, anchor_write, wire_refreshes = self._prepare_request(request)
-        return _with_persisted_messages(handler(prepared), pending, anchor_write, wire_refreshes)
+        prepared, pending, anchor_write, wire_refreshes, replayed = self._prepare_request(request)
+        return _with_persisted_messages(handler(prepared), pending, anchor_write, wire_refreshes, replayed)
 
     @override
     async def awrap_model_call(
@@ -1124,5 +1187,5 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        prepared, pending, anchor_write, wire_refreshes = self._prepare_request(request)
-        return _with_persisted_messages(await handler(prepared), pending, anchor_write, wire_refreshes)
+        prepared, pending, anchor_write, wire_refreshes, replayed = self._prepare_request(request)
+        return _with_persisted_messages(await handler(prepared), pending, anchor_write, wire_refreshes, replayed)
