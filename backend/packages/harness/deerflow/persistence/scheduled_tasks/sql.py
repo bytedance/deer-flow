@@ -17,7 +17,7 @@ from deerflow.persistence.scheduled_task_runs.projection import account_launch, 
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
-from deerflow.scheduler.schedules import canonical_once_run_at
+from deerflow.scheduler.schedules import canonical_once_run_at, comparable_cron_spec
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.time import coerce_iso
 
@@ -459,7 +459,10 @@ class ScheduledTaskRepository:
                 current = self._row_to_dict(row)
                 if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
                     raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
-            rescheduled = any(key in updates and updates[key] != getattr(row, key) for key in ("schedule_type", "schedule_spec", "timezone"))
+            rescheduled = any(key in updates and updates[key] != getattr(row, key) for key in ("schedule_type", "timezone"))
+            if not rescheduled and "schedule_spec" in updates:
+                spec = updates["schedule_spec"]
+                rescheduled = comparable_cron_spec(spec) != comparable_cron_spec(row.schedule_spec) if row.schedule_type == "cron" else spec != row.schedule_spec
             for key, value in updates.items():
                 if key not in {"next_run_at", "cron_cursor_local"} and hasattr(row, key):
                     if key == "schedule_spec":

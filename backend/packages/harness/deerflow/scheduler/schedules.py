@@ -38,6 +38,17 @@ def normalize_cron_expression(expr: str) -> str:
     return " ".join(parts)
 
 
+def comparable_cron_spec(spec: object) -> object:
+    """Ignore whitespace when comparing schedules, leaving legacy rows untouched."""
+    if isinstance(spec, dict) and isinstance(expr := spec.get("cron"), str):
+        try:
+            return {**spec, "cron": normalize_cron_expression(expr)}
+        except ValueError:
+            # A valid edit can still replace a malformed stored expression.
+            pass
+    return spec
+
+
 def canonical_once_run_at(value: object) -> object:
     """Serialize explicit instants in UTC and wall times without an offset."""
     if not isinstance(value, str):

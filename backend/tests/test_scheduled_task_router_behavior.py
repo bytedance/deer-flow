@@ -1631,6 +1631,43 @@ async def test_fixed_cron_cursor_reads_cold_zone_off_event_loop(http, tmp_path, 
     assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-17T09:30:00+08:00"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored_cron", "new_hour"), [("30 9 * * *", 9), ("30  9 * * *", 9), ("30  9 * * *", 20)])
+async def test_cron_patch_before_due_poll_preserves_the_original_day(http, monkeypatch, run_lease_clock, set_launch_db_time, stored_cron, new_hour):
+    # The same 20:30 UTC instant is July 16 at +13 and July 15 at +00.
+    zone = timezone(timedelta(hours=13))
+    local = datetime(2027, 7, 16, 9, 30, tzinfo=zone)
+    due = local.astimezone(UTC)
+    monkeypatch.setattr(schedules, "ZoneInfo", lambda _: zone)
+    for module in (scheduled_tasks.__name__, "app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    run_lease_clock.current = due - timedelta(minutes=5)
+    await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": stored_cron}, timezone="Test/Shift", next_run_at=due)
+
+    zone = UTC
+    body = {"title": "Renamed", "schedule_spec": {"cron": f"30 {new_hour} * * *"}, "timezone": "Test/Shift"}
+    response = await http.client.patch("/api/scheduled-tasks/task-l", json=body)
+    assert response.status_code == 200, response.text
+    assert _when(response.json()) == due
+    assert response.json()["schedule_spec"] == body["schedule_spec"]
+    saved = await http.repo.get_internal("task-l")
+
+    service = http.app.state.scheduled_task_service
+    for now in (due, datetime(2027, 7, 16, 9, 30, tzinfo=UTC)):
+        run_lease_clock.current = now
+        set_launch_db_time(now)
+        await service.run_once(now=now)
+        if now == due:
+            first = (await http.runs.list_by_task("task-l"))[0]
+            assert await http.repo.complete_run("task-l", user_id=OWNER, task_run_id=first["id"], run_id=first["run_id"], status="success", error=None, finished_at=now)
+    row = await http.repo.get_internal("task-l")
+    assert len(http.launches) == row["run_count"] == 1
+    assert [run["status"] for run in await http.runs.list_by_task("task-l")] == ["success"]
+    assert await http.repo.automatic_runs_used_for(["task-l"]) == {"task-l": 1}
+    assert saved["cron_cursor_local"] == (local if new_hour == 9 else due).isoformat()
+    assert row["next_run_at"] == datetime(2027, 7, 17 if new_hour == 9 else 16, new_hour, 30, tzinfo=UTC).isoformat()
+
+
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}
 
 

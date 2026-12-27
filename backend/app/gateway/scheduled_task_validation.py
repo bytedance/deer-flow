@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from app.gateway.scheduled_task_errors import scheduler_error
 from deerflow.persistence.scheduled_task_runs.finalization import is_host_pause_marker
-from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
+from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, comparable_cron_spec, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
 from deerflow.scheduler.stop_rule import MAX_STOP_CONDITION_CHARS, normalize_stop_condition
 from deerflow.utils.goal_objective import MAX_GOAL_OBJECTIVE_CHARS, normalize_goal_objective
 
@@ -288,17 +288,7 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             if not isinstance(raw_cron, str):
                 raise scheduler_error(422, "invalid_schedule", "cron schedule requires schedule_spec.cron")
             schedule_spec["cron"] = normalize_cron_expression(raw_cron)
-            # Older stored rows may not have gone through the current API.
-            # Normalize a copy for comparison; a valid edit must still be
-            # able to replace a malformed historical definition.
-            if existing["schedule_type"] == "cron" and isinstance(previous_spec, dict):
-                previous_spec = dict(previous_spec)
-                previous_cron = previous_spec.get("cron")
-                if isinstance(previous_cron, str):
-                    try:
-                        previous_spec["cron"] = normalize_cron_expression(previous_cron)
-                    except ValueError:
-                        pass
+            previous_spec = comparable_cron_spec(previous_spec)
         if schedule_type == "interval":
             every_seconds = validate_interval_seconds(schedule_spec, scheduler_config.min_once_delay_seconds)
             previous_seconds = None
