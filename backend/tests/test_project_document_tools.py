@@ -206,6 +206,100 @@ class TestReadProjectDocument:
         assert (await read(text_row))["content"] == "# converted by the extension"
         assert (await read(binary_row))["content"] == "# converted by the extension"
 
+    @pytest.mark.parametrize(
+        ("original", "converted"),
+        [
+            (r"{\rtf1 Hello}", "# converted by the extension"),
+            (r"{\rtf1\ansi\deff0 {\fonttbl{\f0 Arial;}}\f0\fs24 Hello world.}", "# Hello world."),
+        ],
+        ids=["converted-longer", "converted-shorter"],
+    )
+    async def test_converted_shelf_text_has_its_own_character_count(
+        self,
+        env,
+        monkeypatch,
+        load_document_converter,
+        original,
+        converted,
+    ):
+        from deerflow.projects import documents as documents_mod
+
+        counted_paths: list[Path] = []
+        real_count = documents_mod._count_text_chars
+
+        def counting(path: Path) -> int:
+            counted_paths.append(path)
+            return real_count(path)
+
+        monkeypatch.setattr(documents_mod, "_count_text_chars", counting)
+        load_document_converter(lambda path: converted, suffixes=(".rtf",))
+        runtime = _runtime(project_id=env.project["id"])
+        row = await _shelve(env, name="letter.rtf", data=original.encode())
+
+        async def read(offset: int = 0, limit: int = 100) -> dict:
+            return json.loads(await _read_project_document_impl(runtime, document_id=row["id"], offset=offset, limit=limit))
+
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
+        first = await read()
+        assert (first["content"], first["total_chars"], first["returned_chars"], first["truncated"]) == (
+            original,
+            len(original),
+            len(original),
+            False,
+        )
+        # Repeated raw read reuses the raw file's cached character count.
+        assert (await read())["total_chars"] == len(original)
+        assert len(counted_paths) == 1
+
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
+        whole = await read()
+        assert (whole["content"], whole["total_chars"], whole["returned_chars"], whole["truncated"]) == (
+            converted,
+            len(converted),
+            len(converted),
+            False,
+        )
+        assert len(counted_paths) == 2
+
+        # Walk multi-page slices to the true end of the converted Markdown;
+        # every page must reuse the converted count cache without losing a
+        # longer suffix or emitting an empty truncated trailing page.
+        step = 6
+        offset = 0
+        pages: list[str] = []
+        while True:
+            page = await read(offset=offset, limit=step)
+            assert page["total_chars"] == len(converted)
+            assert page["returned_chars"] == len(page["content"])
+            assert page["returned_chars"] > 0
+            pages.append(page["content"])
+            offset += page["returned_chars"]
+            if not page["truncated"]:
+                break
+        assert "".join(pages) == converted
+        assert offset == len(converted)
+
+        # Boundary slice at min(len(original), len(converted)) specifically
+        # catches stale raw total_chars in both length directions.
+        boundary_limit = min(len(original), len(converted))
+        boundary_page = await read(limit=boundary_limit)
+        assert boundary_page["truncated"] is (boundary_page["returned_chars"] < len(converted))
+        rest = await read(offset=boundary_page["returned_chars"])
+        assert boundary_page["content"] + rest["content"] == converted
+        assert rest["truncated"] is False
+
+        end = await read(offset=len(converted))
+        assert (end["content"], end["returned_chars"], end["truncated"]) == ("", 0, False)
+        assert len(counted_paths) == 2
+
+        # If derived/converted.md is absent and conversion is off again,
+        # falling back to the raw original serves the raw character count.
+        converted_markdown_path(env.paths, user_id=_USER, row=row).unlink()
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
+        fallback = await read()
+        assert (fallback["content"], fallback["total_chars"], fallback["truncated"]) == (original, len(original), False)
+        assert len(counted_paths) == 2
+
     async def test_built_in_suffix_with_text_like_head_is_not_text_served_when_conversion_fails(self, env, monkeypatch, load_document_converter):
         load_document_converter(lambda path: "# unused")
         monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
