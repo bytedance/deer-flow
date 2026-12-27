@@ -562,14 +562,12 @@ def action_query(
         if statements is not None:
             if len(statements) > 1:
                 # Run every leading statement once, then validate and fetch the
-                # final statement through the relation path below.
-                for statement in statements[:-1]:
-                    prefix_result = con.execute(statement.query)
-                    complete = getattr(con, "complete", None)
-                    if callable(complete):
-                        complete()
-                    elif prefix_result.description is not None:
-                        prefix_result.fetchall()
+                # final statement through the relation path below. Let DuckDB
+                # execute and discard prefix results internally; a trailing
+                # trivial SELECT keeps Python from converting or allocating
+                # their rows.
+                prefix_sql = ";\n".join(statement.query for statement in statements[:-1])
+                con.execute(f"{prefix_sql};\nSELECT 1 WHERE FALSE").fetchall()
             if statements:
                 final_statement = statements[-1]
                 query = final_statement.query
@@ -962,6 +960,118 @@ def _materializable_type_sql(column_type: object) -> str:
     return str(column_type)
 
 
+def _has_union_with_unnamed_structs(column_type: object) -> bool:
+    """Whether a type contains a UNION member that needs tag preservation."""
+    type_id = getattr(column_type, "id", None)
+    if type_id == "union" and _has_unnamed_structs(column_type):
+        return True
+    return any(
+        _has_union_with_unnamed_structs(child_type)
+        for _, child_type in _type_children(column_type)
+    )
+
+
+def _encoded_type_sql(column_type: object) -> str:
+    """Describe a temp-table type that preserves unnamed rows and UNION tags."""
+    type_id = getattr(column_type, "id", None)
+    children = _type_children(column_type)
+    if type_id == "union" and _has_unnamed_structs(column_type):
+        members = [(name, child_type) for name, child_type in children if name]
+        fields = [f"{_quote_identifier('__union_tag')} VARCHAR"]
+        fields.extend(
+            f"{_quote_identifier(f'__member_{index}')} "
+            f"{_encoded_type_sql(child_type)}"
+            for index, (_, child_type) in enumerate(members)
+        )
+        return f"STRUCT({', '.join(fields)})"
+    if type_id in ("struct", "tuple") and _has_unnamed_structs(column_type):
+        prefix = _unnamed_field_prefix(children)
+        fields = ", ".join(
+            f"{_quote_identifier(name or f'{prefix}{index}')} "
+            f"{_encoded_type_sql(child_type)}"
+            for index, (name, child_type) in enumerate(children)
+        )
+        return f"STRUCT({fields})"
+    if type_id in ("list", "array") and children and _has_unnamed_structs(column_type):
+        return f"{_encoded_type_sql(children[0][1])}[]"
+    if type_id == "map" and len(children) >= 2 and _has_unnamed_structs(column_type):
+        return (
+            f"MAP({_encoded_type_sql(children[0][1])}, "
+            f"{_encoded_type_sql(children[1][1])})"
+        )
+    return _materializable_type_sql(column_type)
+
+
+def _materialization_expression(
+    expression: str,
+    column_type: object,
+    counter: list[int],
+) -> str:
+    """Build SQL that stores unnamed ROWs and the active UNION tag."""
+    type_id = getattr(column_type, "id", None)
+    children = _type_children(column_type)
+    if not _has_union_with_unnamed_structs(column_type):
+        return f"CAST({expression} AS {_encoded_type_sql(column_type)})"
+    if type_id == "union" and _has_unnamed_structs(column_type):
+        members = [(name, child_type) for name, child_type in children if name]
+        tag_expression = f"union_tag({expression})"
+        fields = [
+            f"{_quote_identifier('__union_tag')} := "
+            f"CAST({tag_expression} AS VARCHAR)"
+        ]
+        for index, (name, child_type) in enumerate(members):
+            member_expression = (
+                f"union_extract({expression}, {_quote_sql_string(name)})"
+            )
+            encoded = _materialization_expression(
+                member_expression, child_type, counter
+            )
+            member_type = _encoded_type_sql(child_type)
+            fields.append(
+                f"{_quote_identifier(f'__member_{index}')} := "
+                f"CASE WHEN {tag_expression} = {_quote_sql_string(name)} "
+                f"THEN {encoded} ELSE CAST(NULL AS {member_type}) END"
+            )
+        return f"struct_pack({', '.join(fields)})"
+    if type_id in ("struct", "tuple") and _has_unnamed_structs(column_type):
+        prefix = _unnamed_field_prefix(children)
+        fields = []
+        for index, (name, child_type) in enumerate(children, start=1):
+            if name:
+                field_expression = (
+                    f"struct_extract({expression}, {_quote_sql_string(name)})"
+                )
+                field_name = name
+            else:
+                field_expression = f"struct_extract({expression}, {index})"
+                field_name = f"{prefix}{index - 1}"
+            encoded = _materialization_expression(
+                field_expression, child_type, counter
+            )
+            fields.append(f"{_quote_identifier(field_name)} := {encoded}")
+        return f"struct_pack({', '.join(fields)})"
+    if type_id in ("list", "array") and children:
+        counter[0] += 1
+        item = f"__item_{counter[0]}"
+        encoded = _materialization_expression(item, children[0][1], counter)
+        return f"list_transform({expression}, lambda {item}: {encoded})"
+    if type_id == "map" and len(children) >= 2:
+        counter[0] += 1
+        entry = f"__entry_{counter[0]}"
+        key_encoded = _materialization_expression(
+            f"{entry}.key", children[0][1], counter
+        )
+        value_encoded = _materialization_expression(
+            f"{entry}.value", children[1][1], counter
+        )
+        return (
+            f"map_from_entries(list_transform(map_entries({expression}), "
+            f"lambda {entry}: struct_pack(key := {key_encoded}, "
+            f"value := {value_encoded})))"
+        )
+    return f"CAST({expression} AS {_encoded_type_sql(column_type)})"
+
+
 _NON_SCALAR_MAP_KEY_TYPES = frozenset(
     {"struct", "tuple", "list", "array", "map", "union"}
 )
@@ -1022,9 +1132,18 @@ def _restore_unnamed_structs(value: object, column_type: object) -> object:
                 return value
         return restored
     if type_id == "union" and _has_unnamed_structs(column_type):
+        members = [(name, child_type) for name, child_type in children if name]
+        if isinstance(value, dict) and "__union_tag" in value:
+            tag = value.get("__union_tag")
+            for index, (name, child_type) in enumerate(members):
+                if tag == name:
+                    return _restore_unnamed_structs(
+                        value.get(f"__member_{index}"), child_type
+                    )
+            return value
         if isinstance(value, dict):
-            for name, child_type in children:
-                if not name or not _has_unnamed_structs(child_type):
+            for name, child_type in members:
+                if not _has_unnamed_structs(child_type):
                     continue
                 if getattr(child_type, "id", None) != "struct":
                     continue
@@ -1040,10 +1159,9 @@ def _restore_unnamed_structs(value: object, column_type: object) -> object:
                 if set(value) == keys:
                     return _restore_unnamed_structs(value, child_type)
         if isinstance(value, (list, tuple)):
-            for name, child_type in children:
+            for name, child_type in members:
                 if (
-                    name
-                    and _has_unnamed_structs(child_type)
+                    _has_unnamed_structs(child_type)
                     and getattr(child_type, "id", None) in ("list", "array")
                 ):
                     return _restore_unnamed_structs(value, child_type)
@@ -1090,25 +1208,47 @@ def _fetch_rows_with_infinite_map_check(
         probe_predicates.append(f"coalesce({predicate}, false)")
 
     table = _quote_identifier(f"__map_key_check_{uuid.uuid4().hex}")
+    risky_positions = {position for position, *_ in risky}
     unnamed_positions = {
         position
         for position, column_type in enumerate(column_types, start=1)
         if _has_unnamed_structs(column_type)
     }
+    encoded_positions = {
+        position
+        for position in unnamed_positions
+        if _has_union_with_unnamed_structs(column_types[position - 1])
+    }
     if unnamed_positions:
         # DuckDB 1.x cannot materialize an unnamed STRUCT in a temp table. Store
-        # those unrelated columns as named STRUCTs and restore the fetched cells.
-        projections = ", ".join(
-            (
-                f"CAST(#{position} AS {_materializable_type_sql(column_type)})"
-                if position in unnamed_positions
-                else f"#{position}"
-            )
-            + f" AS c{position}"
-            for position, column_type in enumerate(column_types, start=1)
-        )
+        # those columns as named STRUCTs and restore fetched cells; preserve the
+        # active UNION tag alongside the value so nested unnamed rows restore
+        # under the right member.
+        projections = []
+        extra_projections = []
+        counter = [0]
+        for position, column_type in enumerate(column_types, start=1):
+            if position in encoded_positions and position not in risky_positions:
+                projection = _materialization_expression(
+                    f"#{position}", column_type, counter
+                )
+                projections.append(f"{projection} AS c{position}")
+                continue
+            if position in unnamed_positions:
+                projection = (
+                    f"CAST(#{position} AS {_materializable_type_sql(column_type)})"
+                )
+            else:
+                projection = f"#{position}"
+            projections.append(f"{projection} AS c{position}")
+            if position in encoded_positions:
+                projection = _materialization_expression(
+                    f"#{position}", column_type, counter
+                )
+                extra_projections.append(f"{projection} AS e{position}")
         source_sql = (
-            f"SELECT {projections} FROM ({relation.sql_query()}) AS __map_source"
+            f"WITH __map_source AS MATERIALIZED ({relation.sql_query()}) "
+            f"SELECT {', '.join(projections + extra_projections)} FROM __map_source"
         )
     else:
         source_sql = relation.sql_query()
@@ -1132,8 +1272,16 @@ def _fetch_rows_with_infinite_map_check(
                     f"Use {hint} in SQL to export key-value pairs as a list, "
                     "or CAST the keys to VARCHAR."
                 )
-        rows = con.execute(f"SELECT * FROM {table}").fetchall()
         if unnamed_positions:
+            fetch_columns = [
+                f"e{position}"
+                if position in encoded_positions and position in risky_positions
+                else f"c{position}"
+                for position in range(1, len(column_types) + 1)
+            ]
+            rows = con.execute(
+                f"SELECT {', '.join(fetch_columns)} FROM {table}"
+            ).fetchall()
             rows = [
                 tuple(
                     _restore_unnamed_structs(value, column_types[index])
@@ -1143,6 +1291,8 @@ def _fetch_rows_with_infinite_map_check(
                 )
                 for row in rows
             ]
+        else:
+            rows = con.execute(f"SELECT * FROM {table}").fetchall()
         return rows
     finally:
         con.execute(f"DROP TABLE IF EXISTS {table}")

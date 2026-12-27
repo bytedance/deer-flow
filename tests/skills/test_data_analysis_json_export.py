@@ -7,6 +7,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tracemalloc
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -450,6 +451,33 @@ def test_json_export_multi_statement_materializes_final_select_once(analysis, tm
         assert con.execute("SELECT currval('review_seq')").fetchone()[0] == 1
 
 
+def test_json_export_multi_statement_does_not_convert_discarded_prefix(
+    analysis, tmp_path
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](
+            con, "SELECT now() AS started; SELECT 2 AS result", {}, str(output)
+        )
+    assert json.loads(output.read_text(encoding="utf-8")) == [{"result": 2}]
+
+
+def test_json_export_multi_statement_does_not_fetch_discarded_prefix_rows(
+    analysis, tmp_path
+):
+    output = tmp_path / "result.json"
+    sql = "SELECT i FROM range(200000) AS t(i); SELECT 1 AS result"
+    with duckdb.connect() as con:
+        tracemalloc.start()
+        try:
+            analysis["action_query"](con, sql, {}, str(output))
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert json.loads(output.read_text(encoding="utf-8")) == [{"result": 1}]
+    assert peak < 2_000_000
+
+
 @pytest.mark.parametrize(
     "statement",
     [
@@ -519,6 +547,26 @@ def test_json_export_keeps_finite_map_in_returning_dml(analysis, tmp_path):
             "SELECT union_value(x := ROW(1, 2)) AS u, "
             "MAP([DATE '2024-01-01'], [1]) AS m",
             [{"u": [1, 2], "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT union_value(x := MAP(['a'], [ROW(1, 2)])) AS u, "
+            "MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"u": {"a": [1, 2]}, "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT union_value(a := union_value(x := MAP(['a'], [ROW(1, 2)]))) AS u, "
+            "MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"u": {"a": [1, 2]}, "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT MAP(['k'], [union_value(x := MAP(['a'], [ROW(1, 2)]))]) AS m, "
+            "MAP([DATE '2024-01-01'], [1]) AS d",
+            [{"m": {"k": {"a": [1, 2]}}, "d": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT [union_value(x := MAP(['a'], [ROW(1, 2)]))] AS l, "
+            "MAP([DATE '2024-01-01'], [1]) AS d",
+            [{"l": [{"a": [1, 2]}], "d": {"2024-01-01": 1}}],
         ),
     ],
 )
