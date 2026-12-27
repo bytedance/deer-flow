@@ -1269,10 +1269,10 @@ async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, outcom
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["reopen", "replace_parent", "answer", "cancel"])
+@pytest.mark.parametrize("change", ["reopen", "replace_parent", "answer", "rejected_answer", "cancel"])
 async def test_wakeup_start_retires_obsolete_update(repo, change):
     from deerflow.config.run_ownership_config import RunOwnershipConfig
-    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, wakeup_run_key
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WAKEUP_PARENT_RUN_METADATA, wakeup_run_key
     from deerflow.persistence.run import RunRepository
     from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
@@ -1285,7 +1285,7 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
     task = await workers.create("alice", request_id="worker", objective="Review", parent_thread_id="parent", wakeup_state={"thread_incarnation": thread["incarnation"]})
     task_id = task["id"]
     assignment, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
-    paused = change in ("answer", "cancel")
+    paused = change in ("answer", "rejected_answer", "cancel")
     status = "waiting_for_input" if paused else "success"
     await runs.create_thread_operation_atomic("worker", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + execution["id"])
     assert await runs.update_status("worker", status)
@@ -1299,8 +1299,10 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
         elif change == "replace_parent":
             await threads.delete("parent", user_id="alice")
             await threads.create("parent", user_id="alice")
-        elif change == "answer":
-            await workers.resume("alice", task_id, key="answer", value="Yes")
+        elif change in ("answer", "rejected_answer"):
+            _, reply, _ = await workers.resume("alice", task_id, key="answer", value="Yes")
+            if change == "answer":
+                await runs.create_thread_operation_atomic("reply", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + reply["id"])
         else:
             current = await workers.get("alice", task_id)
             await workers.request_cancel("alice", task_id, expected_revision=current["revision"])
@@ -1309,6 +1311,13 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
         assert stored["status"] == pending.status == "interrupted"
         assert await manager.persist_current_status(pending.run_id)
         assert not pending.ownership_lost
+        if change == "rejected_answer":
+            assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+            assert await workers.abort_unadmitted_resume("alice", task_id, reply["id"])
+            assert await workers.reconcile_wakeup("alice", task_id, event_key) == 1
+            metadata = {DEERFLOW_ORIGIN_KEY: make_origin("coordination_wakeup"), WAKEUP_PARENT_RUN_METADATA: pending.run_id}
+            retry = await manager.create_or_reject("parent", user_id="alice", metadata=metadata, idempotency_key=wakeup_run_key(task_id, event_key, 1))
+            assert await manager.try_start(retry.run_id) == RunStartOutcome.started
         assert await workers.wakeup_page("") == []
         assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
         assert await runs.start_run(pending.run_id) is False

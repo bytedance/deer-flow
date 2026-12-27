@@ -49,7 +49,7 @@ from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_h
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.context_usage_middleware import CONTEXT_USAGE_KEY
-from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
+from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY, DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
@@ -699,13 +699,28 @@ def _normalize_input_messages(
 #: record that clearing a satisfied goal writes; a caller copy would forge one.
 #: ``durable_context_snapshot`` is the durable-context anchor; a caller copy
 #: would forge the prefix the cache key is derived from.
+#: ``dynamic_context_response_fingerprints`` binds each Responses continuation
+#: to its request-only context; a caller copy could suppress the replay that
+#: refreshes it.
 #: Older checkpoints can contain loop detection's record of frequency-capped
 #: tools. Reserve its channel for server-owned state.
 #: ``shared_thread_skill_view`` and its revision are written by
 #: ``SandboxMiddleware``; a caller copy could make a restricted subagent reuse
 #: the lead's thread sandbox, or forge the revision that gates that reuse.
 SERVER_OWNED_STATE_CHANNELS = frozenset(
-    {"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY}
+    {
+        "sandbox",
+        "thread_data",
+        "viewed_images",
+        "goal_outcome",
+        "applied_run_inputs",
+        LOOP_CAP_STATE_KEY,
+        IMPORTED_HISTORY_CHANNEL,
+        "durable_context_snapshot",
+        DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY,
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    }
 )
 
 #: The ``write_todos`` status contract the todo middleware renders.
