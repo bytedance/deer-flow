@@ -691,6 +691,82 @@ test("a dropped stream replays without duplicates and follows only a pinned time
   expect(joins).toEqual([url + "/stream", url + "/stream"]);
 });
 
+test.each(["suffix", "earlier message"])(
+  "rejoining with a %s never rolls back the last preview",
+  async (replay) => {
+    const preview = "Alpha beta gamma delta";
+    let settled = false;
+    let joins = 0;
+    let push!: (id: string, content: string) => void;
+    let disconnect!: () => void;
+    globalThis.fetch = async (input, options) => {
+      if (input === url + "/bots") return Response.json([bot]);
+      if (input === url + "/history")
+        return Response.json([
+          {
+            seq: 1,
+            text: "hello",
+            run_id: "run-1",
+            reply: settled ? "saved answer" : null,
+          },
+        ]);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const emit = (event: string, data: unknown) => {
+            controller.enqueue(
+              new TextEncoder().encode(
+                "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n",
+              ),
+            );
+          };
+          const partial = ++joins > 1 && replay === "suffix";
+          emit("metadata", { partial });
+          push = (id, content) =>
+            emit("messages", [
+              { type: "AIMessageChunk", id, content },
+              { partial },
+            ]);
+          if (joins === 1) {
+            if (replay !== "suffix") push("run-1-0", "Let me check.");
+            push(replay === "suffix" ? "run-1-0" : "run-1-1", preview);
+            disconnect = () => controller.close();
+          } else {
+            push("run-1-0", partial ? " delta" : "Let me check.");
+            options!.signal!.addEventListener(
+              "abort",
+              () => controller.close(),
+              {
+                once: true,
+              },
+            );
+          }
+        },
+      });
+      return new Response(stream, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+    const client = workspace("bot=bot-1");
+    await screen.findByText(preview);
+    disconnect();
+    await waitFor(() => expect(joins).toBe(2), { timeout: 3000 });
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+    expect(screen.getByText(preview)).toBeTruthy();
+    if (replay === "suffix") {
+      expect(screen.getByText(enUS.bots.partialReply)).toBeTruthy();
+    } else {
+      push("run-1-1", preview + " more");
+      await screen.findByText(preview + " more");
+    }
+    settled = true;
+    await client.invalidateQueries({
+      queryKey: ["bot-history", url, bot.bot, bot.route],
+    });
+    await screen.findByText("saved answer");
+    expect(screen.queryByText(enUS.bots.partialReply)).toBeNull();
+  },
+);
+
 test("a stable stream gets a fresh retry budget on the next outage", async () => {
   let joins = 0;
   let disconnect!: () => void;
@@ -986,4 +1062,51 @@ test("catalog outages protect unverified selections through removal and retry", 
   fireEvent.click(save);
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(JSON.parse(saved[0]!).policy).toEqual(current);
+});
+
+test("unverified entries can be removed individually while keeping healthy tools", async () => {
+  const saved: string[] = [];
+  const current = {
+    ...policy,
+    skills: ["plan", "skill:notes"],
+    mcp: ["mcp_lookup", "mcp_search"],
+  };
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/options") {
+      return Response.json({
+        ...catalog,
+        unavailable: ["marketplace", "mcp"],
+        mcp: [{ id: "mcp_search", label: "Search", server: "docs" }],
+      });
+    }
+    if (input === url + "/update") {
+      saved.push(String(options?.body));
+      return Response.json(bot);
+    }
+    return Response.json([{ ...bot, policy: current }]);
+  };
+  workspace("bot=bot-1&edit=1");
+  const save = await screen.findByRole<HTMLButtonElement>("button", {
+    name: enUS.bots.save,
+  });
+  fireEvent.change(screen.getByLabelText(enUS.bots.name), {
+    target: { value: "Renamed" },
+  });
+  expect(screen.queryByText(enUS.bots.discardMissing)).toBeNull();
+  for (const id of ["skill:notes", "mcp_lookup"]) {
+    expect(save.disabled).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: enUS.bots.removeUnverified + ": " + id,
+      }),
+    );
+  }
+  expect(saved).toHaveLength(0);
+  expect(save.disabled).toBe(false);
+  fireEvent.click(save);
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(JSON.parse(saved[0]!)).toMatchObject({
+    display_name: "Renamed",
+    policy: { ...policy, mcp: ["mcp_search"] },
+  });
 });

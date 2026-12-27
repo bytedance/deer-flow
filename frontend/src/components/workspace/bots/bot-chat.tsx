@@ -83,6 +83,7 @@ type ReplyProps = { scope: BotRun; follow: () => void };
 type Attempt = {
   generation: number;
   failures: number;
+  messageId?: string;
   text: string;
   partial: boolean;
 };
@@ -179,13 +180,20 @@ function StreamAttempt({
       void stop();
     };
   }, [scope.runId]);
-  const current = stream.messages.at(-1)?.content;
+  const latest = stream.messages.at(-1);
+  const current = latest?.content;
+  const anchor = attempt.messageId
+    ? stream.messages.find((message) => message.id === attempt.messageId)
+    : undefined;
   const replaying =
     typeof current !== "string" ||
     !current ||
-    (current.length < attempt.text.length && attempt.text.startsWith(current));
+    (!!attempt.text &&
+      (typeof anchor?.content !== "string" ||
+        !anchor.content.startsWith(attempt.text)));
+  const messageId = replaying ? attempt.messageId : latest?.id;
   const text = replaying ? attempt.text : current;
-  const showPartial = replaying ? attempt.partial : partial;
+  const showPartial = partial || (replaying && attempt.partial);
   useEffect(() => {
     if (!disconnected || ended.current) return;
     const stable =
@@ -197,13 +205,14 @@ function StreamAttempt({
         setAttempt({
           generation: attempt.generation + 1,
           failures: failures + 1,
+          messageId,
           text,
           partial: showPartial,
         }),
       500 * 2 ** failures,
     );
     return () => window.clearTimeout(timer);
-  }, [attempt, disconnected, setAttempt, showPartial, text]);
+  }, [attempt, disconnected, messageId, setAttempt, showPartial, text]);
   useLayoutEffect(follow, [follow, showPartial, text]);
   if (!text) return bots.waiting;
   return (

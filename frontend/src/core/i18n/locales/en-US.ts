@@ -108,7 +108,9 @@ export const enUS: Translations = {
       "Replace the unavailable model or remove unavailable selections before saving.",
     discardMissing: "Remove unavailable selections",
     catalogUnavailable: "Could not load all entries. Retry these catalogs",
-    unverifiedChoices: "Retry to verify these selections before saving",
+    unverifiedChoices:
+      "Retry, replace or remove unverified selections before saving",
+    removeUnverified: "Remove unverified selection",
     edit: "Bot settings",
     save: "Save changes",
     saving: "Saving…",

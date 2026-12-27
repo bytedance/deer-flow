@@ -28,15 +28,19 @@ export function unavailable(policy: Policy, options: Options) {
     options.unavailable.includes("models");
   const skillsOffline = options.unavailable.includes("marketplace");
   const mcpOffline = options.unavailable.includes("mcp");
+  const unverifiedSkills = skillsOffline ? missingSkills : [];
+  const unverifiedMcp = mcpOffline ? missingMcp : [];
   return {
+    unverifiedSkills,
+    unverifiedMcp,
     model: missingModel && !unverifiedModel,
     skills: skillsOffline ? [] : missingSkills,
     mcp: mcpOffline ? [] : missingMcp,
     tools: policy.tools.filter((id) => !options.tools.includes(id)),
     unverified: [
       ...(unverifiedModel ? [policy.model] : []),
-      ...(skillsOffline ? missingSkills : []),
-      ...(mcpOffline ? missingMcp : []),
+      ...unverifiedSkills,
+      ...unverifiedMcp,
     ],
   };
 }
@@ -142,12 +146,14 @@ type Entry = {
 export function CatalogPicker({
   kind,
   incomplete,
+  unverified,
   items,
   value,
   onChange,
 }: {
   kind: "marketplace" | "mcp";
   incomplete: boolean;
+  unverified: string[];
   items: Entry[];
   value: string[];
   onChange: (next: string[]) => void;
@@ -195,6 +201,17 @@ export function CatalogPicker({
           <ExternalLink aria-hidden />
         </Link>
       </Button>
+      {unverified.map((id) => (
+        <Button
+          key={id}
+          type="button"
+          variant="outline"
+          className="flex h-auto max-w-full py-2 wrap-anywhere whitespace-normal"
+          onClick={() => onChange(value.filter((entry) => entry !== id))}
+        >
+          {bots.removeUnverified}: {id}
+        </Button>
+      ))}
       {items.length > 0 && (
         <Search
           label={skills ? capabilities.searchSkills : bots.searchMcp}

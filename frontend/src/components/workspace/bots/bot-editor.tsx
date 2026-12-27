@@ -226,6 +226,7 @@ function Profile({
         <CatalogPicker
           kind="marketplace"
           incomplete={options.unavailable.includes("marketplace")}
+          unverified={missing.unverifiedSkills}
           items={options.marketplace.map((skill) => ({
             ...skill,
             id: "skill:" + skill.id,
@@ -243,6 +244,7 @@ function Profile({
         <CatalogPicker
           kind="mcp"
           incomplete={options.unavailable.includes("mcp")}
+          unverified={missing.unverifiedMcp}
           items={options.mcp}
           value={policy.mcp ?? []}
           onChange={(mcp) => setPolicy({ ...policy, mcp })}

@@ -82,6 +82,7 @@ export interface Translations {
     discardMissing: string;
     catalogUnavailable: string;
     unverifiedChoices: string;
+    removeUnverified: string;
     edit: string;
     save: string;
     saving: string;
