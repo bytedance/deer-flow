@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from pathlib import Path
@@ -1598,6 +1599,71 @@ def test_wait_creator_disconnect_cancels_after_a_same_key_retry_matched(isolated
                 assert response.status_code == 200, response.text
                 assert response.json()["status"] == "interrupted"
         assert _only_run_id(client, thread_id) == run_id
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_concurrent_thread_streams_make_independent_progress(isolated_app, interrupt):
+    """Hold three agent runs open together and drain their creator streams independently."""
+    slow = _RunController()
+    controls: dict[str, _RunController] = {}
+
+    def factory(*, config):
+        tid = _thread_id_from_config(config)
+        return _ScriptedAgent(controls[tid], title="Concurrent chat", answer=f"reply-{tid}", block_before_checkpoint=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _live_gateway(isolated_app, controller=slow) as client,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        csrf = _register_user(client)
+        headers = {"X-CSRF-Token": csrf}
+
+        def stream(tid: str, status: str = "success") -> None:
+            body = _run_body(input={"messages": [{"role": "user", "content": f"ask-{tid}"}]})
+            response = client.post(f"/api/threads/{tid}/runs/stream", headers=headers, json=body, timeout=20)
+            assert response.status_code == 200, response.text
+            run_id = _run_id_from_response(response)
+            events = _parse_sse(response.text)
+            assert events[0]["data"] == {"run_id": run_id, "thread_id": tid}
+            if status == "success":
+                assert [event["event"] for event in events] == ["metadata", "values", "end"]
+                assert events[1]["data"]["messages"][-1]["content"] == f"reply-{tid}"
+            else:
+                assert [event["event"] for event in events] == ["metadata", "end"]
+            _wait_for_status(client, tid, run_id, status)
+
+        first, *peers = [_create_thread(client, csrf) for _ in range(3)]
+        controls[first] = slow
+        controls.update({tid: _RunController() for tid in peers})
+        try:
+            held = pool.submit(stream, first, "interrupted" if interrupt else "success")
+            others = [pool.submit(stream, tid) for tid in peers]
+            for tid, control in controls.items():
+                assert control.started.wait(5), f"thread {tid} never reached the agent"
+
+            if interrupt:
+                run_id = _only_run_id(client, first)
+                response = client.post(f"/api/threads/{first}/runs/{run_id}/cancel?action=interrupt&wait=false", headers=headers)
+                assert response.status_code == 202
+                assert slow.cancelled.wait(5)
+
+            for tid in peers:
+                controls[tid].release.set()
+            for future in others:
+                future.result(timeout=5)
+            if not interrupt:
+                assert not held.done()
+                slow.release.set()
+            held.result(timeout=5)
+        finally:
+            for control in controls.values():
+                control.release.set()
+
+        fresh = _create_thread(client, csrf)
+        controls[fresh] = _RunController()
+        controls[fresh].release.set()
+        stream(fresh)
 
 
 def test_stream_disconnect_cancels_creator_but_not_join(isolated_app):
