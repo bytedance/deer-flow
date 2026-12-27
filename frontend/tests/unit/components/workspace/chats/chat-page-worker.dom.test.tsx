@@ -1330,6 +1330,79 @@ it("scopes the worker Queue lock to the displayed conversation", async () => {
   expect(composer().value).toBe("");
 });
 
+it("shows a durable task input until the worker admits it, including after reopening", async () => {
+  const id = "coord-worker-review";
+  const item = task(id, false, "running");
+  const text = "Verify the appendix";
+  const path = "/api/coordination/tasks/review/inputs";
+  let status = "pending";
+  mocks.streaming = true;
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (url === path && init.method === "POST") {
+      Object.assign(item.task, { latest_input_seq: 120 });
+      return Response.json({ sequence: 120 });
+    }
+    if (url === path + "?after=88&limit=32")
+      return Response.json([
+        {
+          sequence: 118,
+          content: "From a run",
+          source: "run_input",
+          status: "pending",
+        },
+        {
+          sequence: 119,
+          content: "Already sent",
+          source: "task_api",
+          status: "admitted",
+        },
+        { sequence: 120, content: text, source: "task_api", status },
+      ]);
+    return Response.json(item);
+  });
+  const first = showChat(id);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  fireEvent.change(composer(), { target: { value: text } });
+  await act(async () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: enUS.inputBox.queueMode }),
+    ),
+  );
+  const queued = await screen.findByTestId("run-input-item");
+  expect(queued.textContent).toContain(text);
+  expect(queued.dataset.inputStatus).toBe("pending");
+  expect(composer().value).toBe("");
+  first.unmount();
+
+  const client = new QueryClient();
+  showChat(id, client);
+  expect((await screen.findByTestId("run-input-item")).textContent).toContain(
+    text,
+  );
+  status = "not_admitted";
+  item.task.status = "failed";
+  mocks.streaming = false;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY });
+  });
+  await waitFor(() =>
+    expect(screen.getByTestId("run-input-item").dataset.inputStatus).toBe(
+      "not_applied",
+    ),
+  );
+  expect(
+    screen.queryByRole("button", { name: enUS.inputBox.runInputRetry }),
+  ).toBeNull();
+  status = "admitted";
+  item.task.status = "running";
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY });
+  });
+  await waitFor(() =>
+    expect(screen.queryByTestId("run-input-item")).toBeNull(),
+  );
+});
+
 it("retries a lost queue receipt under the same task input ID after streaming ends", async () => {
   const threadId = "coord-worker-review";
   const client = new QueryClient();

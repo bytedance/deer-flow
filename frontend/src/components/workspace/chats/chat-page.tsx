@@ -58,6 +58,7 @@ import {
   submitCoordinationInput,
   useCoordinationTaskByThread,
   useThreadCoordinationTasks,
+  useWorkerTaskInputs,
   workerPauseKey,
   workerReplyState,
 } from "@/core/coordination";
@@ -136,6 +137,7 @@ export default function ChatPage() {
       workerDataEnabled && hasWorkerThreadId ? threadId : undefined,
       streamingThreadId === threadId,
     );
+  const { data: taskInputs } = useWorkerTaskInputs(workerTask);
   const workerNotFound =
     workerTaskError instanceof GatewayApiError &&
     workerTaskError.status === 404;
@@ -1127,6 +1129,7 @@ export default function ChatPage() {
                     <div className="w-full">
                       <ThreadRunInputs
                         inputs={runInputs}
+                        taskInputs={taskInputs}
                         threadId={isNewThread || isMock ? undefined : threadId}
                         isRunning={thread.isLoading}
                         canCreate={

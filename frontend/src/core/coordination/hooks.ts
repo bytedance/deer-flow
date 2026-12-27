@@ -12,6 +12,7 @@ import {
   getCoordinationTask,
   getCoordinationTaskByThread,
   listCoordinationTasks,
+  listWorkerTaskInputs,
 } from "./api";
 import type { TaskSummary } from "./types";
 
@@ -89,6 +90,33 @@ export function useCoordinationTask(
     enabled: enabled(taskId),
     retry,
     refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
+  });
+}
+
+export function useWorkerTaskInputs(item?: TaskSummary) {
+  const account = useContext(AuthQueryScopeContext);
+  const task = item?.task;
+  const latest = task?.latest_input_seq ?? 0;
+  const taskId = task?.id;
+  return useQuery({
+    queryKey: [
+      ...COORDINATION_TASKS_QUERY_KEY,
+      account,
+      "inputs",
+      taskId,
+      latest,
+      task?.status,
+      item?.execution?.run_id,
+    ],
+    queryFn: ({ signal }) => listWorkerTaskInputs(taskId!, latest, signal),
+    enabled:
+      enabled(taskId) &&
+      latest > 0 &&
+      task?.status !== "cancelled" &&
+      task?.status !== "cancelling",
+    retry,
+    refetchInterval: ({ state }) =>
+      state.data?.some((row) => row.status === "pending") ? 5000 : false,
   });
 }
 
