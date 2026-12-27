@@ -331,14 +331,14 @@ def test_script_scopes_only_the_pr_changes_not_base_branch_progress(checkout: Pa
     # The base branch changed backend after the PR branched; only the PR's frontend change counts.
     _open_pr_merge_commit(checkout, {"frontend/src/page.tsx": "v2\n"}, base_moves={"backend/app.py": "v2\n"})
 
-    assert _run_script(checkout, "pull_request") == {"backend": "false", "frontend": "true", "docs_only": "false"}
+    assert _run_script(checkout, "pull_request") == {"backend": "false", "frontend": "true", "docs_only": "false", "guidance_only": "false"}
 
 
 def test_script_marks_only_document_changes_in_the_pr(checkout: Path) -> None:
     _open_pr_merge_commit(checkout, {"docs/guide/blog.md": "new guide\n", "AGENTS.md": "instructions\n"}, base_moves={"backend/app.py": "v2\n"})
 
-    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "false", "docs_only": "true"}
-    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true", "docs_only": "false"}
+    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "false", "docs_only": "true", "guidance_only": "false"}
+    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true", "docs_only": "false", "guidance_only": "false"}
 
 
 def test_script_rejects_executable_document_mode(checkout: Path) -> None:
@@ -366,12 +366,12 @@ def test_script_does_not_treat_a_code_to_document_rename_as_docs_only(checkout: 
 def test_script_runs_every_scope_on_push(checkout: Path) -> None:
     _open_pr_merge_commit(checkout, {"frontend/src/page.tsx": "v2\n"}, base_moves={"backend/app.py": "v2\n"})
 
-    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true", "docs_only": "false"}
+    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true", "docs_only": "false", "guidance_only": "false"}
 
 
 def test_script_fails_open_when_the_diff_is_unknown(checkout: Path) -> None:
     # A single root commit has no HEAD^1, as with a too-shallow checkout.
-    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "true", "docs_only": "false"}
+    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "true", "docs_only": "false", "guidance_only": "false"}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the stub git is a POSIX shell script")
@@ -391,8 +391,81 @@ def test_script_fails_open_when_a_changed_path_is_not_utf8(checkout: Path, tmp_p
         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
     )
 
-    assert dict(line.split("=", 1) for line in result.stdout.splitlines()) == {"backend": "true", "frontend": "true", "docs_only": "false"}
+    assert dict(line.split("=", 1) for line in result.stdout.splitlines()) == {"backend": "true", "frontend": "true", "docs_only": "false", "guidance_only": "false"}
     assert "running every scope" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"backend/packages/harness/deerflow/sandbox/AGENTS.md": "guide"}, "true"),
+        ({"frontend/src/AGENTS.md": "guide", "AGENTS.md": "root"}, "true"),
+        ({"backend/AGENTS.md": "guide", "README.md": "readme"}, "false"),
+        ({"backend/AGENTS.md": "guide", "backend/app.py": "v3"}, "false"),
+        ({"skills/public/example/AGENTS.md": "skill"}, "false"),
+        ({"backend/tests/fixtures/AGENTS.md": "fixture"}, "false"),
+        ({"backend/AGENTS.md": "guide", ".github/workflows/ci.yml": "workflow"}, "false"),
+    ],
+)
+def test_guidance_only_uses_the_real_pr_merge_diff(checkout: Path, files: dict[str, str], expected: str) -> None:
+    _open_pr_merge_commit(checkout, files, base_moves={"frontend/src/page.tsx": "base update"})
+    assert _run_script(checkout, "pull_request").get("guidance_only") == expected
+    assert _run_script(checkout, "push").get("guidance_only") == "false"
+    assert _run_script(checkout, "workflow_dispatch").get("guidance_only") == "false"
+
+
+def test_guidance_only_rejects_a_mode_change(checkout: Path) -> None:
+    path = "backend/AGENTS.md"
+    _open_pr_merge_commit(checkout, {path: "guide"}, base_moves={"frontend/src/page.tsx": "base update"})
+    _git(checkout, "update-index", "--chmod=+x", path)
+    _git(checkout, "-c", "user.name=t", "-c", "user.email=t", "commit", "--amend", "--no-edit", "-q")
+    assert _run_script(checkout, "pull_request").get("guidance_only") == "false"
+
+
+GUIDANCE_GATED_JOBS = {
+    "backend-blocking-io-tests.yml": ("backend-blocking-io",),
+    "bundled-extension-tests.yml": ("bundled-extension-tests",),
+    "replay-e2e.yml": ("backend-replay-golden", "fullstack-replay-render"),
+    "e2e-tests.yml": ("e2e-tests",),
+    "frontend-unit-tests.yml": ("frontend-unit-tests",),
+    "lint-check.yml": ("lint-backend", "lint-frontend"),
+    "extension-package-check.yml": ("check-packages",),
+    "backend-windows-live-policy.yml": ("windows-live-policy",),
+    "sandbox-image-smoke.yml": ("sandbox-image-smoke",),
+    "backend-benchmark-tests.yml": ("backend-benchmark-tests",),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GUIDANCE_GATED_JOBS))
+def test_guidance_only_skips_functional_jobs_without_removing_checks(name: str) -> None:
+    jobs = _workflow(name)["jobs"]
+    changes = jobs["changes"]
+    assert changes["outputs"]["guidance_only"] == "${{ steps.scopes.outputs.guidance_only }}"
+    assert changes["steps"][0]["with"]["fetch-depth"] == "2"
+    assert any("ci_changed_scopes.py --event" in step.get("run", "") for step in changes["steps"])
+    # New scope jobs must not add a runner or queue delay to push/scheduled/manual CI.
+    new_scope_job = name not in {"frontend-unit-tests.yml", "lint-check.yml"}
+    if new_scope_job:
+        assert changes["if"] == "github.event_name == 'pull_request'"
+    for job_name in GUIDANCE_GATED_JOBS[name]:
+        assert jobs[job_name]["needs"] == "changes"
+        assert "needs.changes.outputs.guidance_only != 'true'" in jobs[job_name]["if"]
+        if new_scope_job:
+            assert "!cancelled()" in jobs[job_name]["if"]
+            assert "github.event_name != 'pull_request' || (needs.changes.result == 'success'" in jobs[job_name]["if"]
+
+
+def test_document_contracts_belong_to_the_existing_guidance_job() -> None:
+    lint = _workflow("lint-check.yml")["jobs"]["agent-guidance"]
+    steps = lint["steps"]
+    assert not lint.get("if")
+    assert any("--base-ref" in step.get("run", "") for step in steps)
+    assert any("--before" in step.get("run", "") for step in steps)
+    contracts = next(step for step in steps if step.get("name") == "Validate documentation contracts")
+    assert "--noconftest" in contracts["run"]
+    assert "tests/test_agent_guidance_check.py" in contracts["run"]
+    assert "tests/test_client_live_policy.py::test_documentation_matches_live_test_commands" in contracts["run"]
+    assert not any("uv sync" in step.get("run", "") for step in steps)
 
 
 # --- workflow wiring --------------------------------------------------------
@@ -406,29 +479,27 @@ def test_workflow_gates_heavy_jobs_on_the_shared_change_job(name: str) -> None:
     checkout_step = next(step for step in changes["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout_step["with"]["fetch-depth"] == "2"
     assert any("scripts/ci_changed_scopes.py --event" in step.get("run", "") and step.get("id") == "scopes" for step in changes["steps"])
-    assert set(changes["outputs"]) == set(scopes_module.SCOPES) | ({"docs_only"} if name == "backend-unit-tests.yml" else set())
+    assert set(changes["outputs"]) == set(scopes_module.SCOPES) | ({"docs_only"} if name == "backend-unit-tests.yml" else {"guidance_only"})
 
     for job, scope in GATED_JOBS[name].items():
         assert jobs[job]["needs"] == "changes", f"{name}:{job} must wait for the change job"
         expected_if = f"needs.changes.outputs.{scope} == 'true'"
-        if name == "backend-unit-tests.yml" and job == "backend-unit-tests":
+        if name == "backend-unit-tests.yml":
             expected_if += " && needs.changes.outputs.docs_only != 'true'"
+        else:
+            expected_if += " && needs.changes.outputs.guidance_only != 'true'"
         assert jobs[job]["if"] == expected_if
     for job in ALWAYS_RUN_JOBS.get(name, ()):
         assert "needs" not in jobs[job] and "if" not in jobs[job], f"{name}:{job} is cheap and must always run"
 
 
-def test_docs_only_reuses_existing_collection_job_for_document_contracts() -> None:
-    workflow = _workflow("backend-unit-tests.yml")
-    jobs = workflow["jobs"]
+def test_docs_only_skips_collection_because_guidance_owns_document_contracts() -> None:
+    jobs = _workflow("backend-unit-tests.yml")["jobs"]
     assert jobs["changes"]["outputs"]["docs_only"] == "${{ steps.scopes.outputs.docs_only }}"
-    steps = jobs["default-install-collection"]["steps"]
-    collect = next(step for step in steps if step["name"] == "Collect backend tests")
-    docs = next(step for step in steps if step["name"] == "Validate documentation contracts")
-    assert collect["if"] == "needs.changes.outputs.docs_only != 'true'"
-    assert docs["if"] == "needs.changes.outputs.docs_only == 'true'"
-    assert "tests/test_agent_guidance_check.py" in docs["run"]
-    assert "tests/test_client_live_policy.py::test_documentation_matches_live_test_commands" in docs["run"]
+    collection = jobs["default-install-collection"]
+    assert collection["if"] == "needs.changes.outputs.backend == 'true' && needs.changes.outputs.docs_only != 'true'"
+    assert not any(step.get("name") == "Validate documentation contracts" for step in collection["steps"])
+    assert any(step.get("name") == "Collect backend tests" for step in collection["steps"])
 
 
 @pytest.mark.parametrize("name", sorted(GATED_JOBS))

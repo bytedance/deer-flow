@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      guidance_only: ${{ steps.scopes.outputs.guidance_only }}
       backend: ${{ steps.scopes.outputs.backend }}
       frontend: ${{ steps.scopes.outputs.frontend }}
     steps:
@@ -36,7 +37,7 @@ jobs:
 
   frontend-unit-tests:
     needs: changes
-    if: needs.changes.outputs.frontend == 'true'
+    if: needs.changes.outputs.frontend == 'true' && needs.changes.outputs.guidance_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 

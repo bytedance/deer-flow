@@ -46,7 +46,7 @@ jobs:
     # contributor path (uv sync --group dev, no extras) still collects the
     # whole suite, so optional-dependency imports must stay lazy.
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -70,19 +70,8 @@ jobs:
         run: uv sync --group dev
 
       - name: Collect backend tests
-        if: needs.changes.outputs.docs_only != 'true'
         working-directory: backend
         run: uv run pytest --collect-only -q
-
-      # Keep the existing job/check name and validate document contracts,
-      # including AGENTS.md shape and the live-test guidance, without all shards.
-      - name: Validate documentation contracts
-        if: needs.changes.outputs.docs_only == 'true'
-        working-directory: backend
-        run: >-
-          uv run --no-sync pytest -q --noconftest
-          tests/test_agent_guidance_check.py
-          tests/test_client_live_policy.py::test_documentation_matches_live_test_commands
 
   backend-unit-tests:
     needs: changes
