@@ -140,6 +140,10 @@ class TestMessageText:
     def test_list_of_text_dicts(self):
         assert _message_text([{"text": "x"}, {"text": "y"}]) == "x\ny"
 
+    def test_input_text_blocks_are_rendered(self):
+        assert _message_text([{"type": "input_text", "text": "done"}]) == "done"
+        assert _message_text([{"type": "input_text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
+
     def test_list_with_image_returns_none(self):
         assert _message_text([{"type": "image", "data": "..."}]) is None
 
@@ -640,6 +644,21 @@ class TestNeedsBudget:
             tool_call_id="tc-1",
         )
         assert _needs_budget(msg, config) is False
+
+    def test_input_text_blocks_need_budget(self):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        standalone = ToolMessage(
+            content=[{"type": "input_text", "text": "x" * 100}],
+            name="tool",
+            tool_call_id="tc-1",
+        )
+        mixed = ToolMessage(
+            content=[{"type": "text", "text": "x" * 100}, {"type": "input_text", "text": "done"}],
+            name="tool",
+            tool_call_id="tc-2",
+        )
+        assert _needs_budget(standalone, config) is True
+        assert _needs_budget(mixed, config) is True
 
     def test_structured_json_output_needs_budget(self):
         config = ToolOutputConfig(externalize_min_chars=50)
@@ -1273,6 +1292,28 @@ class TestWrapToolCallExternalize:
             with open(os.path.join(storage_dir, files[0]), encoding="utf-8") as f:
                 assert f.read() == content
 
+    def test_mixed_text_and_input_text_externalizes_both_into_the_output_file(self, tmp_path):
+        config = ToolOutputConfig(externalize_min_chars=50, preview_head_chars=20, preview_tail_chars=10)
+        mw = ToolOutputBudgetMiddleware(config=config)
+        text = "TEXT_SENTINEL" + "x" * 500
+        msg = ToolMessage(
+            content=[{"type": "text", "text": text}, {"type": "input_text", "text": "INPUT_SENTINEL"}],
+            name="custom_tool",
+            tool_call_id="tc-1",
+        )
+        req = _make_request(tool_name="custom_tool", outputs_path=str(tmp_path))
+
+        result = mw.wrap_tool_call(req, lambda _: msg)
+
+        assert isinstance(result, ToolMessage)
+        assert result is not msg
+        assert isinstance(result.content, str)
+        assert "Full custom_tool output saved to" in result.content
+        storage_dir = tmp_path / config.storage_subdir
+        files = os.listdir(storage_dir)
+        assert len(files) == 1
+        assert (storage_dir / files[0]).read_text(encoding="utf-8") == text + "\nINPUT_SENTINEL"
+
     @_needs_symlinks
     def test_linked_storage_dir_keeps_the_output_inline(self, tmp_path):
         target = tmp_path / "host-dir"
@@ -1556,6 +1597,52 @@ class TestWrapToolCallFallback:
         assert "omitted from query_rows output" in result.content
         assert len(result.content) <= 200
 
+    def test_mixed_text_and_input_text_falls_back_to_truncation(self):
+        config = ToolOutputConfig(
+            externalize_min_chars=50,
+            fallback_max_chars=200,
+            fallback_head_chars=80,
+            fallback_tail_chars=40,
+        )
+        mw = ToolOutputBudgetMiddleware(config=config)
+        msg = ToolMessage(
+            content=[{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}],
+            name="custom_tool",
+            tool_call_id="tc-1",
+        )
+        req = _make_request(outputs_path=None)
+
+        result = mw.wrap_tool_call(req, lambda _: msg)
+
+        assert isinstance(result, ToolMessage)
+        assert result is not msg
+        assert isinstance(result.content, str)
+        assert "omitted from custom_tool output" in result.content
+        assert len(result.content) <= 200
+
+    def test_standalone_input_text_falls_back_to_truncation(self):
+        config = ToolOutputConfig(
+            externalize_min_chars=50,
+            fallback_max_chars=200,
+            fallback_head_chars=80,
+            fallback_tail_chars=40,
+        )
+        mw = ToolOutputBudgetMiddleware(config=config)
+        msg = ToolMessage(
+            content=[{"type": "input_text", "text": "x" * 500}],
+            name="custom_tool",
+            tool_call_id="tc-1",
+        )
+        req = _make_request(outputs_path=None)
+
+        result = mw.wrap_tool_call(req, lambda _: msg)
+
+        assert isinstance(result, ToolMessage)
+        assert result is not msg
+        assert isinstance(result.content, str)
+        assert "omitted from custom_tool output" in result.content
+        assert len(result.content) <= 200
+
 
 class TestWrapToolCallExemption:
     def test_read_file_exempt(self):
@@ -1670,6 +1757,31 @@ class TestWrapToolCallCommand:
 
         assert result is command
         assert not (tmp_path / config.storage_subdir).exists()
+
+    def test_command_with_text_and_input_text_is_budgeted(self):
+        config = ToolOutputConfig(
+            externalize_min_chars=50,
+            fallback_max_chars=200,
+            fallback_head_chars=80,
+            fallback_tail_chars=40,
+        )
+        mw = ToolOutputBudgetMiddleware(config=config)
+        tool_msg = ToolMessage(
+            content=[{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}],
+            name="present_files",
+            tool_call_id="tc-cmd-input-text",
+        )
+        command = Command(update={"messages": [tool_msg]})
+        req = _make_request(tool_name="present_files")
+
+        result = mw.wrap_tool_call(req, lambda _: command)
+
+        assert isinstance(result, Command)
+        assert result is not command
+        new_msg = result.update["messages"][0]
+        assert isinstance(new_msg.content, str)
+        assert "omitted from present_files output" in new_msg.content
+        assert len(new_msg.content) <= 200
 
 
 class TestWrapToolCallEdgeCases:
