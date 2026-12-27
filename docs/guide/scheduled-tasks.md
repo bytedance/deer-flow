@@ -2,6 +2,18 @@
 
 DeerFlow now includes a first-class scheduled-task MVP in the workspace.
 
+When you enter a one-time schedule, a recurring cron schedule or an end time,
+the form shows the Gateway's next run or cutoff in the selected timezone and
+in UTC. If your browser uses different timezone rules, the form also shows
+what your browser would display for that instant. Wait for the preview before
+saving. If the next cron occurrence passes, review the refreshed preview and
+save again. For a custom cron with a random field (`R`), the preview shows
+an example. The task list shows the time selected when you save.
+
+The task list and editor use the saved next run. Duplicating a task creates
+a new schedule. A copy keeps an explicit instant, while a local time without
+an offset is previewed under the Gateway's current rules.
+
 Editing a one-time task's title or prompt preserves its original execution time, including seconds and the selected occurrence during a daylight-saving clock rollback. Changing its date, time, or timezone recalculates the execution time. Switching tasks while editing loads the selected task's own title, prompt, and schedule.
 
 The timezone picker always includes UTC. It keeps a saved name such as
@@ -236,9 +248,11 @@ Authenticated clients with `threads:read` can call `POST /api/scheduled-tasks/pr
 
 The response contains normalized `cron`, `timezone`, the effective UTC `start_at`, and `occurrences` with UTC `run_at` and offset-bearing `local_time`. In this example the first occurrence is `2026-09-14T01:00:00Z` / `2026-09-14T09:00:00+08:00`.
 
-`count` is an integer from 1 to 10 (default 5). `start_at` must include a timezone; omit it to capture server time once. Cron expressions use the scheduler's five-field syntax (maximum 256 characters); timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution. This is an API capability; the workspace form does not yet display these occurrences.
+`count` is an integer from 1 to 10 (default 5). Omit `start_at` to use server time, or include a UTC offset. Cron expressions use the scheduler's five-field syntax (maximum 256 characters). Timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. The workspace form requests one occurrence. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution.
 
 ## Upgrade Notes
+
+- When upgrading the Gateway and web app separately, upgrade the Gateway first. The form needs `preview-time` to verify new one-time inputs and cutoffs. Existing API clients can continue using their current request bodies.
 
 - Occurrence ordering applies to rows admitted by upgraded Gateway instances, which project only sequenced occurrences onto the parent task and defer recovery while any occurrence is still live, whichever instance admitted it; a task whose history is entirely unsequenced keeps the previous timestamp ordering until its first sequenced admission. During a rolling upgrade, rows admitted by pre-upgrade instances are projected by those instances themselves, as before the upgrade, and the ordering guarantees hold once every Gateway writer runs the upgraded version. Existing history is not backfilled; the upgrade does not reconstruct past order or repair historical counts.
 - Before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either keep the scheduler on exactly one Gateway worker or configure `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The upgraded Gateway rejects the unsafe combination at startup instead of starting silently.

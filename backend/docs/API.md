@@ -178,7 +178,7 @@ the scopes and permissions below.
 | `GET /api/v1/auth/me` | any | — |
 | `GET /api/agents`, `GET /api/agents/check`, `GET /api/agents/{name}` | `agents:read` | — |
 | `POST /api/agents`, `PUT`/`DELETE /api/agents/{name}` | `agents:write` | — |
-| `GET /api/scheduled-tasks`, `GET /api/scheduled-tasks/{task_id}`, `GET .../{task_id}/runs`, `POST /api/scheduled-tasks/preview-cron` | `schedules:read` | `threads:read` |
+| `GET /api/scheduled-tasks`, `GET /api/scheduled-tasks/{task_id}`, `GET .../{task_id}/runs`, `POST /api/scheduled-tasks/preview-cron`, `POST /api/scheduled-tasks/preview-time` | `schedules:read` | `threads:read` |
 | `POST /api/scheduled-tasks`, `PATCH /api/scheduled-tasks/{task_id}`, `POST .../{task_id}/resume`, `POST .../{task_id}/trigger` | `schedules:write` | `threads:write`, `runs:create` |
 | `DELETE /api/scheduled-tasks/{task_id}`, `POST .../{task_id}/pause` | `schedules:write` | `threads:write` |
 | `GET /api/subagents` | `subagents:read` | — (prompts stay hidden, as for non-admins) |
@@ -1980,7 +1980,29 @@ GET    /api/scheduled-tasks/{task_id}/runs?status=&limit=&offset=
 GET    /api/threads/{thread_id}/scheduled-tasks
 GET    /api/threads/{thread_id}/scheduled-task-events?limit=50
 POST   /api/scheduled-tasks/preview-cron
+POST   /api/scheduled-tasks/preview-time
 ```
+
+Both preview routes are read-only. For the next cron occurrence, send
+`cron`, `timezone` and `count: 1` to `preview-cron` and read `occurrences[0]`.
+For a one-time input or a cutoff, send
+`{"time":"2027-07-15T09:30","timezone":"Asia/Shanghai"}` to `preview-time`.
+It returns `{"run_at":"2027-07-15T01:30:00Z","local_time":"2027-07-15T09:30:00+08:00"}`.
+An explicit offset fixes the instant. An offset-free input uses the task
+zone, choosing the earlier occurrence in a repeated hour and rejecting a
+gap with `422 invalid_schedule`. Saving still checks minimum delays and limits.
+
+Personal task responses include `local_times` with offset-bearing projections
+of the saved `next_run_at` and `end_at` when available. For a one-time task
+without a next run, `local_times.run_at` is available if its definition
+contains an explicit instant. These projections use the current zone rules
+without rescheduling the task.
+
+Create and PATCH optionally accept `expected_next_run_at` to check the
+resulting occurrence. PATCH and Resume optionally accept `expected_updated_at`
+to check the task version seen by the editor. Both take timestamps with a
+UTC offset. A mismatch returns `409 task_changed` without writing the task.
+Refresh the preview or reload the task before retrying.
 
 A signed-in system administrator can pass a single `owner_user_id` query parameter to the
 list, detail and pause endpoints. Use the local account UUID from `GET /api/v1/admin/users`.
