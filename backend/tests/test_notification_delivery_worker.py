@@ -1285,3 +1285,121 @@ async def test_runtime_event_preference_lookup_fails_closed_on_malformed_shape(e
     assert repo.terminal_failures == []
     assert channel.sent == []
     assert channel.owners == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["wecom", "feishu"])
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ({}, "disabled"),
+        ({"run_completed": False}, "disabled"),
+        ({"run_completed": True}, "sent"),
+        ({"run_completed": None}, "parked"),
+        ({"run_completed": "false"}, "parked"),
+        ({"run_completed": 0}, "parked"),
+        ({"run_completed": 1}, "parked"),
+    ],
+    ids=["missing", "off", "on", "null-value", "string-false", "zero-value", "integer-value"],
+)
+async def test_non_dingtalk_combined_preferences_require_explicit_event_opt_in(provider, events, expected):
+    row = _delivery_row(provider=provider, event="run_completed")
+    row["source_kind"] = "run"
+    repo = FakeDeliveryRepo([row])
+    channel = FakeChannel()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda _: channel,
+        resolve_notification_preferences=lambda _: {provider: True, **events},
+    )
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    assert bool(channel.sent) is (expected == "sent")
+    assert repo.sent == (["delivery-1"] if expected == "sent" else [])
+    assert bool(repo.terminal_failures) is (expected == "disabled")
+    if expected == "disabled":
+        assert repo.failed == [("delivery-1", "disabled_by_owner", False)]
+        assert repo.terminal_failures == [("delivery-1", "disabled_by_owner")]
+    elif expected == "parked":
+        assert repo.failed == [("delivery-1", "could not verify notification preference", False)]
+        assert repo.terminal_failures == []
+    else:
+        assert repo.failed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_preferences", "expected"),
+    [
+        ({"run_completed": False}, "disabled"),
+        ({"run_completed": True}, "sent"),
+        ({"run_completed": "false"}, "parked"),
+        (None, "parked"),
+    ],
+    ids=["off", "on", "string-false", "none"],
+)
+async def test_runtime_event_preference_resolver_runs_without_provider_preference_resolver(event_preferences, expected):
+    row = _delivery_row(provider="wecom", event="run_completed")
+    row["source_kind"] = "run"
+    repo = FakeDeliveryRepo([row])
+    channel = FakeChannel()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda _: channel,
+        resolve_notification_preferences=None,
+        resolve_notification_event_preferences=lambda _: event_preferences,
+    )
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    assert bool(channel.sent) is (expected == "sent")
+    if expected == "disabled":
+        assert repo.terminal_failures == [("delivery-1", "disabled_by_owner")]
+    elif expected == "parked":
+        assert repo.failed == [("delivery-1", "could not verify notification preference", False)]
+        assert repo.terminal_failures == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending_value", "expected"),
+    [
+        (True, "sent"),
+        (False, "resolved"),
+        (None, "parked"),
+        ("false", "parked"),
+        (1, "parked"),
+        (0, "parked"),
+        ({"pending": False}, "parked"),
+    ],
+    ids=["true", "false", "none", "string-false", "int-one", "int-zero", "dict"],
+)
+async def test_human_input_pending_lookup_requires_exact_bool(pending_value, expected):
+    row = _delivery_row(
+        provider="wecom",
+        event="human_input_requested",
+        payload={"source_kind": "human_input_request", "thread_id": "thread-1", "request_id": "req-1"},
+    )
+    row["source_kind"] = "human_input_request"
+    repo = FakeDeliveryRepo([row])
+    channel = FakeChannel()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda _: channel,
+        resolve_notification_preferences=lambda _: {"wecom": True, "human_input_requested": True},
+        resolve_human_input_pending=lambda _: pending_value,
+    )
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    assert bool(channel.sent) is (expected == "sent")
+    if expected == "resolved":
+        assert repo.failed == [("delivery-1", "human_input_request_already_resolved", False)]
+        assert repo.terminal_failures == [("delivery-1", "human_input_request_already_resolved")]
+    elif expected == "parked":
+        assert repo.failed == [("delivery-1", "could not verify human input request state", False)]
+        assert repo.terminal_failures == []
+    else:
+        assert repo.sent == ["delivery-1"]
+        assert repo.failed == []

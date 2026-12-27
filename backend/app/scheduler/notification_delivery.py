@@ -280,30 +280,30 @@ class NotificationDeliveryWorker:
         return False
 
     async def _check_notification_preference(self, delivery: dict[str, Any]) -> bool:
-        try:
-            if self._resolve_notification_preferences is None:
-                if delivery.get("provider") != "dingtalk":
-                    return True
-                raise ValueError("Cannot verify DingTalk opt-in")
-            preferences = self._resolve_notification_preferences(delivery.get("owner_user_id") or "")
-            if inspect.isawaitable(preferences):
-                preferences = await preferences
-            if not isinstance(preferences, dict) or type(preferences.get(delivery.get("provider"))) is not bool:
-                raise ValueError("Invalid notification preference response")
-        except Exception:
-            logger.warning("Could not verify notification preference for delivery %s; parking it", delivery["id"], exc_info=True)
-            await self._delivery_repo.mark_failed(delivery["id"], claim_token=delivery.get("claim_token"), error="could not verify notification preference", count_attempt=False)
-            return False
-        if not preferences[delivery["provider"]]:
-            await self._delivery_repo.mark_failed(delivery["id"], claim_token=delivery.get("claim_token"), error=DISABLED_BY_OWNER, count_attempt=False, terminal=True)
-            return False
+        preferences: dict[str, Any] | None = None
+        if self._resolve_notification_preferences is not None or delivery.get("provider") == "dingtalk":
+            try:
+                if self._resolve_notification_preferences is None:
+                    raise ValueError("Cannot verify DingTalk opt-in")
+                preferences = self._resolve_notification_preferences(delivery.get("owner_user_id") or "")
+                if inspect.isawaitable(preferences):
+                    preferences = await preferences
+                if not isinstance(preferences, dict) or type(preferences.get(delivery.get("provider"))) is not bool:
+                    raise ValueError("Invalid notification preference response")
+            except Exception:
+                logger.warning("Could not verify notification preference for delivery %s; parking it", delivery["id"], exc_info=True)
+                await self._delivery_repo.mark_failed(delivery["id"], claim_token=delivery.get("claim_token"), error="could not verify notification preference", count_attempt=False)
+                return False
+            if not preferences[delivery["provider"]]:
+                await self._delivery_repo.mark_failed(delivery["id"], claim_token=delivery.get("claim_token"), error=DISABLED_BY_OWNER, count_attempt=False, terminal=True)
+                return False
         source_kind = delivery.get("source_kind") or (delivery.get("payload") or {}).get("source_kind")
         event = delivery.get("event")
         if source_kind in RUNTIME_NOTIFICATION_SOURCE_KINDS and isinstance(event, str) and event in IM_RUNTIME_NOTIFICATION_EVENTS:
             resolve_events = self._resolve_notification_event_preferences
-            if resolve_events is not None or delivery["provider"] == "dingtalk":
+            if resolve_events is not None or preferences is not None:
                 try:
-                    # A combined resolver must also provide an explicit opt-in for DingTalk.
+                    # Runtime events are opt-in for every provider, so a combined resolver must carry the event flag explicitly too.
                     event_prefs = resolve_events(delivery.get("owner_user_id") or "") if resolve_events is not None else preferences
                     if inspect.isawaitable(event_prefs):
                         event_prefs = await event_prefs
@@ -319,9 +319,6 @@ class NotificationDeliveryWorker:
                 if not event_enabled:
                     await self._delivery_repo.mark_failed(delivery["id"], claim_token=delivery.get("claim_token"), error=DISABLED_BY_OWNER, count_attempt=False, terminal=True)
                     return False
-            elif preferences.get(event) is False:
-                await self._delivery_repo.mark_failed(delivery["id"], claim_token=delivery.get("claim_token"), error=DISABLED_BY_OWNER, count_attempt=False, terminal=True)
-                return False
         return True
 
     async def _check_human_input_pending(self, delivery: dict[str, Any]) -> bool:
@@ -348,7 +345,12 @@ class NotificationDeliveryWorker:
                 count_attempt=False,
             )
             return False
-        if pending is None:
+        if type(pending) is not bool:
+            logger.warning(
+                "Could not verify human input request state for delivery %s; received %s instead of bool; parking it",
+                delivery["id"],
+                type(pending).__name__,
+            )
             await self._delivery_repo.mark_failed(
                 delivery["id"],
                 claim_token=delivery.get("claim_token"),
