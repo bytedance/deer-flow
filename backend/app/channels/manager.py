@@ -60,7 +60,7 @@ from deerflow.agents.human_input import read_human_input_response
 from deerflow.config.agents_config import list_custom_agents, load_agent_config
 from deerflow.config.paths import make_safe_user_id
 from deerflow.persistence.coordination.sql import TaskConflict
-from deerflow.runtime import END_SENTINEL, StreamBridge, StreamGap
+from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, StreamBridge, StreamGap
 from deerflow.runtime.events.terminal import TERMINAL_STATUSES
 from deerflow.runtime.goal import parse_goal_command
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
@@ -746,9 +746,19 @@ async def _wait_for_followup_stream_end(bridge: StreamBridge, run_id: str) -> bo
     cursor = None
     while True:
         next_cursor = None
+        awaiting_replay = cursor is not None
         async for entry in bridge.subscribe(run_id, last_event_id=cursor):
             if entry is END_SENTINEL:
                 return True
+            if entry is HEARTBEAT_SENTINEL:
+                # Redis can lose the stream between the gap snapshot and the
+                # first replay read. An initial subscription can predate creation.
+                if awaiting_replay:
+                    stream_exists = getattr(bridge, "stream_exists", None)
+                    if stream_exists is not None and not await stream_exists(run_id):
+                        return False
+                continue
+            awaiting_replay = False
             if isinstance(entry, StreamGap):
                 # A gap ends this subscription. The watcher only needs END, so
                 # it can skip the missed progress events and resume at the tail.
