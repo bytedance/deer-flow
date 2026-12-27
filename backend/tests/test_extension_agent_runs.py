@@ -2540,6 +2540,41 @@ async def test_managed_worker_replays_accepted_inputs_after_grant_expires(worker
 
 
 @pytest.mark.asyncio
+async def test_recovered_worker_chat_receipts_identify_the_successor(worker_gateway, monkeypatch):
+    import asyncio
+
+    client, _, state, _, owner = worker_gateway
+    created = (await client.post("/api/coordination/tasks", json={"request_id": "restart", "objective": "First turn"})).raise_for_status().json()
+    task_id, thread = created["task"]["id"], created["assignment"]["thread_id"]
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    parked = asyncio.Event()
+    release = asyncio.Event()
+    start = state.run_manager.try_start
+
+    async def pause(run_id):
+        parked.set()
+        await release.wait()
+        return await start(run_id)
+
+    monkeypatch.setattr(state.run_manager, "try_start", pause)
+    url = f"/api/threads/{thread}/runs"
+    body = {"input": {"messages": [{"role": "user", "id": "stable-follow-up", "content": "Review the results"}]}}
+    try:
+        original = (await client.post(url, json=body)).raise_for_status().json()
+        await asyncio.wait_for(parked.wait(), 10)
+        await _restart_coordination(state)
+    finally:
+        release.set()
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded", after_execution_id=created["execution"]["id"])
+    successor = finished["execution"]["run_id"]
+    assert successor != original["run_id"]
+    assert (await state.run_store.get(successor, user_id=owner))["status"] == "success"
+    repeated = (await client.post(url, json=body)).raise_for_status().json()
+    (receipt,) = (await client.get(f"/api/coordination/tasks/{task_id}/inputs")).raise_for_status().json()
+    assert (repeated["run_id"], receipt["run_id"]) == (successor, successor)
+
+
+@pytest.mark.asyncio
 async def test_managed_stateless_wait_replays_input_with_consistent_status_before_and_after_eviction(worker_gateway, monkeypatch):
     from app.gateway import coordination_workers
 
@@ -3269,6 +3304,94 @@ async def test_worker_recovers_if_gateway_stops_after_creation(worker_gateway, m
     thread_id = finished["assignment"]["thread_id"]
     admitted = await state.run_manager.list_by_thread(thread_id, user_id=owner)
     assert [run.run_id for run in admitted] == [finished["execution"]["run_id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "queued", "orphan"),
+    [
+        ("pending", True, False),
+        ("pending", False, False),
+        ("running", True, False),
+        ("pending", True, True),
+        ("running", True, True),
+        ("remote-cancel", True, False),
+        ("local-cancel", True, False),
+    ],
+)
+async def test_worker_restart_without_checkpoint(worker_gateway, monkeypatch, phase, queued, orphan):
+    import asyncio
+
+    from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
+    from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, RunManager
+
+    client, _, state, _, owner = worker_gateway
+    objective = "Write the full quarterly report for China"
+    followup = "Use Spanish."
+    parked, release = asyncio.Event(), asyncio.Event()
+    try_start = state.run_manager.try_start
+    requests = []
+
+    async def pause_at_start(run_id):
+        outcome = await try_start(run_id) if phase == "running" else None
+        parked.set()
+        await release.wait()
+        return outcome if outcome is not None else await try_start(run_id)
+
+    async def observe(messages, _runtime):
+        requests.append([message.content for message in messages if message.type == "human"])
+
+    monkeypatch.setattr(state.run_manager, "try_start", pause_at_start)
+    state.observe_model_request = observe
+    try:
+        first = (await client.post("/api/coordination/tasks", json={"objective": objective, "request_id": "restart"})).raise_for_status().json()
+        task_id, run_id = first["task"]["id"], first["execution"]["run_id"]
+        url = f"/api/coordination/tasks/{task_id}"
+        await asyncio.wait_for(parked.wait(), 10)
+        assert (await state.run_store.get(run_id, user_id=owner))["status"] == ("running" if phase == "running" else "pending")
+        if queued:
+            thread_url = f"/api/threads/{first['assignment']['thread_id']}"
+            payload = {"request_id": "language", "mode": "queue", "text": followup}
+            posted = (await client.post(f"{thread_url}/runs/{run_id}/inputs", json=payload)).raise_for_status().json()
+            assert posted["status"] == "pending"
+        await state.coordination_workers.close()
+        if phase == "remote-cancel":
+            assert await state.run_store.request_cancel(run_id, action="interrupt") == "interrupt"
+        elif phase == "local-cancel":
+            assert (await client.post(f"/api/threads/{first['assignment']['thread_id']}/runs/{run_id}/cancel")).status_code == 202
+        if orphan:
+            peer = RunManager(store=state.run_store)
+            recovered = await peer.reconcile_orphaned_inflight_runs(error=STARTUP_ORPHAN_RECOVERY_ERROR, stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+            assert [run.run_id for run in recovered] == [run_id]
+        await state.run_manager.shutdown()
+    finally:
+        release.set()
+
+    stopped = await state.run_store.get(run_id, user_id=owner)
+    assert stopped["stop_reason"] == (ORPHAN_RECOVERY_STOP_REASON if orphan else None if phase == "local-cancel" else WORKER_SHUTDOWN)
+    await _restart_coordination(state)
+    await asyncio.wait_for(asyncio.gather(*state.coordination_workers._drivers.values()), 10)
+    final = (await client.get(url)).raise_for_status().json()
+    if phase == "pending":
+        assert requests == [[objective, followup] if queued else [objective]]
+        assert final["task"]["status"] == "succeeded"
+        assert final["execution"]["covered_seq"] == int(queued)
+        assert final["execution"]["run_id"] != run_id
+    else:
+        assert final["task"]["status"] == "failed"
+        assert final["execution"]["run_id"] == run_id
+        assert requests == []
+        [receipt] = (await client.get(f"{url}/inputs")).raise_for_status().json()
+        assert receipt["status"] == "not_admitted"
+    if queued:
+        inputs = (await client.get(f"{thread_url}/inputs")).raise_for_status().json()
+        assert inputs["active_run_id"] is None
+        [item] = inputs["items"]
+        assert item["message_id"] == posted["message_id"]
+        if phase == "pending":
+            assert item["status"] == "applied" and item["run_id"] == final["execution"]["run_id"]
+        else:
+            assert item["status"] == "not_applied" and "run_id" not in item
 
 
 @pytest.mark.asyncio
