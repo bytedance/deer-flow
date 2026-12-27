@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -8,6 +9,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { type Bot, history, sendMessage } from "@/core/bots/api";
 import { useI18n } from "@/core/i18n/hooks";
+
+import { BotAvatar } from "./bot-avatar";
+import { conversation } from "./bot-editor";
 
 export function BotChat({ url, bot }: { url: string; bot: Bot }) {
   const {
@@ -36,9 +40,15 @@ export function BotChat({ url, bot }: { url: string; bot: Bot }) {
   return (
     <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 pb-5">
       <div>
-        <h1 className="text-xl font-semibold wrap-anywhere">
-          {bot.display_name || bot.bot}
-        </h1>
+        <div className="flex items-center gap-3">
+          <BotAvatar value={bot.policy?.avatar} />
+          <h1 className="text-xl font-semibold wrap-anywhere">
+            {bot.display_name || bot.bot}
+          </h1>
+          <Button asChild variant="outline" className="ml-auto">
+            <Link href={conversation(bot.bot) + "&edit=1"}>{bots.edit}</Link>
+          </Button>
+        </div>
         {bot.instructions && (
           <details className="text-muted-foreground mt-1 text-sm">
             <summary className="cursor-pointer">{bots.instructions}</summary>

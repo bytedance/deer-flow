@@ -149,7 +149,11 @@ Use only a trusted local, single-user development environment with synthetic dat
 2. For a local DeerFlow development stack already running in single-user mode (`DEER_FLOW_AUTH_DISABLED=1`), set `NEXT_PUBLIC_BOT_DESK_PORT=8787` before starting the frontend. Restart it after changing the port. The entry is unavailable on static sites, in authenticated workspaces and on non-loopback hosts.
 3. Open `http://localhost:2026/workspace/bots`. Match the origin exactly: localhost and 127.0.0.1 are different. Choose **Create Bot**, enter a name and optional instructions, then send the first message to wake the Bot. Use **All Bots** to switch and **Chats** to return to regular Threads.
 
-The desk returns up to 50 recent turns. Instructions are stored locally and included in the model prompt; keep secrets out. The offline fixture echoes text with the configured name and accepts commands such as `remember cedar` and `recall`. A real model must be configured on Bot Host to interpret free-form instructions. Profiles are set at creation, not editable in this preview. If creation is not confirmed, check **All Bots** before submitting again.
+Choose a preset avatar or upload a JPEG, PNG or WebP up to 5 MB. The browser crops a square 96 px JPEG before saving. **Host default** uses the operator's model when configured, otherwise the offline demo. The demo echoes text and accepts commands like `remember cedar` and `recall`. Only a real model interprets instructions and the built-in summarization, translation and planning prompts. Keep secrets out of instructions.
+
+Review file, memory, external write and shell permissions separately. Skills never grant tools. External writes still require a host grant. Shell access can read and modify sandbox files independently of file tools. New Bots leave shell and external writes off. Older Bots keep their original access until edited.
+
+Open **Bot settings** in a conversation. Save after the Bot finishes its queue and sleeps; changes apply on its next wake. The desk shows the last 50 turns. **Delete Bot** requires confirmation, stops the Bot and starts permanent cleanup. A deleting Bot cannot chat or be edited. If cleanup is blocked, check the host and retry deletion from the Bot list. If any request is not confirmed, check **All Bots** before submitting again.
 
 ## Customize the sidebar menu
 

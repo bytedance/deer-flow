@@ -30,6 +30,16 @@ const bot = {
   phase: "stopped",
 };
 const original = globalThis.fetch;
+const catalog = {
+  model: "local-model",
+  tools: ["memory_search", "external_write", "bash"],
+};
+const policy = {
+  avatar: "fox",
+  model: "host",
+  skills: ["plan"],
+  tools: ["memory_search"],
+};
 
 afterEach(() => {
   cleanup();
@@ -49,6 +59,7 @@ function workspace(query: string) {
 test("creation trims the profile, sends no session and opens the registered Bot", async () => {
   const requests: RequestInit[] = [];
   globalThis.fetch = async (input, options) => {
+    if (input === url + "/options") return Response.json(catalog);
     if (input === url + "/create") {
       requests.push(options ?? {});
       return Response.json(bot);
@@ -73,8 +84,83 @@ test("creation trims the profile, sends no session and opens the registered Bot"
   expect(requests).toHaveLength(1);
   expect(requests[0]?.credentials).toBe("omit");
   expect(requests[0]?.body).toBe(
-    JSON.stringify({ display_name: "Reader", instructions: "Summarize" }),
+    JSON.stringify({
+      display_name: "Reader",
+      instructions: "Summarize",
+      policy: {
+        avatar: "bot",
+        model: "default",
+        skills: [],
+        tools: ["memory_search"],
+      },
+    }),
   );
+});
+
+test("editing uses the registration route and preserves unmodified settings", async () => {
+  const changes: string[] = [];
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/options") return Response.json(catalog);
+    if (input === url + "/update") {
+      changes.push(String(options?.body));
+      return Response.json(bot);
+    }
+    return Response.json([{ ...bot, policy }]);
+  };
+  workspace("bot=bot-1&edit=1");
+  const field = await screen.findByLabelText<HTMLInputElement>(enUS.bots.name);
+  expect(field.value).toBe("Reader");
+  expect(screen.getByRole<HTMLSelectElement>("combobox").value).toBe("host");
+  fireEvent.click(screen.getByRole("button", { name: "🐱" }));
+  fireEvent.click(screen.getByLabelText(enUS.bots.memory_search));
+  fireEvent.change(field, { target: { value: "Writer" } });
+  fireEvent.click(screen.getByRole("button", { name: enUS.bots.save }));
+  await waitFor(() => expect(changes).toHaveLength(1));
+  expect(JSON.parse(changes[0]!)).toEqual({
+    bot: bot.bot,
+    route: bot.route,
+    display_name: "Writer",
+    instructions: bot.instructions,
+    policy: { ...policy, avatar: "cat", tools: [] },
+  });
+});
+
+test("an active Bot cannot save, and deletion requires explicit confirmation", async () => {
+  const deletes: string[] = [];
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/options") return Response.json(catalog);
+    if (input === url + "/delete") {
+      deletes.push(String(options?.body));
+      return Response.json({ deleting: bot.bot });
+    }
+    return Response.json([{ ...bot, phase: "running" }]);
+  };
+  workspace("bot=bot-1&edit=1");
+  expect(
+    (
+      await screen.findByRole<HTMLButtonElement>("button", {
+        name: enUS.bots.save,
+      })
+    ).disabled,
+  ).toBe(true);
+  fireEvent.click(screen.getByText(enUS.bots.remove));
+  fireEvent.click(screen.getByText(enUS.bots.cancel));
+  expect(deletes).toHaveLength(0);
+  fireEvent.click(screen.getByText(enUS.bots.remove));
+  fireEvent.click(screen.getByText(enUS.bots.confirm));
+  await waitFor(() =>
+    expect(navigation.replace).toHaveBeenCalledWith("/workspace/bots"),
+  );
+  expect(deletes).toEqual([JSON.stringify({ bot: bot.bot, route: bot.route })]);
+});
+
+test("blocked cleanup offers retry without loading conversation or settings", async () => {
+  globalThis.fetch = async () =>
+    Response.json([{ ...bot, phase: "blocked", deleting: true }]);
+  workspace("bot=bot-1&edit=1");
+  await screen.findByText(enUS.bots.cleanupFailed);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByText(enUS.bots.remove)).toBeTruthy();
 });
 
 test("an uncertain send keeps the draft and reuses the request ID only on explicit retry", async () => {
