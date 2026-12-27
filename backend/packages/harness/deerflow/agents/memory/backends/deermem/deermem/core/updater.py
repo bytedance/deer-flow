@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import copy
+import dataclasses
 import hashlib
 import html
 import json
@@ -888,6 +889,38 @@ def _imported_history_note(messages: list[Any]) -> str:
     return ""
 
 
+def _with_held_back_evictions(
+    refit: FactEvictionDecision | None,
+    first: FactEvictionDecision,
+    held_back_ids: set[str],
+    kept: list[dict[str, Any]],
+) -> FactEvictionDecision:
+    """Add the first trim's evictions that a capacity refit kept out of its input."""
+    held_back = [item for item in first.evicted if item.fact_id in held_back_ids]
+    if refit is None:
+        return dataclasses.replace(first, kept=kept, evicted=held_back, reserved_correction_slots=0)
+    return dataclasses.replace(refit, evicted=[*refit.evicted, *held_back], scores={**first.scores, **refit.scores})
+
+
+def _accept_removals(
+    kept: list[dict[str, Any]],
+    removals: list[tuple[str, str | None]],
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Split removals into accepted target IDs and rejected (target ID, replacement key) pairs.
+
+    A paired removal is accepted only if the kept facts hold its replacement's
+    content under an ID other than its target.
+    """
+    accepted: set[str] = set()
+    rejected: list[tuple[str, str]] = []
+    for fact_id, replacement_key in removals:
+        if replacement_key is not None and not any(fact.get("id") != fact_id and _fact_content_key(fact.get("content")) == replacement_key for fact in kept):
+            rejected.append((fact_id, replacement_key))
+            continue
+        accepted.add(fact_id)
+    return accepted, rejected
+
+
 class MemoryUpdater:
     """Updates memory using LLM based on conversation context."""
 
@@ -943,51 +976,110 @@ class MemoryUpdater:
         """Reload memory data via the injected storage."""
         return self._storage.reload(agent_name, user_id=user_id)
 
+    def _capacity_usage(self, *, agent_name: str | None, user_id: str | None) -> dict[str, Any]:
+        uses_hybrid_scoring = self._config.fact_eviction_policy == EVICTION_POLICY_HYBRID_V1 or self._config.fact_eviction_shadow_enabled
+        if not uses_hybrid_scoring or agent_name is None:
+            return {}
+        return self._storage.get_fact_usage(agent_name=agent_name, user_id=user_id)
+
+    def _shadow_policy_enabled(self) -> bool:
+        return self._config.fact_eviction_shadow_enabled and self._config.fact_eviction_policy == EVICTION_POLICY_CONFIDENCE
+
+    def _capacity_decision(
+        self,
+        facts: list[dict[str, Any]],
+        *,
+        policy: str,
+        usage: dict[str, Any],
+        now: datetime | None = None,
+    ) -> FactEvictionDecision:
+        return select_facts_for_capacity(
+            facts,
+            policy=policy,
+            max_facts=self._config.max_facts,
+            usage=usage,
+            now=now,
+            confidence_weight=self._config.eviction_confidence_weight,
+            confirmation_weight=self._config.eviction_confirmation_weight,
+            access_weight=self._config.eviction_access_weight,
+            confirmation_half_life_days=self._config.eviction_confirmation_half_life_days,
+            access_half_life_days=self._config.eviction_access_half_life_days,
+            correction_reserved_fraction=self._config.eviction_correction_reserved_fraction,
+            correction_reserved_max=self._config.eviction_correction_reserved_max,
+            reserved_categories=self._config.eviction_reserved_categories,
+            decay_exempt_categories=self._config.eviction_decay_exempt_categories,
+        )
+
     def _select_for_capacity(
         self,
         facts: list[dict[str, Any]],
         *,
         agent_name: str | None,
         user_id: str | None,
+        usage: dict[str, Any] | None = None,
+        now: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], FactEvictionDecision | None, FactEvictionDecision | None]:
         """Apply the configured policy and optionally compute hybrid shadow."""
         if len(facts) <= self._config.max_facts:
             return facts, None, None
-        uses_hybrid_scoring = self._config.fact_eviction_policy == EVICTION_POLICY_HYBRID_V1 or self._config.fact_eviction_shadow_enabled
-        usage = (
-            self._storage.get_fact_usage(
-                agent_name=agent_name,
-                user_id=user_id,
-            )
-            if uses_hybrid_scoring and agent_name is not None
-            else {}
-        )
-        common = {
-            "max_facts": self._config.max_facts,
-            "usage": usage,
-            "confidence_weight": self._config.eviction_confidence_weight,
-            "confirmation_weight": self._config.eviction_confirmation_weight,
-            "access_weight": self._config.eviction_access_weight,
-            "confirmation_half_life_days": self._config.eviction_confirmation_half_life_days,
-            "access_half_life_days": self._config.eviction_access_half_life_days,
-            "correction_reserved_fraction": self._config.eviction_correction_reserved_fraction,
-            "correction_reserved_max": self._config.eviction_correction_reserved_max,
-            "reserved_categories": self._config.eviction_reserved_categories,
-            "decay_exempt_categories": self._config.eviction_decay_exempt_categories,
-        }
-        decision = select_facts_for_capacity(
-            facts,
-            policy=self._config.fact_eviction_policy,
-            **common,
-        )
+        if usage is None:
+            usage = self._capacity_usage(agent_name=agent_name, user_id=user_id)
+        decision = self._capacity_decision(facts, policy=self._config.fact_eviction_policy, usage=usage, now=now)
         shadow_decision = None
-        if self._config.fact_eviction_shadow_enabled and self._config.fact_eviction_policy == EVICTION_POLICY_CONFIDENCE:
-            shadow_decision = select_facts_for_capacity(
-                facts,
-                policy=EVICTION_POLICY_HYBRID_V1,
-                **common,
-            )
+        if self._shadow_policy_enabled():
+            shadow_decision = self._capacity_decision(facts, policy=EVICTION_POLICY_HYBRID_V1, usage=usage, now=now)
         return decision.kept, decision, shadow_decision
+
+    def _refill_after_removals(
+        self,
+        untrimmed: list[dict[str, Any]],
+        first: FactEvictionDecision,
+        removal_ids: set[str],
+        rejected_removals: list[tuple[str, str]],
+        *,
+        policy: str,
+        usage: dict[str, Any],
+        now: datetime,
+    ) -> tuple[list[dict[str, Any]], FactEvictionDecision] | None:
+        """Apply one policy again after the removals its first trim accepted.
+
+        The first trim ran before the removals freed their seats, so it could
+        evict a fact that fits once a correction replaces its target. Pass the
+        first trim's usage snapshot and clock: with the same scores, removing
+        facts never drops one the first trim kept. Returns None if the refit
+        drops one anyway, so each replacement that justified a removal still
+        exists.
+        """
+        kept_ids = {id(fact) for fact in first.kept if fact.get("id") not in removal_ids}
+        candidates = [(index, fact) for index, fact in enumerate(untrimmed) if fact.get("id") not in removal_ids]
+
+        targets_by_key: dict[str, set[str]] = {}
+        for target_id, replacement_key in rejected_removals:
+            targets_by_key.setdefault(replacement_key, set()).add(target_id)
+
+        def beside_target(fact: dict[str, Any], stored: list[dict[str, Any]]) -> bool:
+            target_ids = targets_by_key.get(_fact_content_key(fact.get("content")), ())
+            return any(other.get("id") in target_ids for other in stored)
+
+        # A replacement whose correction was rejected because this trim evicted
+        # it stays out while that correction's target is stored; otherwise the
+        # refill would keep both. Once the target is the held-back fact itself,
+        # names no stored fact or wins no seat, the replacement is released and
+        # the policy applied again. A released fact only adds competition, so
+        # no target returns.
+        held_back = {index for index, fact in candidates if id(fact) not in kept_ids and beside_target(fact, [other for _, other in candidates])}
+        while True:
+            refit_input = [fact for index, fact in candidates if index not in held_back]
+            refit = self._capacity_decision(refit_input, policy=policy, usage=usage, now=now) if len(refit_input) > self._config.max_facts else None
+            refit_facts = refit.kept if refit is not None else refit_input
+            released = {index for index in held_back if not beside_target(untrimmed[index], refit_facts)}
+            if not released:
+                break
+            held_back -= released
+        if not kept_ids <= {id(fact) for fact in refit_facts}:
+            return None
+        held_back_ids = {str(untrimmed[index].get("id") or f"__missing_{index}") for index in held_back}
+        return refit_facts, _with_held_back_evictions(refit, first, held_back_ids, refit_facts)
 
     def _record_capacity_decision(
         self,
@@ -2482,19 +2574,24 @@ class MemoryUpdater:
         # Enforce one capacity policy across automatic, manual, and import
         # writes. Usage comes from a separate sidecar, so scoring never rewrites
         # canonical fact timestamps merely because a query recalled them.
+        untrimmed_facts = current_memory["facts"]
+        # The refill below scores against the same usage snapshot and clock,
+        # so a memory_search landing between the passes cannot reorder facts.
+        capacity_usage = self._capacity_usage(agent_name=agent_name, user_id=user_id) if len(untrimmed_facts) > config.max_facts else {}
+        capacity_now = datetime.now(UTC)
         current_memory["facts"], capacity_decision, shadow_decision = self._select_for_capacity(
-            current_memory["facts"],
+            untrimmed_facts,
             agent_name=agent_name,
             user_id=user_id,
+            usage=capacity_usage,
+            now=capacity_now,
         )
-        if capacity_decision is not None and capacity_decisions is not None:
-            capacity_decisions.append((capacity_decision, shadow_decision))
 
         # Remove contradicted facts only after replacements have passed both
         # gates and survived deduplication/trimming. Task-local contradictions
         # cannot delete user memory, and a failed paired replacement cannot
         # degrade into a delete-only update.
-        fact_ids_to_remove: set[str] = set()
+        removals: list[tuple[str, str | None]] = []
         for removal in update_data.get("factsToRemove", []):
             if not isinstance(removal, dict):
                 reject_by_scope_gate("removals", "missing")
@@ -2507,16 +2604,20 @@ class MemoryUpdater:
             if not isinstance(fact_id, str) or not fact_id:
                 reject_by_scope_gate("removals", "missing")
                 continue
+            replacement_key = None
             if "replacementFactIndex" in removal:
                 replacement_index = removal.get("replacementFactIndex")
                 if not isinstance(replacement_index, int) or isinstance(replacement_index, bool) or replacement_index < 0:
                     reject_by_scope_gate("removals", "replacement")
                     continue
                 replacement_key = replacement_fact_keys.get(replacement_index)
-                if replacement_key is None or not any(fact.get("id") != fact_id and _fact_content_key(fact.get("content")) == replacement_key for fact in current_memory.get("facts", [])):
+                if replacement_key is None:
                     reject_by_scope_gate("removals", "replacement")
                     continue
-            fact_ids_to_remove.add(fact_id)
+            removals.append((fact_id, replacement_key))
+        fact_ids_to_remove, rejected_removals = _accept_removals(current_memory["facts"], removals)
+        for _rejected in rejected_removals:
+            reject_by_scope_gate("removals", "replacement")
 
         if fact_ids_to_remove:
             # Count only targets that actually existed: a scope-valid removal of
@@ -2526,7 +2627,45 @@ class MemoryUpdater:
             landed_removals = fact_ids_to_remove & {fact.get("id") for fact in current_memory.get("facts", []) if isinstance(fact, dict)}
             if landed_removals:
                 current_memory["facts"] = [fact for fact in current_memory.get("facts", []) if fact.get("id") not in landed_removals]
-                mutations_accepted += len(landed_removals)
+            if capacity_decision is not None:
+                # Which removals land is already decided by the first trim;
+                # refill the seats they free with the same policy.
+                refill = self._refill_after_removals(
+                    untrimmed_facts,
+                    capacity_decision,
+                    fact_ids_to_remove,
+                    rejected_removals,
+                    policy=self._config.fact_eviction_policy,
+                    usage=capacity_usage,
+                    now=capacity_now,
+                )
+                if refill is not None:
+                    current_memory["facts"], refill_decision = refill
+                    capacity_decision = refill_decision if refill_decision.evicted else None
+                    # The refill keeps every accepted target out, including one
+                    # the first trim had already evicted. That target leaves as
+                    # a correction, not as a capacity eviction.
+                    landed_removals = fact_ids_to_remove & {fact.get("id") for fact in untrimmed_facts if isinstance(fact, dict)}
+            mutations_accepted += len(landed_removals)
+        if shadow_decision is not None and capacity_decision is not None:
+            # The shadow policy decides on its own which corrections its trim
+            # keeps a replacement for, so the audit compares two complete runs.
+            shadow_removal_ids, shadow_rejected = _accept_removals(shadow_decision.kept, removals)
+            if shadow_removal_ids:
+                shadow_refill = self._refill_after_removals(
+                    untrimmed_facts,
+                    shadow_decision,
+                    shadow_removal_ids,
+                    shadow_rejected,
+                    policy=EVICTION_POLICY_HYBRID_V1,
+                    usage=capacity_usage,
+                    now=capacity_now,
+                )
+                if shadow_refill is not None:
+                    shadow_decision = shadow_refill[1]
+
+        if capacity_decision is not None and capacity_decisions is not None:
+            capacity_decisions.append((capacity_decision, shadow_decision))
 
         # ── Memory consolidation ──
         # Runs after the max_facts trim so source facts that were just evicted

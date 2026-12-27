@@ -129,12 +129,20 @@ worker. Managed workers cannot start background batches or other persistent
 workers.
 
 `POST /api/coordination/tasks/{task_id}/cancel` accepts `expected_revision`.
-It fences the owned subtree before requesting run and native batch
-cancellation. If confirmation takes longer than five seconds after the
-fence is committed, the response is HTTP 202 with status `cancelling`.
-The Gateway continues confirming in the background and publishes
-`cancelled` once the runs have stopped and batch cancellation is requested.
-Poll `GET /api/coordination/tasks/{task_id}` for the status.
+The caller's own run authority must still hold `runs:read` and `runs:cancel`
+when the request arrives; a caller that lacks them is rejected before anything
+is written. For coordination tasks, the in-conversation `cancel_background_task`
+tool is held to the same live check. The cancellation fences the owned subtree
+before requesting run and native batch cancellation. If confirmation takes
+longer than five seconds after the fence is committed, the response is HTTP 202
+with status `cancelling`. The Gateway continues confirming in the background
+and publishes `cancelled` once the runs have stopped and batch cancellation is
+requested. A permission withdrawn after the check leaves the task `cancelling`
+only if a remaining run or native batch operation needs that permission; it
+then stays `cancelling` until the permission is restored and recovery or a
+later authorized cancellation completes it. A fenced task with no active runs
+or batches still finishes. Poll
+`GET /api/coordination/tasks/{task_id}` for the status.
 
 To refresh `expected_revision`, read `task.revision` from
 `GET /api/coordination/tasks/{task_id}` or from the matching entry in
@@ -195,6 +203,10 @@ or Gateway shutdown before that transition, while the update is current and the
 previous attempt is still the latest Run on the parent conversation. A live
 attempt holds its place. User cancellation and the delivery transition both
 retire the update.
+
+While an interrupt reply awaits Run admission, the Gateway defers any
+undelivered pause update. Admission retires that update. If the reply rolls
+back, recovery can deliver the original question to the parent.
 
 The task view reports `authorization_required` when an open task lacks a
 valid grant or its current permissions no longer cover the work. Recovery

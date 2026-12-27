@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 
+from deerflow.config.database_config import SqliteSynchronous
 from deerflow.persistence.agents.sql import get_sync_sessionmaker
 from deerflow.persistence.managed_subagents.base import (
     ManagedSubagentDefinition,
@@ -24,9 +25,9 @@ def _normalized_name(name: str) -> str:
 
 
 class SqlManagedSubagentStore(ManagedSubagentStore):
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, *, sqlite_synchronous: SqliteSynchronous | None = None) -> None:
         self._url = url
-        self._Session = get_sync_sessionmaker(url)
+        self._Session = get_sync_sessionmaker(url, sqlite_synchronous=sqlite_synchronous)
 
     def cache_identity(self) -> Hashable:
         return ("db", self._url)

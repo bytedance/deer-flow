@@ -195,6 +195,7 @@ export default function AgentChatPage() {
 
   const {
     thread,
+    isStreamActive,
     pendingUsageMessages,
     sendMessage,
     sendInput,
@@ -591,7 +592,8 @@ export default function AgentChatPage() {
                 </Tooltip>
                 {tokenUsageEnabled ? (
                   <TokenUsageIndicator
-                    threadId={isNewThread ? undefined : threadId}
+                    threadId={isNewThread || isMock ? undefined : threadId}
+                    isStreamActive={isStreamActive}
                     backendUsage={backendTokenUsage}
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}

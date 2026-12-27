@@ -150,11 +150,20 @@ _CLEANUP_IF_NO_ACTIVE_PRODUCER_SCRIPT = """
 if redis.call("exists", KEYS[3]) == 1 then return 0 end
 return redis.call("del", KEYS[1], KEYS[2])
 """
-_DELETE_EXPIRED_TRACKING_SCRIPT = """
+_RECOVER_EXPIRED_PRODUCER_SCRIPT = (
+    _END_MARKER_CHECK_LUA
+    + """
 if redis.call("exists", KEYS[2]) == 1 then return 0 end
 if not redis.call("get", KEYS[1]) then return 2 end
+-- Other readers cannot distinguish a deleted marker from a legacy producer.
+-- Seal the retained stream before forgetting the lease. The data is already
+-- bounded, so append one END without trimming history or refreshing its TTL.
+if redis.call("exists", KEYS[3]) == 1 and not has_end_marker(KEYS[3], ARGV[1]) then
+  redis.call("xadd", KEYS[3], "*", "kind", "end", "event", "", "data", "")
+end
 return redis.call("del", KEYS[1])
 """
+)
 
 
 @dataclass
@@ -645,10 +654,12 @@ class RedisStreamBridge(StreamBridge):
     async def cleanup_expired_producer(self, run_id: str) -> bool:
         return bool(
             await self._redis.eval(
-                _DELETE_EXPIRED_TRACKING_SCRIPT,
-                2,
+                _RECOVER_EXPIRED_PRODUCER_SCRIPT,
+                3,
                 self._producer_tracking_key(run_id),
                 self._producer_active_key(run_id),
+                self._stream_key(run_id),
+                int(self._legacy_end_scan_enabled),
             )
         )
 

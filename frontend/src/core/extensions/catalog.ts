@@ -20,6 +20,38 @@ export const extensionCatalog = [
   { key: "example", package: "deerflow-extension-example", namespace: null },
 ] as const;
 
+// Extensions that left examples/ for their own repository. Packages installed
+// before the move still link to the deleted directory.
+const migratedExamples = new Set([
+  "agent-teams",
+  "jev-classify",
+  "jev-context",
+  "jev-screening",
+  "knowledge",
+  "knowledge-center",
+  "knowledge-management",
+  "knowledge-platform",
+  "lightrag",
+  "office-preview",
+  "report-sections",
+  "retrieval",
+  "run-postmortem",
+  "skill-evolution",
+  "weknora",
+  "workflows",
+  "workspace-search",
+]);
+
+function currentGuide(url: string | undefined) {
+  const name =
+    /^https:\/\/github\.com\/bytedance\/deer-flow\/(?:tree|blob)\/main\/examples\/deerflow-extension-([\w-]+)(?:[/?#]|$)/.exec(
+      url ?? "",
+    )?.[1];
+  return name && migratedExamples.has(name)
+    ? `https://github.com/deer-flow/deerflow-extension-${name}#readme`
+    : url;
+}
+
 export interface ExtensionCatalogEntry {
   id: string;
   title: string;
@@ -140,7 +172,7 @@ export function extensionDirectory(
         Object.assign(existing, localizeDocumentation(page, locale), {
           category: page.category ?? existing.category,
           icon: page.icon ?? existing.icon,
-          guide: page.docs_url ?? existing.guide,
+          guide: currentGuide(page.docs_url) ?? existing.guide,
         });
       continue;
     }
@@ -151,7 +183,7 @@ export function extensionDirectory(
       category: page?.category ?? "other",
       icon: page?.icon,
       ...(page ? localizeDocumentation(page, locale) : {}),
-      guide: page?.docs_url,
+      guide: currentGuide(page?.docs_url),
       registryMatch: matches.get(entry.namespace),
       loaded: entry,
     });
