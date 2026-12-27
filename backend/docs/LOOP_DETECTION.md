@@ -84,6 +84,12 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    Changing only `max_results` keeps the same search scope. Repeated errors
    such as an invalid regex still count across filters.
 
+   Two shell commands share a target when they have the same words in the same
+   order. Output-only words such as `-q`, `--tb=short` and `2>&1` are ignored,
+   and so are quotes and separators. Case and single characters count, so
+   `train.py --fold 1` and `train.py --fold 2` are separate targets even when
+   both print the same output.
+
    Tokenization preserves Unicode words
    (including accented Latin, Cyrillic, and Korean) and splits Han/Kana
    runs into character bigrams (with single-character fallback). In CJK text
