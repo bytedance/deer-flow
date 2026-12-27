@@ -648,6 +648,117 @@ async def test_wait_only_exposes_runs_for_the_requested_thread_and_owner(runtime
 
 
 @pytest.mark.asyncio
+async def test_wait_returns_after_the_outcome_is_committed(runtime, monkeypatch):
+    import asyncio
+
+    runs, state, *_ = runtime
+    parked, release = asyncio.Event(), asyncio.Event()
+    commit = state.run_manager.set_status_if_not_cancelled
+
+    async def hold_commit(run_id, status, *, persist=True, **kwargs):
+        # The worker stages the status first and commits it once the delivery receipt is stored.
+        if persist and not parked.is_set():
+            parked.set()
+            await release.wait()
+        return await commit(run_id, status, persist=persist, **kwargs)
+
+    monkeypatch.setattr(state.run_manager, "set_status_if_not_cancelled", hold_commit)
+    thread = await runs.create_thread(thread_id="wait-commit")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    try:
+        await asyncio.wait_for(parked.wait(), 5)
+        assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "success"
+        with pytest.raises(AgentRunError) as busy:
+            await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "early"}]})
+        assert busy.value.status_code == 409
+        with pytest.raises(TimeoutError):
+            await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
+    finally:
+        release.set()
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+    second = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "next"}]})
+    assert (await runs.wait(thread_id=thread, run_id=second.run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.asyncio
+async def test_wait_covers_scheduled_goal_cleanup(runtime):
+    runs, state, *_ = runtime
+    thread = await runs.create_thread(thread_id="wait-goal-cleanup")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)
+    record = await state.run_manager.get(first.run_id)
+    await record.task
+    assert record.terminal_status_persisted
+    # The worker clears this flag several awaits after it commits the status.
+    record.scheduled_goal_cleanup_pending = True
+    with pytest.raises(AgentRunError) as busy:
+        await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "early"}]})
+    assert busy.value.status_code == 409
+    with pytest.raises(TimeoutError):
+        await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
+    record.scheduled_goal_cleanup_pending = False
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.parametrize("settled", ["success", "error"])
+@pytest.mark.asyncio
+async def test_wait_checks_the_row_when_the_worker_exits_without_a_confirmed_commit(runtime, monkeypatch, settled):
+    import asyncio
+
+    runs, state, *_ = runtime
+    stage = state.run_manager.set_status_if_not_cancelled
+
+    async def fail_commit(run_id, status, *, persist=True, **kwargs):
+        if persist:
+            raise RuntimeError("store unavailable")
+        return await stage(run_id, status, persist=persist, **kwargs)
+
+    unavailable = AsyncMock(side_effect=RuntimeError("store unavailable"))
+    monkeypatch.setattr(state.run_manager, "set_status_if_not_cancelled", fail_commit)
+    monkeypatch.setattr(state.run_manager, "persist_current_status", unavailable)
+    monkeypatch.setattr(state.run_manager, "update_run_completion", unavailable)
+    thread = await runs.create_thread(thread_id="wait-uncommitted")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    record = await state.run_manager.get(first.run_id)
+    await asyncio.wait_for(asyncio.shield(record.task), 5)
+    assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "success"
+    # The durable row still holds the thread's active slot.
+    assert (await state.run_store.get(first.run_id))["status"] == "running"
+    with pytest.raises(TimeoutError):
+        await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
+    # A late write or orphan recovery settles the row, the local record keeps its status.
+    await state.run_store.update_status(first.run_id, settled)
+    assert not record.terminal_status_persisted
+    assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "success"
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == settled
+
+
+@pytest.mark.asyncio
+async def test_wait_returns_the_committed_outcome_when_the_acknowledgement_is_lost(runtime, monkeypatch):
+    import asyncio
+
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.runtime import RunManager
+
+    runs, state, *_ = runtime
+    state.run_manager = RunManager(store=state.run_store, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+    commit = state.run_store.finalize_if_not_cancelled
+
+    async def lose_acknowledgement(run_id, **kwargs):
+        await commit(run_id, **{**kwargs, "stop_reason": "stored reason"})
+        raise ConnectionError("connection lost after the commit")
+
+    monkeypatch.setattr(state.run_store, "finalize_if_not_cancelled", lose_acknowledgement)
+    thread = await runs.create_thread(thread_id="wait-lost-acknowledgement")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    record = await state.run_manager.get(first.run_id)
+    await asyncio.wait({record.task}, timeout=5)
+    assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "error"
+    outcome = await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)
+    assert (outcome.status, outcome.stop_reason) == ("success", "stored reason")
+
+
+@pytest.mark.asyncio
 async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
@@ -674,6 +785,41 @@ async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(run
     ]
     paused = await state.run_store.get(first.run_id, user_id=owner)
     assert paused["first_human_message"] == "approve" and paused["message_count"] == 1
+
+
+@pytest.mark.parametrize("heartbeat", [False, True])
+@pytest.mark.asyncio
+async def test_wait_returns_the_stored_error_when_the_worker_attachment_failed(runtime, monkeypatch, heartbeat):
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.runtime import RunManager
+
+    runs, state, *_ = runtime
+    state.run_manager = RunManager(store=state.run_store, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=heartbeat))
+    bridge = type(state.stream_bridge)
+    monkeypatch.setattr(bridge, "start_producer_lease", AsyncMock(return_value=True), raising=False)
+    monkeypatch.setattr(bridge, "abort_producer_lease", AsyncMock(), raising=False)
+    transfer = Mock(side_effect=RuntimeError("no producer lease"))
+    monkeypatch.setattr(bridge, "transfer_producer_lease", transfer, raising=False)
+    update_status = state.run_store.update_status
+
+    async def lose_acknowledgement(run_id, status, **kwargs):
+        await update_status(run_id, status, **kwargs)
+        if status == "error":
+            raise ConnectionError("connection lost after the commit")
+
+    thread = await runs.create_thread(thread_id="wait-failed-attachment")
+    start = {"thread_id": thread, "input": {"messages": [{"role": "user", "content": "first"}]}, "idempotency_key": "retry"}
+    with monkeypatch.context() as patch:
+        patch.setattr(state.run_store, "update_status", lose_acknowledgement)
+        with pytest.raises(RuntimeError, match="no producer lease"):
+            await runs.start(**start)
+    transfer.side_effect = None
+    retried = await runs.start(**start)
+    record = await state.run_manager.get(retried.run_id)
+    assert record.task is None and not record.terminal_status_persisted
+    assert (await runs.wait(thread_id=thread, run_id=retried.run_id, timeout=5)).status == "error"
+    following = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "next"}]})
+    assert (await runs.wait(thread_id=thread, run_id=following.run_id, timeout=5)).status == "success"
 
 
 @pytest.mark.asyncio
@@ -832,18 +978,18 @@ async def test_configuration_revision_is_private_scoped_and_detects_changes(host
     control, request, load_user = host
     app_config = {"models": [{"api_key": "secret", "name": "a"}]}
     agent_config = {"name": "reviewer", "model": "a"}
-    soul = Mock(return_value="review carefully")
+    agent = Mock(side_effect=lambda *a, **kw: SimpleNamespace(config=SimpleNamespace(model_dump=lambda **kw: agent_config), soul=soul))
+    soul = "review carefully"
     monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: SimpleNamespace(model_dump=lambda **kw: app_config))
     monkeypatch.setattr("deerflow.config.extensions_config.get_extensions_config", lambda: SimpleNamespace(model_dump=lambda **kw: {}))
-    monkeypatch.setattr("deerflow.config.agents_config.load_agent_config", lambda *a, **kw: SimpleNamespace(model_dump=lambda **kw: agent_config))
-    monkeypatch.setattr("deerflow.config.agents_config.load_agent_soul", soul)
+    monkeypatch.setattr("deerflow.config.agents_config.load_agent_definition", agent)
     runs = control.bind(request)
     before = await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
     assert len(before) == 64 and "secret" not in before
     assert before == await runs.configuration_revision(assistant_ids=["lead_agent", "reviewer"])
-    soul.return_value = "changed instructions"
+    soul = "changed instructions"
     assert before != await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
-    soul.return_value = "review carefully"
+    soul = "review carefully"
     agent_config["model"] = "b"
     assert before != await runs.configuration_revision(assistant_ids=["reviewer", "lead_agent"])
     load_user.return_value = None
@@ -1146,6 +1292,7 @@ async def worker_gateway(runtime, tmp_path):
 
     from app.gateway.coordination_workers import CoordinationWorkers
     from app.gateway.routers import coordination, thread_runs, threads
+    from app.gateway.routers import runs as stateless_runs
     from deerflow.persistence.bootstrap import bootstrap_schema
     from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
     from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
@@ -1172,6 +1319,7 @@ async def worker_gateway(runtime, tmp_path):
     request.app.include_router(coordination.router)
     request.app.include_router(thread_runs.router)
     request.app.include_router(threads.router)
+    request.app.include_router(stateless_runs.router)
     request.state.auth.permissions.append("threads:delete")
 
     async def authenticated(scope, receive, send):
@@ -2389,6 +2537,55 @@ async def test_managed_worker_replays_accepted_inputs_after_grant_expires(worker
     assert (await client.post(run_path, json={**run_payload, "request_id": "new"})).status_code == 403
     wake.assert_not_called()
     assert (await client.get(f"{tasks}/{task_id}")).raise_for_status().json() == finished
+
+
+@pytest.mark.asyncio
+async def test_managed_stateless_wait_replays_input_with_consistent_status_before_and_after_eviction(worker_gateway, monkeypatch):
+    from app.gateway import coordination_workers
+
+    client, _, state, _, _ = worker_gateway
+    tasks = "/api/coordination/tasks"
+    created = (await client.post(tasks, json={"request_id": "stateless-replay", "objective": "Initial turn"})).raise_for_status().json()
+    task_id, thread_id = created["task"]["id"], created["assignment"]["thread_id"]
+    initial_execution_id = created["execution"]["id"]
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+
+    resolved_run_ids = []
+    real_direct_worker_run = coordination_workers.direct_worker_run
+
+    async def tracking_direct_worker_run(*args, **kwargs):
+        record = await real_direct_worker_run(*args, **kwargs)
+        run_id = record.record.run_id if hasattr(record, "record") else record.run_id
+        resolved_run_ids.append(run_id)
+        return record
+
+    monkeypatch.setattr(coordination_workers, "direct_worker_run", tracking_direct_worker_run)
+    body = {
+        "assistant_id": "lead_agent",
+        "input": {"messages": [{"role": "user", "id": "stable-input-id", "content": "Replayed follow-up"}]},
+        "config": {"configurable": {"thread_id": thread_id}},
+    }
+
+    first_response = await client.post("/api/runs/wait", json=body)
+    first_response.raise_for_status()
+    first = first_response.json()
+    assert "messages" in first
+    follow_up = await _wait_for_worker(client, task_id, "task", "status", "succeeded", after_execution_id=initial_execution_id)
+    run_id = follow_up["execution"]["run_id"]
+
+    second_response = await client.post("/api/runs/wait", json=body)
+    second_response.raise_for_status()
+    second = second_response.json()
+    assert second == {"status": "success", "error": None}
+    assert resolved_run_ids == [run_id, run_id]
+
+    await state.run_manager.cleanup(run_id, delay=0)
+    assert run_id not in state.run_manager._runs
+
+    third_response = await client.post("/api/runs/wait", json=body)
+    third_response.raise_for_status()
+    assert third_response.json() == second
+    assert resolved_run_ids == [run_id, run_id, run_id]
 
 
 @pytest.mark.asyncio

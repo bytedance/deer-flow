@@ -3914,6 +3914,7 @@ class _FallbackRequest:
 
     def __init__(self, **values: Any) -> None:
         values.setdefault("tools", [])
+        values.setdefault("response_format", None)
         self.__dict__.update(values)
 
     def override(self, **overrides: Any) -> _FallbackRequest:

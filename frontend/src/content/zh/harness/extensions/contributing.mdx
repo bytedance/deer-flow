@@ -13,6 +13,8 @@ description: 从提交扩展提案、选择托管方式，到测试独立 Python
 
 按[贡献指南](https://github.com/bytedance/deer-flow/blob/main/CONTRIBUTING.md#propose-a-new-extension)与社区确定边界。如果缺少通用接口，在上游单独讨论和实现该接口。新扩展的业务代码、浏览器资源和测试在独立仓库开发。
 
+新注册接口遵循[注册 API 演进与兼容性规则](/docs/harness/extensions/reference#注册-api-的演进原则)：优先复用现有能力，或通过类型化查找引入小型、独立的可选 Protocol，而不是扩充 `ExtensionRegistry`。在提案中说明必需与可选行为、拒绝注册的语义和最低 API 版本。`@extension(api=...)` 标记（如果使用）与包元数据应统一为必需功能实际支持的最低 API 版本，不要仅因使用可选能力而提高最低版本。
+
 ## 选择托管方式
 
 - **DeerFlow 组织托管**。在提案中选择 **Yes, I would like a repository under deer-flow** 申请仓库，确认包名、维护者账号、许可证和版权署名。社区维护者审核提案后添加 `extension:provision-approved` 标签，触发 [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops) 的建仓 Draft PR。`extension` 仅用于分类，Draft PR 仍需维护者审核和合并。新项目可以使用 Python 模板，迁移项目需要确认源码仓库、完整提交 SHA 和子目录。建仓后接受 GitHub 邀请，审阅初始化 PR 和集成测试。社区可以协助维护 CI 和发布流程。
@@ -34,6 +36,8 @@ uv run --project backend --no-sync python scripts/check_extension.py /absolute/p
 ```
 
 打包检查通过后，在独立测试部署中安装构建出的 wheel，重启 Gateway，验证用户能完成提案中的任务。带界面的扩展还应测试打包后的[浏览器资源](/docs/harness/extensions/plugins)。把离线测试放在 `tests/`，对依赖数据库或真实服务的用例另设隔离测试任务。
+
+将安装注册测试、Provider 契约一致性测试和真实宿主验证分开。用独立注册表或 `TestRegistry` 覆盖能力缺失和拒绝注册的情况，在声明支持的最低版本上测试可选 API 导入。当注册依赖宿主特定规则（例如保留的文档后缀）时，还需要真实宿主验证。记录测试的确切宿主版本或 commit 及 Extension API 版本；使用最新上游开发版本提前发现回归，但不要将开发版本当成稳定版本。
 
 ## 发布到 PyPI
 

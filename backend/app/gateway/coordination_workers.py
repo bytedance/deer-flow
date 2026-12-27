@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from hashlib import sha256
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from deerflow_extension_api.agent_runs import AgentRunError
@@ -19,6 +20,9 @@ from deerflow.persistence.coordination.sql import PARENT_DELETING, TaskConflict,
 from deerflow.persistence.coordination.workers import THREAD_PREFIX, WAITING_EXECUTIONS, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN, is_interrupt_resume
 from deerflow.persistence.projects import ProjectNotAssignableError
 from deerflow.runtime.runs.manager import LEASE_ORPHAN_RECOVERY_ERROR, ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR
+
+if TYPE_CHECKING:
+    from deerflow.runtime.runs.manager import RunRecord
 
 logger = logging.getLogger(__name__)
 CANCEL_RESPONSE_TIMEOUT = 5
@@ -717,24 +721,24 @@ class CoordinationWorkers:
                     await asyncio.sleep(0.25)
                 if driver.done():
                     driver.result()
-        turn, sequence = await self.repo.accept_chat(owner, task_id, key=key, content=content, question_execution=question_execution, allow_reopen=reopen, reopen_grant=reopen_grant)
+        turn, sequence, reused = await self.repo.accept_chat(owner, task_id, key=key, content=content, question_execution=question_execution, allow_reopen=reopen, reopen_grant=reopen_grant)
         if reopen_grant is not None:
             # Replaying a settled chat returns its run without reopening the task.
             run_id = turn[1]["run_id"] if turn is not None else await self.repo.run_for_input(owner, task_id, sequence)
             if run_id is not None:
-                return run_id
+                return run_id, reused
             runs, grant_id = await self.authority(owner, task_id)
         if turn is not None:
             run_id = await self._admit(runs, owner, task_id, turn, grant_id)
             self.watch(runs, owner, task_id, grant_id)
-            return run_id
+            return run_id, reused
         driver = self.watch(runs, owner, task_id, grant_id)
         while not (run_id := await self.repo.run_for_input(owner, task_id, sequence)):
             if driver.done():
                 driver.result()
                 raise HTTPException(409, "Input queued; the worker is waiting for an explicit response")
             await asyncio.sleep(0.25)
-        return run_id
+        return run_id, reused
 
     async def cancel(self, runs, owner, task_id, revision):
         # The fence cannot be rolled back, so a caller that may not stop runs
@@ -832,7 +836,12 @@ async def managed_task(request, thread_id):
     return await service.repo.task_for_thread(thread_id) if service is not None else None
 
 
-async def direct_worker_run(request, task_id, body, key):
+class DirectWorkerRun(NamedTuple):
+    record: "RunRecord"
+    reused: bool
+
+
+async def direct_worker_run(request, task_id, body, key) -> DirectWorkerRun:
     from app.gateway.deps import get_run_manager
 
     service, owner, live_runs = worker_context(request)
@@ -852,6 +861,7 @@ async def direct_worker_run(request, task_id, body, key):
             value = body.command["resume"]
             resume_key = key or uuid4().hex
             turn = await service.repo.replay_resume(owner, task_id, key=resume_key, value=value)
+            reused = turn is not None
             if turn is None:
                 current = (await service.repo.view(owner, task_id))["execution"]
                 if current is None or current["status"] != "waiting_for_input":
@@ -874,10 +884,10 @@ async def direct_worker_run(request, task_id, body, key):
             if not isinstance(identifier, str):
                 raise HTTPException(422, "Message ID must be a string")
             chat_key = "chat:" + sha256(identifier.encode()).hexdigest()
-            run_id = await service.direct_chat(live_runs, owner, task_id, chat_key, content)
+            run_id, reused = await service.direct_chat(live_runs, owner, task_id, chat_key, content)
         record = await get_run_manager(request).get(run_id, user_id=owner)
         if record is None:
             raise HTTPException(503, "Worker run is unavailable")
-        return record
+        return DirectWorkerRun(record, reused)
     except (TaskNotFound, TaskConflict, AgentRunError) as exc:
         raise worker_error(exc) from exc

@@ -28,6 +28,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.errors import GraphRecursionError
 
 from deerflow.agents.middlewares.audit_context import (
+    GUARDRAIL_RECORDER_CONTEXT_KEY,
     LOOP_DETECTION_RECORDER_CONTEXT_KEY,
     TOOL_PROGRESS_RECORDER_CONTEXT_KEY,
     TOOL_PROMOTION_RECORDER_CONTEXT_KEY,
@@ -1025,6 +1026,8 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        *,
+        guardrail_recorder: Any | None = None,
     ):
         """Initialize the executor.
 
@@ -1081,6 +1084,8 @@ class SubagentExecutor:
                 promotion events. It follows the same isolated-loop boundary.
             tool_progress_recorder: Optional loop-safe recorder for tool-progress
                 phase transitions. It follows the same isolated-loop boundary.
+            guardrail_recorder: Optional loop-safe recorder for guardrail
+                decisions. It follows the same isolated-loop boundary.
             context_snapshot: Optional immutable parent history captured by the
                 ordinary task tool at dispatch. Rendered as background data,
                 never as child execution evidence or inherited system authority.
@@ -1148,6 +1153,7 @@ class SubagentExecutor:
         self.loop_detection_recorder = loop_detection_recorder
         self.tool_promotion_recorder = tool_promotion_recorder
         self.tool_progress_recorder = tool_progress_recorder
+        self.guardrail_recorder = guardrail_recorder
         self.approval_runtime = approval_runtime
 
         self._base_tools = _filter_tools(
@@ -1290,6 +1296,7 @@ class SubagentExecutor:
             "agent_name": self.config.name,
             "available_skills": self._available_skill_names,
             "user_id": self.user_id or DEFAULT_USER_ID,
+            "max_turns": self.config.max_turns,
         }
         if extensions is not None:
             middleware_kwargs["extensions"] = extensions
@@ -2139,6 +2146,8 @@ class SubagentExecutor:
                 context[TOOL_PROMOTION_RECORDER_CONTEXT_KEY] = self.tool_promotion_recorder
             if self.tool_progress_recorder is not None:
                 context[TOOL_PROGRESS_RECORDER_CONTEXT_KEY] = self.tool_progress_recorder
+            if self.guardrail_recorder is not None:
+                context[GUARDRAIL_RECORDER_CONTEXT_KEY] = self.guardrail_recorder
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} starting async execution with max_turns={self.config.max_turns}")
 
