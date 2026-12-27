@@ -1502,6 +1502,78 @@ it("refreshes the coordination task and follows a run admitted after the input r
   });
 });
 
+it("discovers remote queue receipts while streaming and stops polling after completion", async () => {
+  const id = "coord-worker-review";
+  const item = task(id, false, "running");
+  item.task.latest_input_seq = 0;
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+  });
+  client.setQueryData(
+    [...COORDINATION_TASKS_QUERY_KEY, null, "worker", id],
+    item,
+  );
+  let latest = 0;
+  let done = false;
+  mocks.streaming = true;
+  mocks.fetch.mockImplementation(async (url) => {
+    if (url.includes("/inputs?")) {
+      return Response.json([
+        {
+          sequence: latest,
+          source: "task_api",
+          content: "Queued elsewhere",
+          status: latest === 1 || done ? "admitted" : "pending",
+        },
+      ]);
+    }
+    return Response.json({
+      ...item,
+      task: {
+        ...item.task,
+        latest_input_seq: latest,
+        status: done ? "succeeded" : "running",
+      },
+    });
+  });
+  rs.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const view = showChat(id, client);
+  const tick = () =>
+    act(() => {
+      rs.advanceTimersByTime(2600);
+    });
+  try {
+    expect(screen.queryByTestId("run-input-item")).toBeNull();
+    latest = 1;
+    tick();
+    await waitFor(() =>
+      expect(
+        mocks.fetch.mock.calls.some(([url]) => url.includes("/inputs?")),
+      ).toBe(true),
+    );
+    expect(screen.queryByTestId("run-input-item")).toBeNull();
+    latest = 2;
+    tick();
+    expect((await screen.findByTestId("run-input-item")).textContent).toContain(
+      "Queued elsewhere",
+    );
+    done = true;
+    tick();
+    await waitFor(() =>
+      expect(screen.queryByTestId("run-input-item")).toBeNull(),
+    );
+    mocks.fetch.mockClear();
+    act(() => {
+      rs.advanceTimersByTime(10100);
+    });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    client.clear();
+    rs.useRealTimers();
+  }
+});
+
 it("polls an expanded worker while its stream is inactive", async () => {
   const threadId = "coord-worker-review";
   mocks.fetch

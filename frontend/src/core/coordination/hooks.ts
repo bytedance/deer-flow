@@ -120,16 +120,15 @@ export function useWorkerTaskInputs(item?: TaskSummary) {
   });
 }
 
-export function useCoordinationTaskByThread(
-  threadId?: string,
-  streamActive = false,
-) {
+export function useCoordinationTaskByThread(threadId?: string) {
   const account = useContext(AuthQueryScopeContext);
   return useQuery({
     queryKey: [...COORDINATION_TASKS_QUERY_KEY, account, "worker", threadId],
     queryFn: ({ signal }) => getCoordinationTaskByThread(threadId!, signal),
     enabled: enabled(threadId),
     retry,
-    refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
+    // An active run stream does not announce inputs queued from another client.
+    refetchInterval: ({ state }) =>
+      state.data ? pollWhileRunning([state.data]) : false,
   });
 }

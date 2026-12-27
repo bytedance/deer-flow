@@ -129,13 +129,9 @@ export default function ChatPage() {
   const hasWorkerThreadId = threadId.startsWith("coord-worker-");
   const workerDataEnabled =
     !isNewThread && !isMock && hasPermission(user, PERMISSIONS.RUNS_READ);
-  const [streamingThreadId, setStreamingThreadId] = useState<string | null>(
-    null,
-  );
   const { data: workerTask, error: workerTaskError } =
     useCoordinationTaskByThread(
       workerDataEnabled && hasWorkerThreadId ? threadId : undefined,
-      streamingThreadId === threadId,
     );
   const { data: taskInputs } = useWorkerTaskInputs(workerTask);
   const workerNotFound =
@@ -350,12 +346,6 @@ export default function ChatPage() {
     thread.messages,
     scheduledTaskEvents.data,
   );
-
-  useEffect(() => {
-    setStreamingThreadId(
-      isManagedWorkerThread && isStreamActive ? threadId : null,
-    );
-  }, [isManagedWorkerThread, isStreamActive, threadId]);
 
   const hasThreadMessages = thread.messages.length > 0;
   const workerExecution = workerTask?.execution;
