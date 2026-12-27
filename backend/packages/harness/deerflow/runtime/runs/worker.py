@@ -68,6 +68,7 @@ from deerflow.runtime.context_keys import (
     CHECKPOINT_AGENT_NAME_METADATA_KEY,
     CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY,
     DEFAULT_AGENT_NAME_METADATA_VALUE,
+    LEAD_TURN_BUDGET_CONTEXT_KEY,
     MCP_BROWSER_USER_CONTEXT_KEY,
     PROJECT_CONTEXT_KEY,
     checkpoint_agent_binding_metadata,
@@ -698,6 +699,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             MCP_BROWSER_USER_CONTEXT_KEY,
             "__run_input_control",
             "__tool_approval_runtime",
+            LEAD_TURN_BUDGET_CONTEXT_KEY,
             "_hitl_disabled_resume_escape",
             THREAD_INCARNATION_CONTEXT_KEY,
             THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -1695,6 +1697,12 @@ async def run_agent(
             if agent_result.recursion_limit is not None:
                 config["recursion_limit"] = agent_result.recursion_limit
                 initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
+            if agent_result.max_turns is not None:
+                # One turn budget per run. Each Goal continuation is a new graph
+                # invocation on the same run, so the count lives in the run's
+                # context rather than in graph state; a new run starts from zero.
+                runtime_ctx[LEAD_TURN_BUDGET_CONTEXT_KEY] = {"used": 0}
+                _install_runtime_context(config, runtime_ctx)
 
         # Assembly resolves request, agent, and authorization fallbacks. Trace the
         # model that will run, rather than the model name originally requested.

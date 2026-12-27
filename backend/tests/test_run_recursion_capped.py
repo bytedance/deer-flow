@@ -3,6 +3,7 @@
 import asyncio
 import json
 import socket
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -347,3 +348,102 @@ def test_recursion_cap_message_lists_at_most_five_outputs():
     produced = [f"/mnt/user-data/outputs/{n}.md" for n in range(7)]
     message = worker._recursion_capped_message(1000, {"produced_paths": produced, "matched_paths": []})
     assert message.endswith(f"Created but not presented: {', '.join(produced[:5])} and 2 more. Send a message to continue.")
+
+
+class _FinalAnswerModel(BaseChatModel):
+    """Answers without tool calls on every call, so each graph invocation ends after one model call."""
+
+    calls: list[int]
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-final-answer"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls.append(len(self.calls) + 1)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Done for now."))])
+
+
+async def _run_with_turn_budget(
+    tmp_path: Path,
+    record: Any,
+    *,
+    manager: RunManager,
+    model: _FinalAnswerModel,
+    saver: InMemorySaver,
+    checkpoint_mode: CheckpointChannelMode,
+    continuations: list | None,
+) -> Any:
+    """Run *record* through the worker with the real turn guard in the assembled chain.
+
+    When *continuations* is a list, the Goal loop asks for exactly two continuations and collects them there; otherwise the real preparation runs.
+    """
+    from deerflow.agents.lead_agent.agent import LeadAgentAssembly
+    from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
+    from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+    max_turns = 1
+    chain = [LeadAgentTurnLimitMiddleware(max_turns)]
+    graph = create_agent(model=model, tools=[], middleware=chain, state_schema=get_thread_state_schema(checkpoint_mode), context_schema=dict, checkpointer=saver)
+
+    async def fake_prepare(**kwargs):
+        # A capped run stands its goal down through the same preparation; that
+        # call asks for no continuation.
+        if kwargs.get("run_stop_reason") or len(continuations) == 2:
+            return None
+        continuations.append(kwargs)
+        return {"messages": [HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True})]}
+
+    async def publish(run_id, event, data):
+        return None
+
+    app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    app_config.title.enabled = True
+    app_config.memory.enabled = app_config.memory.injection_enabled = False
+    with ExitStack() as stack:
+        stack.enter_context(patch("deerflow.config.paths._paths", Paths(base_dir=tmp_path)))
+        stack.enter_context(patch.dict("os.environ", {"DEER_FLOW_HOME": str(tmp_path), "LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "false"}))
+        if continuations is not None:
+            stack.enter_context(patch.object(worker, "_prepare_goal_continuation_input", fake_prepare))
+        await worker.run_agent(
+            SimpleNamespace(publish=publish, publish_end=lambda run_id: asyncio.sleep(0), cleanup=lambda run_id, delay=0: asyncio.sleep(0)),
+            manager,
+            record,
+            ctx=worker.RunContext(checkpointer=saver, event_store=MemoryRunEventStore(), app_config=app_config, checkpoint_channel_mode=checkpoint_mode),
+            agent_factory=lambda config: LeadAgentAssembly(graph=graph, descriptor=None, effective_model="scripted", recursion_limit=resolve_recursion_limit(max_turns, chain), max_turns=max_turns),
+            graph_input={"messages": [HumanMessage(content="Keep going")]},
+            config={"configurable": {"thread_id": record.thread_id}},
+            stream_modes=["values"],
+        )
+    return record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+async def test_turn_budget_is_shared_by_goal_continuations_and_resets_per_run(tmp_path, checkpoint_mode):
+    saver = InMemorySaver()
+    manager = RunManager(store=MemoryRunStore())
+    model = _FinalAnswerModel(calls=[])
+    token = set_current_user(SimpleNamespace(id="turn-budget-user", role="admin"))
+    try:
+        continuations: list = []
+        first = await _run_with_turn_budget(tmp_path, await manager.create("turn-budget-thread", user_id="turn-budget-user"), manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=continuations)
+
+        # A continuation is a new graph invocation on the same run. It must be
+        # refused before its model call instead of starting over with a full budget.
+        assert len(continuations) == 1
+        assert len(model.calls) == 1
+        assert first.status == RunStatus.error
+        assert first.stop_reason == "recursion_capped"
+
+        # The next run on the same thread starts from a fresh budget.
+        second = await _run_with_turn_budget(tmp_path, await manager.create(first.thread_id, user_id="turn-budget-user"), manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=None)
+
+        assert len(model.calls) == 2
+        assert second.status == RunStatus.success
+    finally:
+        reset_current_user(token)

@@ -115,6 +115,10 @@ class LeadAgentAssembly:
     # actually assembled middleware chain. ``None`` when the turn budget is
     # disabled (``lead_agent.max_turns: null``) or a bare graph has no chain.
     recursion_limit: int | None = None
+    # Turn budget the assembled chain enforces at the model boundary. ``None``
+    # when the budget is disabled or an explicit request ``recursion_limit``
+    # replaced it.
+    max_turns: int | None = None
 
 
 def unwrap_agent_graph(agent_result: Any) -> Any:
@@ -873,8 +877,8 @@ def build_middlewares(
     # after_model counts each completed model call. No middleware is added
     # when the turn budget is disabled (max_turns: null) or when the request
     # carries an explicit recursion_limit raw-step override.
-    max_turns = getattr(getattr(resolved_app_config, "lead_agent", None), "max_turns", None)
-    if isinstance(max_turns, int) and not isinstance(max_turns, bool) and not _recursion_limit_is_explicit(config):
+    max_turns = _enforced_max_turns(resolved_app_config, config)
+    if max_turns is not None:
         from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
 
         middlewares.append(LeadAgentTurnLimitMiddleware(max_turns))
@@ -1055,6 +1059,7 @@ def _complete_assembly(
     enabled_skills: list[object],
     effective_policies: dict[str, object],
     recursion_limit: int | None = None,
+    max_turns: int | None = None,
 ) -> LeadAgentAssembly:
     """Describe the finished graph and hand the description to observers.
 
@@ -1062,7 +1067,8 @@ def _complete_assembly(
     run with (explicit override, resolved ``lead_agent.max_turns`` budget, or
     raw fallback; ``None`` only when neither source defines one). The
     descriptor records the same value so assembly evidence matches the
-    runnable config.
+    runnable config. ``max_turns`` is the turn budget the assembled chain
+    enforces at the model boundary, when one is in force.
 
     Building the descriptor hashes every tool's description and JSON schema
     and probes every middleware — real work on every assembly. Skipped
@@ -1075,7 +1081,7 @@ def _complete_assembly(
     from deerflow.runtime.assembly_evidence import capture_requested
 
     if not resolved_extensions.has_agent_assembly_observers and not capture_requested():
-        return LeadAgentAssembly(graph=graph, descriptor=None, effective_model=effective_model, recursion_limit=recursion_limit)
+        return LeadAgentAssembly(graph=graph, descriptor=None, effective_model=effective_model, recursion_limit=recursion_limit, max_turns=max_turns)
 
     from deerflow.agents.assembly_descriptor import build_assembly_descriptor
     from deerflow.extensions.notify import notify_agent_assembled
@@ -1105,13 +1111,27 @@ def _complete_assembly(
         effective_policies=resolved_policies,
     )
     notify_agent_assembled(descriptor, resolved_extensions)
-    return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit)
+    return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit, max_turns=max_turns)
 
 
 def _recursion_limit_is_explicit(config: RunnableConfig) -> bool:
     """Whether *config* carries an explicit raw super-step override."""
     marker = config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY)
     return bool(marker) if marker is not None else "recursion_limit" in config
+
+
+def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | None:
+    """The ``lead_agent.max_turns`` budget the chain enforces at the model boundary.
+
+    ``None`` when the turn budget is disabled or the request carries an
+    explicit ``recursion_limit`` raw-step override. The middleware chain and
+    the assembly both read this one decision, so they cannot disagree about
+    whether a turn budget is in force.
+    """
+    max_turns = getattr(getattr(app_config, "lead_agent", None), "max_turns", None)
+    if not isinstance(max_turns, int) or isinstance(max_turns, bool) or _recursion_limit_is_explicit(config):
+        return None
+    return max_turns
 
 
 def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any], config: RunnableConfig) -> int | None:
@@ -1521,6 +1541,7 @@ def _assemble_lead_agent(
             middlewares=middlewares,
             deferred_names=setup.deferred_names,
             recursion_limit=lead_recursion_limit,
+            max_turns=_enforced_max_turns(resolved_app_config, config),
             enabled_skills=bootstrap_skills,
             effective_policies={
                 "bootstrap": True,
@@ -1700,6 +1721,7 @@ def _assemble_lead_agent(
         middlewares=middlewares,
         deferred_names=setup.deferred_names,
         recursion_limit=lead_recursion_limit,
+        max_turns=_enforced_max_turns(resolved_app_config, config),
         enabled_skills=enabled_skills,
         effective_policies={
             "bootstrap": False,

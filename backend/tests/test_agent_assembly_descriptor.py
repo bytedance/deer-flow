@@ -292,6 +292,7 @@ class TestLeadAgentAssembly:
         assert assembly.recursion_limit == expected
         assert expected > app_config.lead_agent.max_turns, "the chain must cost more super-steps than turns"
         assert any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembled_middlewares)
+        assert assembly.max_turns == app_config.lead_agent.max_turns
 
     def test_assembly_counts_a_custom_middleware_in_the_turn_budget(self, monkeypatch):
         from langchain.agents.middleware import AgentMiddleware
@@ -328,6 +329,7 @@ class TestLeadAgentAssembly:
         assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-null"}})
 
         assert assembly.recursion_limit is None
+        assert assembly.max_turns is None
         assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
 
     def test_assembly_warns_but_honors_a_budget_above_the_raw_ceiling(self, monkeypatch, caplog):
@@ -379,6 +381,7 @@ class TestLeadAgentAssembly:
             )
 
         assert assembly.recursion_limit == 23
+        assert assembly.max_turns is None
         assert assembly.descriptor is not None
         assert assembly.descriptor.effective_policies["recursion_limit"] == 23
         assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
@@ -390,6 +393,7 @@ class TestLeadAgentAssembly:
         assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-direct"}, "recursion_limit": 31})
 
         assert assembly.recursion_limit == 31
+        assert assembly.max_turns is None
         assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
 
     def test_assembly_uses_turn_budget_over_gateway_default_and_falls_back_when_disabled(self, monkeypatch):
@@ -413,6 +417,7 @@ class TestLeadAgentAssembly:
         expected = resolve_recursion_limit(2, assembly.graph["middleware"])
         assert assembly.recursion_limit == expected
         assert expected != 100
+        assert assembly.max_turns == 2
         assert assembly.descriptor is not None
         assert assembly.descriptor.effective_policies["recursion_limit"] == expected
 
@@ -427,6 +432,7 @@ class TestLeadAgentAssembly:
             )
 
         assert fallback.recursion_limit == 30
+        assert fallback.max_turns is None
         assert fallback.descriptor is not None
         assert fallback.descriptor.effective_policies["recursion_limit"] == 30
 
@@ -1190,3 +1196,65 @@ class TestLeadAgentTurnLimitMiddleware:
         assert model.calls == 1
         assert hook.exits == 1
         assert result["messages"][-1].content == "done"
+
+    def test_run_scoped_record_carries_the_budget_across_invocations(self):
+        import pytest
+        from langchain.agents import create_agent
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.agents.thread_state import get_thread_state_schema
+        from deerflow.runtime.context_keys import LEAD_TURN_BUDGET_CONTEXT_KEY
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        class FinalModel(BaseChatModel):
+            calls: int = 0
+
+            @property
+            def _llm_type(self) -> str:
+                return "final"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.calls += 1
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+        chain, _ = self._chain(1)
+        model = FinalModel()
+        agent = create_agent(model=model, tools=[], middleware=chain, state_schema=get_thread_state_schema("full"), context_schema=dict, checkpointer=InMemorySaver())
+
+        # The worker installs one record per run; every graph invocation of that run shares it.
+        config = {"configurable": {"thread_id": "t-shared-budget"}, "recursion_limit": resolve_recursion_limit(1, chain)}
+        run_context = {LEAD_TURN_BUDGET_CONTEXT_KEY: {"used": 0}}
+        agent.invoke({"messages": [("user", "go")]}, config, context=run_context)
+        assert model.calls == 1
+
+        # A Goal continuation of the same run is refused before its model call.
+        with pytest.raises(GraphRecursionError, match="turn budget"):
+            agent.invoke({"messages": [("user", "Continue")]}, config, context=run_context)
+        assert model.calls == 1
+
+        # A new run brings its own record and with it a fresh budget.
+        agent.invoke({"messages": [("user", "go again")]}, config, context={LEAD_TURN_BUDGET_CONTEXT_KEY: {"used": 0}})
+        assert model.calls == 2
+
+    def test_inheritable_recursion_limit_forwards_only_a_caller_supplied_limit(self):
+        from types import SimpleNamespace
+
+        from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
+        from deerflow.runtime.context_keys import LEAD_TURN_BUDGET_CONTEXT_KEY
+
+        def runtime(config, context):
+            return SimpleNamespace(config=config, context=context)
+
+        # An explicit request limit and the raw fallback are inherited as before.
+        assert inheritable_recursion_limit(runtime({"recursion_limit": 1000}, {})) == {"recursion_limit": 1000}
+        assert inheritable_recursion_limit(runtime({"recursion_limit": 100}, {"thread_id": "t"})) == {"recursion_limit": 100}
+        assert inheritable_recursion_limit(runtime({}, {})) == {}
+        # A budget derived from lead_agent.max_turns belongs to this run's own chain.
+        assert inheritable_recursion_limit(runtime({"recursion_limit": 810}, {LEAD_TURN_BUDGET_CONTEXT_KEY: {"used": 3}})) == {}

@@ -6,10 +6,17 @@ to start one more model call when the loop is still running. This middleware
 enforces the operator-facing turn budget at the model boundary so the graph
 stops before that extra call, while a final response still exits through the
 ``after_agent`` hooks.
+
+The budget belongs to the run, not to one graph invocation. The worker starts
+a Goal continuation as a fresh invocation under the same run ID, where the
+untracked state counter begins at zero again, so the run-scoped record the
+worker installs under ``LEAD_TURN_BUDGET_CONTEXT_KEY`` keeps the running
+total. A new run gets a new record and with it a fresh budget.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, AgentState
@@ -18,11 +25,36 @@ from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.errors import GraphRecursionError
 from langgraph.runtime import Runtime
 
+from deerflow.runtime.context_keys import LEAD_TURN_BUDGET_CONTEXT_KEY
+
 
 class LeadAgentTurnLimitState(AgentState):
-    """Per-run model-call counter; untracked so it is never checkpointed."""
+    """Per-invocation model-call counter; untracked so it is never checkpointed."""
 
     lead_agent_turn_count: NotRequired[Annotated[int, UntrackedValue, PrivateStateAttr]]
+
+
+def _turn_record(runtime: Runtime[Any]) -> dict[str, int] | None:
+    """The run-scoped turn record, when the worker installed one."""
+    context = getattr(runtime, "context", None)
+    record = context.get(LEAD_TURN_BUDGET_CONTEXT_KEY) if isinstance(context, Mapping) else None
+    return record if isinstance(record, dict) else None
+
+
+def inheritable_recursion_limit(runtime: Any) -> dict[str, Any]:
+    """The ``recursion_limit`` a run launched from *runtime* inherits from it.
+
+    A limit derived from ``lead_agent.max_turns`` is spent on the launching
+    run's own middleware chain and is paired with its turn guard, so it is not
+    passed on: the launched run resolves its own budget. Any other limit — an
+    explicit request value or the raw fallback — is inherited unchanged.
+    """
+    context = getattr(runtime, "context", None)
+    if isinstance(context, Mapping) and LEAD_TURN_BUDGET_CONTEXT_KEY in context:
+        return {}
+    if "recursion_limit" not in runtime.config:
+        return {}
+    return {"recursion_limit": runtime.config["recursion_limit"]}
 
 
 class LeadAgentTurnLimitMiddleware(AgentMiddleware[LeadAgentTurnLimitState]):
@@ -36,20 +68,30 @@ class LeadAgentTurnLimitMiddleware(AgentMiddleware[LeadAgentTurnLimitState]):
             raise ValueError("max_turns must be a positive integer")
         self.max_turns = max_turns
 
-    def _check_budget(self, state: LeadAgentTurnLimitState) -> None:
-        used = state.get("lead_agent_turn_count", 0)
-        if used >= self.max_turns:
+    def _turns_used(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> int:
+        record = _turn_record(runtime)
+        if record is not None:
+            return record["used"]
+        # Without a run-scoped record (a graph driven outside the run worker)
+        # the budget still holds within the invocation.
+        return state.get("lead_agent_turn_count", 0)
+
+    def _check_budget(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> None:
+        if self._turns_used(state, runtime) >= self.max_turns:
             raise GraphRecursionError(f"Lead Agent reached its turn budget (max_turns={self.max_turns})")
 
     def before_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> None:
-        self._check_budget(state)
+        self._check_budget(state, runtime)
         return None
 
     async def abefore_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> None:
-        self._check_budget(state)
+        self._check_budget(state, runtime)
         return None
 
     def after_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> dict[str, int]:
+        record = _turn_record(runtime)
+        if record is not None:
+            record["used"] += 1
         return {"lead_agent_turn_count": state.get("lead_agent_turn_count", 0) + 1}
 
     async def aafter_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> dict[str, int]:
