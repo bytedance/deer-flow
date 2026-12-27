@@ -14,10 +14,13 @@ from typing import TYPE_CHECKING
 from deerflow.persistence.agents.base import (
     AgentDeleteOutcome,
     AgentExistsError,
+    AgentShare,
+    AgentShareConflictError,
+    AgentSharingUnsupportedError,
     AgentStore,
     parse_agent_config,
 )
-from deerflow.persistence.agents.model import AgentRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -26,6 +29,10 @@ __all__ = [
     "AgentDeleteOutcome",
     "AgentExistsError",
     "AgentRow",
+    "AgentShare",
+    "AgentShareConflictError",
+    "AgentShareRow",
+    "AgentSharingUnsupportedError",
     "AgentStore",
     "get_agent_store",
     "make_agent_store",

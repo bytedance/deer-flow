@@ -88,6 +88,16 @@ def track_inner_budget_probe(override_budget: int | None = None) -> Iterator[Inn
         _ACTIVE_BUDGET_PROBE.reset(token)
 
 
+def delivered_model_request(request: Any) -> Any:
+    """Return the request the inner budget guard sent for *request* in this attempt.
+
+    Lets a middleware outside the guard see what was trimmed. Falls back to
+    *request* when no guard ran.
+    """
+    probe = _ACTIVE_BUDGET_PROBE.get()
+    return probe.delivered_request if probe is not None and probe.seen else request
+
+
 def _positive_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 

@@ -46,13 +46,17 @@ Migration `0069_batch_recovery` follows `0068_coordination_parent_thread` and ad
 nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
 Stop batch workers during the metadata upgrade and upgrade all workers before
 enabling this policy. Downgrade is refused while conservative work or unknown
-outcomes remain outstanding, before changing the schema or version stamp.
-Once those guards pass, downgrading from `0070_batch_dependency_state` by one step
-removes only the dependency marker. A second `downgrade -1` returns to
+outcomes remain outstanding. On SQLite and PostgreSQL, a refusal rolls back
+the entire online Alembic command, including any earlier table drops and
+version updates in that command. For example, a refused downgrade from
+`0070_group_shared_agents` to `0068_coordination_parent_thread` preserves group
+memberships, agent shares and the original version. A separate successful
+downgrade to `0069_batch_recovery` commits the removal of those tables.
+Once those guards pass, `downgrade -1` from `0069_batch_recovery` returns to
 `0068_coordination_parent_thread`, removing only recovery columns while preserving
 upstream tables, reports, item retry generations and provider backoff, and the
 coordination parent-thread metadata and indexes. Startup can safely upgrade that
-revision again.
+single revision again.
 
 There is no guarantee of exactly-once external effects: the regression
 establishes that this crash recovery path does not repeat the write.
@@ -95,7 +99,7 @@ B pending. If you retry A before resuming, B can run as soon as A succeeds.
 To keep B from starting automatically, resume the batch while A is still
 failed. Resuming can also start independent work. Wait until a worker marks B
 as failed, then retry A. Retry B separately when you want it to run.
-Items created before migration `0069` lack the marker required for bulk recovery.
+Items created before migration `0071` lack the marker required for bulk recovery.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
@@ -215,10 +219,12 @@ through existing observers; refresh never launches work. Chat Stop remains avail
 
 ## Upgrade and verification
 
-Migration `0070_batch_dependency_state` follows `0069_batch_recovery` and adds a nullable eligibility marker.
+Migration `0071_batch_dependency_state` follows `0070_group_shared_agents` and
+adds a nullable eligibility marker.
 Upgrade all workers before using the action. Older rows have no marker and
-remain eligible only for the existing individual retry when failed. Downgrading
-drops the marker. Reapplying the migration cannot restore it.
+remain eligible only for the existing individual retry when failed. A single
+`downgrade -1` from `0071_batch_dependency_state` drops only the marker.
+Reapplying the migration cannot restore it.
 
 Migration `0052_batch_continuation` adds dependency edges and nullable follow-up data,
 status and Run ID. Existing rows need no backfill. Upgrade all batch workers before

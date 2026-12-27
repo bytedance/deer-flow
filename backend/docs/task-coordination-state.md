@@ -204,6 +204,10 @@ previous attempt is still the latest Run on the parent conversation. A live
 attempt holds its place. User cancellation and the delivery transition both
 retire the update.
 
+While an interrupt reply awaits Run admission, the Gateway defers any
+undelivered pause update. Admission retires that update. If the reply rolls
+back, recovery can deliver the original question to the parent.
+
 The task view reports `authorization_required` when an open task lacks a
 valid grant or its current permissions no longer cover the work. Recovery
 waits for permission to return and can then continue with the same grant if
