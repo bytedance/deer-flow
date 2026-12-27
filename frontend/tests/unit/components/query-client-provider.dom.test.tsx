@@ -8,6 +8,11 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode, type ReactNode } from "react";
 
 import { QueryClientProvider } from "@/components/query-client-provider";
+import { SettingsDialogHost } from "@/components/workspace/settings/settings-dialog-host";
+import {
+  openSettingsDialog,
+  setSettingsDialogOpen,
+} from "@/components/workspace/settings/settings-dialog-store";
 import { useAgents } from "@/core/agents/hooks";
 import { AuthProvider, useAuth } from "@/core/auth/AuthProvider";
 import type { User } from "@/core/auth/types";
@@ -25,6 +30,11 @@ rs.mock("@/core/settings/user-preferences", () => ({
 }));
 rs.mock("@/core/static-mode", () => ({
   isStaticWebsiteOnly: rs.fn(() => false),
+}));
+rs.mock("@/components/workspace/settings/settings-dialog", () => ({
+  SettingsDialog: ({ defaultSection }: { defaultSection: string }) => (
+    <div role="dialog">{defaultSection}</div>
+  ),
 }));
 rs.mock("@/core/config", () => ({ getBackendBaseURL: () => "" }));
 
@@ -140,6 +150,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setSettingsDialogOpen(false);
   for (const queryClient of clients) queryClient.clear();
   clients.clear();
   rs.restoreAllMocks();
@@ -263,6 +274,32 @@ test.each(["token_expired", "account_disabled"])(
     expect(screen.getByTestId("user").textContent).toBe("signed out");
     expect(screen.queryByTestId("data")).toBeNull();
     expect(oldClient.getQueryCache().getAll()).toEqual([]);
+  },
+);
+
+test.each(["after a logout", "without a logout"])(
+  "settings opened by one account stay closed for the next account %s",
+  async (transition) => {
+    render(
+      <App>
+        <QueryProbe />
+        <SettingsDialogHost />
+      </App>,
+    );
+    await expectAccount("A");
+    act(() => openSettingsDialog("account"));
+    expect((await screen.findByRole("dialog")).textContent).toBe("account");
+
+    if (transition === "after a logout") {
+      await act(async () => auth.logout());
+    }
+    owner = "B";
+    act(() => auth.applyUser(userB));
+    await expectAccount("B");
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => openSettingsDialog("memory"));
+    expect((await screen.findByRole("dialog")).textContent).toBe("memory");
   },
 );
 

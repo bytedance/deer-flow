@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { useEffect } from "react";
 
 import {
   setSettingsDialogOpen,
@@ -26,10 +27,13 @@ const SettingsDialog = dynamic(
  *
  * Mounted once at the workspace root; every entry point (nav menu, command
  * palette, deep link) opens it through the shared store rather than mounting
- * its own dialog.
+ * its own dialog. The store outlives this host, so unmounting closes it: the
+ * workspace remounts for each account, and the next one must not inherit an
+ * open dialog.
  */
 export function SettingsDialogHost() {
   const { open, section } = useSettingsDialog();
+  useEffect(() => () => setSettingsDialogOpen(false), []);
   if (!open) return null;
   return (
     <SettingsDialog
