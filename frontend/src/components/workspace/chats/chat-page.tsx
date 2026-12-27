@@ -912,7 +912,8 @@ export default function ChatPage() {
                 )}
                 {tokenUsageEnabled ? (
                   <TokenUsageIndicator
-                    threadId={isNewThread ? undefined : threadId}
+                    threadId={isNewThread || isMock ? undefined : threadId}
+                    isStreamActive={isStreamActive}
                     backendUsage={backendTokenUsage}
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}

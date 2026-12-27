@@ -21,7 +21,12 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
-function stepEvent(seq: number, messageIndex: number, toolName: string) {
+function stepEvent(
+  seq: number,
+  messageIndex: number,
+  toolName: string,
+  dispatchId?: string,
+) {
   return {
     event_type: "subagent.step",
     seq,
@@ -32,7 +37,11 @@ function stepEvent(seq: number, messageIndex: number, toolName: string) {
       text: "",
       tool_name: toolName,
     },
-    metadata: { task_id: "A", message_index: messageIndex },
+    metadata: {
+      task_id: "A",
+      message_index: messageIndex,
+      dispatch_message_id: dispatchId,
+    },
   };
 }
 
@@ -57,16 +66,19 @@ describe("fetchSubtaskSteps", () => {
   });
 
   test("pages forward with after_seq until a short page, accumulating in order", async () => {
+    const dispatchMessageId = "turn 'A' & ?#1";
+    const event = (seq: number, tool: string) =>
+      stepEvent(seq, seq - 10, tool, dispatchMessageId);
     mockedFetch
       .mockResolvedValueOnce(
-        jsonResponse(200, [
-          stepEvent(10, 0, "web_search"),
-          stepEvent(11, 1, "read_file"),
-        ]),
+        jsonResponse(200, [event(10, "web_search"), event(11, "read_file")]),
       )
-      .mockResolvedValueOnce(jsonResponse(200, [stepEvent(12, 2, "bash")]));
+      .mockResolvedValueOnce(jsonResponse(200, [event(12, "bash")]));
 
-    const steps = await fetchSubtaskSteps("t", "r", "A", 2);
+    const steps = await fetchSubtaskSteps("t", "r", "A", {
+      pageSize: 2,
+      dispatchMessageId,
+    });
 
     expect(steps.map((s) => s.message_index)).toEqual([0, 1, 2]);
     expect(steps.map((s) => s.tool_name)).toEqual([
@@ -75,8 +87,55 @@ describe("fetchSubtaskSteps", () => {
       "bash",
     ]);
     expect(mockedFetch).toHaveBeenCalledTimes(2);
+    for (const [url] of mockedFetch.mock.calls) {
+      const params = new URL(url as string, "http://test").searchParams;
+      expect(params.get("dispatch_message_id")).toBe(dispatchMessageId);
+    }
     expect(mockedFetch.mock.calls[0]![0] as string).not.toContain("after_seq");
     expect(mockedFetch.mock.calls[1]![0] as string).toContain("after_seq=11");
+  });
+
+  test.each([200, 501])(
+    "only retries an empty or unsupported scoped read for a proven unique call (%s)",
+    async (status) => {
+      mockedFetch
+        .mockResolvedValueOnce(jsonResponse(status, []))
+        .mockResolvedValueOnce(jsonResponse(status, []))
+        .mockResolvedValueOnce(
+          jsonResponse(200, [stepEvent(1, 1, "read_file")]),
+        );
+      const scope = { dispatchMessageId: "second" };
+      expect(await fetchSubtaskSteps("t", "r", "A", scope)).toEqual([]);
+      expect(mockedFetch).toHaveBeenCalledTimes(1);
+      const legacy = await fetchSubtaskSteps("t", "r", "A", {
+        ...scope,
+        allowLegacy: true,
+      });
+      expect(legacy.map((step) => step.tool_name)).toEqual(["read_file"]);
+      expect(mockedFetch.mock.calls[2]![0]).not.toContain(
+        "dispatch_message_id",
+      );
+    },
+  );
+
+  test("ignores conflicting and untagged steps when an older server returns mixed dispatches", async () => {
+    const conflict = stepEvent(4, 4, "conflict", "first");
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse(200, [
+        stepEvent(1, 2, "earlier", "first"),
+        stepEvent(2, 1, "current", "second"),
+        stepEvent(3, 3, "legacy"),
+        {
+          ...conflict,
+          content: { ...conflict.content, dispatch_message_id: "second" },
+        },
+      ]),
+    );
+    const steps = await fetchSubtaskSteps("t", "r", "A", {
+      dispatchMessageId: "second",
+      allowLegacy: true,
+    });
+    expect(steps.map((step) => step.tool_name)).toEqual(["current"]);
   });
 
   test("stops after a single page when it is shorter than the page size", async () => {

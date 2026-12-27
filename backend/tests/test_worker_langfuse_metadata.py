@@ -137,8 +137,7 @@ async def test_run_agent_injects_langfuse_metadata(monkeypatch):
     assert fake_agent.captured_config is not None, "astream was not invoked"
     metadata = fake_agent.captured_config.get("metadata") or {}
     assert metadata.get("langfuse_session_id") == "thread-xyz"
-    # conftest.py autouse fixture injects ``test-user-autouse`` into the
-    # contextvar — the worker should read it via ``get_effective_user_id``.
+    # The worker should use the request user supplied by the autouse fixture.
     user_id = metadata.get("langfuse_user_id")
     assert user_id == "test-user-autouse", f"expected test-user-autouse, got {user_id}"
     assert metadata.get("langfuse_trace_name") == "lead-agent"
@@ -320,30 +319,18 @@ async def test_run_agent_uses_context_user_id_over_contextvar(monkeypatch):
     assert metadata.get("langfuse_user_id") == "real-end-user"
 
 
+@pytest.mark.no_auto_user
 @pytest.mark.asyncio
 async def test_run_agent_falls_back_to_default_user_when_unset(monkeypatch):
-    """When no user is in the contextvar (and no context.user_id), langfuse_user_id
-    falls back to 'default'.
-
-    Uses ``monkeypatch.setattr`` to redirect ``get_effective_user_id`` to return
-    ``"default"`` rather than directly mutating the contextvar — direct contextvar
-    operations across pytest test boundaries have produced spooky cross-file
-    pollution when combined with the langfuse OTel global tracer provider.
-
-    The worker resolves the trace user via ``resolve_runtime_user_id(runtime)``;
-    with no ``context.user_id`` it falls back to ``get_effective_user_id()`` — so
-    we patch that fallback at its definition module (``user_context``), which is
-    the name ``resolve_runtime_user_id`` actually calls.
-    """
+    """An anonymous run still uses the default storage bucket for tracing."""
     monkeypatch.setenv("LANGFUSE_TRACING", "true")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
     from deerflow.config.tracing_config import reset_tracing_config
-    from deerflow.runtime import user_context as user_context_module
-    from deerflow.runtime.user_context import DEFAULT_USER_ID
+    from deerflow.runtime.user_context import get_current_user
 
     reset_tracing_config()
-    monkeypatch.setattr(user_context_module, "get_effective_user_id", lambda: DEFAULT_USER_ID)
+    assert get_current_user() is None
 
     fake_agent = _FakeAgent()
 

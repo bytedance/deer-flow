@@ -465,15 +465,13 @@ takes precedence over the generated bundled snapshot; omit empty prerequisites.
 Conversation action factories, shapes and availability callbacks are guarded per plugin;
 only validated value snapshots reach the toolbar/sidebar render paths.
 `PluginNavigation` and the dynamic workspace extension route consume page declarations;
-Capability Center defaults to the repository examples in `core/extensions/catalog.ts`,
-merged by explicit namespace with runtime descriptors. Catalog-only entries are discovery
+Capability Center combines local examples and the [configurable Registry catalog](capability-center.md)
+with Gateway descriptors, matching entries by namespace. Catalog-only entries are discovery
 metadata, never module-loader inputs or proof of installation. Documented backend
 extensions with successful registrations have runtime-only descriptors without browser
 modules. Other catalog-only entries retain an unknown runtime status. Details show usage
 steps and optional documentation links; launch links require actual enabled page
 registrations through `pluginPages`. See the [published extension directory](../examples/README.md#published-extensions) for standalone repositories and package names.
-Agent teams uses `community.agent-teams`; merge its installed descriptor into the
-localized catalog entry without asserting runtime status for a catalog-only row.
 Conversation action slots augment normal/custom-agent toolbars and sidebar menus without replacing native export or notification.
 Plugin views use mount/dispose and abort signals; Shadow DOM is CSS isolation, not a sandbox.
 Descriptors are user-keyed page snapshots, refreshed manually. Backend calls bind the plugin's
