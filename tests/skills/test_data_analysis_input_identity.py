@@ -346,9 +346,20 @@ def test_inspect_preserves_adjacent_hugeint_csv_ids(
         encoding="utf-8",
     )
     with duckdb.connect() as con:
-        table_map = {}
-        analysis["_load_csv"](con, str(path), table_map)
-        inspected = analysis["action_inspect"](con, table_map)
+        # CSV type inference varies between DuckDB versions. Give inspect the
+        # same exact input values and types regardless of the inference rules.
+        con.execute(
+            """CREATE TABLE orders AS SELECT * FROM read_csv(?, header = true,
+                columns = {'order"id': 'HUGEINT', 'big_id': 'BIGINT',
+                           'qty': 'BIGINT', 'note': 'VARCHAR'})""",
+            [str(path)],
+        )
+        assert con.execute('SELECT "order""id" FROM orders').fetchall() == [
+            (9223372036854775808,),
+            (9223372036854775809,),
+            (None,),
+        ]
+        inspected = analysis["action_inspect"](con, {"orders": "orders"})
 
     assert any(
         line.startswith('order"id') and "HUGEINT" in line
