@@ -175,7 +175,8 @@ tools with their published configuration and refreshes a cached graph when
 a selected deployment endpoint changes, even under the same name. Removing
 and re-adding a selected stdio server through the Gateway or another
 `DeerFlowClient` also refreshes the graph on the next turn, even if the
-connection settings are identical.
+connection settings are identical. This includes servers that default
+to stdio because `type` is empty or omitted and `transport` is unset.
 
 If a shared server's configuration or stdio generation changes between
 successful discovery and graph assembly, the client tries once to rediscover
@@ -188,10 +189,14 @@ Refreshing changed tools takes priority over retrying an earlier discovery
 failure. If discovery fails or another edit interrupts it, the client keeps
 only tools with matching configurations and session bindings. An incomplete
 graph stays uncached so the next turn can retry missing selected servers.
-An unselected failure does not prevent graph reuse. Selected personal
-connection changes and retries after incomplete discovery take effect on
-the next turn. A successful empty tool list and a connection omitted by
-policy both allow reuse. For privileged
+An unselected failure does not prevent graph reuse. An invalid deployment
+`mcpLifecycle` record leaves independently verified personal tools available.
+If the agent also selected deployment servers, the client omits the
+unverified deployment tools and leaves the graph uncached.
+
+Selected personal connection changes and retries after incomplete
+discovery take effect on the next turn. A successful empty tool list
+and a connection omitted by policy both allow reuse. For privileged
 connections the client checks current access before reuse and rebuilds
 when the authorized catalog changes. Tool calls still check access.
 

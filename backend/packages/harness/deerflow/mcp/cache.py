@@ -156,7 +156,14 @@ class _PublishedTools(list[BaseTool]):
             return pending
 
     def covered_servers(self, config: "ExtensionsConfig", names: set[str]) -> set[str]:
-        generations = catalog_lifecycle_tokens(config)
+        if not names:
+            return set()
+        try:
+            generations = catalog_lifecycle_tokens(config)
+        except InvalidMcpLifecycle:
+            # The ledger can become unreadable after discovery, before selection.
+            logger.warning("Cannot verify published MCP tools because mcpLifecycle is invalid")
+            return set()
         return {name for name in names if self._generations.get(name) == generations.get(name) and self._servers.get(name) == self._revision(config, name)}
 
 

@@ -112,10 +112,12 @@ def catalog_lifecycle_tokens(config) -> dict[str, str]:
     The snapshot already identifies legacy connections. Only explicitly recorded
     generations distinguish an identical reinstall, and only stdio tools bind sessions.
     """
+    from deerflow.mcp.client import effective_transport
+
     ledger = parse_mcp_lifecycle(config.model_extra)
     if ledger is None:
         return {}
-    return {name: ledger.servers[name] for name, server in config.get_enabled_mcp_servers().items() if server.type == "stdio" and name in ledger.servers}
+    return {name: ledger.servers[name] for name, server in config.get_enabled_mcp_servers().items() if effective_transport(server) == "stdio" and name in ledger.servers}
 
 
 def _stdio_fingerprints(config) -> dict[str, str]:

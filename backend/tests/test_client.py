@@ -1592,6 +1592,58 @@ class TestClientMcpSelection:
         assert turn(save()) is not graph
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize(
+        "ledger, scope",
+        [
+            pytest.param({"version": 1, "servers": {}}, "absent", id="valid"),
+            pytest.param({"version": 2, "servers": {}}, "absent", id="unknown-version"),
+            pytest.param({"version": 1, "servers": {"A": "invalid"}}, "absent", id="invalid-token"),
+            pytest.param({"version": 2, "servers": {}}, "excluded", id="excluded-deployment"),
+            pytest.param({"version": 2, "servers": {}}, "selected", id="selected-deployment"),
+            pytest.param({"version": 2, "servers": {}}, "after-discovery", id="invalid-after-discovery"),
+        ],
+    )
+    def test_personal_tools_survive_invalid_deployment_lifecycle(self, offline_client, catalog_turn, discovery_session, monkeypatch, ledger, scope):
+        from deerflow.mcp import cache
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        plugins = ["personal-notes", "shared"] if scope == "selected" else ["personal-notes"]
+        monkeypatch.setattr("deerflow.client.load_agent_definition", lambda *args, **kwargs: AgentDefinition(AgentConfig(name="researcher", mcp_plugins=plugins)))
+        turn, path = catalog_turn
+        notes = {"type": "sse", "url": "https://notes.example/mcp", "capability": {"id": "personal-notes"}, "personal_public_network": True}
+        path.write_text(json.dumps({"mcpServers": {"notes": notes}}), encoding="utf-8", newline="\n")
+        chosen = personal_server_name("alice", "notes", notes) + "_search", notes["url"]
+        shared = {"type": "sse", "url": "https://shared.example", "capability": {"id": "shared"}}
+        servers = {} if scope == "absent" else {"personal_shared": shared}
+        if scope in {"selected", "after-discovery"}:
+            deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        if scope == "selected":
+            assert turn(chosen, companion=("personal_shared_search", shared["url"])) is not None
+            discovery_session.listed.clear()
+        updated = json.dumps({"mcpServers": servers, "mcpLifecycle": ledger})
+        if scope == "after-discovery":
+            discover = cache.get_cached_mcp_tools
+
+            def invalidate_after_discovery():
+                tools = discover()
+                deployment.write_text(updated, encoding="utf-8", newline="\n")
+                return tools
+
+            with patch.object(cache, "get_cached_mcp_tools", side_effect=invalidate_after_discovery) as read:
+                graph = turn(chosen)
+            read.assert_called_once()
+        else:
+            deployment.write_text(updated, encoding="utf-8", newline="\n")
+            graph = turn(chosen)
+        if scope == "selected":
+            assert graph is None
+        else:
+            assert graph is not None and turn(chosen) is graph
+        assert discovery_session.listed == ([shared["url"], notes["url"]] if scope == "after-discovery" else [notes["url"]])
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("edit", ["excluded", "selected", "ambiguous"])
     def test_personal_discovery_rechecks_only_effective_inputs(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
         from deerflow.mcp import user_tools
@@ -2291,14 +2343,15 @@ class TestClientMcpSelection:
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("timing", ["between_turns", "after_discovery", "during_refresh", "failed_refresh"])
-    def test_cached_graph_refreshes_after_peer_reinstalls_stdio_server(self, offline_client, discovery_session, monkeypatch, timing):
+    @pytest.mark.parametrize("transport", ["stdio", ""], ids=["explicit", "empty"])
+    def test_cached_graph_refreshes_after_peer_reinstalls_stdio_server(self, offline_client, discovery_session, monkeypatch, timing, transport):
         from _agent_e2e_helpers import build_single_tool_call_model
         from langchain_mcp_adapters import sessions
 
         from deerflow.mcp import cache
 
         client, path = offline_client
-        servers = {"work": {"type": "stdio", "command": "fixture"}}
+        servers = {"work": {"type": transport, "command": "fixture"}}
         path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
         peer = DeerFlowClient(model_name="offline")
         monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
@@ -2355,6 +2408,8 @@ class TestClientMcpSelection:
         refreshed = turn()
         assert refreshed is not initial
         assert turn() is refreshed
+        if timing == "between_turns":
+            assert len(discovery_session.listed) == 2
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("transport", ["http", "sse"])

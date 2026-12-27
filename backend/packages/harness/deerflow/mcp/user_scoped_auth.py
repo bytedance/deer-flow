@@ -62,11 +62,13 @@ def deployment_catalog_revision(config: ExtensionsConfig, user_id: str | None, s
     from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, normalize_mcp_server_config
     from deerflow.mcp.lifecycle import catalog_lifecycle_tokens
 
-    generations = catalog_lifecycle_tokens(config)
+    servers = config.get_enabled_mcp_servers()
+    if selected is not None:
+        servers = {name: server for name, server in servers.items() if name in selected}
+    # Personal-only graphs have no dependency on the deployment ledger.
+    generations = catalog_lifecycle_tokens(config) if servers else {}
     entries = []
-    for name, server in config.get_enabled_mcp_servers().items():
-        if selected is not None and name not in selected:
-            continue
+    for name, server in servers.items():
         snapshot = normalize_mcp_server_config(server)
         if server.user_auth:
             snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")} if user_id else {}

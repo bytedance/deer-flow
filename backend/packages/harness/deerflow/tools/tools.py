@@ -395,9 +395,16 @@ def get_available_tools(
                         mcp_discovery_status["personal_servers"] = personal_status["personal_servers"]
                     else:
                         mcp_discovery_status["complete"] = False
+                    from deerflow.mcp.lifecycle import InvalidMcpLifecycle
                     from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
 
-                    mcp_discovery_status["deployment_revision"] = deployment_catalog_revision(extensions_config, owner, selected)
+                    try:
+                        mcp_discovery_status["deployment_revision"] = deployment_catalog_revision(extensions_config, owner, selected)
+                    except InvalidMcpLifecycle:
+                        # Personal tools were verified independently of this deployment.
+                        deployment_tools = []
+                        mcp_discovery_status["complete"] = False
+                        logger.exception("Could not verify the deployment MCP catalog")
                 if selected is not None:
                     from deerflow.capabilities.runtime import filter_mcp_server_names
 
