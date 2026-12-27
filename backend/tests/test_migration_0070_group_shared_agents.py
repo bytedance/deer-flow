@@ -39,12 +39,17 @@ def sqlite_sharing_db(tmp_path):
         yield config, peer
 
 
-def test_sqlite_noop_migrations_can_read_beside_a_wal_writer(sqlite_sharing_db):
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+@pytest.mark.parametrize("migrate", [command.upgrade, command.downgrade])
+def test_sqlite_noop_migrations_can_read_beside_a_writer(sqlite_sharing_db, journal_mode, migrate):
     config, peer = sqlite_sharing_db
+    if journal_mode == "delete":
+        config.remove_main_option("deerflow_sqlite_synchronous")  # Otherwise each connection enables WAL.
+        assert peer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
     with peer:
         peer.execute("BEGIN IMMEDIATE")
-        command.upgrade(config, "0070_group_shared_agents")
-        command.downgrade(config, "0070_group_shared_agents")
+        migrate(config, "0070_group_shared_agents")
+        migrate(config, "0070")
         assert peer.in_transaction
 
 
@@ -60,12 +65,13 @@ def test_sqlite_stamp_purge_rewrites_an_already_current_version(sqlite_sharing_d
     assert peer.execute("SELECT version_num FROM alembic_version").fetchall() == [("0070_group_shared_agents",)]
 
 
-def test_sqlite_upgrade_rechecks_version_after_acquiring_writer(sqlite_sharing_db):
+@pytest.mark.parametrize(("migrate", "target"), [(command.upgrade, "head"), (command.upgrade, "0070"), (command.downgrade, "-1")])
+def test_sqlite_migration_rechecks_version_after_acquiring_writer(sqlite_sharing_db, migrate, target):
     config, peer = sqlite_sharing_db
     command.downgrade(config, "0069_batch_recovery")
 
     # A newer binary publishes its revision just before we acquire the writer.
-    # We must not run the upgrade planned from the previous committed version.
+    # Even -1 must be relative to the database revision, not the script head.
     def publish_revision(_conn, _cursor, statement, *_args):
         if statement == "BEGIN IMMEDIATE":
             peer.commit()
@@ -75,7 +81,7 @@ def test_sqlite_upgrade_rechecks_version_after_acquiring_writer(sqlite_sharing_d
         event.listen(Engine, "before_cursor_execute", publish_revision)
         try:
             with pytest.raises(CommandError, match="9999_future"):
-                command.upgrade(config, "head")
+                migrate(config, target)
         finally:
             event.remove(Engine, "before_cursor_execute", publish_revision)
         assert not peer.in_transaction

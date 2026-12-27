@@ -82,9 +82,10 @@ def do_run_migrations(connection):
     )
     migration = context.get_context()
     destination = migration.opts.get("destination_rev")
-    # Upgrade and downgrade have a string target. Stamp takes a tuple
-    # and may purge the version table even when already at the target.
-    if is_sqlite and (destination is None or isinstance(destination, str)):
+    # Resolve relative steps like -1 only after acquiring the writer. Stamp
+    # takes a tuple and may purge the version table even at the current revision.
+    absolute_target = isinstance(destination, str) and "+" not in destination and "-" not in destination
+    if is_sqlite and (destination is None or absolute_target):
         with context.begin_transaction():
             # sqlite3's legacy mode does not emit BEGIN for SELECT or DDL.
             # Let Alembic validate a no-op in the same read snapshot.
@@ -97,8 +98,8 @@ def do_run_migrations(connection):
                     schema=migration.version_table_schema,
                 )
             else:
-                target = context.get_revision_argument()
-                targets = (target,) if isinstance(target, str) else target
+                # Unlike get_revision_argument(), get_revisions() expands unique ID prefixes.
+                targets = tuple(rev.revision for rev in context.script.get_revisions(destination))
                 read_only = bool(targets) and migration.get_current_heads() == targets
             if read_only:
                 context.run_migrations()
