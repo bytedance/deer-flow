@@ -83,6 +83,8 @@ The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
 
+Inspect samples display top-level `HUGEINT` and `DECIMAL` values without floating-point rounding.
+
 The data-analysis console displays carriage returns and line feeds as `\r`
 and `\n` in table and column names, sample rows (`inspect`), query results
 (`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.

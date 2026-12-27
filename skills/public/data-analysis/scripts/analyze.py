@@ -492,8 +492,20 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
         # Sample data (first 5 rows)
         output_parts.append("\nSample data (first 5 rows):")
         try:
+            # DuckDB's pandas conversion rounds HUGEINT and DECIMAL to floats.
+            # Render only these scalar types as text before conversion, leaving
+            # other columns and unsupported-type fallback behavior unchanged.
+            sample_columns = []
+            for col_name, col_type, *_ in columns:
+                column = _quote_identifier(col_name)
+                if col_type == "HUGEINT" or (
+                    col_type.startswith("DECIMAL(") and col_type.endswith(")")
+                ):
+                    column = f"CAST({column} AS VARCHAR) AS {column}"
+                sample_columns.append(column)
             sample = con.execute(
-                f"SELECT * FROM {_quote_identifier(table_name)} LIMIT 5"
+                f"SELECT {', '.join(sample_columns)} "
+                f"FROM {_quote_identifier(table_name)} LIMIT 5"
             ).fetchdf()
             output_parts.append(sample.to_string(index=False))
         except Exception:

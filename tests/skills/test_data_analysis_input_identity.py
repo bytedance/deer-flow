@@ -329,6 +329,111 @@ def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
+def test_inspect_preserves_adjacent_hugeint_csv_ids(
+    analysis, tmp_path, monkeypatch, fallback
+):
+    if fallback:
+        monkeypatch.delattr(duckdb.DuckDBPyConnection, "fetchdf")
+    else:
+        pytest.importorskip("pandas")
+
+    path = tmp_path / "orders.csv"
+    path.write_text(
+        '"order""id",big_id,qty,note\n'
+        "9223372036854775808,9223372036854775806,10,alpha\n"
+        "9223372036854775809,9223372036854775807,,beta\n"
+        ",9223372036854775805,20,gamma\n",
+        encoding="utf-8",
+    )
+    with duckdb.connect() as con:
+        table_map = {}
+        analysis["_load_csv"](con, str(path), table_map)
+        inspected = analysis["action_inspect"](con, table_map)
+
+    assert any(
+        line.startswith('order"id') and "HUGEINT" in line
+        for line in inspected.splitlines()
+    )
+    sample = inspected.split("Sample data (first 5 rows):\n", 1)[1].splitlines()
+    assert 'order"id' in sample[0]
+    rows = [line.replace("|", " ").split() for line in sample[1:]]
+    assert rows[0] == ["9223372036854775808", "9223372036854775806", "10", "alpha"]
+    assert rows[1] == [
+        "9223372036854775809",
+        "9223372036854775807",
+        "None" if fallback else "<NA>",
+        "beta",
+    ]
+    assert rows[2][0] in {"None", "<NA>", "NaN"}
+    assert rows[2][1:] == ["9223372036854775805", "20", "gamma"]
+
+
+def test_inspect_preserves_exact_decimals_and_nanosecond_timestamps(analysis):
+    pytest.importorskip("pandas")
+    first_id = 2**63
+    with duckdb.connect() as con:
+        con.execute(
+            f"""CREATE TABLE mixed AS SELECT * FROM (VALUES
+                ({first_id}::HUGEINT, 12345678901234567890.1234::DECIMAL(38,4),
+                 TIMESTAMP_NS '2024-01-01 00:00:00.000000001',
+                 9223372036854775806::BIGINT, TRUE, 'alpha'),
+                ({first_id + 1}::HUGEINT, 12345678901234567890.1235::DECIMAL(38,4),
+                 TIMESTAMP_NS '2024-01-01 00:00:00.000000002',
+                 NULL::BIGINT, FALSE, 'beta'),
+                (NULL::HUGEINT, NULL::DECIMAL(38,4), NULL::TIMESTAMP_NS,
+                 9223372036854775807::BIGINT, NULL::BOOLEAN, NULL::VARCHAR)
+            ) t("wide""id", price, ts, big_id, active, note)"""
+        )
+        inspected = analysis["action_inspect"](con, {"mixed": "mixed"})
+
+    sample = inspected.split("Sample data (first 5 rows):\n", 1)[1].splitlines()
+    assert 'wide"id' in sample[0]
+    rows = [line.replace("|", " ").split() for line in sample[1:]]
+    assert rows[0] == [
+        str(first_id),
+        "12345678901234567890.1234",
+        "2024-01-01",
+        "00:00:00.000000001",
+        "9223372036854775806",
+        "True",
+        "alpha",
+    ]
+    assert rows[1] == [
+        str(first_id + 1),
+        "12345678901234567890.1235",
+        "2024-01-01",
+        "00:00:00.000000002",
+        "<NA>",
+        "False",
+        "beta",
+    ]
+    assert all(value in {"None", "<NA>", "NaN"} for value in rows[2][:2])
+    assert rows[2][2:5] == ["NaT", "9223372036854775807", "<NA>"]
+
+
+def test_inspect_keeps_existing_uhugeint_fetchall_fallback(analysis):
+    pytest.importorskip("pandas")
+    with duckdb.connect() as con:
+        con.execute(
+            """CREATE TABLE mixed AS SELECT
+                18446744073709551616::UHUGEINT AS wide_id,
+                [9223372036854775808::HUGEINT, 9223372036854775809::HUGEINT] AS ids,
+                [12345678901234567890.1234::DECIMAL(38,4),
+                 12345678901234567890.1235::DECIMAL(38,4)] AS prices"""
+        )
+        inspected = analysis["action_inspect"](con, {"mixed": "mixed"})
+
+    sample = inspected.split("Sample data (first 5 rows):\n", 1)[1].splitlines()
+    row = sample[1]
+    assert "9223372036854775808" in row
+    assert "9223372036854775809" in row
+    assert "12345678901234567890.1234" in row
+    assert "12345678901234567890.1235" in row
+    assert sample[0].strip() == "wide_id | ids | prices"
+    assert row.strip().startswith("18446744073709551616 | ")
+
+
+@pytest.mark.parametrize("fallback", [False, True])
 def test_inspect_keeps_multiline_names_on_one_line(analysis, monkeypatch, fallback):
     if fallback:
         monkeypatch.delattr(duckdb.DuckDBPyConnection, "fetchdf")
