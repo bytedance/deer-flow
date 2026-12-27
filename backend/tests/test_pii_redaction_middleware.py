@@ -290,6 +290,13 @@ class TestDetectors:
             assert key not in messages[0].content
             assert expected in messages[0].content
 
+    def test_api_key_with_hyphenated_suffix_redacted(self):
+        # A hyphenated suffix must not shield the key part: the lookarounds
+        # exclude "-" so "ghp_…-suffix" still redacts the token.
+        for key in ("ghp_" + "a" * 36, "AKIA" + "A" * 16, "github_pat_" + "a" * 22):
+            messages, _ = _run_model_call(_make_middleware(), [HumanMessage(f"{key}-suffix")])
+            assert key not in messages[0].content
+
     def test_international_phone_does_not_consume_next_line(self):
         messages, _ = _run_model_call(
             _make_middleware(),
