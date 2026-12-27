@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
@@ -102,26 +102,7 @@ def next_run_at(
 
     if schedule_type == "cron":
         cron_expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
-        zone = ZoneInfo(timezone_name)
-        local_now = now.astimezone(zone)
-        it = croniter(cron_expr, local_now)
-        next_local = it.get_next(datetime)
-        if next_local.tzinfo is None:
-            next_local = next_local.replace(tzinfo=zone)
-
-        # During a daylight-saving fall-back (e.g. 03:00 -> 02:00), an ambiguous
-        # wall-clock hour repeats twice. croniter returns both occurrences (the
-        # first with fold=0, the second with fold=1). For fixed-time tasks
-        # (where neither minute nor hour contains '*'), running twice on the
-        # same calendar day violates the cron contract (Vixie cron / POSIX
-        # behavior). Skip the second occurrence (fold=1) to preserve once-per-day
-        # semantics while letting wildcard schedules (e.g. '0 * * * *') fire each hour.
-        if next_local.fold == 1 and _is_fixed_time_cron(cron_expr) and _is_ambiguous_datetime(next_local):
-            next_local = it.get_next(datetime)
-            if next_local.tzinfo is None:
-                next_local = next_local.replace(tzinfo=zone)
-
-        return next_local.astimezone(UTC)
+        return _next_cron_occurrence(cron_expr, ZoneInfo(timezone_name), anchor=now)
     if schedule_type == "interval":
         every_seconds = parse_interval_seconds(schedule_spec)
         return now.astimezone(UTC) + timedelta(seconds=every_seconds)
@@ -150,31 +131,108 @@ def _parse_stored_instant(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+def _next_cron_occurrence(cron_expr: str, zone: tzinfo, *, anchor: datetime) -> datetime:
+    """Next cron occurrence strictly after ``anchor``, normalized to UTC.
+
+    The anchor is read in the zone's local time, so ``zone`` can be any
+    ``tzinfo``: a :class:`ZoneInfo` in production or a fixed offset in tests.
+    During a daylight-saving fall-back (e.g. 03:00 -> 02:00), an ambiguous
+    wall-clock hour repeats twice. croniter returns both occurrences (the
+    first with fold=0, the second with fold=1). For fixed-time tasks (where
+    neither minute nor hour contains '*'), running twice on the same calendar
+    day violates the cron contract (Vixie cron / POSIX behavior). Skip the
+    second occurrence (fold=1) to preserve once-per-day semantics while
+    letting wildcard schedules (e.g. '0 * * * *') fire each hour.
+    """
+    local_anchor = anchor.astimezone(zone)
+    it = croniter(cron_expr, local_anchor)
+    next_local = it.get_next(datetime)
+    if next_local.tzinfo is None:
+        next_local = next_local.replace(tzinfo=zone)
+    if next_local.fold == 1 and _is_fixed_time_cron(cron_expr) and _is_ambiguous_datetime(next_local):
+        next_local = it.get_next(datetime)
+        if next_local.tzinfo is None:
+            next_local = next_local.replace(tzinfo=zone)
+    return next_local.astimezone(UTC)
+
+
+def _fixed_occurrence_utc(cron_expr: str, day: date, zone: tzinfo) -> datetime | None:
+    """The fixed wall time on ``day`` as an instant under the given rules.
+
+    ``fold=0`` keeps the earliest instant for an ambiguous (repeated) wall
+    time, the occurrence croniter delivers first, and a wall time inside a
+    spring-forward gap resolves through the pre-transition offset the same
+    way croniter's first occurrence does. Returns None when the minute or
+    hour fields are not plain integers — the caller then falls back to the
+    plain computation instead of guessing an occurrence.
+    """
+    parts = cron_expr.split()
+    try:
+        wall = datetime.combine(day, time(int(parts[1]), int(parts[0])))
+    except (IndexError, ValueError):
+        return None
+    return wall.replace(tzinfo=zone).astimezone(UTC)
+
+
+def _reconcile_consumed_local_date(cron_expr: str, zone: tzinfo, *, consumed_utc: datetime) -> date | None:
+    """Local date whose scheduled occurrence the consumed instant delivered.
+
+    A rule update that shifts the zone's offset can move the stored instant
+    across local midnight: reading the cursor with the new rules then names
+    the neighboring date. The delivered instant is still nearest to one of
+    the scheduled occurrences around it for any rule change that is small
+    relative to the daily cadence, so the cursor is attributed to that
+    occurrence's local date; ties go to the earlier date so no future
+    occurrence is ever skipped. None means none of the neighboring dates
+    schedules an occurrence — the caller falls back to the plain
+    anchor-at-now computation.
+    """
+    nominal = consumed_utc.astimezone(zone).date()
+    best_date: date | None = None
+    best_delta: timedelta | None = None
+    for shift in (-1, 0, 1):
+        day = nominal + timedelta(days=shift)
+        occurrence = _fixed_occurrence_utc(cron_expr, day, zone)
+        if occurrence is None:
+            continue
+        delta = abs(occurrence - consumed_utc)
+        if best_delta is None or delta < best_delta:
+            best_date, best_delta = day, delta
+    return best_date
+
+
 def _next_fixed_time_after_consumed_date(
     cron_expr: str,
-    zone: ZoneInfo,
+    zone: tzinfo,
     *,
     now: datetime,
     consumed_utc: datetime,
 ) -> datetime:
-    """First fixed-time cron occurrence on a local date after the consumed one.
+    """First fixed-time cron occurrence after the date the cursor delivered.
 
-    The scan starts after 23:59 of the consumed local date, so the next
-    occurrence is necessarily on the following local date: a five-field cron
-    fires no later than 23:59. When that candidate is already behind ``now``
-    (a cursor that stayed overdue for days), the schedule falls back to the
-    plain anchor-at-now computation instead of firing every missed date in a
-    burst — the same overdue semantics a launch from ``next_run_at`` uses.
+    The consumed instant is first attributed to the local date whose
+    scheduled occurrence it is nearest to (see
+    :func:`_reconcile_consumed_local_date`), so a rule update that shifts
+    the stored instant across local midnight keeps the nominal admission
+    date instead of naming a neighbor. The scan then starts after 23:59 of
+    that date — a five-field fixed cron fires no later than 23:59, so the
+    next occurrence is necessarily on the following local date. When that
+    candidate is already behind ``now`` (a cursor that stayed overdue for
+    days), the schedule falls back to the plain anchor-at-now computation
+    instead of firing every missed date in a burst — the same overdue
+    semantics a launch from ``next_run_at`` uses.
     """
-    consumed_local = consumed_utc.astimezone(zone)
-    start = consumed_local.replace(hour=23, minute=59, second=59, microsecond=999999)
+    consumed_date = _reconcile_consumed_local_date(cron_expr, zone, consumed_utc=consumed_utc)
+    if consumed_date is None:
+        return _next_cron_occurrence(cron_expr, zone, anchor=now)
+    start = datetime.combine(consumed_date, time(23, 59, 59, 999999), tzinfo=zone)
     candidate = croniter(cron_expr, start).get_next(datetime)
     if candidate.tzinfo is None:
         candidate = candidate.replace(tzinfo=zone)
     candidate = candidate.astimezone(UTC)
     if candidate > now:
         return candidate
-    return next_run_at("cron", {"cron": cron_expr}, zone.key, now=now)
+    return _next_cron_occurrence(cron_expr, zone, anchor=now)
 
 
 def advanced_next_run_at(
@@ -199,11 +257,14 @@ def advanced_next_run_at(
     ``once`` keep the anchor-at-now behavior, and a manual trial never
     advances the cursor at all (``should_advance_schedule_cursor``).
 
-    The consumed date is read with the currently installed rules, so a rule
-    update that moves the stored instant across local midnight attributes it
-    to the neighboring date. That still launches at most one fixed-time
-    occurrence per local date, which is the contract the double launch
-    broke.
+    The consumed instant is attributed to the scheduled local occurrence it
+    is nearest to under the installed rules (a rule change small relative
+    to the daily cadence keeps the nominal admission date across a local
+    midnight: a forward shift still runs the neighbor date's occurrence and
+    a backward shift does not readmit the delivered one). Fixed-time
+    schedules then advance to the following local date, launching at most
+    one fixed-time occurrence per local date — the contract the double
+    launch broke.
     """
     try:
         validate_timezone(timezone_name)

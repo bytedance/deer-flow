@@ -1,10 +1,11 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from deerflow.scheduler.schedules import (
     UNSCHEDULABLE_ERROR_PREFIX,
+    _next_fixed_time_after_consumed_date,
     advanced_next_run_at,
     next_run_at,
     normalize_cron_expression,
@@ -244,23 +245,23 @@ def _wall(name: str, *args: int) -> datetime:
     return datetime(*args, tzinfo=ZoneInfo(name)).astimezone(UTC)
 
 
+UTC_PLUS_1 = timezone(timedelta(hours=1))
+
+
 def test_advanced_next_run_at_skips_consumed_date_after_timezone_rule_update():
     """A rule update that moves the fixed instant must not readmit the same date.
 
     Reports the #9842 shape: a daily 09:30 Africa/Casablanca task admitted
-    under one tz database fired its stored instant (08:30Z). The next
-    computation ran with updated rules, under which the same local date's
-    09:30 sits at 09:30Z — still ahead of the dispatch clock — so the
-    scheduler readmitted the occurrence and launched a second run that day.
-    The cursor is consumed: the next occurrence comes from the following
-    local date, not from the dispatch clock.
+    under one tz database fired its stored instant, and the next
+    computation ran under updated rules. Whatever offsets the installed
+    rules assign, the cursor is consumed: the next occurrence comes from
+    the following local date, not from the dispatch clock. The expected
+    instant is expressed through the same installed zone, so the case does
+    not depend on the host tz database (the rule-change mechanics with
+    controlled offsets are covered by the fixed-offset cases below).
     """
     cursor = datetime(2027, 7, 15, 8, 30, tzinfo=UTC)
     now = datetime(2027, 7, 15, 8, 30, 5, tzinfo=UTC)
-
-    # The plain anchor-at-now computation reproduces the double admission.
-    plain, _ = stored_next_run_at("cron", {"cron": "30 9 * * *"}, "Africa/Casablanca", now=now)
-    assert plain is not None and plain.date() == now.astimezone(ZoneInfo("Africa/Casablanca")).date()
 
     next_at, error = advanced_next_run_at(
         "cron",
@@ -271,6 +272,76 @@ def test_advanced_next_run_at_skips_consumed_date_after_timezone_rule_update():
     )
     assert error is None
     assert next_at == _wall("Africa/Casablanca", 2027, 7, 16, 9, 30)
+
+
+def test_rule_update_daytime_moves_instant_within_the_date():
+    """The #9842 shape with controlled offsets, independent of host tzdata.
+
+    A daily 09:30 task under UTC+1 fired its stored instant 08:30Z. After a
+    rule update to UTC the same local date's 09:30 sits at 09:30Z, still
+    ahead of the dispatch clock, so the plain anchor-at-now computation
+    readmits it the same day. The consumed cursor instead advances to the
+    next local date.
+    """
+    consumed = datetime(2027, 7, 15, 8, 30, tzinfo=UTC)  # 09:30 local under +01:00
+    now = datetime(2027, 7, 15, 8, 30, 5, tzinfo=UTC)
+
+    # The plain anchor-at-now computation under the new UTC rules reproduces
+    # the double admission (the "UTC" zone name is offset-stable everywhere).
+    assert next_run_at("cron", {"cron": "30 9 * * *"}, "UTC", now=now) == datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
+
+    next_at = _next_fixed_time_after_consumed_date("30 9 * * *", UTC, now=now, consumed_utc=consumed)
+    assert next_at == datetime(2027, 7, 16, 9, 30, tzinfo=UTC)
+
+
+def test_rule_update_across_midnight_forward_keeps_the_next_date_occurrence():
+    """UTC -> UTC+1 must not skip the next date's late-evening run.
+
+    A daily 23:30 task admitted under UTC fired its stored instant 23:30Z.
+    Under the new rules that instant reads 00:30 on the following local
+    date; attributing the cursor to that neighbor date skips the following
+    date's 23:30 run entirely (the unfixed computation returned the date
+    after it). The nominal date is kept, which equals the plain
+    anchor-at-now result here — the base behavior stays correct.
+    """
+    consumed = datetime(2027, 7, 15, 23, 30, tzinfo=UTC)  # July 15 23:30 local under UTC
+    now = datetime(2027, 7, 15, 23, 30, 5, tzinfo=UTC)
+
+    next_at = _next_fixed_time_after_consumed_date("30 23 * * *", UTC_PLUS_1, now=now, consumed_utc=consumed)
+    # July 16 23:30 local under +01:00 — the anchor-at-now behavior under
+    # the new rules, which this path must not diverge from.
+    assert next_at == datetime(2027, 7, 16, 22, 30, tzinfo=UTC)
+
+
+def test_rule_update_across_midnight_backward_does_not_readmit_the_occurrence():
+    """UTC+1 -> UTC must not rerun the delivered occurrence an hour later.
+
+    A monthly 15th 00:30 task admitted under UTC+1 fired its stored instant
+    July 14 23:30Z. Under the new rules that instant reads July 14 23:30
+    local; scanning from that date returns July 15 00:30Z and readmits the
+    delivered occurrence an hour later. The nominal July 15 date is kept,
+    so the next run is August 15.
+    """
+    consumed = datetime(2027, 7, 14, 23, 30, tzinfo=UTC)  # July 15 00:30 local under +01:00
+    now = datetime(2027, 7, 14, 23, 30, 5, tzinfo=UTC)
+
+    next_at = _next_fixed_time_after_consumed_date("30 0 15 * *", UTC, now=now, consumed_utc=consumed)
+    assert next_at == datetime(2027, 8, 15, 0, 30, tzinfo=UTC)
+
+
+def test_rule_update_across_midnight_backward_daily_keeps_the_nominal_date():
+    """The daily mirror of the backward midnight crossing.
+
+    A daily 00:30 task admitted under UTC+1 fired its stored instant July 14
+    23:30Z; under UTC that instant reads July 14 local. The nominal July 15
+    date is kept, so the next run is July 16 00:30Z and the delivered
+    occurrence is not readmitted at July 15 00:30Z.
+    """
+    consumed = datetime(2027, 7, 14, 23, 30, tzinfo=UTC)  # July 15 00:30 local under +01:00
+    now = datetime(2027, 7, 14, 23, 30, 5, tzinfo=UTC)
+
+    next_at = _next_fixed_time_after_consumed_date("30 0 * * *", UTC, now=now, consumed_utc=consumed)
+    assert next_at == datetime(2027, 7, 16, 0, 30, tzinfo=UTC)
 
 
 def test_advanced_next_run_at_monthly_rule_update_skips_consumed_date():
