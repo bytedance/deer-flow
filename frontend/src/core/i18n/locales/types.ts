@@ -80,6 +80,8 @@ export interface Translations {
     notOffered: string;
     missingChoice: string;
     discardMissing: string;
+    catalogUnavailable: string;
+    unverifiedChoices: string;
     edit: string;
     save: string;
     saving: string;

@@ -40,6 +40,7 @@ function avatarsKeys() {
 }
 const entry = z.object({ id: z.string().min(1), label: z.string().min(1) });
 const options = z.object({
+  unavailable: z.array(z.enum(["models", "marketplace", "mcp"])).default([]),
   model: z.string().nullable(),
   models: z.array(entry).default([]),
   marketplace: z.array(entry.extend({ description: z.string() })).default([]),

@@ -601,6 +601,7 @@ test("Classic → Bot A → Bot B → Classic keeps streams and credentials isol
 
 test("a dropped stream replays without duplicates and follows only a pinned timeline", async () => {
   let push!: (text: string) => void;
+  let disconnect!: () => void;
   let settled = false;
   const joins: string[] = [];
   globalThis.fetch = async (input, options) => {
@@ -631,9 +632,10 @@ test("a dropped stream replays without duplicates and follows only a pinned time
             { type: "AIMessageChunk", id: "run-1-0", content },
             { partial },
           ]);
-        push("start");
-        if (!partial) controller.close();
-        else
+        if (!partial) {
+          push("start more");
+          disconnect = () => controller.close();
+        } else
           options!.signal!.addEventListener("abort", () => controller.close(), {
             once: true,
           });
@@ -644,24 +646,37 @@ test("a dropped stream replays without duplicates and follows only a pinned time
     });
   };
   const client = workspace("bot=bot-1");
-  await screen.findByText(enUS.bots.partialReply, {}, { timeout: 3000 });
-  const panel = screen
-    .getByText("start")
-    .closest<HTMLDivElement>("[aria-live]")!;
+  const panel = (await screen.findByText("start more")).closest<HTMLDivElement>(
+    "[aria-live]",
+  )!;
   let height = 1000;
   Object.defineProperties(panel, {
     scrollHeight: { get: () => height },
     clientHeight: { value: 300 },
   });
-  push(" more");
-  await screen.findByText("start more");
+  push(" words");
+  await screen.findByText("start more words");
   await waitFor(() => expect(panel.scrollTop).toBe(1000));
   panel.scrollTop = 100;
   fireEvent.scroll(panel);
   height = 1300;
-  push(" words");
-  await screen.findByText("start more words");
+  disconnect();
+  await waitFor(() => expect(joins).toHaveLength(2), { timeout: 3000 });
+  expect(screen.getByText("start more words")).toBeTruthy();
+  push("start");
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+  expect(screen.getByText("start more words")).toBeTruthy();
+  push(" more words");
+  await screen.findByText(enUS.bots.partialReply);
+  expect(screen.getByText("start more words")).toBeTruthy();
   expect(panel.scrollTop).toBe(100);
+  height = 320;
+  panel.scrollTop = 20;
+  fireEvent.scroll(panel);
+  height = 1300;
+  push(" again");
+  await screen.findByText("start more words again");
+  expect(panel.scrollTop).toBe(20);
   panel.scrollTop = 1000;
   fireEvent.scroll(panel);
   height = 1600;
@@ -674,6 +689,47 @@ test("a dropped stream replays without duplicates and follows only a pinned time
   await screen.findByText("complete");
   expect(screen.queryByText(enUS.bots.partialReply)).toBeNull();
   expect(joins).toEqual([url + "/stream", url + "/stream"]);
+});
+
+test("a stable stream gets a fresh retry budget on the next outage", async () => {
+  let joins = 0;
+  let disconnect!: () => void;
+  globalThis.fetch = async (input) => {
+    if (input === url + "/bots") return Response.json([bot]);
+    if (input === url + "/history")
+      return Response.json([
+        { seq: 1, text: "hello", run_id: "run-1", reply: null },
+      ]);
+    if (++joins !== 4) return new Response(null, { status: 409 });
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode("event: metadata\ndata: {}\n\n"),
+        );
+        disconnect = () => controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    workspace("bot=bot-1");
+    for (let step = 0; step < 12; step++) {
+      await act(() => rs.advanceTimersByTimeAsync(3000));
+    }
+    expect(joins).toBe(4);
+    await act(() => rs.advanceTimersByTimeAsync(16000));
+    disconnect();
+    for (let step = 0; step < 12; step++) {
+      await act(() => rs.advanceTimersByTimeAsync(3000));
+    }
+    expect(joins).toBe(7);
+  } finally {
+    cleanup();
+    rs.useRealTimers();
+  }
 });
 
 test.each([409, 200])(
@@ -874,3 +930,60 @@ test.each([
     selection.removeAllRanges();
   },
 );
+
+test("catalog outages protect unverified selections through removal and retry", async () => {
+  const saved: string[] = [];
+  const current = {
+    ...policy,
+    model: "deerflow:maps",
+    skills: ["plan", "skill:notes"],
+    mcp: ["mcp_lookup"],
+  };
+  let online = false;
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/options") {
+      return Response.json({
+        ...catalog,
+        ...(online
+          ? {
+              models: [{ id: "maps", label: "Maps" }],
+              marketplace: [{ id: "notes", label: "Notes", description: "" }],
+              mcp: [{ id: "mcp_lookup", label: "Lookup", server: "notes" }],
+            }
+          : { unavailable: ["marketplace", "mcp", "models"] }),
+      });
+    }
+    if (input === url + "/update") {
+      saved.push(String(options?.body));
+      return Response.json(bot);
+    }
+    return Response.json([
+      {
+        ...bot,
+        policy: { ...current, tools: [...current.tools, "read_file"] },
+      },
+    ]);
+  };
+  workspace("bot=bot-1&edit=1");
+  const save = await screen.findByRole<HTMLButtonElement>("button", {
+    name: enUS.bots.save,
+  });
+  expect(save.disabled).toBe(true);
+  expect(screen.getByRole<HTMLSelectElement>("combobox").value).toBe(
+    current.model,
+  );
+  expect(screen.getByText("read_file")).toBeTruthy();
+  fireEvent.click(screen.getByText(enUS.bots.discardMissing));
+  expect(screen.queryByText(enUS.bots.discardMissing)).toBeNull();
+  expect(screen.queryByText(enUS.bots.missingChoice)).toBeNull();
+  expect(
+    screen.getByText(/deerflow:maps, skill:notes, mcp_lookup/),
+  ).toBeTruthy();
+  expect(save.disabled).toBe(true);
+  online = true;
+  fireEvent.click(screen.getByText(enUS.bots.retry));
+  await waitFor(() => expect(save.disabled).toBe(false));
+  fireEvent.click(save);
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(JSON.parse(saved[0]!).policy).toEqual(current);
+});

@@ -155,7 +155,7 @@ Choose a preset avatar or upload a JPEG, PNG or WebP up to 5 MB. The browser cro
 
 Sending a message queues it once. After the Bot starts its Run, the workspace joins that Run to show live assistant text. Switching back to Chats, opening another Bot or closing the tab disconnects the viewer without cancelling the work. Open the Bot again to see the latest history. A short reply may finish before the stream opens.
 
-If streaming is interrupted, the workspace tries to rejoin the same Run up to three times and keeps checking for a saved reply. It never resends the message. If the beginning of a long reply is no longer available for replay, a notice marks the live text as partial. The saved reply replaces the preview when complete. Scroll up to pause automatic scrolling and return to the bottom to resume it.
+If streaming is interrupted, the workspace keeps the last preview visible and tries to rejoin the same Run up to three times. After 15 seconds of stable streaming, the next interruption gets a fresh set of retries. The workspace keeps checking for a saved reply and never resends the message. If the beginning of a long reply is no longer available for replay, a notice marks the live text as partial. The saved reply replaces the preview when complete. Scroll up to pause automatic scrolling and return to the bottom to resume it.
 
 ### Connect the DeerFlow catalog
 
@@ -165,7 +165,7 @@ Start the matching Bot Host with `BOT_DEERFLOW_ROOT=/absolute/path/to/deer-flow`
 - **Skills** searches installed and enabled skills. Install or enable skills in Capability Center before selecting them. Only selected Markdown instructions are loaded (60 KiB total), not scripts, attachments or secret-dependent skills. A real model is needed to interpret them.
 - **MCP** lists tools from servers explicitly approved by the operator, for example `BOT_MCP_SERVERS=docs,search`. Configure these servers in the shared DeerFlow configuration, then restart Bot Host. Only trusted HTTP/SSE servers with read-only tools are supported. A read-only hint is a server declaration, not proof of safety. Do not approve an untrusted server. Local commands, OAuth and write tools are not enabled through this picker.
 
-Refresh settings after catalog changes. Replace missing selections before saving. Changes take effect on the next boot. Personality revisions remain in local control storage until the Bot is deleted.
+Refresh settings after catalog changes. If a catalog fails to load, the editor keeps its unverified selections and excludes them from bulk removal. Retry to verify them before saving. For an MCP discovery failure, restore the server and restart Bot Host first. Replace or remove confirmed missing selections before saving. Changes take effect on the next boot. Personality revisions remain in local control storage until the Bot is deleted.
 
 In an existing chat, select a visible passage and choose **Hand off to Bot**. A selection inside one plain text fragment can prefill the draft. For longer selections, links or mixed formatting, paste the excerpt manually. Review the destination and text before sending. This adds one message to the selected Bot's conversation. It does not move the Thread or automatically copy history, files or future messages.
 

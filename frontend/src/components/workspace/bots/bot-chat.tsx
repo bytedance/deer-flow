@@ -2,7 +2,13 @@ import { useStream } from "@langchain/langgraph-sdk/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription } from "@/components/ui/empty";
@@ -74,11 +80,23 @@ type BotRun = Extract<ChatTransportScope, { kind: "bot" }>;
 
 type ReplyProps = { scope: BotRun; follow: () => void };
 
+type Attempt = {
+  generation: number;
+  failures: number;
+  text: string;
+  partial: boolean;
+};
+
 function StreamingReply(props: ReplyProps) {
-  const [attempt, setAttempt] = useState(0);
+  const [attempt, setAttempt] = useState<Attempt>({
+    generation: 0,
+    failures: 0,
+    text: "",
+    partial: false,
+  });
   return (
     <StreamAttempt
-      key={attempt}
+      key={attempt.generation}
       {...props}
       attempt={attempt}
       setAttempt={setAttempt}
@@ -91,7 +109,7 @@ function StreamAttempt({
   follow,
   attempt,
   setAttempt,
-}: ReplyProps & { attempt: number; setAttempt: (next: number) => void }) {
+}: ReplyProps & { attempt: Attempt; setAttempt: (next: Attempt) => void }) {
   const {
     t: { bots },
   } = useI18n();
@@ -99,6 +117,7 @@ function StreamAttempt({
   const [partial, setPartial] = useState(false);
   const [disconnected, setDisconnected] = useState(false);
   const ended = useRef(false);
+  const connectedAt = useRef<number | null>(null);
   const [client] = useState(() => getAPIClient(scope));
   const stream = useStream({
     client,
@@ -128,6 +147,7 @@ function StreamAttempt({
         streamMode: "messages-tuple",
         filter: ({ event, data }) => {
           if (event === "end") ended.current = true;
+          if (event === "metadata") connectedAt.current ??= Date.now();
           if (
             event === "metadata" &&
             data &&
@@ -159,20 +179,36 @@ function StreamAttempt({
       void stop();
     };
   }, [scope.runId]);
+  const current = stream.messages.at(-1)?.content;
+  const replaying =
+    typeof current !== "string" ||
+    !current ||
+    (current.length < attempt.text.length && attempt.text.startsWith(current));
+  const text = replaying ? attempt.text : current;
+  const showPartial = replaying ? attempt.partial : partial;
   useEffect(() => {
-    if (!disconnected || ended.current || attempt >= 3) return;
+    if (!disconnected || ended.current) return;
+    const stable =
+      connectedAt.current !== null && Date.now() - connectedAt.current >= 15000;
+    const failures = stable ? 0 : attempt.failures;
+    if (failures >= 3) return;
     const timer = window.setTimeout(
-      () => setAttempt(attempt + 1),
-      500 * 2 ** attempt,
+      () =>
+        setAttempt({
+          generation: attempt.generation + 1,
+          failures: failures + 1,
+          text,
+          partial: showPartial,
+        }),
+      500 * 2 ** failures,
     );
     return () => window.clearTimeout(timer);
-  }, [attempt, disconnected, setAttempt]);
-  const text = stream.messages.at(-1)?.content;
-  useEffect(follow, [follow, partial, text]);
-  if (typeof text !== "string" || !text) return bots.waiting;
+  }, [attempt, disconnected, setAttempt, showPartial, text]);
+  useLayoutEffect(follow, [follow, showPartial, text]);
+  if (!text) return bots.waiting;
   return (
     <>
-      {partial && (
+      {showPartial && (
         <span className="text-muted-foreground block text-sm">
           {bots.partialReply}
         </span>
@@ -203,12 +239,13 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
       sendMessage(url, bot, id, text),
     retry: false,
   });
-  const pinned = useRef(true);
+  const readingAt = useRef<number | null>(null);
   const follow = useCallback(() => {
     const panel = timeline.current;
-    if (panel && pinned.current) panel.scrollTop = panel.scrollHeight;
+    if (panel && readingAt.current === null)
+      panel.scrollTop = panel.scrollHeight;
   }, []);
-  useEffect(follow, [follow, messages.data]);
+  useLayoutEffect(follow, [follow, messages.data]);
   const blocked = bot.phase === "blocked";
   return (
     <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 pb-5">
@@ -234,8 +271,11 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
       <div
         ref={timeline}
         onScroll={({ currentTarget: panel }) => {
-          pinned.current =
+          const nearBottom =
             panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 24;
+          const movingDown =
+            readingAt.current === null || panel.scrollTop > readingAt.current;
+          readingAt.current = nearBottom && movingDown ? null : panel.scrollTop;
         }}
         className="min-h-0 flex-1 space-y-5 overflow-y-auto"
         aria-live="polite"
@@ -307,7 +347,7 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
             { id, text },
             {
               onSuccess: () => {
-                pinned.current = true;
+                readingAt.current = null;
                 setDraft("");
                 void messages.refetch();
               },

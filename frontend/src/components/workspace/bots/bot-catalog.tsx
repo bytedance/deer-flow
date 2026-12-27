@@ -19,11 +19,25 @@ export function unavailable(policy: Policy, options: Options) {
     ...options.marketplace.map(({ id }) => "skill:" + id),
   ]);
   const tools = new Set(options.mcp.map(({ id }) => id));
+  const missingModel = !models.has(policy.model);
+  const missingSkills = policy.skills.filter((id) => !skills.has(id));
+  const missingMcp = policy.mcp?.filter((id) => !tools.has(id)) ?? [];
+  const unverifiedModel =
+    missingModel &&
+    policy.model.startsWith("deerflow:") &&
+    options.unavailable.includes("models");
+  const skillsOffline = options.unavailable.includes("marketplace");
+  const mcpOffline = options.unavailable.includes("mcp");
   return {
-    model: !models.has(policy.model),
-    skills: policy.skills.filter((id) => !skills.has(id)),
-    mcp: policy.mcp?.filter((id) => !tools.has(id)) ?? [],
+    model: missingModel && !unverifiedModel,
+    skills: skillsOffline ? [] : missingSkills,
+    mcp: mcpOffline ? [] : missingMcp,
     tools: policy.tools.filter((id) => !options.tools.includes(id)),
+    unverified: [
+      ...(unverifiedModel ? [policy.model] : []),
+      ...(skillsOffline ? missingSkills : []),
+      ...(mcpOffline ? missingMcp : []),
+    ],
   };
 }
 
@@ -127,11 +141,13 @@ type Entry = {
 };
 export function CatalogPicker({
   kind,
+  incomplete,
   items,
   value,
   onChange,
 }: {
   kind: "marketplace" | "mcp";
+  incomplete: boolean;
   items: Entry[];
   value: string[];
   onChange: (next: string[]) => void;
@@ -188,7 +204,11 @@ export function CatalogPicker({
       )}
       {!groups.size ? (
         <p className="text-muted-foreground" role="status">
-          {items.length ? capabilities.noResults : bots.notOffered}
+          {items.length
+            ? capabilities.noResults
+            : incomplete
+              ? bots.unavailable
+              : bots.notOffered}
         </p>
       ) : (
         <div className="max-h-64 divide-y overflow-y-auto rounded-md border">

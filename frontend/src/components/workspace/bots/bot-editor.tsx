@@ -167,6 +167,7 @@ function Profile({
     busy ||
     !name.trim() ||
     save.isPending ||
+    missing.unverified.length > 0 ||
     missing.model ||
     removed.length > 0;
   return (
@@ -212,7 +213,7 @@ function Profile({
         <ModelPicker
           options={options}
           value={policy.model}
-          missing={missing.model}
+          missing={missing.model || missing.unverified.includes(policy.model)}
           onChange={(model) => setPolicy({ ...policy, model })}
         />
         <Choices
@@ -224,6 +225,7 @@ function Profile({
         />
         <CatalogPicker
           kind="marketplace"
+          incomplete={options.unavailable.includes("marketplace")}
           items={options.marketplace.map((skill) => ({
             ...skill,
             id: "skill:" + skill.id,
@@ -240,10 +242,16 @@ function Profile({
         />
         <CatalogPicker
           kind="mcp"
+          incomplete={options.unavailable.includes("mcp")}
           items={options.mcp}
           value={policy.mcp ?? []}
           onChange={(mcp) => setPolicy({ ...policy, mcp })}
         />
+        {missing.unverified.length > 0 && (
+          <p role="alert" className="text-destructive text-sm wrap-anywhere">
+            {bots.unverifiedChoices}: {missing.unverified.join(", ")}
+          </p>
+        )}
         {(missing.model || removed.length > 0) && (
           <div role="alert" className="text-destructive space-y-2 text-sm">
             <p>{bots.missingChoice}</p>
@@ -340,6 +348,25 @@ export function BotEditor({ url, bot }: Props) {
         </div>
       )}
       {options.isPending && <Skeleton className="h-32" />}
+      {!options.isError && !!options.data?.unavailable.length && (
+        <div role="alert" className="space-y-2 text-sm">
+          <p>
+            {bots.catalogUnavailable}:{" "}
+            {options.data.unavailable
+              .map((name) =>
+                name === "models" ? bots.deerflowModels : bots[name],
+              )
+              .join(", ")}
+          </p>
+          <Button
+            variant="outline"
+            disabled={options.isFetching}
+            onClick={() => void options.refetch()}
+          >
+            {bots.retry}
+          </Button>
+        </div>
+      )}
       {options.data && (
         <Profile
           options={options.data}

@@ -99,6 +99,8 @@ export const zhCN: Translations = {
     notOffered: "暂无可用项，请检查 Bot Host 配置。",
     missingChoice: "请更换不可用的模型或移除不可用的选项后再保存。",
     discardMissing: "移除不可用的选项",
+    catalogUnavailable: "以下目录未完整加载，请重试",
+    unverifiedChoices: "以下选项已保留，请重试并验证后再保存",
     edit: "Bot 设置",
     save: "保存修改",
     saving: "保存中…",
