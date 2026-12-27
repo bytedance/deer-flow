@@ -12,9 +12,11 @@ reconciliation.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Collection
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -49,6 +51,39 @@ _CHANNEL_PARK_MAX_ATTEMPTS = 96
 
 # Rows in these states are finished; later status writes are ignored.
 _TERMINAL_DELIVERY_STATUSES = frozenset({"sent", "failed"})
+
+# Leave room for rollback and connection cleanup within the worker's one-second budget.
+_RELEASE_BUSY_TIMEOUT_MS = 300
+
+
+@asynccontextmanager
+async def _release_lock_timeout(session: AsyncSession) -> AsyncIterator[None]:
+    """Cancelling the await doesn't stop aiosqlite's thread waiting on a writer."""
+    if session.get_bind().dialect.name != "sqlite":
+        yield
+        return
+
+    conn = await session.connection()
+    previous = int((await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one())
+    if previous <= _RELEASE_BUSY_TIMEOUT_MS:
+        yield
+        return
+
+    try:
+        await conn.exec_driver_sql(f"PRAGMA busy_timeout = {_RELEASE_BUSY_TIMEOUT_MS}")
+        yield
+    finally:
+        # Restore the connection-local setting before commit returns it to the pool.
+        if not conn.closed and not conn.invalidated:
+            # Let aiosqlite finish consuming the PRAGMA result even on cancellation.
+            # Closing with a live cursor can leave the transaction holding the writer lock.
+            restore = asyncio.create_task(conn.exec_driver_sql(f"PRAGMA busy_timeout = {previous}"))
+            try:
+                await asyncio.shield(restore)
+            except BaseException:
+                await asyncio.gather(restore, return_exceptions=True)
+                await conn.invalidate()
+                raise
 
 
 class NotificationDeliveryRepository:
@@ -284,7 +319,7 @@ class NotificationDeliveryRepository:
 
     async def release_unstarted_deliveries(self, claims: Collection[tuple[str, str]]) -> None:
         """Return untouched (delivery ID, claim token) pairs without changing their retry budgets."""
-        async with self.session_factory() as session:
+        async with self.session_factory() as session, session.begin(), _release_lock_timeout(session):
             await session.execute(
                 update(NotificationDeliveryRow)
                 .where(
@@ -293,7 +328,6 @@ class NotificationDeliveryRepository:
                 )
                 .values(status="pending", claim_token=None, updated_at=datetime.now(UTC))
             )
-            await session.commit()
 
     async def reset_stale_sending_rows(self, *, now: datetime, timeout: timedelta) -> int:
         """Flip rows stuck in ``sending`` past ``timeout`` back to ``pending``.

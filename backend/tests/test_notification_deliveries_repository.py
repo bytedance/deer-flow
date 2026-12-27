@@ -320,6 +320,39 @@ class TestNotificationDeliveryRepository:
         assert [row["target"] for row in recovered] == [started[1]]
 
     @pytest.mark.anyio
+    async def test_release_bounds_sqlite_writer_wait_and_restores_busy_timeout(self, repo):
+        from sqlalchemy.exc import OperationalError
+
+        from deerflow.persistence.engine import get_engine
+
+        await repo.enqueue(**_enqueue_kwargs())
+        now = datetime.now(UTC)
+        (row,) = await repo.claim_due_deliveries(now=now, limit=1)
+        claims = [(row["id"], row["claim_token"])]
+        engine = get_engine()
+        # Keep the writer checked out so the cleanup and both checks reuse the other connection.
+        async with engine.connect() as writer:
+            await writer.exec_driver_sql("BEGIN IMMEDIATE")
+            async with engine.connect() as conn:
+                await conn.exec_driver_sql("PRAGMA busy_timeout = 4000")
+                conn.info["cleanup_connection"] = True
+
+            with pytest.raises(OperationalError, match="database is locked"):
+                await asyncio.wait_for(repo.release_unstarted_deliveries(claims), timeout=2)
+            async with engine.connect() as conn:
+                assert conn.info["cleanup_connection"]
+                assert (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 4000
+            assert await repo.is_active_claim(row["id"], claim_token=row["claim_token"])
+
+            await writer.rollback()
+            await repo.release_unstarted_deliveries(claims)
+            async with engine.connect() as conn:
+                assert conn.info["cleanup_connection"]
+                assert (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 4000
+            (reclaimed,) = await repo.claim_due_deliveries(now=now, limit=1)
+            assert reclaimed["id"] == row["id"]
+
+    @pytest.mark.anyio
     async def test_stale_worker_cannot_finalize_delivery_after_reclaim(self, repo):
         """A recovered delivery must reject writes from its previous claim.
 
