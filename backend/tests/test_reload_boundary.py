@@ -20,6 +20,7 @@ from deerflow.config.reload_boundary import (
     is_startup_only_field,
     iter_startup_only_field_paths,
 )
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
 
 
@@ -121,6 +122,15 @@ def test_skills_container_path_is_registered_as_startup_only():
     field_path = "skills.container_path"
     assert field_path in STARTUP_ONLY_FIELDS
     description = SkillsConfig.model_fields["container_path"].description or ""
+    assert description.startswith(STARTUP_ONLY_PREFIX)
+    assert STARTUP_ONLY_FIELDS[field_path] in description
+
+
+def test_sandbox_options_is_registered_as_startup_only():
+    """Provider options are validated and captured once at host startup."""
+    field_path = "sandbox.options"
+    assert field_path in STARTUP_ONLY_FIELDS
+    description = SandboxConfig.model_fields["options"].description or ""
     assert description.startswith(STARTUP_ONLY_PREFIX)
     assert STARTUP_ONLY_FIELDS[field_path] in description
 

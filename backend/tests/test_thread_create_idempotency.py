@@ -320,6 +320,21 @@ async def test_create_losing_lease_preserves_peer_checkpoint(thread_store, pause
     owner = RunManager(store=runs, worker_id="creator", run_ownership_config=ownership)
     peer = RunManager(store=runs, worker_id="peer", run_ownership_config=ownership)
     paused, resume, read_cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reserve = owner.reserve_thread_operation
+    active_run_id = None
+
+    @asynccontextmanager
+    async def observe_reservation(*args, **kwargs):
+        # Distinguish the reserved read from the optimistic read without a DB query on each.
+        nonlocal active_run_id
+        async with reserve(*args, **kwargs) as reservation:
+            active_run_id = reservation.run_id
+            try:
+                yield reservation
+            finally:
+                active_run_id = None
+
+    monkeypatch.setattr(owner, "reserve_thread_operation", observe_reservation)
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.db")) as saver:
         if pause_at == "read":
@@ -327,7 +342,7 @@ async def test_create_losing_lease_preserves_peer_checkpoint(thread_store, pause
 
             async def pause_reserved_read(config):
                 head = await get_tuple(config)
-                if await runs.list_inflight():
+                if active_run_id is not None:
                     paused.set()
                     try:
                         await resume.wait()
@@ -354,9 +369,26 @@ async def test_create_losing_lease_preserves_peer_checkpoint(thread_store, pause
         app.state.run_manager = owner
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             post = asyncio.create_task(client.post("/api/threads", json={"thread_id": thread_id}))
+            pause_waiter = asyncio.create_task(paused.wait())
             try:
-                await asyncio.wait_for(paused.wait(), 5)
+                # Allow for slow SQLite setup, but surface an early response or exception immediately.
+                done, _ = await asyncio.wait((pause_waiter, post), timeout=15, return_when=asyncio.FIRST_COMPLETED)
+                if post in done:
+                    early = await post
+                    pytest.fail(f"POST /api/threads returned HTTP {early.status_code} before the {pause_at} pause")
+                if pause_waiter not in done:
+                    timeout_message = f"Timed out waiting for the {pause_at} pause ({active_run_id=})"
+                    # Cancelling a blocked SQLite write can strand connection teardown.
+                    # Let a late POST finish before the unconditional cleanup below.
+                    resume.set()
+                    await asyncio.wait({post}, timeout=1)
+                    pytest.fail(timeout_message)
                 [operation] = await runs.list_inflight()
+                assert operation["run_id"] == active_run_id
+                assert operation["thread_id"] == thread_id
+                assert operation["owner_worker_id"] == "creator"
+                assert operation["operation_kind"] == ThreadOperationKind.checkpoint_write.value
+                assert operation["lease_expires_at"] is not None
                 async with sessions.begin() as session:
                     row = await session.get(RunRow, operation["run_id"])
                     row.lease_expires_at = datetime(2000, 1, 1, tzinfo=UTC)
@@ -375,8 +407,9 @@ async def test_create_losing_lease_preserves_peer_checkpoint(thread_store, pause
                 assert read_cancelled.is_set() == (pause_at == "read" and heartbeat)
             finally:
                 resume.set()
+                pause_waiter.cancel()
                 post.cancel()
-                await asyncio.gather(post, return_exceptions=True)
+                await asyncio.gather(pause_waiter, post, return_exceptions=True)
 
 
 @pytest.mark.anyio
