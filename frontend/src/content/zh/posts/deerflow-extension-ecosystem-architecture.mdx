@@ -1,0 +1,179 @@
+---
+title: "DeerFlow 扩展系列 01｜从 examples 到独立扩展生态：架构与演进"
+description: "回顾 DeerFlow 从主仓扩展示例到独立仓库、公共 Extension API、PyPI 发布和 Registry 兼容性准入体系的演进。"
+date: 2026-12-24
+tags:
+  - Extensions
+  - Architecture
+  - Open Source
+authors:
+  - name: 冯征
+    url: https://github.com/zhfeng
+---
+
+## DeerFlow 扩展系列 01｜从 examples 到独立扩展生态：架构与演进
+
+当一个 Agent Harness 开始被更多人使用，最初的问题是「如何增加一种能力」。随着开发者加入，问题会变成「如何让不同的人独立开发、发布和维护这些能力，同时仍然确保它们能在同一个宿主上可靠运行」。
+
+DeerFlow 的扩展生态正是围绕第二个问题演进的。我们不仅希望让 Agent 能搜索更多数据、处理更多格式的文件，还希望社区能够在不 fork DeerFlow、不修改宿主代码的前提下，为它构建新的运行时行为、工具和用户界面。
+
+这篇文章记录我们从主仓内的扩展示例，走向独立仓库、PyPI 发布、Registry 和兼容性验证体系的过程，也介绍下一阶段面临的工程问题。
+
+## 一、为什么 Agent Harness 需要一套扩展架构？
+
+DeerFlow 是一个面向长程任务的开源 SuperAgent Harness。它在 LangGraph 的运行时之上组织模型、上下文、记忆、子 Agent、工具、Sandbox 和交互入口。一个典型任务可能经历多轮模型调用、工具执行、上下文压缩、子任务委派，最终交付文档、代码或其它产物。
+
+不同用户需要不同的能力。有人希望接入内部知识库，有人需要处理特殊文档，有人希望记录 Agent 的完整执行轨迹，还有人希望通过新的规划和审查机制提高任务可靠性。将这些功能全部放进核心仓库，会使宿主承担越来越多第三方依赖、配置、测试以及发布维护工作。
+
+但并不是每种需求都应该开发一个完整扩展。DeerFlow 已经提供多个层次的集成方式：
+
+| 需求 | 合适的扩展方式 |
+|---|---|
+| 教 Agent 如何完成某个行业或流程任务 | Skill |
+| 给模型增加可以调用的外部接口或工具 | MCP 或自定义 Tool |
+| 增加宿主级运行行为、状态、事件处理、HTTP 接口或 UI | 独立 Extension / Plugin |
+
+例如，一个查询天气的 MCP server 不需要侵入 Agent 生命周期；而对工具调用进行治理、为每条消息记录证据，或提供一个可交互的轨迹查看界面，就需要更加深入的宿主集成。选用最轻量的机制，既可以简化开发，也能减少不必要的安全和维护成本。
+
+参见 [DeerFlow Extensions 文档](https://deerflow.tech/en/docs/harness/extensions)。
+
+## 二、架构基础：宿主掌控运行时，扩展通过契约贡献能力
+
+2026 年 8 月，[上游 PR #4636](https://github.com/bytedance/deer-flow/pull/4636) 合入了扩展中间件基础设施：宿主提供 Extension API，独立 Python 包通过入口函数安装自己的贡献。此后逐步增加生命周期、模型调用、上下文压缩、服务、路由，以及全栈 Plugin 等扩展能力。
+
+它的核心思想是将公共契约与具体宿主实现分离。`deerflow-extension-api` 是一个独立版本、零运行时依赖的契约包。扩展依赖公开接口，而不是直接依赖 `deerflow.*` 或 `app.*` 内部实现；宿主则负责实现契约、组装 Agent、执行策略与管理生命周期。扩展需要 LangChain、FastAPI 或第三方 SDK 时，应明确声明自己的依赖。
+
+一个扩展本质上是一个独立 Python package。通过 `pyproject.toml` 声明 API 版本范围和 `deerflow.extensions` entry point。部署者安装包后，由宿主读取 `config.yaml` 中的 `plugins:`，在启动阶段加载启用的扩展，并调用它的 `install(registry, config)`。扩展利用宿主提供的 Registry 注册中间件、生命周期观察器、服务、路由或其它支持的能力。
+
+```mermaid
+flowchart TB
+  U["用户 / Web Workspace / API / IM"] --> G["Gateway / DeerFlow Harness"]
+  G --> R["Agent 运行时：模型、记忆、子 Agent、Sandbox"]
+  G --> L["Extension Loader / Registry 实现"]
+  A["deerflow-extension-api 公共契约"] --> L
+  E["独立 Extension Python 包"] --> A
+  E -->|"install 注册贡献"| L
+  L --> C["Middleware / 生命周期 / Service / Router / UI"]
+  C --> R
+  M["Marketplace / Registry 元数据"] -.->|"发现、版本和兼容性"| O["部署者：安装与配置"]
+  O -->|"安装后重启"| G
+```
+
+在全栈 Plugin 的场景中，一个 Python 包还可以携带浏览器资源、后端操作和模型工具。例如主仓保留的 [Bookmarks 参考扩展](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-bookmarks)，允许用户通过对话菜单保存内容、在页面中查看和管理收藏，也能向模型提供查询收藏的工具。这些功能不需要针对该 Plugin 重新构建 DeerFlow 前端。
+
+这里有一个重要的安全边界：**Agent 的 Sandbox 隔离并不意味着 Extension 代码也在 Sandbox 中执行。** 扩展通常与 Gateway 同进程运行，其安装和导入是部署者授权的代码执行。因此 Marketplace 是发现和选择的入口，不是把任意第三方代码变成可信代码的安全沙箱。安装前仍应检查来源、版本、依赖和外部服务，部署配置修改后需要依照运行方式重启 Gateway 或重建镜像。
+
+详细的加载、入口函数和信任模型可参见 [扩展文档](https://deerflow.tech/en/docs/harness/extensions) 与 [全栈 Plugin](https://deerflow.tech/en/docs/harness/extensions/plugins)。
+
+## 三、从主仓 examples 到独立项目：一次真实的迁移
+
+随着扩展实现增多，虽然每个扩展已经拥有自己的 Python 包结构，但源码、Issue、PR、文档和发布维护仍集中在主仓的 examples 目录。一次第三方集成的更新可能占用核心仓库的 CI 和审查资源，扩展的发布节奏也容易受到宿主开发周期影响。
+
+2026 年 11 月 4 日，社区在 [Discussion #7880](https://github.com/bytedance/deer-flow/discussions/7880) 发起迁移讨论。当时有 15 个扩展示例。我们提出将产品型扩展逐步移至 [deer-flow GitHub Organization](https://github.com/deer-flow)，保留各自的包名，让它们成为能够独立管理 Issue、PR、CI 和版本的项目。
+
+讨论中有一个非常重要的建议：Totoro-qaq 指出，主仓不能把所有参考扩展都移走。否则核心代码改变契约后，可能要等外部项目执行 CI 才能发现回归。因此保留少量参考扩展作为 **CI 金丝雀**，其余产品型扩展独立演进。
+
+12 月 10 日，[第一批 17 个扩展完成源码迁移并通过 PyPI Trusted Publishing 发布](https://github.com/bytedance/deer-flow/discussions/7880#discussioncomment-20278064)。迁移不仅是复制代码目录，更重要的是把扩展专有测试一起迁走，在独立仓验证它与真实宿主的集成，同时保留原有的许可和项目身份。
+
+12 月 23 日，主仓清理通过 [#9338](https://github.com/bytedance/deer-flow/pull/9338)、[#9652](https://github.com/bytedance/deer-flow/pull/9652) 和 [#9655](https://github.com/bytedance/deer-flow/pull/9655) 全部合入 main。主仓移除已经迁移的 17 个扩展的重复代码和专属测试，保留 example 和 bookmarks 参考扩展；并将涉及宿主自身保证的测试留在核心测试套件，例如工具可见性和模型输入中的脱敏、安全准入、以及运行历史回放。
+
+这样，我们把扩展的产品功能与宿主必须提供的行为保证分开维护。主仓的契约回归仍由 core CI 尽早发现，而不是把所有质量保障责任移交给扩展作者。
+
+截至 2026 年 12 月 24 日，Registry 源码已登记 25 个扩展。除了迁移项目，社区也有 AnySearch、OpenDocKit、Notebook Preview、Trajectory Viewer、Boost 和独立维护的 KurrentDB 等新贡献。这里的 25 指已登记的扩展数量，不等于全部支持同一 DeerFlow 正式版。
+
+## 四、从公开契约到可选 Capability：避免扩展接口不断膨胀
+
+一个随生态成长的 API 很容易遇到这样的困境：每有一类新功能，便增加一组宿主接口。如果所有扩展都被迫了解所有能力，最终公共 Registry 会变得难以稳定，旧宿主和新扩展之间的兼容性也越来越难管理。
+
+因此 [#9188](https://github.com/bytedance/deer-flow/issues/9188) 开启了关于公共 Registry 规模与演进原则的讨论。已经合入的 [#9374](https://github.com/bytedance/deer-flow/pull/9374) 引入了可选 capability lookup 与 TestRegistry：扩展可以通过类型化的接口查询宿主是否提供某种特定能力，而不需要默认扩张基础 ExtensionRegistry。
+
+OpenDocKit 是一个具象的例子。[#9465](https://github.com/bytedance/deer-flow/pull/9465) 在宿主侧提供了文档转换能力。扩展作者只需要查询 DocumentConverterRegistry，就能将宿主尚未自行处理的上传格式转换为 Markdown，例如旧版 Word、PowerPoint、Hangul、OpenDocument 和邮件。核心不需要认识 OpenDocKit 这个第三方包。
+
+下面是按其 [实际入口实现](https://github.com/deer-flow/deerflow-extension-opendockit/blob/main/deerflow_extension_opendockit/__init__.py) 简化后的注册过程（省略配置解析和并发限制）：
+
+```python
+@extension(api="0.2.16", name="opendockit")
+def install(registry, config):
+    settings = Settings.from_config(config)
+    converters = require_capability(registry, DocumentConverterRegistry)
+    converters.document_converter(
+        "opendockit", settings.suffixes, Converter(settings)
+    )
+```
+
+通过 require_capability，扩展可以显式表达「缺少这个能力就不能正常安装」。如果某项能力只是增强项，可以使用 lookup_capability 并在不可用时采取明确的降级策略。支持该能力的宿主也可能因为后缀已被注册或其他冲突而拒绝注册，这与能力不存在是不同的问题。需要注意的是，只有包含相应 Protocol 类型的 API 版本才能导入它；可选能力本身并不会消除最低 API 版本要求。
+
+这条路径的价值在于，让每个独立扩展只依赖自己真正需要的公共能力。对于 API 的长期演进，我们正在讨论维持基础接口稳定、优先新增小而明确的可选 capability，以及为更复杂的 Provider 提供独立 SDK 与契约测试。它们仍在社区讨论和逐步实施中。
+
+## 五、开放的贡献流程：自动化负责重复工作，人来决定关键事项
+
+独立项目并不意味着每位贡献者都要独自搭建一整套 DevOps 系统。面对新扩展的托管请求，我们在 [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops) 中建立了 GitHub 仓库的声明式管理和公共 CI 模板。
+
+贡献者可以从一个清楚的 [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) 开始，介绍要解决的问题、已有代码、希望采用的托管方式、许可证和维护意愿。社区同样欢迎独立托管，作者不必迁入 deer-flow organization 才能参与生态。
+
+对选择组织托管的项目，维护者复核提案后进入自动化建仓流程：
+
+```mermaid
+flowchart TD
+  I["上游 Extension proposal"] --> D["社区讨论：确认范围、托管、许可、维护者"]
+  D --> H{"是否希望组织托管？"}
+  H -->|"是"| P["DevOps 生成建仓 Draft PR"]
+  P --> V["作者与维护者复核 / 合并"]
+  V --> T["Terraform Apply 建仓 / 设置团队与权限"]
+  T --> S["Seed 导入固定源码或创建 Starter PR"]
+  H -->|"独立托管"| E["作者自建独立仓、准备测试和发布"]
+  S --> C["独立仓 CI、作者审查与合并"]
+  E --> C
+  C --> R["版本 tag / GitHub Actions 构建 / PyPI Trusted Publishing"]
+  R --> A["Registry 登记 PR 与发布 wheel 验证"]
+  A --> M["审核合并 / Marketplace 更新"]
+```
+
+这并不是无人审查的发布机器。建仓配置、许可、维护者权限、源码导入和 Registry 准入，都需要相应的验证与人工决策。对于 PyPI 发布，采用 Trusted Publishing 的组织扩展仓可以通过 GitHub Actions 的身份认证上传与版本 tag 匹配的包，而不必在每个扩展仓维护长期 PyPI API token。
+
+这一套流程为新贡献者降低了重复配置 CI 和发布基础设施的成本，也使独立项目在迁移后仍有统一的工程规范。具体的贡献与发布步骤可参见 [Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)。
+
+## 六、Registry：让「被发布」与「能够安装」成为不同的概念
+
+PyPI 解决的是包分发，Registry 解决的是发现、兼容性证据和推荐。一个包已经发布，不意味着其功能在任何 DeerFlow 宿主上都已验证。
+
+[DeerFlow Marketplace](https://deer-flow.github.io/deer-flow-registry/) 提供扩展的用途、来源、文档、包名、维护者和兼容性信息。Registry 的每条记录使用独立 JSON 文件维护。其已验证宿主数据关联**精确扩展版本**、宿主版本以及相应 CI 证据。版本不同、宿主不同，验证结果不应简单地混为一谈。
+
+例如，正式版 v2.2.0 使用 Extension API 0.2.9，而 12 月 24 日的上游开发版本使用 0.2.16。OpenDocKit 0.1.0 需要后者，并非一个在 v2.2.0 上已经支持的包；它的 [Registry 记录](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/opendockit.json) 仅提供 2.3.0-dev 快照验证。相对地，[Boost 0.1.0 的 Registry 记录](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/boost.json) 则同时有 v2.2.0 和一个 2.3.0-dev 快照的通过证据。任何 dev 结果只适用于对应 CI 所测试的上游提交，不意味着所有未来快照都兼容。
+
+在 v2.2.0 的本地 DeerFlow 部署中，一个已经登记了该正式版本验证证据的例子是 Report Sections 0.1.1。部署者先核实 [记录中的支持版本与 CI](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/report-sections.json)，从 DeerFlow 根目录安装指定版本：
+
+```bash
+make extension-install SOURCE="deerflow-extension-report-sections==0.1.1"
+make extension-list
+```
+
+确认可信来源后，扩展管理器会更新宿主依赖与 lockfile，写入 plugins 配置；重启后宿主才会加载扩展。这也是为什么不能简单地将 PyPI 上的最新版本当作当前部署的推荐版本。更完整的用户步骤见 [Find and Use Extensions](https://deerflow.tech/en/docs/harness/extensions/marketplace)。
+
+## 七、接下来：让扩展独立演进，同时保护用户的安装体验
+
+迁移结束之后，我们的关注点正从「仓库能否独立」转向「版本能否独立而可靠地发布」。现有机制已经包含独立仓的构建和兼容 CI、宿主金丝雀、Registry 发布包验证以及每天的 [兼容性状态](https://deer-flow.github.io/deer-flow-registry/compat-status.json)。下一步要明确各层的职责，避免测试重复、或者把未经验证的新版本推荐给用户。
+
+[Discussion #9713](https://github.com/bytedance/deer-flow/discussions/9713) 正在讨论这套版本准入体系，伴随两份仍处于 Draft 的 PR：[DevOps #59](https://github.com/deer-flow/deer-flow-devops/pull/59) 与 [Registry #26](https://github.com/deer-flow/deer-flow-registry/pull/26)。我们希望通过以下几层检查达成平衡：
+
+- **开发 CI：** 每个扩展可独立修改业务功能、依赖与测试，也持续关注上游 main，尽早发现宿主回归。
+
+- **版本变更 PR：** 当 pyproject.toml 中的版本发生变化时，提前构建候选 wheel，针对所声明的宿主版本验证。不能等 tag 已经打出，才发现候选包有问题。
+
+- **发布后准入：** 实际上传 PyPI 的 wheel 再由 Registry PR 独立验证，保留版本级证据。目标是只有已经登记并验证的版本才成为 Marketplace 的推荐，而不是未经登记的新版本自动取代旧版本。
+
+- **持续监测：** Registry 定期验证在支持周期中的发布版本与最新宿主。对于只支持开发快照的扩展和已支持稳定版的扩展，需要不同的必测目标。
+
+社区已经提供了具体反馈：OpenDocKit 提醒我们，安装扩展时可能改变宿主 lockfile 中的依赖版本，即使 pip check 没有新增冲突，也应该记录变化；Boost 和 Kleene 建议减少手工登记的重复往返，并在发布与准入之间保留验证证据。Kleene 进一步指出，如果新版只支持开发快照，不应停止对仍受支持的旧版本与稳定宿主组合的监测。这些是真实的工程问题，也是此次讨论的重要价值。
+
+另一个方向是 [#9270 Sandbox Provider SDK](https://github.com/bytedance/deer-flow/issues/9270)。社区正在逐步统一 Sandbox Provider 的配置与共享原语，并讨论提供独立可安装的轻量 SDK 和 conformance tests，使 PC Place、Render 等外部 Provider 无需检出完整宿主即可进行离线单测，同时仍在各自仓库运行真实宿主兼容性测试。独立 SDK 和全面的准入新策略尚未实施完成，我们会根据维护者的实际反馈逐步推进。
+
+## 八、共同建设 DeerFlow 扩展生态
+
+一次源码迁移不会自动产生一个成功的生态。真正重要的是，让不同维护者有自己的开发空间、明确的公共契约、可信的发布流程和可复现的兼容性证据；让用户能够发现有价值的能力，同时知道它适用于哪个版本、需要哪些权限与配置。
+
+接下来的 Extension Spotlight 系列，我们希望邀请扩展作者讲述他们自己的故事：为什么开发这个扩展，怎样接入 DeerFlow，真实任务中可以解决什么问题，以及有哪些实践经验值得分享。通过来自开发者的一手经验，我们可以共同改进宿主接口、工具链和生态本身。
+
+如果你想尝试一个扩展，可以从 [DeerFlow Marketplace](https://deer-flow.github.io/deer-flow-registry/) 开始；如果你正在开发新的能力，可以阅读 [Extension 开发文档](https://deerflow.tech/en/docs/harness/extensions)，或在 [扩展提案模板](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) 提出你的想法。也欢迎到 [Blog 系列征稿 Discussion #9719](https://github.com/bytedance/deer-flow/discussions/9719)，分享你愿意撰写的主题。
+
+感谢每一位参与扩展架构、仓库迁移、CI、测试、文档和独立维护的社区贡献者。

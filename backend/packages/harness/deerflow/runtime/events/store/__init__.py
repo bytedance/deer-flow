@@ -15,10 +15,15 @@ def make_run_event_store(config=None, *, extensions: LoadedExtensions | None = N
 
     Built-in backends never consult ``extensions``. Any other name resolves
     against the given loaded-extension snapshot only -- never a process-global
-    one -- so each Gateway app resolves against its own extensions. There is no
-    fallback: run events are persistent state, so an unresolvable name raises.
+    one -- so each Gateway app resolves against its own extensions. An
+    unresolvable name raises. The default db store uses memory when the
+    application has no SQL engine.
     """
-    if config is None or config.backend == "memory":
+    if config is None:
+        from deerflow.config.run_events_config import RunEventsConfig
+
+        config = RunEventsConfig()
+    if config.backend == "memory":
         return MemoryRunEventStore()
     if config.backend == "db":
         from deerflow.persistence.engine import get_session_factory

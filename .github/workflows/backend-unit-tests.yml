@@ -29,6 +29,7 @@ jobs:
     outputs:
       backend: ${{ steps.scopes.outputs.backend }}
       frontend: ${{ steps.scopes.outputs.frontend }}
+      docs_only: ${{ steps.scopes.outputs.docs_only }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -69,12 +70,23 @@ jobs:
         run: uv sync --group dev
 
       - name: Collect backend tests
+        if: needs.changes.outputs.docs_only != 'true'
         working-directory: backend
         run: uv run pytest --collect-only -q
 
+      # Keep the existing job/check name and validate document contracts,
+      # including AGENTS.md shape and the live-test guidance, without all shards.
+      - name: Validate documentation contracts
+        if: needs.changes.outputs.docs_only == 'true'
+        working-directory: backend
+        run: >-
+          uv run --no-sync pytest -q --noconftest
+          tests/test_agent_guidance_check.py
+          tests/test_client_live_policy.py::test_documentation_matches_live_test_commands
+
   backend-unit-tests:
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     # Passing shards can spend over 14 minutes in pytest alone. Leave room for
     # service/dependency setup, process exit and cleanup within a bounded job.
