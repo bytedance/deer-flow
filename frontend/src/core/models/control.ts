@@ -38,13 +38,17 @@ export function modelTaskInput(
   // The resolver counts code points. Spans count UTF-16 units, including any
   // whitespace trimmed before the body but excluding trailing whitespace.
   const offset = text.trimEnd().length - body.length;
+  // A stripped chip must not become a positionless legacy ID. The editor
+  // would bind it to an unrelated plain label with the same title.
+  const shifted = shiftWorkerReferenceSpans(workers, body, -offset).filter(
+    (worker, index) =>
+      worker.mentionSpans !== undefined || !workers[index]!.mentionSpans,
+  );
   return {
     text: body,
     additionalKwargs: {
       model_control: { ...control, worker_span_offset: offset },
-      [WORKER_REFERENCES_KWARG]: buildWorkerReferenceMetadata(
-        shiftWorkerReferenceSpans(workers, body, -offset),
-      ),
+      [WORKER_REFERENCES_KWARG]: buildWorkerReferenceMetadata(shifted),
     },
   };
 }

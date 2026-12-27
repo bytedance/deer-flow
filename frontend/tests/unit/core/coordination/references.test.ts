@@ -18,7 +18,10 @@ import {
   workerDisplayTitle,
 } from "@/core/coordination/references";
 import { type TaskSummary } from "@/core/coordination/types";
-import { modelTaskInput } from "@/core/models/control";
+import {
+  type ModelControlDecision,
+  modelTaskInput,
+} from "@/core/models/control";
 
 describe("worker references", () => {
   it("round trips Unicode and characters that delimit reference tokens", () => {
@@ -176,25 +179,32 @@ describe("worker references", () => {
     },
   );
 
-  it("drops a mention inside a removed model prefix without moving it to a plain label", () => {
-    const prefix = `这次用 ${referenceToken("worker", "a", "日报")}：`;
-    const draft = `${prefix} 取消 @日报`;
+  it("does not rebind a stripped worker to plain text during Edit & Rerun", () => {
+    const prefix = `这次用 ${referenceToken("worker", "a", "ds")}模型：`;
+    const draft = `${prefix}取消 @ds`;
+    const original = readableReferences(draft);
     const metadata = workerReferenceMetadata(draft);
-    const input = modelTaskInput(
-      readableReferences(draft),
-      {
-        status: "resolved",
-        scope: "turn",
-        query: "@日报",
-        model_name: "ds",
-        candidates: [],
-        task_offset: readableReferences(prefix).length,
-      },
-      metadata,
-    );
-    expect(
-      { ...metadata, ...input.additionalKwargs }.worker_references,
-    ).toEqual([{ task_id: "a", title: "日报" }]);
+    const choice: ModelControlDecision = {
+      status: "resolved",
+      scope: "turn",
+      query: "@ds",
+      model_name: "ds",
+      candidates: [],
+      task_offset: readableReferences(prefix).length,
+    };
+    const input = modelTaskInput(original, choice, metadata);
+    const kwargs = { ...metadata, ...input.additionalKwargs };
+    const workers = readWorkerReferences(kwargs, original);
+    const edit = startWorkerReferenceEdit(original, workers, kwargs);
+    const updated = updateWorkerReferenceEdit(edit, original + "！", workers);
+    expect(buildWorkerReferenceMetadata(updated.references)).toEqual([]);
+    expect(kwargs.worker_references).toEqual([]);
+
+    const legacy = { task_id: "legacy", title: "other" };
+    const mixed = modelTaskInput(original, choice, {
+      worker_references: [...(metadata.worker_references ?? []), legacy],
+    });
+    expect(mixed.additionalKwargs.worker_references).toEqual([legacy]);
   });
 
   it("validates, bounds and sorts stored spans against the authored text", () => {
