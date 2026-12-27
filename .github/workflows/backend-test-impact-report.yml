@@ -1,0 +1,51 @@
+name: Backend Test Impact Report (Pilot)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'backend/app/gateway/routers/suggestions.py'
+      - 'scripts/ci_test_impact_report.py'
+      - 'backend/tests/test_ci_test_impact_report.py'
+      - '.github/workflows/backend-test-impact-report.yml'
+
+concurrency:
+  group: backend-test-impact-report-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    # Advisory, independent of the full Unit Tests workflow. No PR comment
+    # permissions, secrets, production dependency installation, or test skipping.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Match the PR merge commit tested by normal CI and its parents.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install report-only dependencies
+        run: python -m pip install grimp==3.21 pytest==9.0.3 PyYAML==6.0.5
+      - name: Verify report tooling
+        run: python -m pytest -q --noconftest -p no:cacheprovider -c /dev/null --rootdir . backend/tests/test_ci_test_impact_report.py
+      - name: Generate advisory JSON
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python scripts/ci_test_impact_report.py \
+            --base-ref HEAD^1 --pr-head-sha "$PR_HEAD_SHA" \
+            --output "$RUNNER_TEMP/test-impact.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-impact-report
+          path: ${{ runner.temp }}/test-impact.json
+          if-no-files-found: error
+          retention-days: 30

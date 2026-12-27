@@ -418,6 +418,35 @@ local sandboxes, artifacts, and files. It is never run by the default backend
 test command or CI. Direct pytest invocations of `tests/test_client_live.py`
 must also set `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
+### Report-only backend test impact pilot
+
+PRs that change `backend/app/gateway/routers/suggestions.py` receive a
+separate **Backend Test Impact Report (Pilot)** job. This is the first
+phase of [#9211](https://github.com/bytedance/deer-flow/issues/9211):
+the normal Unit Tests workflow runs exactly as before (all eight
+shards when applicable). The report never controls test execution.
+
+Download `backend-test-impact-report` from the Actions run for the
+versioned `test-impact.json`, or read its Job Summary. It records the PR
+head, analyzed merge commit, changed paths, Grimp reverse import graph,
+candidate test files, historical test counts/timings and analysis duration.
+The ordinary `pull_request` workflow has read-only permissions, including
+for fork PRs; it does not post comments or run privileged workflows.
+
+`pilot_candidate` means the changes fit the narrow experimental scope,
+not that the candidate set has been proven complete. Mixed/unvalidated
+paths, deleted or renamed pilot modules, unreadable test sources and
+affected conftest files produce `full_suite_fallback`; the report can still
+show the candidate set for comparison. A tooling-only PR without the pilot
+path yields `not_applicable`. All statuses leave CI unchanged.
+
+The graph includes conservative package initialization, test-helper
+imports and literal dotted references. Dynamic imports and implicit
+pytest fixture relationships require further validation. Estimates use
+the committed `backend/.test_durations` baseline, not actual GitHub runner
+minutes; missing candidate timings are explicitly listed. Evaluate these
+reports against full-suite failures before proposing selective execution.
+
 ### Auditing backend tests
 
 Review one behavior across all the suites that exercise it. Start from
