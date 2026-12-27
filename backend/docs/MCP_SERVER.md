@@ -728,10 +728,13 @@ token and refresh token in the `mcp_oauth_tokens` table (migration
 - Cancelling a run that owns the refresh lets the Gateway finish the request
   and save any rotated tokens before the run exits. The cancelled run never
   calls the tool. Runs waiting for that refresh can cancel immediately.
-- If the new tokens cannot be stored (the database is briefly unavailable),
-  the process keeps using them, retries storing them every few seconds, and
-  stores them before its next refresh, so nobody falls back to the refresh
-  token it already consumed.
+- If the database fails to save the new tokens, the Gateway retries the write
+  once under the same lease. It never repeats the token request for this retry.
+  Each write, lease renewal and release caps PostgreSQL statement time or
+  SQLite lock waits at two seconds, respecting shorter database limits.
+- If both writes fail, the current token manager keeps the new tokens and
+  retries on later calls. If that manager is discarded before it can save
+  them, a later discovery may still need a new refresh token.
 - A stored access token is reused only by processes that request it the same
   way (`extra_token_params` such as `resource`, and the response-field
   settings). After such a change the next request refreshes from the stored
