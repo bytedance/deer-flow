@@ -69,7 +69,11 @@ class SubagentTokenCollector(BaseCallbackHandler):
                 response_metadata = getattr(message, "response_metadata", None) or {}
                 model_name: str | None = None
                 if isinstance(response_metadata, Mapping):
-                    model_name = response_metadata.get("model_name") or response_metadata.get("model")
+                    for key in ("model_name", "model"):
+                        value = response_metadata.get(key)
+                        if isinstance(value, str) and value:
+                            model_name = value
+                            break
                 record: dict[str, int | str | None] = {
                     "source_run_id": rid,
                     "count_call": 1,
@@ -85,12 +89,14 @@ class SubagentTokenCollector(BaseCallbackHandler):
                     record["cache_read_tokens"] = cache_read_tk
                 # A later generation or callback may supply usage for this call.
                 # Prefer reported zero over missing metadata, and positive usage over both.
+                pending = self._records.get(rid)
                 if not usage_dict:
                     record["usage_missing"] = 1
                     # Preserve the parent's first record. Batch pricing also needs to
                     # distinguish a completed answer from a retry or synthetic error.
-                    pending = self._records.get(rid)
                     if pending is not None and not pending.get("usage_missing"):
+                        if model_name and not pending["model_name"]:
+                            self._records[rid] = {**pending, "model_name": model_name}
                         continue
                     extra = getattr(message, "additional_kwargs", None)
                     retry = is_empty_stop_response(message) or (isinstance(extra, Mapping) and extra.get("deerflow_error_fallback"))
@@ -105,6 +111,10 @@ class SubagentTokenCollector(BaseCallbackHandler):
                             record.setdefault("batch_model", model_name)
                     self._records[rid] = record
                     continue
+                # As in RunJournal, keep the first known model unless the
+                # positive usage report names the model that served the call.
+                if pending is not None and (not model_name or total_tk == 0):
+                    record["model_name"] = pending["model_name"] or pending.get("batch_model") or model_name
                 self._records[rid] = record
                 if total_tk > 0:
                     return
