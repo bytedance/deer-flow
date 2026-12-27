@@ -119,6 +119,13 @@ _MCP_CLOSED_STREAM_ERRORS = (
 
 _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS = 5.0
 
+# Process-wide strong references to detached teardown reapers, keyed by target
+# task so registration is idempotent per owner on its owning loop. Keeping
+# pending reapers reachable outside the pool instance prevents GC from
+# collecting a retired singleton's teardown before ``__aexit__`` completes.
+_teardown_reapers_lock = threading.Lock()
+_detached_teardown_reapers: dict[asyncio.Task[Any], asyncio.Task[Any]] = {}
+
 
 def _is_mcp_transport_disconnect(error: Exception) -> bool:
     if isinstance(error, _MCP_CLOSED_STREAM_ERRORS):
@@ -790,12 +797,36 @@ class MCPSessionPool:
 
         The awaiter unwinds, but the owner still has to finish ``__aexit__`` in
         its own task; the reaper awaits that completion so exceptions are
-        retrieved and the teardown stays observable instead of dangling. The
-        reaper is strongly retained in ``_teardown_tasks`` until it finishes —
-        the loop only keeps weak task references, so an unheld reaper (and
-        transitively the owner mid-``__aexit__``) could be garbage-collected
-        before the exit completes (#5008 review).
+        retrieved and the teardown stays observable instead of dangling.
+
+        Registration is idempotent per target task on its owning loop so
+        overlapping cancellation and fallback paths never schedule duplicate
+        reapers. Each reaper is strongly retained in both ``_teardown_tasks``
+        and module-level ``_detached_teardown_reapers`` until it finishes — the
+        event loop only keeps weak task references, and ``reset_session_pool()``
+        may drop the retired pool before teardown completes.
         """
+        if task.done():
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug(
+                        "Owner task ended during detached teardown",
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if task.get_loop() is not loop:
+            return
+
+        with _teardown_reapers_lock:
+            existing = _detached_teardown_reapers.get(task)
+            if existing is not None and not existing.done():
+                return
 
         async def _reap() -> None:
             try:
@@ -803,12 +834,25 @@ class MCPSessionPool:
             except BaseException:
                 logger.debug("Owner task ended during detached teardown", exc_info=True)
 
+        coro = _reap()
         try:
-            reaper = asyncio.get_running_loop().create_task(_reap(), name=f"mcp-session-owner-reap:{task.get_name()}")
+            reaper = loop.create_task(coro, name=f"mcp-session-owner-reap:{task.get_name()}")
         except RuntimeError:
+            coro.close()
             return
-        self._teardown_tasks.add(reaper)
-        reaper.add_done_callback(self._teardown_tasks.discard)
+
+        pool_teardown_tasks = self._teardown_tasks
+        with _teardown_reapers_lock:
+            _detached_teardown_reapers[task] = reaper
+            pool_teardown_tasks.add(reaper)
+
+        def _cleanup_reaper(done_reaper: asyncio.Task[Any]) -> None:
+            with _teardown_reapers_lock:
+                if _detached_teardown_reapers.get(task) is done_reaper:
+                    _detached_teardown_reapers.pop(task, None)
+                pool_teardown_tasks.discard(done_reaper)
+
+        reaper.add_done_callback(_cleanup_reaper)
 
     async def _shutdown(
         self,

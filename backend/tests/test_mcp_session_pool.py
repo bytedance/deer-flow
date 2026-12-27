@@ -15,7 +15,15 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
-from deerflow.mcp.session_pool import MCPSessionPool, StaleMCPBindingError, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
+from deerflow.mcp.session_pool import (
+    MCPSessionPool,
+    StaleMCPBindingError,
+    _detached_teardown_reapers,
+    call_pooled_session_tool,
+    current_session_pool,
+    get_session_pool,
+    reset_session_pool,
+)
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     mcp_scope_belongs_to_thread,
@@ -3762,16 +3770,19 @@ def test_close_all_sync_cross_loop_timeout_tracks_detached_owner_teardown():
             assert not pool._entries
             assert not pool._inflight
 
-            async def _check_state() -> tuple[bool, bool, bool]:
+            async def _check_state() -> tuple[int, int, bool, bool]:
                 await asyncio.sleep(0)
                 gc.collect()
-                tracked = any(t.get_name() == f"mcp-session-owner-reap:{cm.owner_name}" for t in pool._teardown_tasks)
+                reaper_name = f"mcp-session-owner-reap:{cm.owner_name}"
+                pool_reaper_count = sum(1 for t in pool._teardown_tasks if t.get_name() == reaper_name)
+                loop_reaper_count = sum(1 for t in asyncio.all_tasks() if t.get_name() == reaper_name)
                 live = cm.owner_weak() if cm.owner_weak is not None else None
                 lingering_shutdown = any("_shutdown" in str(t.get_coro()) for t in asyncio.all_tasks() if t is not asyncio.current_task())
-                return tracked, live is not None and not live.done(), lingering_shutdown
+                return pool_reaper_count, loop_reaper_count, live is not None and not live.done(), lingering_shutdown
 
-            reaper_tracked, owner_alive, lingering_shutdown = asyncio.run_coroutine_threadsafe(_check_state(), foreign_loop).result(timeout=2.0)
-            assert reaper_tracked is True
+            pool_reaper_count, loop_reaper_count, owner_alive, lingering_shutdown = asyncio.run_coroutine_threadsafe(_check_state(), foreign_loop).result(timeout=2.0)
+            assert pool_reaper_count == 1
+            assert loop_reaper_count == 1
             assert owner_alive is True
             assert lingering_shutdown is False
             foreign_loop.call_soon_threadsafe(cm.release_exit)
@@ -3784,6 +3795,7 @@ def test_close_all_sync_cross_loop_timeout_tracks_detached_owner_teardown():
             finally:
                 _stop_foreign_loop(foreign_loop, foreign_thread)
     assert not pool._teardown_tasks
+    assert not _detached_teardown_reapers
 
 
 def test_close_all_sync_foreign_loop_presignals_without_double_cancelling_inflight():
@@ -3872,3 +3884,47 @@ def test_close_all_sync_foreign_loop_presignals_without_double_cancelling_inflig
             finally:
                 _stop_foreign_loop(foreign_loop, foreign_thread)
     assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_reset_mcp_tools_cache_retains_detached_owner_teardown_after_pool_retired():
+    """Retiring the singleton via reset_mcp_tools_cache keeps pending teardown alive across GC."""
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    exiting = asyncio.Event()
+    cm = _GatedExitCm(exiting)
+    conn = {"transport": "stdio", "command": "x", "args": []}
+    pool_weak: weakref.ReferenceType[MCPSessionPool] | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
+        try:
+            await get_session_pool().get_session("srv", "reset-scope", conn)
+            pool_weak = weakref.ref(current_session_pool())
+            reset_mcp_tools_cache()
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+            gc.collect()
+            assert cm.owner_weak is not None
+            owner = cm.owner_weak()
+            assert owner is not None
+            assert not owner.done()
+            reaper_name = f"mcp-session-owner-reap:{cm.owner_name}"
+            matching_reapers = [t for t in asyncio.all_tasks() if t.get_name() == reaper_name]
+            assert len(matching_reapers) == 1
+            assert _detached_teardown_reapers.get(owner) is matching_reapers[0]
+            cm.release_exit()
+            await asyncio.wait_for(asyncio.gather(*matching_reapers, return_exceptions=True), timeout=2.0)
+            await asyncio.sleep(0)
+            assert cm.closed is True
+            assert owner not in _detached_teardown_reapers
+            assert not _detached_teardown_reapers
+            del owner, matching_reapers
+            gc.collect()
+            assert pool_weak() is None
+        finally:
+            cm.release_exit()
+            if cm.owner_weak is not None and (live_owner := cm.owner_weak()) is not None:
+                await asyncio.wait_for(asyncio.gather(live_owner, return_exceptions=True), timeout=2.0)
+            reaper_name = f"mcp-session-owner-reap:{cm.owner_name}"
+            leftover = [t for t in asyncio.all_tasks() if t.get_name() == reaper_name]
+            if leftover:
+                await asyncio.wait_for(asyncio.gather(*leftover, return_exceptions=True), timeout=2.0)
+            await asyncio.sleep(0)
