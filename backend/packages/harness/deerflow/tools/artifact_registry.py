@@ -499,10 +499,11 @@ def _is_error_tool_result(result: ToolMessage) -> bool:
         meta_status = tool_meta.get("status")
         if meta_status == "error":
             return True
-        if meta_status in {"success", "partial_success"}:
+        if isinstance(meta_status, str) and meta_status in {"success", "partial_success"}:
             if (
                 meta_status == "success"
                 and tool_meta.get("source") == "content_analysis"
+                and isinstance(result.name, str)
                 and result.name in BASH_TOOL_NAMES
                 and isinstance(result.content, str)
                 and (bash_status := bash_exit_status(result.content)) is not None
@@ -521,7 +522,7 @@ def _is_error_tool_result(result: ToolMessage) -> bool:
         response = artifact.get("deerflow_http_response")
         if isinstance(response, Mapping) and _http_error_category(response.get("status_code")) is not None:
             return True
-    if result.name in BASH_TOOL_NAMES and isinstance(result.content, str):
+    if isinstance(result.name, str) and result.name in BASH_TOOL_NAMES and isinstance(result.content, str):
         bash_status = bash_exit_status(result.content)
         if bash_status is not None and bash_status[0] == "error":
             return True

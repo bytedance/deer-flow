@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import var_child_runnable_config
 
@@ -542,3 +543,26 @@ class TestConfigurableThreadIdFallback:
 
         assert out is not None
         assert out["tool_artifacts"][0]["handle"] == generate_handle("thread_1", "call_1", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unhashable_status", [[], {"state": "error"}])
+async def test_capture_hooks_tolerate_unhashable_persisted_meta_status(unhashable_status):
+    from deerflow.agents.middlewares.tool_result_meta import normalize_tool_message
+
+    msg = ToolMessage(
+        content="Saved /mnt/user-data/outputs/recovered.md",
+        tool_call_id="call_unhashable",
+        name="write_file",
+        additional_kwargs={"deerflow_tool_meta": {"status": unhashable_status}},
+    )
+    persisted = ToolMessage.model_validate_json(normalize_tool_message(msg).model_dump_json())
+    middleware = ArtifactCaptureMiddleware()
+
+    sync_out = middleware.before_model({"messages": [persisted]}, _runtime("thread_1"))
+    async_out = await middleware.abefore_model({"messages": [persisted]}, _runtime("thread_1"))
+
+    assert sync_out is not None and sync_out["tool_artifact_processed"]
+    assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
+    assert [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]] == [(generate_handle("thread_1", "call_unhashable", 0, occurrence_id=persisted.id), "/mnt/user-data/outputs/recovered.md")]
+    assert [(e["handle"], e["real_ref"]) for e in async_out["tool_artifacts"]] == [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]]

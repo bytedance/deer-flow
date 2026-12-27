@@ -793,6 +793,27 @@ def test_extraction_preserves_partial_success_and_tolerates_malformed_metadata()
     )
     assert [e["real_ref"] for e in extract_artifacts_from_result(corrupt_nested, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered2.md"]
 
+    from deerflow.agents.middlewares.tool_result_meta import normalize_tool_message
+
+    for unhashable_status in ([], {"state": "error"}):
+        nested_meta = ToolMessage(
+            content="Saved /mnt/user-data/outputs/recovered3.md",
+            tool_call_id="call-unhashable-status",
+            name="write_file",
+            additional_kwargs={"deerflow_tool_meta": {"status": unhashable_status}, "subagent_status": []},
+        )
+        normalized = normalize_tool_message(nested_meta)
+        round_tripped = ToolMessage.model_validate_json(normalized.model_dump_json())
+        assert [e["real_ref"] for e in extract_artifacts_from_result(round_tripped, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered3.md"]
+
+        nested_with_failure = ToolMessage(
+            content="Task Failed. Error: could not write /mnt/user-data/outputs/missing.md",
+            tool_call_id="call-unhashable-fail",
+            name="task",
+            additional_kwargs={"deerflow_tool_meta": {"status": unhashable_status}, "subagent_status": "failed"},
+        )
+        assert extract_artifacts_from_result(nested_with_failure, thread_id="thread-1") == []
+
 
 def test_no_extraction_from_plain_text_without_refs():
     result = ToolMessage(content="All done", tool_call_id="call-6", name="mcp_server_analyze")
