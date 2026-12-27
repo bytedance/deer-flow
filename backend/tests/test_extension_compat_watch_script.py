@@ -13,6 +13,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,6 +163,11 @@ def test_generated_at_without_timezone_is_rejected():
         {**entry(), "required": "yes"},
         {**entry(), "status": "exploded"},
         {**entry(), "ci_url": ""},
+        entry(status="failed", ci_url=None),
+        entry(status="setup_failed", ci_url=None),
+        entry(status="not_applicable", ci_url=None),
+        entry(status="missing", ci_url=""),
+        {key: value for key, value in entry(status="missing").items() if key != "ci_url"},
     ],
 )
 def test_invalid_entries_are_rejected(raw):
@@ -190,7 +196,7 @@ def test_fetch_failure_is_a_report_error(monkeypatch):
 # ── Classification: regressions vs infrastructure signals ──────────────────
 
 
-def test_only_required_failures_are_regressions():
+def test_only_required_incompatibilities_are_regressions():
     _, entries = validate(
         report(
             [
@@ -199,11 +205,13 @@ def test_only_required_failures_are_regressions():
                 entry(package="p3", status="setup_failed"),  # infrastructure
                 entry(package="p4", status="missing"),  # infrastructure
                 entry(package="p5", status="passed"),
+                entry(package="p6", status="not_applicable", applicable=False),
+                entry(package="p7", status="not_applicable", required=False, applicable=False),
             ]
         )
     )
     regressions, warnings = watcher.classify(entries)
-    assert [e.package for e in regressions] == ["deerflow-extension-anysearch"]
+    assert [e.package for e in regressions] == ["deerflow-extension-anysearch", "p6"]
     assert {e.package for e in warnings} == {"p3", "p4"}
 
 
@@ -254,6 +262,34 @@ def test_regression_opens_one_labelled_issue_and_repeat_run_updates_it():
     assert github2.calls == [("list", "extension-compat-regression")]
 
 
+def test_required_api_mismatch_opens_issue_and_only_pass_recovers():
+    github = StubGitHub()
+    title = "[compat] deerflow-extension-anysearch @ 2.2.0"
+    parsed, entries = validate(report([entry(status="not_applicable", applicable=False)]))
+    regressions, warnings = watcher.classify(entries)
+    assert not warnings
+    assert "Extension API" in watcher.issue_body(regressions[0], parsed, watcher.DEFAULT_LABEL)
+    assert watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)["opened"] == [title]
+
+    parsed, entries = validate(report([entry(status="passed")], run_id=2))
+    regressions, _ = watcher.classify(entries)
+    assert watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)["closed"] == [title]
+
+
+def test_optional_api_mismatch_is_informational_not_an_issue(tmp_path, monkeypatch):
+    parsed, entries = validate(report([entry(status="not_applicable", required=False, applicable=False)]))
+    regressions, warnings = watcher.classify(entries)
+    assert not regressions and not warnings
+    github = StubGitHub()
+    actions = watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)
+    assert actions["opened"] == []
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    summary = watcher.write_summary(parsed, regressions, warnings, actions, not_applicable=entries)
+    assert "Optional host API mismatches" in summary
+    assert "not_applicable" in summary
+    assert "0 infrastructure warning(s)" in summary
+
+
 def test_identical_comment_is_not_reposted_on_manual_rerun():
     parsed, entries = validate(report([entry(status="failed")]))
     regressions, _ = watcher.classify(entries)
@@ -267,13 +303,32 @@ def test_identical_comment_is_not_reposted_on_manual_rerun():
     assert ("comment", 7) not in github.calls
 
 
-def test_new_failure_status_adds_an_update_comment():
-    parsed, entries = validate(report([entry(status="failed")]))
-    regressions, _ = watcher.classify(entries)
-    github = StubGitHub(issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}])
-    actions = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=False)
-    assert actions["updated"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
-    assert ("comment", 7) in github.calls
+@pytest.mark.parametrize(
+    "intermediate",
+    [
+        pytest.param([entry(status="setup_failed")], id="setup_failed"),
+        pytest.param([entry(status="missing", ci_url=None)], id="missing"),
+        pytest.param([entry(status="failed", required=False)], id="non_required_failure"),
+        pytest.param([entry(status="not_applicable", required=False, applicable=False)], id="optional_api_mismatch"),
+        pytest.param([entry(status="setup_failed", host_ref="main"), entry(status="passed", host_ref="v2.2.0")], id="same_version_different_refs"),
+    ],
+)
+def test_unconfirmed_recovery_keeps_original_issue_for_next_failure(intermediate):
+    github = StubGitHub()
+    title = "[compat] deerflow-extension-anysearch @ 2.2.0"
+
+    def run(run_id, results):
+        parsed, entries = validate(report(results, run_id=run_id))
+        regressions, _ = watcher.classify(entries)
+        return watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)
+
+    assert run(1, [entry(status="failed")])["opened"] == [title]
+    number = github.issues[0]["number"]
+    assert run(2, intermediate)["unchanged"] == [title]
+    assert github.comments[number] == []
+    assert run(3, [entry(status="failed")])["updated"] == [title]
+    assert github.issues == [{"number": number, "title": title}]
+    assert ("comment", number) in github.calls
 
 
 def test_recovered_regression_is_closed_with_recovery_comment():
@@ -317,6 +372,26 @@ def test_summary_lists_regressions_and_warnings(tmp_path, monkeypatch):
     assert "51279016633" in written
 
 
+def test_empty_report_url_env_falls_back_to_default(monkeypatch):
+    seen_urls = []
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    def fake_fetch(url, timeout=30.0):
+        seen_urls.append(url)
+        return report([entry()])
+
+    monkeypatch.setenv("REPORT_URL", "")
+    monkeypatch.setattr(watcher.dt, "datetime", FrozenDateTime)
+    monkeypatch.setattr(watcher, "fetch_report", fake_fetch)
+    monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
+    assert watcher.main() == 0
+    assert seen_urls == [watcher.DEFAULT_REPORT_URL]
+
+
 def test_dry_run_performs_no_mutation():
     parsed, entries = validate(report([entry(status="failed")]))
     regressions, _ = watcher.classify(entries)
@@ -326,7 +401,13 @@ def test_dry_run_performs_no_mutation():
     assert github.calls == []  # not even the listing happens on a dry run
 
 
-def test_stream_encoding_is_guarded(monkeypatch):
+@pytest.mark.parametrize("result", [entry(), entry(status="not_applicable", required=False, applicable=False)])
+def test_stream_encoding_is_guarded(monkeypatch, result):
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
     class Narrow:
         kwargs = None
 
@@ -337,9 +418,12 @@ def test_stream_encoding_is_guarded(monkeypatch):
             return len(text)
 
     stdout, stderr = Narrow(), Narrow()
+    # Keep the fixed report fresh in main() without changing the process-wide clock.
+    monkeypatch.setattr(watcher, "dt", SimpleNamespace(datetime=FrozenDateTime, timedelta=dt.timedelta, UTC=dt.UTC))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setattr(watcher.sys, "stdout", stdout)
     monkeypatch.setattr(watcher.sys, "stderr", stderr)
-    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([entry()]))
+    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([result]))
     monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
     assert watcher.main() == 0
-    assert stdout.kwargs["encoding"] == "utf-8"
+    assert stdout.kwargs == stderr.kwargs == {"encoding": "utf-8", "errors": "backslashreplace"}

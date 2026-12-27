@@ -35,7 +35,7 @@ from app.gateway.auth.oidc_state import (
 from app.gateway.auth.pat import PAT_MAX_NAME_LENGTH
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME, SESSION_PERSISTENCE_COOKIE_NAME, set_session_cookie
 from app.gateway.auth.session_cookie_state import SKIP_AUTH_CSRF_COOKIE_STATE_ATTR
-from app.gateway.auth.user_provisioning import get_or_provision_oidc_user
+from app.gateway.auth.user_provisioning import get_or_provision_oidc_user, groups_from_claims
 from app.gateway.csrf_middleware import CSRF_COOKIE_NAME, _request_origin, auth_csrf_cookie_settings, generate_csrf_token, is_secure_request
 from app.gateway.deps import get_current_user_from_request, get_local_provider
 from app.gateway.utils import constant_time_equals, sanitize_log_param
@@ -1133,6 +1133,9 @@ async def oauth_callback(
         return RedirectResponse(url=redirect, status_code=status.HTTP_302_FOUND)
 
     user = result["user"]
+
+    # Before the session exists: a login must not run on the groups of the last one.
+    await get_local_provider().replace_groups(str(user.id), provider, groups_from_claims(provider, provider_config, identity))
 
     # ── Issue DeerFlow session ───────────────────────────────────────
     token = create_access_token(str(user.id), token_version=user.token_version)
