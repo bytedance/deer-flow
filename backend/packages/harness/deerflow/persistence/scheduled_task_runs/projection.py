@@ -31,9 +31,17 @@ def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, reschedule
     task.cron_cursor_local = local
 
 
-def advance_schedule(task: ScheduledTaskRow, *, now: datetime) -> str | None:
+def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *, now: datetime) -> str | None:
     """Apply the same cursor transition as a launch when projecting a stored occurrence."""
-    next_at, error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=now, previous=task.next_run_at, previous_local=task.cron_cursor_local)
+    next_at, error = stored_next_run_at(
+        task.schedule_type,
+        task.schedule_spec,
+        task.timezone,
+        now=now,
+        previous=task.next_run_at,
+        previous_local=task.cron_cursor_local,
+        admitted_at=occurrence.scheduled_for,
+    )
     set_next_run(task, next_at)
     return error
 

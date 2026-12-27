@@ -166,7 +166,7 @@ async def finalize_occurrence(
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence; only scheduled runs and once-task boundary logic advance it.
         if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
-            schedule_error = advance_schedule(task, now=launched_at)
+            schedule_error = advance_schedule(task, occurrence, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         if task.schedule_type != "once" and task.status == "running":

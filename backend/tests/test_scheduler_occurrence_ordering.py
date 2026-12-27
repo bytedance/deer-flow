@@ -239,6 +239,90 @@ async def test_fixed_cron_keeps_one_occurrence_after_timezone_rule_change(occurr
     assert (await tasks.get_internal("daily"))["cron_cursor_local"] is None
 
 
+async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(occurrence_databases, monkeypatch, set_launch_db_time, run_lease_clock):
+    factories, multi = occurrence_databases
+    monkeypatch.setattr(schedules, "ZoneInfo", lambda _: UTC)
+    for module in ("app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    due = datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
+    tomorrow = due + timedelta(days=1)
+    expired = due + timedelta(seconds=30)
+    durable = RunRepository(factories[0])
+    tasks = ScheduledTaskRepository(factories[0], run_repository=durable)
+    runs = ScheduledTaskRunRepository(factories[0], run_repository=durable)
+    launches = []
+
+    async def poll(service, now):
+        run_lease_clock.current = now
+        set_launch_db_time(now)
+        await service.run_once(now=now)
+
+    async def launch(**kwargs):
+        record = _completion(f"run-{len(launches)}", kwargs, RunStatus.success)
+        launches.append(record)
+        if len(launches) == 1:
+            # The queue times out before the slow Gateway returns a durable run.
+            await poll(peer, expired)
+            assert (await runs.list_by_task("daily"))[0]["status"] == "failed"
+            assert (await tasks.get_internal("daily"))["next_run_at"] == tomorrow.isoformat()
+            # Exercise live association on a peer and terminal repair on a singleton.
+            await durable.put(
+                record.run_id,
+                thread_id=record.thread_id,
+                user_id=record.user_id,
+                metadata=record.metadata,
+                status="running" if multi else "success",
+                lease_expires_at=(expired + timedelta(minutes=1)).isoformat() if multi else None,
+            )
+        return {"run_id": record.run_id, "thread_id": record.thread_id}
+
+    async def interrupt_parent_write(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    service = _service(tasks, runs, launch, multi)
+    peer = _service(ScheduledTaskRepository(factories[1], run_repository=durable), ScheduledTaskRunRepository(factories[1], run_repository=durable), launch, multi)
+    run_lease_clock.current = due
+    await tasks.create(
+        task_id="daily",
+        user_id="user-order",
+        thread_id=None,
+        context_mode="fresh_thread_per_run",
+        assistant_id=None,
+        title="Daily",
+        prompt="test",
+        schedule_type="cron",
+        schedule_spec={"cron": "30 9 * * *"},
+        timezone="UTC",
+        next_run_at=due,
+        max_runs=2,
+    )
+
+    # Interrupt after reconcile_launched_run revived the occurrence, before
+    # the parent has recorded its run ID or counted the launch.
+    monkeypatch.setattr(tasks, "update_after_launch", interrupt_parent_write)
+    with pytest.raises(asyncio.CancelledError):
+        await poll(service, due)
+    assert (await runs.list_by_task("daily"))[0]["status"] == "running"
+    assert (await tasks.get_internal("daily"))["run_count"] == 0
+
+    await poll(peer, expired + timedelta(seconds=1))
+    repaired = await tasks.get_internal("daily")
+    assert repaired["last_run_id"] == launches[0].run_id
+    assert repaired["run_count"] == 1
+    assert repaired["next_run_at"] == repaired["cron_cursor_local"] == tomorrow.isoformat()
+    if multi:
+        await durable.update_status(launches[0].run_id, "success")
+        await peer.handle_run_completion(launches[0])
+
+    await poll(peer, tomorrow)
+    assert len(launches) == 2
+    await peer.handle_run_completion(launches[1])
+    assert await tasks.automatic_runs_used_for(["daily"]) == {"daily": 2}
+    final = await tasks.get_internal("daily")
+    assert final["run_count"] == 2 and final["status"] == "completed" and final["next_run_at"] is None
+    assert [row["status"] for row in await runs.list_by_task("daily")] == ["success", "success"]
+
+
 @pytest.mark.parametrize("interrupt_before_parent", [True, False], ids=["restart-after-revival", "late-completion-callback"])
 @pytest.mark.parametrize("newer_occurrence", [True, False], ids=["newer-failed-occurrence", "single-occurrence-control"])
 async def test_late_launch_preserves_newer_result_and_counts_once(occurrence_databases, interrupt_before_parent, newer_occurrence, set_launch_db_time):

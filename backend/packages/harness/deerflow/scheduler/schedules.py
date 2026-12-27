@@ -149,6 +149,7 @@ def _next_cron_run(
     now: datetime,
     previous: datetime | str | None = None,
     previous_local: str | None = None,
+    admitted_at: datetime | None = None,
 ) -> datetime:
     zone = ZoneInfo(validate_timezone(timezone_name))
     expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
@@ -160,6 +161,14 @@ def _next_cron_run(
     if previous is not None and clock is not None:
         due = datetime.fromisoformat(previous) if isinstance(previous, str) else previous
         due = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
+        # Admission only claims cursors due by scheduled_for. If queue
+        # expiry already advanced this one, repairing a late launch must
+        # leave the next occurrence intact, even after it becomes overdue.
+        if admitted_at is not None:
+            if admitted_at.tzinfo is None:
+                admitted_at = admitted_at.replace(tzinfo=UTC)
+            if due > admitted_at:
+                return due
         # The durable launch clock can lag the scheduler. The admitted slot
         # is already consumed even if recovery reports an earlier start.
         now = max(now, due)
@@ -234,12 +243,14 @@ def stored_next_run_at(
     now: datetime,
     previous: datetime | str | None = None,
     previous_local: str | None = None,
+    admitted_at: datetime | None = None,
 ) -> tuple[datetime | None, str | None]:
     """``next_run_at`` for an admitted schedule, or why it no longer computes.
 
     When advancing a fixed-time cron, ``previous`` is the pending UTC cursor
     being consumed. ``previous_local`` records the same instant with its
-    original local date and offset, when available.
+    original local date and offset, when available. During recovery,
+    ``admitted_at`` bounds the cursor the occurrence could have consumed.
 
     Admission validates every schedule, but a stored one can stop computing
     later: a zone the installed tz database no longer has, a cron expression
@@ -251,7 +262,7 @@ def stored_next_run_at(
     """
     try:
         if schedule_type == "cron":
-            return _next_cron_run(schedule_spec, timezone_name, now=now, previous=previous, previous_local=previous_local), None
+            return _next_cron_run(schedule_spec, timezone_name, now=now, previous=previous, previous_local=previous_local, admitted_at=admitted_at), None
         return next_run_at(schedule_type, schedule_spec, timezone_name, now=now), None
     except (ValueError, OverflowError, AttributeError) as exc:
         return None, f"{UNSCHEDULABLE_ERROR_PREFIX}{exc}"
