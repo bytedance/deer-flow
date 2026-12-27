@@ -6,6 +6,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -84,7 +85,7 @@ type Attempt = {
   generation: number;
   failures: number;
   messageId?: string;
-  previousText?: string;
+  segments: { generation: number; text: string }[];
   text: string;
   partial: boolean;
 };
@@ -93,6 +94,7 @@ function StreamingReply(props: ReplyProps) {
   const [attempt, setAttempt] = useState<Attempt>({
     generation: 0,
     failures: 0,
+    segments: [],
     text: "",
     partial: false,
   });
@@ -199,12 +201,15 @@ function StreamAttempt({
   const messageId = replaying ? attempt.messageId : latest?.id;
   const text = replaying ? attempt.text : current;
   const showPartial = partial || (replaying && attempt.partial);
-  const previousText =
-    unmatched && !replaying
-      ? attempt.text
-      : showPartial
-        ? attempt.previousText
-        : undefined;
+  const gap = unmatched && !replaying;
+  const segments = useMemo(() => {
+    if (!showPartial) return [];
+    if (!gap) return attempt.segments;
+    return [
+      ...attempt.segments,
+      { generation: attempt.generation, text: attempt.text },
+    ];
+  }, [attempt, gap, showPartial]);
   useEffect(() => {
     if (!disconnected || ended.current) return;
     const stable =
@@ -217,7 +222,7 @@ function StreamAttempt({
           generation: attempt.generation + 1,
           failures: failures + 1,
           messageId,
-          previousText,
+          segments,
           text,
           partial: showPartial,
         }),
@@ -228,16 +233,20 @@ function StreamAttempt({
     attempt,
     disconnected,
     messageId,
-    previousText,
+    segments,
     setAttempt,
     showPartial,
     text,
   ]);
-  useLayoutEffect(follow, [follow, previousText, showPartial, text]);
+  useLayoutEffect(follow, [follow, segments, showPartial, text]);
   if (!text) return bots.waiting;
   return (
     <>
-      {previousText && <span className="block">{previousText}</span>}
+      {segments.map((segment) => (
+        <span key={segment.generation} className="block border-b border-dashed">
+          {segment.text}
+        </span>
+      ))}
       {showPartial && (
         <span className="text-muted-foreground block text-sm">
           {bots.partialReply}

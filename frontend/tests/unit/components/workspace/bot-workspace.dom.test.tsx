@@ -691,7 +691,15 @@ test("a dropped stream replays without duplicates and follows only a pinned time
   expect(joins).toEqual([url + "/stream", url + "/stream"]);
 });
 
-test.each(["suffix", "renumbered suffix", "earlier message"])(
+const replayScenarios = [
+  "suffix",
+  "renumbered suffix",
+  "earlier message",
+  "second gap",
+  "matching suffix",
+];
+
+test.each(replayScenarios)(
   "rejoining with a %s never rolls back the last preview",
   async (replay) => {
     const preview = "Alpha beta gamma delta";
@@ -729,17 +737,22 @@ test.each(["suffix", "renumbered suffix", "earlier message"])(
           if (joins === 1) {
             if (replay !== "suffix") push("run-1-0", "Let me check.");
             push(replay === "suffix" ? "run-1-0" : "run-1-1", preview);
-            disconnect = () => controller.close();
+          } else if (joins === 3) {
+            push(
+              "run-1-0",
+              replay === "second gap"
+                ? "zeta eta theta"
+                : " delta epsilon zeta eta",
+            );
           } else {
             push("run-1-0", partial ? " delta" : "Let me check.");
-            options!.signal!.addEventListener(
-              "abort",
-              () => controller.close(),
-              {
-                once: true,
-              },
-            );
           }
+          const close = () => controller.close();
+          options!.signal!.addEventListener("abort", close, { once: true });
+          disconnect = () => {
+            options!.signal!.removeEventListener("abort", close);
+            close();
+          };
         },
       });
       return new Response(stream, {
@@ -752,7 +765,20 @@ test.each(["suffix", "renumbered suffix", "earlier message"])(
     await waitFor(() => expect(joins).toBe(2), { timeout: 3000 });
     await act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
     expect(screen.getByText(preview)).toBeTruthy();
-    if (replay !== "earlier message") {
+    if (replay === "second gap" || replay === "matching suffix") {
+      push("run-1-0", " epsilon zeta");
+      await screen.findByText("delta epsilon zeta");
+      disconnect();
+      await waitFor(() => expect(joins).toBe(3), { timeout: 3000 });
+      if (replay === "second gap") {
+        await screen.findByText("zeta eta theta");
+        expect(screen.getByText("delta epsilon zeta")).toBeTruthy();
+      } else {
+        await screen.findByText("delta epsilon zeta eta");
+        expect(screen.queryByText("delta epsilon zeta")).toBeNull();
+      }
+      expect(screen.getByText(preview)).toBeTruthy();
+    } else if (replay !== "earlier message") {
       expect(screen.getByText(enUS.bots.partialReply)).toBeTruthy();
       push("run-1-0", " continues");
       await screen.findByText("delta continues");
@@ -770,6 +796,7 @@ test.each(["suffix", "renumbered suffix", "earlier message"])(
     });
     await screen.findByText("saved answer");
     expect(screen.queryByText(preview)).toBeNull();
+    expect(screen.queryByText(/epsilon zeta|zeta eta theta/)).toBeNull();
     expect(screen.queryByText("Second message")).toBeNull();
     expect(screen.queryByText(enUS.bots.partialReply)).toBeNull();
   },
