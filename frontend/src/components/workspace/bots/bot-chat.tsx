@@ -84,6 +84,7 @@ type Attempt = {
   generation: number;
   failures: number;
   messageId?: string;
+  previousText?: string;
   text: string;
   partial: boolean;
 };
@@ -185,15 +186,25 @@ function StreamAttempt({
   const anchor = attempt.messageId
     ? stream.messages.find((message) => message.id === attempt.messageId)
     : undefined;
+  const unmatched =
+    !!attempt.text &&
+    (typeof anchor?.content !== "string" ||
+      !anchor.content.startsWith(attempt.text));
   const replaying =
     typeof current !== "string" ||
     !current ||
-    (!!attempt.text &&
-      (typeof anchor?.content !== "string" ||
-        !anchor.content.startsWith(attempt.text)));
+    (unmatched &&
+      (!partial ||
+        (stream.messages.length === 1 && attempt.text.includes(current))));
   const messageId = replaying ? attempt.messageId : latest?.id;
   const text = replaying ? attempt.text : current;
   const showPartial = partial || (replaying && attempt.partial);
+  const previousText =
+    unmatched && !replaying
+      ? attempt.text
+      : showPartial
+        ? attempt.previousText
+        : undefined;
   useEffect(() => {
     if (!disconnected || ended.current) return;
     const stable =
@@ -206,17 +217,27 @@ function StreamAttempt({
           generation: attempt.generation + 1,
           failures: failures + 1,
           messageId,
+          previousText,
           text,
           partial: showPartial,
         }),
       500 * 2 ** failures,
     );
     return () => window.clearTimeout(timer);
-  }, [attempt, disconnected, messageId, setAttempt, showPartial, text]);
-  useLayoutEffect(follow, [follow, showPartial, text]);
+  }, [
+    attempt,
+    disconnected,
+    messageId,
+    previousText,
+    setAttempt,
+    showPartial,
+    text,
+  ]);
+  useLayoutEffect(follow, [follow, previousText, showPartial, text]);
   if (!text) return bots.waiting;
   return (
     <>
+      {previousText && <span className="block">{previousText}</span>}
       {showPartial && (
         <span className="text-muted-foreground block text-sm">
           {bots.partialReply}

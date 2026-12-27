@@ -691,7 +691,7 @@ test("a dropped stream replays without duplicates and follows only a pinned time
   expect(joins).toEqual([url + "/stream", url + "/stream"]);
 });
 
-test.each(["suffix", "earlier message"])(
+test.each(["suffix", "renumbered suffix", "earlier message"])(
   "rejoining with a %s never rolls back the last preview",
   async (replay) => {
     const preview = "Alpha beta gamma delta";
@@ -719,7 +719,7 @@ test.each(["suffix", "earlier message"])(
               ),
             );
           };
-          const partial = ++joins > 1 && replay === "suffix";
+          const partial = ++joins > 1 && replay !== "earlier message";
           emit("metadata", { partial });
           push = (id, content) =>
             emit("messages", [
@@ -752,8 +752,14 @@ test.each(["suffix", "earlier message"])(
     await waitFor(() => expect(joins).toBe(2), { timeout: 3000 });
     await act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
     expect(screen.getByText(preview)).toBeTruthy();
-    if (replay === "suffix") {
+    if (replay !== "earlier message") {
       expect(screen.getByText(enUS.bots.partialReply)).toBeTruthy();
+      push("run-1-0", " continues");
+      await screen.findByText("delta continues");
+      expect(screen.getByText(preview)).toBeTruthy();
+      push("run-1-1", "Second message");
+      await screen.findByText("Second message");
+      expect(screen.getByText(preview)).toBeTruthy();
     } else {
       push("run-1-1", preview + " more");
       await screen.findByText(preview + " more");
@@ -763,6 +769,8 @@ test.each(["suffix", "earlier message"])(
       queryKey: ["bot-history", url, bot.bot, bot.route],
     });
     await screen.findByText("saved answer");
+    expect(screen.queryByText(preview)).toBeNull();
+    expect(screen.queryByText("Second message")).toBeNull();
     expect(screen.queryByText(enUS.bots.partialReply)).toBeNull();
   },
 );

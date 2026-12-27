@@ -155,7 +155,7 @@ Choose a preset avatar or upload a JPEG, PNG or WebP up to 5 MB. The browser cro
 
 Sending a message queues it once. After the Bot starts its Run, the workspace joins that Run to show live assistant text. Switching back to Chats, opening another Bot or closing the tab disconnects the viewer without cancelling the work. Open the Bot again to see the latest history. A short reply may finish before the stream opens.
 
-If streaming is interrupted, the workspace keeps the last preview visible and tries to rejoin the same Run up to three times. Replayed text replaces the preview only after the same message ID and the full visible prefix match. After 15 seconds of stable streaming, the next interruption gets a fresh set of retries. The workspace keeps checking for a saved reply and never resends the message. If the beginning of a long reply is no longer available for replay, a notice marks the live text as partial. The saved reply replaces the preview when complete. Scroll up to pause automatic scrolling and return to the bottom to resume it.
+If streaming is interrupted, the workspace keeps the last preview visible and tries to rejoin the same Run up to three times. Replayed text replaces the preview only after the same message ID and the full visible prefix match. If the beginning of a long reply is no longer available, the workspace shows new text below a partial-reply notice instead of joining it to the earlier preview. After 15 seconds of stable streaming, the next interruption gets a fresh set of retries. The workspace keeps checking for a saved reply and never resends the message. The saved reply replaces the preview when complete. Scroll up to pause automatic scrolling and return to the bottom to resume it.
 
 ### Connect the DeerFlow catalog
 
