@@ -54,7 +54,7 @@ recursion_limit = max_turns × (nodes per turn) + (one-time nodes per invocation
 
 Nodes per turn is the number of `before_model` / `after_model` hooks implemented on the middleware chain plus 2 (the model node and the tools node); one-time nodes is the number of `before_agent` / `after_agent` hooks. Configuring 150 turns therefore really yields 150 turns, regardless of how many middlewares are installed.
 
-When the turns run out the executor catches `GraphRecursionError`, keeps the last assistant text as a partial result, and marks it `turn_capped`.
+On its last turn the subagent is told to stop calling tools and write its report, so work gathered earlier still reaches the Lead Agent. The result is marked `turn_capped`. An agent configured with a single turn gets no such notice. If the model calls tools anyway, the executor catches `GraphRecursionError` and falls back to the text of that last message.
 
 The execution timeout starts when the capacity controller grants a slot and includes result finalization. Queue wait has its own limit, `queue_timeout_seconds`. Once the execution timeout elapses, the subagent reports `timed_out` even if it was about to publish a successful result. Turns and timeout are independent axes: when you raise `max_turns`, usually raise `timeout_seconds` too, or the failure merely moves from turns to timeout.
 

@@ -19,6 +19,8 @@ from deerflow.utils.image_format import IMAGE_EXTENSION_TO_MIME, detect_image_mi
 
 logger = logging.getLogger(__name__)
 
+VIEW_IMAGE_SUCCESS_TEXT = "Successfully read image"
+
 _ALLOWED_IMAGE_VIRTUAL_ROOTS = (
     f"{VIRTUAL_PATH_PREFIX}/workspace",
     f"{VIRTUAL_PATH_PREFIX}/uploads",
@@ -308,10 +310,17 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         )
     if read_source_sandbox_id is not None:
         image_metadata["source_sandbox_id"] = read_source_sandbox_id
+    # Persist the actual successful read's turn before compaction can discard
+    # its tool-call/result pair. A failed read never advances this marker.
+    from deerflow.agents.middlewares.message_utils import genuine_user_turn_id
+
+    turn_id = genuine_user_turn_id(list((runtime.state or {}).get("messages") or []))
+    if turn_id is not None:
+        image_metadata["viewed_turn_id"] = turn_id
     new_viewed_images = {image_path: image_metadata}
 
     return Command(
-        update={"viewed_images": new_viewed_images, "messages": [ToolMessage("Successfully read image", tool_call_id=tool_call_id)]},
+        update={"viewed_images": new_viewed_images, "messages": [ToolMessage(VIEW_IMAGE_SUCCESS_TEXT, tool_call_id=tool_call_id)]},
     )
 
 

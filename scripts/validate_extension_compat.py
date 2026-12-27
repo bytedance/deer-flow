@@ -21,10 +21,12 @@ Signal and channel are deliberately separate:
   one per package and host line, deduplicated by issue title.
 
 An entry is a confirmed regression when the package declared support for the
-host line (``required == true``) and its status is ``failed``. ``setup_failed``
-and ``missing`` are registry infrastructure signals: they are written to the
-workflow summary as warnings but never open issues, because they say the
-registry could not test the pair, not that the pair is incompatible.
+host line (``required == true``) and its status is ``failed`` or
+``not_applicable`` (a proven Extension API mismatch before integration).
+An optional ``not_applicable`` result is informational, not a regression or a
+pass. ``setup_failed`` and ``missing`` are registry infrastructure signals:
+they are written to the workflow summary as warnings and leave tracking issues
+untouched. Close an issue only when the pair passes or leaves the full report.
 
 Standard library only — this runs in CI before any environment is synced.
 
@@ -54,7 +56,7 @@ DEFAULT_REPORT_URL = "https://deer-flow.github.io/deer-flow-registry/compat-stat
 DEFAULT_LABEL = "extension-compat-regression"
 DEFAULT_MAX_AGE_HOURS = 48.0
 SUPPORTED_SCHEMA_VERSION = 1
-KNOWN_STATUSES = frozenset({"passed", "failed", "setup_failed", "missing"})
+KNOWN_STATUSES = frozenset({"passed", "failed", "setup_failed", "missing", "not_applicable"})
 API_VERSION = "2022-11-28"
 REGISTRY_RUN_URL = "https://github.com/deer-flow/deer-flow-registry/actions/runs/{run_id}"
 
@@ -75,7 +77,7 @@ class Entry:
     host_ref: str
     required: bool
     status: str
-    ci_url: str
+    ci_url: str | None
 
     @property
     def title(self) -> str:
@@ -141,8 +143,10 @@ def _parse_entry(raw: object, index: int) -> Entry:
             raise ReportError(f"Result {index} has no {field}")
     if not isinstance(required, bool):
         raise ReportError(f"Result {index} ({package}) has no boolean required")
-    ci_url = raw.get("ci_url")
-    if not isinstance(ci_url, str) or not ci_url:
+    # The registry emits an explicit null when no CI job exists for the pair.
+    ci_url = raw.get("ci_url", "")
+    missing_job = status == "missing" and ci_url is None
+    if not missing_job and (not isinstance(ci_url, str) or not ci_url):
         raise ReportError(f"Result {index} ({package}) has no ci_url")
     return Entry(
         package=package,
@@ -157,7 +161,7 @@ def _parse_entry(raw: object, index: int) -> Entry:
 
 def classify(entries: list[Entry]) -> tuple[list[Entry], list[Entry]]:
     """Split entries into confirmed regressions and infrastructure-only warnings."""
-    regressions = [entry for entry in entries if entry.required and entry.status == "failed"]
+    regressions = [entry for entry in entries if entry.required and entry.status in ("failed", "not_applicable")]
     warnings = [entry for entry in entries if entry.status in ("setup_failed", "missing")]
     return regressions, warnings
 
@@ -169,7 +173,11 @@ def run_url(report: dict) -> str:
 def issue_body(entry: Entry, report: dict, label: str) -> str:
     return "\n".join(
         [
-            "The registry compatibility report flags this released package as failing against a host line its registration declares support for.",
+            (
+                "The registry compatibility report found an Extension API requirement mismatch against a host line its registration declares support for. Integration was not run."
+                if entry.status == "not_applicable"
+                else "The registry compatibility report flags this released package as failing against a host line its registration declares support for."
+            ),
             "",
             "| Field | Value |",
             "| --- | --- |",
@@ -321,10 +329,14 @@ def reconcile(
                 github.add_comment(existing["number"], comment)
                 actions["updated"].append(title)
 
-    # A tracked issue that is no longer a regression recovered or left the report.
+    # Stable and main can share a version. Every result for the title must pass.
     all_titles = {entry.title: entry for entry in entries}
+    unresolved = {entry.title for entry in entries if entry.status != "passed"}
     for title, issue in tracked_by_title.items():
         if title in by_title:
+            continue
+        if title in unresolved:
+            actions["unchanged"].append(title)
             continue
         if dry_run:
             actions["closed"].append(title)
@@ -334,7 +346,14 @@ def reconcile(
     return actions
 
 
-def write_summary(report: dict, regressions: list[Entry], warnings: list[Entry], actions: dict[str, list[str]]) -> str:
+def write_summary(
+    report: dict,
+    regressions: list[Entry],
+    warnings: list[Entry],
+    actions: dict[str, list[str]],
+    *,
+    not_applicable: list[Entry] | None = None,
+) -> str:
     lines = [
         f"## Extension compatibility report — {report['generated_at']}",
         "",
@@ -355,6 +374,17 @@ def write_summary(report: dict, regressions: list[Entry], warnings: list[Entry],
             "| --- | --- | --- |",
         ]
         lines += [f"| `{entry.package}` | `{entry.host_version}` | `{entry.status}` |" for entry in warnings]
+        lines.append("")
+    if not_applicable:
+        lines += [
+            "### Optional host API mismatches (no issues opened)",
+            "",
+            "The published extension's API requirement excludes these optional hosts; integration was not run.",
+            "",
+            "| Package | Host line | Status |",
+            "| --- | --- | --- |",
+        ]
+        lines += [f"| `{entry.package}` | `{entry.host_version}` | `{entry.status}` |" for entry in not_applicable]
         lines.append("")
     lines += [
         "### Issues",
@@ -383,7 +413,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--report-url",
-        default=os.environ.get("REPORT_URL", DEFAULT_REPORT_URL),
+        default=os.environ.get("REPORT_URL") or DEFAULT_REPORT_URL,
         help="Compatibility report URL (default: the registry publication)",
     )
     parser.add_argument(
@@ -425,7 +455,8 @@ def main() -> int:
         # regressions would silently stop reaching maintainers.
         print(f"Managing regression issues failed: {exc}", file=sys.stderr)
         return 1
-    write_summary(report, regressions, warnings, actions)
+    optional_mismatches = [entry for entry in entries if entry.status == "not_applicable" and not entry.required]
+    write_summary(report, regressions, warnings, actions, not_applicable=optional_mismatches)
 
     for entry in warnings:
         print(

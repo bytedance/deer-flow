@@ -1,6 +1,9 @@
 import asyncio
+import os
 import re
 import time
+import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -13,7 +16,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from app.gateway.auth.models import User
 from app.gateway.auth.oidc import OIDCError, OIDCIdentity, OIDCMetadata, OIDCService, OIDCUserInfoMismatch, OIDCValidationError
-from app.gateway.auth.user_provisioning import get_or_provision_oidc_user
+from app.gateway.auth.user_provisioning import get_or_provision_oidc_user, groups_from_claims
 from deerflow.config.auth_config import OIDCProviderConfig
 
 
@@ -999,3 +1002,123 @@ def test_oidc_callback_provider_error_log_without_description(monkeypatch, caplo
     assert response.status_code == 302
     [record] = [r for r in caplog.records if r.name == "app.gateway.routers.auth"]
     assert record.getMessage() == "OIDC provider returned error for keycloak: access_denied (description: None)"
+
+
+@pytest.mark.parametrize(
+    ("claims", "expected"),
+    [
+        ({"groups": ["/team", "/all", "/team"]}, {"/team", "/all"}),
+        ({"groups": "/team"}, {"/team"}),
+        ({"groups": ["/team", " ", 7, None, "x" * 256, "nul\x00"]}, {"/team"}),
+        # A provider that stops sending the claim revokes the memberships.
+        ({}, set()),
+        ({"groups": {"team": True}}, set()),
+    ],
+)
+def test_groups_from_claims_fails_closed(claims, expected):
+    assert groups_from_claims("keycloak", _provider_config(groups_claim="groups"), _identity(claims=claims)) == expected
+    assert groups_from_claims("keycloak", _provider_config(), _identity(claims=claims)) == set()
+
+
+@pytest.mark.asyncio
+async def test_login_replaces_the_stored_groups(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from sqlalchemy import select
+
+    from app.gateway.auth.local_provider import LocalAuthProvider
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from app.gateway.routers import auth as auth_router
+    from deerflow.config.auth_config import OIDCAuthConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+    from deerflow.persistence.user.model import UserGroupRow
+
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path}/users.db", sqlite_dir=str(tmp_path))
+    try:
+        repo = SQLiteUserRepository(get_session_factory())
+        service = AsyncMock()
+        config = OIDCAuthConfig(enabled=True, providers={"keycloak": _provider_config(groups_claim="groups")})
+        monkeypatch.setattr(auth_router, "_oidc_config", AsyncMock(return_value=config))
+        monkeypatch.setattr(auth_router, "_get_oidc_service", lambda: service)
+        monkeypatch.setattr(auth_router, "get_local_provider", lambda: LocalAuthProvider(repo))
+        monkeypatch.setattr(auth_router, "get_state_cookie", lambda *_: SimpleNamespace(state="s", code_verifier="v", nonce="n", next_path=None, remember_me=False))
+        app = FastAPI()
+        app.include_router(auth_router.router)
+
+        async def login(claims):
+            service.authenticate_callback.return_value = _identity(claims=claims)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://app.example.com") as client:
+                response = await client.get("/api/v1/auth/callback/keycloak", params={"code": "c", "state": "s"}, follow_redirects=False)
+            assert response.headers["location"].startswith("/auth/callback")
+
+        async def stored():
+            async with get_session_factory()() as session:
+                return {(row.provider, row.group_name) for row in (await session.execute(select(UserGroupRow))).scalars()}
+
+        await login({"groups": ["/team", "/all"]})
+        assert await stored() == {("keycloak", "/team"), ("keycloak", "/all")}
+        await login({"groups": ["/all", "/new"]})
+        assert await stored() == {("keycloak", "/all"), ("keycloak", "/new")}
+        await login({})
+        assert await stored() == set()
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_overlapping_logins_store_one_complete_set_of_groups(tmp_path, backend):
+    from sqlalchemy import event, select, text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from support.postgres import asyncpg_test_url
+
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.persistence.base import Base
+    from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+    from deerflow.persistence.user.model import UserGroupRow, UserRow
+
+    schema = None
+    if backend == "sqlite":
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/users.db")
+    else:
+        uri = os.environ.get("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = "group_logins_" + uuid.uuid4().hex
+        engine = create_async_engine(asyncpg_test_url(uri), connect_args=build_asyncpg_connect_args(schema))
+    try:
+        async with engine.begin() as conn:
+            if schema:
+                await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=[UserRow.__table__, UserGroupRow.__table__]))
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions.begin() as session:
+            session.add(UserRow(id="u1", email="u1@example.com"))
+
+        # The first login stops before its commit until the second one waits for
+        # the lock or, without one, has read the stored groups.
+        first_ready, second_started = asyncio.Event(), asyncio.Event()
+
+        class PausedSession(sessions.class_):
+            async def commit(self):
+                await self.flush()
+                first_ready.set()
+                await asyncio.wait_for(second_started.wait(), 10)
+                await super().commit()
+
+        first = asyncio.create_task(SQLiteUserRepository(async_sessionmaker(engine, class_=PausedSession)).replace_groups("u1", "keycloak", frozenset({"/east"})))
+        await asyncio.wait_for(first_ready.wait(), 10)
+
+        def is_locking(statement):
+            return statement.startswith("BEGIN IMMEDIATE") or statement.endswith("FOR UPDATE")
+
+        event.listen(engine.sync_engine, "before_cursor_execute", lambda _conn, _cursor, statement, *_: is_locking(statement) and second_started.set())
+        event.listen(engine.sync_engine, "after_cursor_execute", lambda *_: second_started.set())
+        await asyncio.gather(first, SQLiteUserRepository(sessions).replace_groups("u1", "keycloak", frozenset({"/west"})))
+
+        async with sessions() as session:
+            assert {row.group_name for row in (await session.execute(select(UserGroupRow))).scalars()} == {"/west"}
+    finally:
+        if schema:
+            async with engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
