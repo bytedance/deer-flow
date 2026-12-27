@@ -479,7 +479,7 @@ affect timing assertions.
 
 Pull requests trigger the following CI workflows:
 
-- **Backend unit tests** — [.github/workflows/backend-unit-tests.yml](.github/workflows/backend-unit-tests.yml) (skipped only when every changed file is one the backend suite never reads)
+- **Backend unit tests** — [.github/workflows/backend-unit-tests.yml](.github/workflows/backend-unit-tests.yml) (full shards skipped when the backend scope is unnecessary or the PR qualifies for the documentation-only check below)
 - **Bundled extension tests** — [.github/workflows/bundled-extension-tests.yml](.github/workflows/bundled-extension-tests.yml) (triggered by example packages, `backend/packages/**`, `backend/app/gateway/**` and the marked test modules)
 - **Frontend unit tests** — [.github/workflows/frontend-unit-tests.yml](.github/workflows/frontend-unit-tests.yml) (run when `frontend/` or a file it reads changes)
 - **Frontend E2E tests** — [.github/workflows/e2e-tests.yml](.github/workflows/e2e-tests.yml) (triggered only when `frontend/` files change)
@@ -497,6 +497,20 @@ tree, add that path to the script. On every pull request, the
 scope, including paths based on `import.meta.url`. The backend guard in
 `backend/tests/test_ci_changed_scopes.py` flags frontend paths that would skip
 the backend suite, including paths built from module-level Python constants.
+
+A PR that changes only explicitly classified documentation (ordinary root
+README/changelog/contributor prose, guide and planning Markdown, scoped
+repository `AGENTS.md` files, or blog posts and their raster images) can
+avoid the eight backend test shards. The existing default-install collection
+job runs the focused guidance and contributor-document contracts instead.
+Lint, the agent-guidance size and inheritance check, and relevant frontend
+build/tests keep their existing scopes. The optimization is not a general
+Markdown extension rule: backend contract documents, website guides,
+packaged skills, examples, fixtures, executable files or mode/type changes,
+and mixed documentation/code changes retain the existing test policy.
+Unknown diffs, CI changes, pushes and manual runs cannot use this shortcut.
+If a new test consumes an eligible document, update the classifier or the
+focused contract checks in the same PR before depending on that document.
 
 The browser E2E and full-stack replay jobs use the official Playwright image,
 which includes Chromium and its system libraries. When upgrading the locked
