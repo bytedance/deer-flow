@@ -486,6 +486,7 @@ def _threads_main(argv: Sequence[str]) -> int:
             return 1
         return 0
     try:
+        _replace_unencodable_stdout()
         print(_format_thread_list(threads), flush=True)
     except OSError as exc:
         if not _is_closed_pipe(exc):

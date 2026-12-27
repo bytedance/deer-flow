@@ -54,6 +54,9 @@ word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
 
+Like `--print`, the plain-text `deerflow threads list` table replaces characters
+that stdout cannot encode with `?`.
+
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
 
