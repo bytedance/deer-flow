@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, time, timedelta, tzinfo
 
 import pytest
 
@@ -208,7 +208,7 @@ def test_skipped_date_keeps_the_next_days_real_slot(monkeypatch):
     monkeypatch.setattr(schedules, "ZoneInfo", lambda _: zone)
     spec = {"cron": "30 9 * * *"}
     assert next_run_at("cron", spec, "Test/Skip", now=jump - timedelta(minutes=1)) == jump
-    saved = schedules.cron_cursor_local("cron", spec, "Test/Skip", jump)
+    saved = schedules.cron_cursor_local(time(9, 30), "Test/Skip", jump)
     assert saved == "2027-07-16T00:00:00+14:00"
     for cursor in (None, saved):
         assert stored_next_run_at("cron", spec, "Test/Skip", now=jump, previous=jump, previous_local=cursor) == (jump + timedelta(hours=9, minutes=30), None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -18,11 +19,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, rescheduled: bool = False, protect_terminal: bool = False) -> None:
+async def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, rescheduled: bool = False, protect_terminal: bool = False) -> None:
     """Write both halves of the cursor together, preserving a trial or no-op edit."""
     if not rescheduled and next_at is not None and task.next_run_at is not None and coerce_iso(next_at) == coerce_iso(task.next_run_at):
         return
-    local = cron_cursor_local(task.schedule_type, task.schedule_spec, task.timezone, next_at)
+    local = None
+    if next_at is not None and task.schedule_type == "cron":
+        clock = fixed_cron_time(task.schedule_spec)
+        if clock is not None:
+            # A cold ZoneInfo lookup reads from disk. Keep the ORM row on the event loop.
+            local = await asyncio.to_thread(cron_cursor_local, clock, task.timezone, next_at)
     # A fast completion can exhaust the limit before the launch returns.
     # Keep the fixed-time cursor cleared in that case.
     if protect_terminal and task.status == "completed" and local is not None:
@@ -49,11 +55,12 @@ def has_later_cron_cursor(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRo
     return due > admitted and fixed_cron_time(task.schedule_spec) is not None
 
 
-def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *, now: datetime) -> str | None:
+async def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *, now: datetime) -> str | None:
     """Apply the same cursor transition as a launch when projecting a stored occurrence."""
     if has_later_cron_cursor(task, occurrence):
         return None
-    next_at, error = stored_next_run_at(
+    next_at, error = await asyncio.to_thread(
+        stored_next_run_at,
         task.schedule_type,
         task.schedule_spec,
         task.timezone,
@@ -61,7 +68,7 @@ def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *,
         previous=task.next_run_at,
         previous_local=task.cron_cursor_local,
     )
-    set_next_run(task, next_at)
+    await set_next_run(task, next_at)
     return error
 
 

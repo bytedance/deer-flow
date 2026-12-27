@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -26,6 +26,7 @@ from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
 from deerflow.persistence.scheduled_task_runs.finalization import AGENT_STOP_LAST_ERROR_PREFIX
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
+from deerflow.scheduler import schedules
 
 
 @pytest.fixture(autouse=True)
@@ -1598,6 +1599,36 @@ async def test_cron_patch_before_due_poll(http, fixed_schedule_clock, stored_cro
         assert [row["id"] for row in claimed] == ["task-l"]
     else:
         assert claimed == []
+
+
+@pytest.mark.asyncio
+async def test_fixed_cron_cursor_reads_cold_zone_off_event_loop(http, tmp_path, monkeypatch, run_lease_clock, set_launch_db_time):
+    from support.detectors.blocking_io_runtime import detect_blocking_io_strict
+
+    # Force a file read even if earlier validation warmed the ZoneInfo cache.
+    offset = tmp_path / "offset"
+    offset.write_text("8", encoding="ascii")
+
+    def load_zone(_name):
+        return timezone(timedelta(hours=int(offset.read_text(encoding="ascii"))))
+
+    monkeypatch.setattr(schedules, "ZoneInfo", load_zone)
+    for module in ("app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    due = datetime(2027, 7, 15, 1, 30, tzinfo=UTC)
+    run_lease_clock.current = due
+    with detect_blocking_io_strict():
+        await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": "30 9 * * *"}, timezone="Test/Cold", next_run_at=due)
+        assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-15T09:30:00+08:00"
+        await http.runs.create(run_record_id="expired", task_id="task-l", thread_id="thread", scheduled_for=due, trigger="scheduled", status="queued")
+        expired = await http.runs.expire_queued_runs(created_before=due, error="timeout", now=due)
+        assert len(expired) == 1
+        assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-16T09:30:00+08:00"
+        run_lease_clock.current = due + timedelta(days=1)
+        set_launch_db_time(run_lease_clock.current)
+        await http.app.state.scheduled_task_service.run_once(now=run_lease_clock.current)
+    assert len(http.launches) == 1
+    assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-17T09:30:00+08:00"
 
 
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}

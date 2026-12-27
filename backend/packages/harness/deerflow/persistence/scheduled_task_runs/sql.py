@@ -231,7 +231,7 @@ class ScheduledTaskRunRepository:
             row.started_at = candidate.created_at
 
     @staticmethod
-    def _associate_task_with_run(
+    async def _associate_task_with_run(
         task: ScheduledTaskRow | None,
         row: ScheduledTaskRunRow,
         candidate: RunRow,
@@ -252,7 +252,7 @@ class ScheduledTaskRunRepository:
         # cadence while repairing launch bookkeeping after a crash.
         schedule_error = None
         if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger):
-            schedule_error = advance_schedule(task, row, now=launched_at)
+            schedule_error = await advance_schedule(task, row, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         task.updated_at = datetime.now(UTC)
@@ -786,7 +786,7 @@ class ScheduledTaskRunRepository:
                             if row.trigger == "manual":
                                 task_status = task.status or "enabled"
                             else:
-                                schedule_error = advance_schedule(task, row, now=now)
+                                schedule_error = await advance_schedule(task, row, now=now)
                                 task_status = "failed" if task.schedule_type == "once" else "enabled"
                             task.status = task_status
                             task.last_thread_id = row.thread_id
@@ -845,7 +845,7 @@ class ScheduledTaskRunRepository:
                     task_status = task.status or "enabled"
                 else:
                     task_status = "failed" if task.schedule_type == "once" else "enabled"
-                    schedule_error = advance_schedule(task, row, now=now)
+                    schedule_error = await advance_schedule(task, row, now=now)
                 task.status = task_status
                 task.last_run_at = now
                 task.last_run_id = None
@@ -978,7 +978,7 @@ class ScheduledTaskRunRepository:
                         row.status = "queued"
                     elif candidate.status in {"pending", "running"}:
                         self._associate_scheduled_run(row, candidate)
-                        self._associate_task_with_run(task, row, candidate)
+                        await self._associate_task_with_run(task, row, candidate)
                         row.status = "running"
                         row.error = None
                     else:
@@ -1246,7 +1246,7 @@ class ScheduledTaskRunRepository:
                                 row.status = "running"
                                 row.lease_owner = None
                                 row.lease_expires_at = None
-                            self._associate_task_with_run(task, row, candidate)
+                            await self._associate_task_with_run(task, row, candidate)
                             await session.commit()
                             continue
                         # Run takeover commits in its own short transaction. The
@@ -1274,7 +1274,7 @@ class ScheduledTaskRunRepository:
                         if not claimed:
                             refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
                             if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
-                                self._associate_task_with_run(task, row, candidate)
+                                await self._associate_task_with_run(task, row, candidate)
                                 await session.commit()
                                 continue
                             if refreshed is not None:

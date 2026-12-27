@@ -207,7 +207,7 @@ class ScheduledTaskRepository:
             created_at=now,
             updated_at=now,
         )
-        set_next_run(row, next_run_at)
+        await set_next_run(row, next_run_at)
         async with self._sf() as session:
             if origin_thread_id is not None:
                 await self._serialize_owner_quota(session, user_id)
@@ -469,7 +469,7 @@ class ScheduledTaskRepository:
                     # interval task's ``next_run_at`` unchanged); bind datetimes.
                     setattr(row, key, _coerce_datetime(value) if key in _TIMESTAMP_KEYS else value)
             if "next_run_at" in updates or rescheduled:
-                set_next_run(row, _coerce_datetime(updates.get("next_run_at", row.next_run_at)), rescheduled=rescheduled)
+                await set_next_run(row, _coerce_datetime(updates.get("next_run_at", row.next_run_at)), rescheduled=rescheduled)
             if moves_boundary:
                 row.unmet_streak_after_seq = row.last_occurrence_seq
             if reactivating:
@@ -681,7 +681,7 @@ class ScheduledTaskRepository:
                 if not keep_pause_marker:
                     row.last_error = last_error
             if occurrence is None or not has_later_cron_cursor(row, occurrence):
-                set_next_run(row, _coerce_datetime(next_run_at), protect_terminal=protect_terminal)
+                await set_next_run(row, _coerce_datetime(next_run_at), protect_terminal=protect_terminal)
             row.last_run_at = _coerce_datetime(last_run_at)
             row.last_run_id = last_run_id
             row.last_thread_id = last_thread_id

@@ -166,7 +166,7 @@ async def finalize_occurrence(
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence; only scheduled runs and once-task boundary logic advance it.
         if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
-            schedule_error = advance_schedule(task, occurrence, now=launched_at)
+            schedule_error = await advance_schedule(task, occurrence, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         if task.schedule_type != "once" and task.status == "running":
@@ -187,7 +187,7 @@ async def finalize_occurrence(
                 events += ("task_finished",)
     elif await end_condition_reached(session, task, now=finished_at):
         task.status = "completed"
-        set_next_run(task, None)
+        await set_next_run(task, None)
         if previous_status in LIVE_TASK_STATUSES:
             events += ("task_finished",)
     elif occurrence.stop_requested_run_id is not None and occurrence.stop_requested_run_id == run_id:
@@ -232,7 +232,7 @@ async def finish_task_at_end_condition(
 
     previous_status = task.status
     task.status = "completed"
-    set_next_run(task, None)
+    await set_next_run(task, None)
     task.lease_owner = None
     task.lease_expires_at = None
     task.updated_at = now

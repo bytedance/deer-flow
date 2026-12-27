@@ -15,15 +15,19 @@ def should_advance_schedule_cursor(schedule_type: str, *, trigger: str) -> bool:
     return trigger != "manual" or schedule_type == "once"
 
 
-def validate_timezone(timezone_name: str) -> str:
+def resolve_timezone(timezone_name: str) -> ZoneInfo:
     try:
-        ZoneInfo(timezone_name)
+        return ZoneInfo(timezone_name)
     except (ZoneInfoNotFoundError, OSError, ValueError, TypeError):
         # A tzdata directory name such as "Europe" raises IsADirectoryError
         # (an OSError), malformed keys raise ValueError, and a non-string
         # stored value (e.g. a SQLite BLOB left by a manual edit) raises
         # TypeError; all mean the stored zone cannot be used.
         raise ValueError(f"Unknown timezone: {timezone_name}") from None
+
+
+def validate_timezone(timezone_name: str) -> str:
+    resolve_timezone(timezone_name)
     return timezone_name
 
 
@@ -106,17 +110,13 @@ def _matches_clock(local: datetime, clock: time) -> bool:
     return local.time() == clock or _wall_before(local) < datetime.combine(_cron_day(local, clock), clock)
 
 
-def cron_cursor_local(schedule_type: str, schedule_spec: dict[str, object], timezone_name: str, due: datetime | None) -> str | None:
+def cron_cursor_local(clock: time, timezone_name: str, due: datetime) -> str | None:
     """Bind the local date to its UTC cursor before the zone rules can change."""
-    if schedule_type != "cron" or due is None:
-        return None
     try:
-        clock = fixed_cron_time(schedule_spec)
-        if clock is not None:
-            instant = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
-            local = instant.astimezone(ZoneInfo(timezone_name))
-            if _matches_clock(local, clock):
-                return local.isoformat()
+        instant = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
+        local = instant.astimezone(ZoneInfo(timezone_name))
+        if _matches_clock(local, clock):
+            return local.isoformat()
     except (ZoneInfoNotFoundError, OSError, ValueError, TypeError, OverflowError, AttributeError):
         # A legacy malformed schedule stays readable until normal pause handling.
         pass
@@ -156,7 +156,7 @@ def _next_cron_run(
     previous: datetime | str | None = None,
     previous_local: str | None = None,
 ) -> datetime:
-    zone = ZoneInfo(validate_timezone(timezone_name))
+    zone = resolve_timezone(timezone_name)
     expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
