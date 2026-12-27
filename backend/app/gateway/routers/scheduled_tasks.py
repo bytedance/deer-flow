@@ -506,6 +506,10 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
             updates=updates,
             require_mutable=True,
             expected_schedule=expected_schedule_for_update(existing, updates),
+            expected_updated_at=body.expected_updated_at,
+            # A recalculated preview describes the new schedule. Its old
+            # inputs are already protected by expected_schedule.
+            expected_next_run_at=body.expected_next_run_at if "next_run_at" not in updates else None,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
@@ -582,6 +586,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
             updates=updates,
             require_mutable=True,
             expected_schedule=existing,
+            expected_updated_at=body.expected_updated_at if body is not None else None,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc

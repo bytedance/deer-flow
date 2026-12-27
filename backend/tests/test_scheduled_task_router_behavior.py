@@ -112,7 +112,7 @@ class _Repo:
             return None
         return item
 
-    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None):
+    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None, expected_updated_at=None, expected_next_run_at=None):
         item = await self.get(task_id, user_id=user_id)
         if item is None:
             return None
@@ -1840,6 +1840,11 @@ async def test_stale_preview_cannot_move_a_run_or_overwrite_an_edit(http, fixed_
     coded(await http.client.post(f"{url}/resume", json=stale_limit), 409, "task_changed")
     assert await http.repo.get(task["id"], user_id=OWNER) == task
 
+    # A fresh preview pins the proposed cron instant, not the previous interval cursor.
+    saved = await http.client.patch(url, json={**body, "expected_updated_at": task["updated_at"], "expected_next_run_at": "2026-10-22T17:00:00+08:00"})
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) == datetime(2026, 10, 22, 9, tzinfo=UTC)
+
 
 @pytest.mark.asyncio
 async def test_rescheduled_wall_time_follows_the_task_zone(http, fixed_schedule_clock):
@@ -2093,6 +2098,48 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
     detail = coded(await http.client.post("/api/scheduled-tasks", json={**_CREATE, **extra}), 422, code)
     assert detail.get("params") == params
     assert await http.repo.list_by_user(OWNER) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["title", "title-and-limit", "pinned-occurrence", "resume"])
+async def test_editor_preconditions_are_rechecked_under_the_write_lock(http, fixed_schedule_clock, run_lease_clock, monkeypatch, edit):
+    now = scheduled_tasks.datetime.now(UTC)
+    run_lease_clock.current = now
+    monkeypatch.setattr("deerflow.persistence.scheduled_tasks.sql.datetime", run_lease_clock)
+    url = "/api/scheduled-tasks/task-l"
+    await _seed(http.repo, next_run_at=now + timedelta(hours=1))
+    if edit == "resume":
+        assert (await http.client.post(f"{url}/pause")).status_code == 200
+    before = (await http.client.get(url)).json()
+    version = {"expected_updated_at": before["updated_at"]}
+    first = {"title": "Stale title", **version}
+    other = {"title": "Winning title", **version}
+    if edit == "title-and-limit":
+        first["end_at"] = (now + timedelta(days=1)).isoformat()
+    elif edit == "pinned-occurrence":
+        first = {"title": "Stale title", "expected_next_run_at": before["next_run_at"]}
+        other["schedule_spec"] = {"every_seconds": 7200}
+
+    update = http.repo.update
+    winner = None
+
+    async def commit_other_edit_first(*args, **kwargs):
+        nonlocal winner
+        # The first request has validated its snapshot but has not acquired the writer.
+        monkeypatch.setattr(http.repo, "update", update)
+        run_lease_clock.current += timedelta(seconds=1)
+        response = await http.client.patch(url, json=other)
+        assert response.status_code == 200, response.text
+        winner = response.json()
+        return await update(*args, **kwargs)
+
+    monkeypatch.setattr(http.repo, "update", commit_other_edit_first)
+    stale = await http.client.post(f"{url}/resume", json=version) if edit == "resume" else await http.client.patch(url, json=first)
+    coded(stale, 409, "task_changed")
+    assert winner is not None and winner["updated_at"] != before["updated_at"]
+    if edit == "pinned-occurrence":
+        assert winner["next_run_at"] != before["next_run_at"]
+    assert (await http.client.get(url)).json() == winner
 
 
 @pytest.mark.asyncio
