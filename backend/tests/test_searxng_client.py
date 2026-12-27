@@ -7,7 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
 
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.community.searxng import tools
 from deerflow.community.searxng.searxng_client import SearxngClient, SearxngResponseError
 
@@ -551,3 +553,64 @@ class TestSearxngTools:
         assert data["error"] == "SearXNG returned an unexpected response format"
         assert data["query"] == "test query"
         assert "Error in web_search_tool" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("status", "error_type"),
+        [(401, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")],
+    )
+    async def test_web_search_tool_http_error_keeps_status_artifact(self, status, error_type):
+        """A provider HTTP failure carries its status in the tool artifact."""
+        request = httpx.Request("GET", "http://searxng:8080/search")
+        response = httpx.Response(status, request=request)
+        mock_client = MagicMock()
+        mock_client.search = AsyncMock(side_effect=httpx.HTTPStatusError(f"HTTP {status}", request=request, response=response))
+
+        with (
+            patch("deerflow.community.searxng.tools._get_searxng_client", return_value=mock_client),
+            patch("deerflow.community.searxng.tools._get_tool_config", return_value=None),
+        ):
+            message = await tools.web_search_tool.ainvoke(ToolCall(type="tool_call", name="web_search", id="searxng-1", args={"query": "test query"}))
+
+        assert isinstance(message, ToolMessage)
+        assert json.loads(message.content) == {"error": f"HTTP {status}", "query": "test query"}
+        assert message.artifact == {"deerflow_http_response": {"status_code": status}}
+        meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", error_type)
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            httpx.RequestError("Connection refused"),
+            SearxngResponseError("SearXNG returned an unexpected response format"),
+            ValueError("unexpected crash"),
+        ],
+        ids=["request-error", "response-error", "unexpected-error"],
+    )
+    async def test_web_search_tool_non_http_failure_has_no_status_artifact(self, failure):
+        """Failures without a provider HTTP response keep no status artifact."""
+        mock_client = MagicMock()
+        mock_client.search = AsyncMock(side_effect=failure)
+
+        with (
+            patch("deerflow.community.searxng.tools._get_searxng_client", return_value=mock_client),
+            patch("deerflow.community.searxng.tools._get_tool_config", return_value=None),
+        ):
+            message = await tools.web_search_tool.ainvoke(ToolCall(type="tool_call", name="web_search", id="searxng-2", args={"query": "test query"}))
+
+        assert isinstance(message, ToolMessage)
+        assert message.artifact is None
+
+    async def test_web_search_tool_success_has_no_status_artifact(self):
+        """A successful search carries no HTTP status artifact."""
+        mock_client = MagicMock()
+        mock_client.search = AsyncMock(return_value=[{"title": "t", "url": "https://example.com", "content": "c"}])
+
+        with (
+            patch("deerflow.community.searxng.tools._get_searxng_client", return_value=mock_client),
+            patch("deerflow.community.searxng.tools._get_tool_config", return_value=None),
+        ):
+            message = await tools.web_search_tool.ainvoke(ToolCall(type="tool_call", name="web_search", id="searxng-3", args={"query": "test query"}))
+
+        assert isinstance(message, ToolMessage)
+        assert message.artifact is None
+        assert json.loads(message.content)[0]["title"] == "t"

@@ -205,6 +205,8 @@ DeepSeek `web_search` records only the HTTP status code in the tool artifact whe
 
 For You.com `web_search`, the agent uses the HTTP status code alone to classify API failures such as invalid credentials (401), rate limits (429) and temporary outages (503). Errors without an HTTP response carry no status artifact. Direct calls still return the same JSON string.
 
+For SearXNG `web_search`, a non-2xx response records only the HTTP status code in the tool artifact, so the agent can classify authentication failures (401/403), rate limits (429) and temporary outages (503). Errors without an HTTP response, a malformed 2xx payload and a successful search carry no status artifact. Direct calls still return the same JSON string.
+
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 
+import httpx
 from langchain.tools import tool
 
 from deerflow.community.search_time_range import SearchTimeRange
@@ -50,8 +51,8 @@ def _get_searxng_client(cfg: dict | None = _UNSET) -> SearxngClient:
     return SearxngClient(base_url=base_url)
 
 
-@tool("web_search", parse_docstring=True)
-async def web_search_tool(query: str, time_range: SearchTimeRange | None = None) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+async def web_search_tool(query: str, time_range: SearchTimeRange | None = None) -> tuple[str, dict | None]:
     """Search the web using SearXNG.
 
     Args:
@@ -91,9 +92,12 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
             }
             for r in results
         ]
-        return json.dumps(normalized, indent=2, ensure_ascii=False)
+        return json.dumps(normalized, indent=2, ensure_ascii=False), None
     except SearxngResponseError:
-        return _unexpected_format_error(query)
+        return _unexpected_format_error(query), None
+    except httpx.HTTPStatusError as e:
+        logger.error(f"Error in web_search_tool: {e}")
+        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False), {"deerflow_http_response": {"status_code": e.response.status_code}}
     except Exception as e:
         logger.error(f"Error in web_search_tool: {e}")
-        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False)
+        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False), None
