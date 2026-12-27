@@ -421,9 +421,10 @@ def test_client_or_proxy_of_the_caller_is_kept(choice):
     asyncio.run(model.root_async_client.close())
 
 
-@pytest.mark.parametrize("chosen", [("root_async_client", "async_client"), ("async_client",)], ids=["both", "completions"])
-def test_sdk_clients_of_the_caller_are_kept(provider, chosen):
-    """A caller can hook into the requests of the clients it passes, also when LangChain built them."""
+@pytest.mark.filterwarnings("ignore:Parameters .* should be specified explicitly")
+@pytest.mark.parametrize("passed", ["both", "completions", "in model_kwargs"])
+def test_sdk_clients_of_the_caller_are_kept(provider, passed):
+    """A caller can hook into the requests of the clients it passes and decorate them, also when LangChain built them."""
     from langchain_openai import ChatOpenAI
 
     build, connections = provider
@@ -432,18 +433,28 @@ def test_sdk_clients_of_the_caller_are_kept(provider, chosen):
     async def hook(request: httpx.Request) -> None:
         hooked.append(request.url.path)
 
+    class Decorated:
+        def __init__(self, completions) -> None:
+            self._completions = completions
+
+        def __getattr__(self, name: str):
+            return getattr(self._completions, name)
+
     configured = ChatOpenAI(model="test-model", api_key="sk-test", base_url=build().openai_api_base, timeout=httpx.Timeout(30.0))
     configured.root_async_client._client.event_hooks = {"request": [hook]}
-    model = build(**{name: getattr(configured, name) for name in chosen})
+    clients = {"root_async_client": configured.root_async_client, "async_client": Decorated(configured.async_client)}
+    if passed == "completions":
+        del clients["root_async_client"]
+    model = build(model_kwargs=dict(clients)) if passed == "in model_kwargs" else build(**clients)
 
     async def one_call():
         assert await _ask(model) == "ok"
         await configured.root_async_client.close()
 
     asyncio.run(one_call())
-    assert [getattr(model, name) is getattr(configured, name) for name in chosen] == [True] * len(chosen)
+    assert all(getattr(model, name) is client for name, client in clients.items())
     assert len(hooked) == len(connections) == 1
-    assert GuardedChatOpenAI.model_validate(model).async_client is configured.async_client
+    assert GuardedChatOpenAI.model_validate(model).async_client is clients["async_client"]
 
 
 def test_clients_that_langchain_builds_are_not_taken_for_a_choice(provider):
@@ -453,7 +464,9 @@ def test_clients_that_langchain_builds_are_not_taken_for_a_choice(provider):
     assert model.root_async_client is given or isinstance(model.root_async_client._client, PerLoopAsyncClient)
 
     emptied = model.model_copy(update={"async_client": None, "root_async_client": None})
-    assert isinstance(GuardedChatOpenAI.model_validate(emptied).root_async_client._client, PerLoopAsyncClient)
+    refilled = GuardedChatOpenAI.model_validate(emptied)
+    assert isinstance(refilled.root_async_client._client, PerLoopAsyncClient)
+    assert refilled.async_client._client is refilled.root_async_client
 
 
 @pytest.mark.parametrize("environment", [{}, {"HTTPS_PROXY": "http://proxy.invalid:3128"}], ids=["direct", "proxy"])

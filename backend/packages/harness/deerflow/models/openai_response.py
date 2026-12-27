@@ -111,7 +111,8 @@ class GuardedChatOpenAI(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, Ch
     def _separate_connections_per_loop(cls, values: Any, build: ModelWrapValidatorHandler[Self]) -> Self:
         settings = values if isinstance(values, Mapping) else getattr(values, "__dict__", {})
         # LangChain also accepts settings inside ``model_kwargs``.
-        settings = {**(settings.get("model_kwargs") or {}), **settings}
+        extra = settings.get("model_kwargs")
+        settings = {**(extra if isinstance(extra, Mapping) else {}), **settings}
         model = build(values)
         # LangChain has now filled in both clients. One that is still the given one is the caller's choice.
         chosen = any(settings.get(name) is not None and settings[name] is getattr(model, name) for name in ("async_client", "root_async_client"))
