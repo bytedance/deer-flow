@@ -2770,7 +2770,23 @@ async def run_agent(
                             logger.warning("Partial evidence persistence interrupted for %s; completing cleanup first", run_id)
 
                 if record.finalizing:
-                    await run_manager.set_finalizing(run_id, False)
+                    try:
+                        await run_manager.set_finalizing(run_id, False)
+                    except Exception:
+                        logger.warning(
+                            "Failed to clear finalizing state for run %s (non-fatal)",
+                            run_id,
+                            exc_info=True,
+                        )
+                    except BaseException as exc:
+                        deferred_finalization_interrupt = _defer_finalization_interrupt(
+                            deferred_finalization_interrupt,
+                            exc,
+                        )
+                        logger.warning(
+                            "Clearing finalizing state was interrupted for run %s; completing cleanup first",
+                            run_id,
+                        )
 
                 terminal_stream_authorized = not record.ownership_lost and record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True)
                 if terminal_stream_authorized:
