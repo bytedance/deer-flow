@@ -1247,6 +1247,8 @@ export function InputBox({
 
   useLayoutEffect(() => {
     composerLifetimeRef.current += 1;
+    runInputInFlight.current = false;
+    setRunInputSending(false);
     setSuggestionPlaceholder("");
     promptHistoryIndexRef.current = null;
     promptHistoryDraftRef.current = "";
@@ -1742,7 +1744,7 @@ export function InputBox({
       };
       // Save before dispatch, including when Queue is clicked before the
       // debounced draft write. Only this tab, user, thread and task may retry it.
-      let workerRequestId: string | undefined;
+      let workerInput: ComposerDraft["workerInput"];
       if (workerTaskId) {
         const previous = latestDraftRef.current;
         const saved =
@@ -1750,19 +1752,21 @@ export function InputBox({
           previous.draft.text.trim() === message.text
             ? previous.draft.workerInput
             : undefined;
-        workerRequestId =
-          saved?.taskId === workerTaskId ? saved.requestId : uuid();
+        workerInput =
+          saved?.taskId === workerTaskId
+            ? saved
+            : { taskId: workerTaskId, requestId: uuid() };
         invalidateDraftSaveTimer();
         const draft = {
           text: textInput.value,
           skillName: null,
-          workerInput: { taskId: workerTaskId, requestId: workerRequestId },
+          workerInput,
         };
         latestDraftRef.current = { key: draftKey, draft };
         writeComposerDraft(getSessionComposerDraftStorage(), draftKey, draft);
       }
       const submitOptions: InputBoxSubmitOptions = {
-        ...(workerRequestId ? { workerRequestId } : {}),
+        ...(workerInput ? { workerRequestId: workerInput.requestId } : {}),
         attachmentUploads,
         // Enter can precede the effect that updates the chat's run context.
         resolvedSelection: pendingSelection,
@@ -1792,6 +1796,7 @@ export function InputBox({
               getSessionComposerDraftStorage(),
               draftKey,
               sentDraftTexts,
+              workerInput,
             );
             retireProjectAttachments(threadId, projectAttachments);
             return;
@@ -1944,6 +1949,7 @@ export function InputBox({
           }
           if (unfinishedSuggestion) rejectUnfinishedSuggestion(draftText);
           abortVoiceInput();
+          const lifetime = composerLifetimeRef.current;
           runInputInFlight.current = true;
           setRunInputSending(true);
           try {
@@ -1953,8 +1959,10 @@ export function InputBox({
             else await onBusySubmit(message.text, runInputMode, files);
             return;
           } finally {
-            runInputInFlight.current = false;
-            setRunInputSending(false);
+            if (lifetime === composerLifetimeRef.current) {
+              runInputInFlight.current = false;
+              setRunInputSending(false);
+            }
           }
         }
         toast.info(t.inputBox.pleaseWaitStreaming);

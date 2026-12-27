@@ -172,7 +172,8 @@ export function clearComposerDraft(
 
 /**
  * Clear a stored draft only while it still holds the text that was sent and
- * has no unfinished template of its own.
+ * has no unfinished template of its own. Identical worker follow-ups can
+ * represent separate requests, so their task and request IDs must match.
  * A send can be dispatched after its composer is gone, by which time another
  * composer may have saved a different draft under the same key.
  */
@@ -180,12 +181,15 @@ export function retireSentComposerDraft(
   storage: ComposerDraftStorage | null | undefined,
   key: string,
   sentTexts: readonly string[],
+  workerInput?: ComposerDraft["workerInput"],
 ) {
   const stored = readComposerDraft(storage, key);
   if (
     stored &&
     (stored.skillName ||
       stored.suggestionPlaceholder ||
+      stored.workerInput?.taskId !== workerInput?.taskId ||
+      stored.workerInput?.requestId !== workerInput?.requestId ||
       !sentTexts.includes(stored.text))
   ) {
     return;

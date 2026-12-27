@@ -1268,6 +1268,68 @@ it("restores the unacknowledged request ID with the worker draft after reopening
   expect(workerDraft(threadId)).toBeNull();
 });
 
+it("keeps a newer identical draft when the original worker receipt arrives late", async () => {
+  const id = "coord-worker-review";
+  const original = pendingReceipt();
+  const submit = mockWorkerInputs(task(id))
+    .mockReturnValueOnce(original.promise)
+    .mockResolvedValueOnce(Response.json({ sequence: 1 }))
+    .mockRejectedValueOnce(new Error("Lost second receipt"));
+  const content = "Verify totals";
+  const first = showChat(id);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  fireEvent.change(composer(), { target: { value: content } });
+  await act(async () => fireEvent.click(send()));
+  first.unmount();
+
+  const reopened = showChat(id);
+  await waitFor(() => expect(composer().value).toBe(content));
+  await act(async () => fireEvent.click(send()));
+  expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+  expect(workerDraft(id)).toBeNull();
+  fireEvent.change(composer(), { target: { value: content } });
+  await act(async () => fireEvent.click(send()));
+  reopened.unmount();
+  const newer = submit.mock.calls[2]![0].request_id;
+  expect(newer).not.toBe(submit.mock.calls[0]![0].request_id);
+  expect(workerDraft(id)?.workerInput?.requestId).toBe(newer);
+  await act(async () => original.accept());
+  expect(workerDraft(id)?.workerInput?.requestId).toBe(newer);
+});
+
+it("scopes the worker Queue lock to the displayed conversation", async () => {
+  const id = "coord-worker-review";
+  const next = "coord-worker-next";
+  const item = task(id, false, "running");
+  const first = pendingReceipt();
+  const second = pendingReceipt();
+  mocks.streaming = true;
+  const submit = mockWorkerInputs(item)
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise);
+  const view = showChat(id);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  const queue = () =>
+    screen.getByRole("button", { name: enUS.inputBox.queueMode });
+  fireEvent.change(composer(), { target: { value: "First" } });
+  await act(async () => fireEvent.click(queue()));
+  expect(composer().disabled).toBe(true);
+
+  Object.assign(item, task(next, false, "running"));
+  item.task.id = "next";
+  view.switchThread(next);
+  await waitFor(() => expect(composer().disabled).toBe(false));
+  fireEvent.change(composer(), { target: { value: "Second" } });
+  await act(async () => fireEvent.click(queue()));
+  expect(submit).toHaveBeenCalledTimes(2);
+  await act(async () => first.accept());
+  expect(composer().disabled).toBe(true);
+  expect(composer().value).toBe("Second");
+  await act(async () => second.accept());
+  expect(composer().disabled).toBe(false);
+  expect(composer().value).toBe("");
+});
+
 it("retries a lost queue receipt under the same task input ID after streaming ends", async () => {
   const threadId = "coord-worker-review";
   const client = new QueryClient();
