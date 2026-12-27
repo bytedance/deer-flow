@@ -18,7 +18,7 @@ from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -281,6 +281,19 @@ class NotificationDeliveryRepository:
             )
             await session.commit()
             return [self._to_dict(row) for row in claimed]
+
+    async def release_unstarted_deliveries(self, claims: Collection[tuple[str, str]]) -> None:
+        """Return untouched (delivery ID, claim token) pairs without changing their retry budgets."""
+        async with self.session_factory() as session:
+            await session.execute(
+                update(NotificationDeliveryRow)
+                .where(
+                    NotificationDeliveryRow.status == "sending",
+                    tuple_(NotificationDeliveryRow.id, NotificationDeliveryRow.claim_token).in_(claims),
+                )
+                .values(status="pending", claim_token=None, updated_at=datetime.now(UTC))
+            )
+            await session.commit()
 
     async def reset_stale_sending_rows(self, *, now: datetime, timeout: timedelta) -> int:
         """Flip rows stuck in ``sending`` past ``timeout`` back to ``pending``.
