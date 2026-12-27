@@ -835,11 +835,17 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
 
 @pytest.mark.parametrize(
     "scenario",
-    ["off_head_parallel_partial", "head_only_sequential_interrupt", "cross_checkpoint_partial_resume"],
+    [
+        "off_head_parallel_partial",
+        "head_only_sequential_interrupt",
+        "cross_checkpoint_partial_resume",
+        "prior_error_before_fresh_interrupt",
+        "error_before_consuming_resume",
+    ],
 )
 @pytest.mark.asyncio
 async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_writes(monkeypatch, scenario):
-    """Any ``__resume__`` write must not hide an unsettled task interrupt."""
+    """Any ``__resume__`` or pre-resume ``__error__`` write must not hide an unsettled task interrupt."""
     messages = [HumanMessage(content="question"), AIMessage(content="answer")]
     qa = SimpleNamespace(value={"branch": "a"})
     qb = SimpleNamespace(value={"branch": "b"})
@@ -868,6 +874,27 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
                         ("task-1", "__interrupt__", qa),
                         ("task-1", "messages", []),
                         ("task-2", "__interrupt__", qb),
+                    ),
+                ),
+            )
+        elif scenario == "prior_error_before_fresh_interrupt":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        ("task-1", "__error__", "transient failure"),
+                        ("task-1", "__interrupt__", qa),
+                    ),
+                ),
+            )
+        elif scenario == "error_before_consuming_resume":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        (NULL_TASK_ID, "__resume__", "yes"),
+                        ("task-1", "__error__", "boom"),
+                        ("task-1", "__interrupt__", qa),
                     ),
                 ),
             )
@@ -903,7 +930,7 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
 @pytest.mark.parametrize("scenario", ["no_writes_completion", "errored_resume"])
 @pytest.mark.asyncio
 async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatch, scenario):
-    """Tasks settled by ``__no_writes__`` or ``__error__`` are no longer pending interrupts."""
+    """Tasks settled by ``__no_writes__``, or by ``__error__`` after consuming a task ``__resume__``, are no longer pending interrupts."""
     messages = [HumanMessage(content="question"), AIMessage(content="answer")]
     q1 = SimpleNamespace(value={"question": "continue?"})
     if scenario == "no_writes_completion":

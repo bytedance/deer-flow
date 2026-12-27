@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from langgraph._internal._constants import ERROR_SOURCE_NODE, INTERRUPT, NULL_TASK_ID, RESUME
+from langgraph._internal._constants import ERROR, ERROR_SOURCE_NODE, INTERRUPT, NULL_TASK_ID, RESUME
 from langgraph.types import Overwrite
 
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummaryGenerationError, create_summarization_middleware
@@ -23,7 +23,7 @@ from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
 logger = logging.getLogger(__name__)
 _AGENT_CONFIG_NOT_LOADED = object()
-_NON_TERMINAL_CONTROL_CHANNELS = frozenset((INTERRUPT, RESUME, ERROR_SOURCE_NODE))
+_CONTROL_CHANNELS = frozenset((ERROR, ERROR_SOURCE_NODE, INTERRUPT, RESUME))
 
 
 def _analyze_checkpoint_interrupt_writes(
@@ -37,13 +37,17 @@ def _analyze_checkpoint_interrupt_writes(
     settle a checkpoint's interrupts: a parallel sibling task can remain paused,
     or the same task can pause on a later ``interrupt()`` call while retaining
     its earlier ``__resume__`` entry. A task's interrupt on a checkpoint is
-    settled only by a non-control output write (channel write or ``__no_writes__``)
-    or ``__error__``, or by a matching resume recorded on a newer checkpoint.
+    settled by a non-control output write (channel write or ``__no_writes__``),
+    by ``__error__`` only when that task also has a ``__resume__`` write (so an
+    error left over from an earlier attempt before a retried fresh pause does
+    not mask the interrupt), or by a matching resume recorded on a newer
+    checkpoint.
     """
     writes = pending_writes if isinstance(pending_writes, (list, tuple)) else ()
     interrupted_task_ids: set[object] = set()
     resumed_task_ids: set[object] = set()
-    settled_task_ids: set[object] = set()
+    errored_task_ids: set[object] = set()
+    output_task_ids: set[object] = set()
     global_resume = False
 
     for write in writes:
@@ -58,9 +62,12 @@ def _analyze_checkpoint_interrupt_writes(
             interrupted_task_ids.add(task_id)
         elif channel == RESUME:
             resumed_task_ids.add(task_id)
-        elif channel not in _NON_TERMINAL_CONTROL_CHANNELS:
-            settled_task_ids.add(task_id)
+        elif channel == ERROR:
+            errored_task_ids.add(task_id)
+        elif channel not in _CONTROL_CHANNELS:
+            output_task_ids.add(task_id)
 
+    settled_task_ids = output_task_ids | (errored_task_ids & resumed_task_ids)
     unresolved = interrupted_task_ids - settled_task_ids - resumed_in_newer_checkpoints
     if unresolved:
         return True, True, set()

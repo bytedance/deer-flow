@@ -16,12 +16,14 @@ state accessor are all real; only the external model service is faked.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -29,6 +31,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, interrupt
@@ -444,3 +447,60 @@ def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, _su
         response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
     assert response.status_code == 200, response.text
     assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_rejects_fresh_interrupt_after_prior_attempt_error(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
+    """A leftover ``__error__`` write from an earlier failed attempt must not hide a retried fresh pause."""
+    attempts = 0
+
+    def pause(state):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient error before interrupt")
+        answer = interrupt({"question": "Continue?"})
+        return {"messages": [AIMessage(content=f"resumed:{answer}", id="resumed")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("pause", pause)
+    builder.add_edge(START, "pause")
+    builder.add_edge("pause", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+
+        with pytest.raises(RuntimeError, match="transient error before interrupt"):
+            await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+
+        await graph.ainvoke(None, config)
+        paused = await graph.aget_state(config)
+        assert list(paused.next) == ["pause"]
+        assert len(paused.interrupts) == 1
+        paused_checkpoint_id = paused.config["configurable"]["checkpoint_id"]
+
+        raw_tuple = await checkpointer.aget_tuple(config)
+        assert raw_tuple is not None
+        writes = list(raw_tuple.pending_writes or ())
+        error_task_ids = {write[0] for write in writes if write[1] == "__error__"}
+        interrupt_task_ids = {write[0] for write in writes if write[1] == "__interrupt__"}
+        assert error_task_ids & interrupt_task_ids
+        assert not any(write[1] == "__resume__" for write in writes)
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+            assert (await graph.aget_state(config)).config["configurable"]["checkpoint_id"] == paused_checkpoint_id
+
+            await graph.ainvoke(Command(resume="yes"), config)
+            final_state = await graph.aget_state(config)
+            assert not final_state.next
+            assert any(isinstance(message, AIMessage) and message.content == "resumed:yes" for message in final_state.values["messages"])
+
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
