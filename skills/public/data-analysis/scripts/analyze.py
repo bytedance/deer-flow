@@ -904,398 +904,57 @@ class _InfiniteMapKeyProbeSQL:
         return None
 
 
-def _has_unnamed_fields(column_type: object) -> bool:
-    """Whether a type contains a ROW/tuple whose fields have no names."""
-    type_id = getattr(column_type, "id", None)
-    children = _type_children(column_type)
-    if type_id in ("struct", "tuple") and any(not name for name, _ in children):
-        return True
-    return any(_has_unnamed_fields(child) for _, child in children)
-
-
-def _has_unnamed_structs(column_type: object) -> bool:
-    """Whether a type contains an unnamed STRUCT (DuckDB 1.x ROW)."""
-    type_id = getattr(column_type, "id", None)
-    children = _type_children(column_type)
-    if type_id == "struct" and any(not name for name, _ in children):
-        return True
-    return any(_has_unnamed_structs(child) for _, child in children)
-
-
-def _unnamed_field_prefix(children: Sequence[tuple[str, object]]) -> str:
-    """Pick synthetic STRUCT field names that do not shadow named siblings."""
-    names = {name for name, _ in children if name}
-    prefix = "f"
-    while any(f"{prefix}{index}" in names for index in range(len(children))):
-        prefix += "_"
-    return prefix
-
-
-def _materializable_type_sql(column_type: object) -> str:
-    """Describe a type that DuckDB can store in a temporary table."""
-    type_id = getattr(column_type, "id", None)
-    children = _type_children(column_type)
-    if type_id == "struct" and _has_unnamed_structs(column_type):
-        prefix = _unnamed_field_prefix(children)
-        fields = ", ".join(
-            f"{_quote_identifier(name or f'{prefix}{index}')} "
-            f"{_materializable_type_sql(child_type)}"
-            for index, (name, child_type) in enumerate(children)
-        )
-        return f"STRUCT({fields})"
-    if type_id in ("list", "array") and children and _has_unnamed_structs(column_type):
-        return f"{_materializable_type_sql(children[0][1])}[]"
-    if type_id == "map" and len(children) >= 2 and _has_unnamed_structs(column_type):
-        return (
-            f"MAP({_materializable_type_sql(children[0][1])}, "
-            f"{_materializable_type_sql(children[1][1])})"
-        )
-    if type_id == "union" and _has_unnamed_structs(column_type):
-        members = ", ".join(
-            f"{_quote_identifier(name)} {_materializable_type_sql(child_type)}"
-            for name, child_type in children
-            if name
-        )
-        return f"UNION({members})"
-    return str(column_type)
-
-
-def _has_union_with_unnamed_structs(column_type: object) -> bool:
-    """Whether a type contains a UNION member that needs tag preservation."""
-    type_id = getattr(column_type, "id", None)
-    if type_id == "union" and _has_unnamed_structs(column_type):
-        return True
-    return any(
-        _has_union_with_unnamed_structs(child_type)
-        for _, child_type in _type_children(column_type)
-    )
-
-
-def _encoded_type_sql(column_type: object) -> str:
-    """Describe a temp-table type that preserves unnamed rows and UNION tags."""
-    type_id = getattr(column_type, "id", None)
-    children = _type_children(column_type)
-    if type_id == "union" and _has_unnamed_structs(column_type):
-        members = [(name, child_type) for name, child_type in children if name]
-        fields = [f"{_quote_identifier('__union_tag')} VARCHAR"]
-        fields.extend(
-            f"{_quote_identifier(f'__member_{index}')} "
-            f"{_encoded_type_sql(child_type)}"
-            for index, (_, child_type) in enumerate(members)
-        )
-        return f"STRUCT({', '.join(fields)})"
-    if type_id in ("struct", "tuple") and _has_unnamed_structs(column_type):
-        prefix = _unnamed_field_prefix(children)
-        fields = ", ".join(
-            f"{_quote_identifier(name or f'{prefix}{index}')} "
-            f"{_encoded_type_sql(child_type)}"
-            for index, (name, child_type) in enumerate(children)
-        )
-        return f"STRUCT({fields})"
-    if type_id in ("list", "array") and children and _has_unnamed_structs(column_type):
-        return f"{_encoded_type_sql(children[0][1])}[]"
-    if type_id == "map" and len(children) >= 2 and _has_unnamed_structs(column_type):
-        return (
-            f"MAP({_encoded_type_sql(children[0][1])}, "
-            f"{_encoded_type_sql(children[1][1])})"
-        )
-    return _materializable_type_sql(column_type)
-
-
-def _materialization_expression(
-    expression: str,
-    column_type: object,
-    counter: list[int],
-) -> str:
-    """Build SQL that stores unnamed ROWs and the active UNION tag."""
-    type_id = getattr(column_type, "id", None)
-    children = _type_children(column_type)
-    if not _has_union_with_unnamed_structs(column_type):
-        return f"CAST({expression} AS {_encoded_type_sql(column_type)})"
-    if type_id == "union" and _has_unnamed_structs(column_type):
-        members = [(name, child_type) for name, child_type in children if name]
-        tag_expression = f"union_tag({expression})"
-        fields = [
-            f"{_quote_identifier('__union_tag')} := "
-            f"CAST({tag_expression} AS VARCHAR)"
-        ]
-        for index, (name, child_type) in enumerate(members):
-            member_expression = (
-                f"union_extract({expression}, {_quote_sql_string(name)})"
-            )
-            encoded = _materialization_expression(
-                member_expression, child_type, counter
-            )
-            member_type = _encoded_type_sql(child_type)
-            fields.append(
-                f"{_quote_identifier(f'__member_{index}')} := "
-                f"CASE WHEN {tag_expression} = {_quote_sql_string(name)} "
-                f"THEN {encoded} ELSE CAST(NULL AS {member_type}) END"
-            )
-        return f"struct_pack({', '.join(fields)})"
-    if type_id in ("struct", "tuple") and _has_unnamed_structs(column_type):
-        prefix = _unnamed_field_prefix(children)
-        fields = []
-        for index, (name, child_type) in enumerate(children, start=1):
-            if name:
-                field_expression = (
-                    f"struct_extract({expression}, {_quote_sql_string(name)})"
-                )
-                field_name = name
-            else:
-                field_expression = f"struct_extract({expression}, {index})"
-                field_name = f"{prefix}{index - 1}"
-            encoded = _materialization_expression(
-                field_expression, child_type, counter
-            )
-            fields.append(f"{_quote_identifier(field_name)} := {encoded}")
-        return f"struct_pack({', '.join(fields)})"
-    if type_id in ("list", "array") and children:
-        counter[0] += 1
-        item = f"__item_{counter[0]}"
-        encoded = _materialization_expression(item, children[0][1], counter)
-        return f"list_transform({expression}, lambda {item}: {encoded})"
-    if type_id == "map" and len(children) >= 2:
-        counter[0] += 1
-        entry = f"__entry_{counter[0]}"
-        key_encoded = _materialization_expression(
-            f"{entry}.key", children[0][1], counter
-        )
-        value_encoded = _materialization_expression(
-            f"{entry}.value", children[1][1], counter
-        )
-        return (
-            f"map_from_entries(list_transform(map_entries({expression}), "
-            f"lambda {entry}: struct_pack(key := {key_encoded}, "
-            f"value := {value_encoded})))"
-        )
-    return f"CAST({expression} AS {_encoded_type_sql(column_type)})"
-
-
-_NON_SCALAR_MAP_KEY_TYPES = frozenset(
-    {"struct", "tuple", "list", "array", "map", "union"}
-)
-
-
-def _restore_unnamed_structs(value: object, column_type: object) -> object:
-    """Turn the synthetic named STRUCT values back into fetched ROW values."""
-    if value is None:
-        return None
-    type_id = getattr(column_type, "id", None)
-    children = _type_children(column_type)
-    if type_id == "struct":
-        if any(not name for name, _ in children):
-            if not isinstance(value, dict):
-                return value
-            prefix = _unnamed_field_prefix(children)
-            return tuple(
-                _restore_unnamed_structs(
-                    value.get(name or f"{prefix}{index}"), child_type
-                )
-                for index, (name, child_type) in enumerate(children)
-            )
-        if _has_unnamed_structs(column_type) and isinstance(value, dict):
-            return {
-                name: _restore_unnamed_structs(value.get(name), child_type)
-                for name, child_type in children
-            }
-        return value
-    if type_id in ("list", "array") and children and _has_unnamed_structs(column_type):
-        if not isinstance(value, (list, tuple)):
-            return value
-        return [_restore_unnamed_structs(item, children[0][1]) for item in value]
-    if type_id == "map" and len(children) >= 2 and _has_unnamed_structs(column_type):
-        if not isinstance(value, dict):
-            return value
-        key_type, value_type = children[0][1], children[1][1]
-        if (
-            set(value) == {"key", "value"}
-            and isinstance(value["key"], list)
-            and isinstance(value["value"], list)
-            and getattr(key_type, "id", None) in _NON_SCALAR_MAP_KEY_TYPES
-        ):
-            return {
-                "key": [
-                    _restore_unnamed_structs(item, key_type) for item in value["key"]
-                ],
-                "value": [
-                    _restore_unnamed_structs(item, value_type)
-                    for item in value["value"]
-                ],
-            }
-        restored: dict[object, object] = {}
-        for key, item in value.items():
-            try:
-                restored_key = _restore_unnamed_structs(key, key_type)
-                restored[restored_key] = _restore_unnamed_structs(item, value_type)
-            except TypeError:
-                return value
-        return restored
-    if type_id == "union" and _has_unnamed_structs(column_type):
-        members = [(name, child_type) for name, child_type in children if name]
-        if isinstance(value, dict) and "__union_tag" in value:
-            tag = value.get("__union_tag")
-            for index, (name, child_type) in enumerate(members):
-                if tag == name:
-                    return _restore_unnamed_structs(
-                        value.get(f"__member_{index}"), child_type
-                    )
-            return value
-        if isinstance(value, dict):
-            for name, child_type in members:
-                if not _has_unnamed_structs(child_type):
-                    continue
-                if getattr(child_type, "id", None) != "struct":
-                    continue
-                child_children = _type_children(child_type)
-                if any(not field for field, _ in child_children):
-                    prefix = _unnamed_field_prefix(child_children)
-                    keys = {
-                        field or f"{prefix}{index}"
-                        for index, (field, _) in enumerate(child_children)
-                    }
-                else:
-                    keys = {field for field, _ in child_children}
-                if set(value) == keys:
-                    return _restore_unnamed_structs(value, child_type)
-        if isinstance(value, (list, tuple)):
-            for name, child_type in members:
-                if (
-                    _has_unnamed_structs(child_type)
-                    and getattr(child_type, "id", None) in ("list", "array")
-                ):
-                    return _restore_unnamed_structs(value, child_type)
-        return value
-    return value
-
-
 def _fetch_rows_with_infinite_map_check(
     con: duckdb.DuckDBPyConnection,
     relation: object,
     columns: list[str],
     column_types: Sequence[object],
 ) -> list[tuple]:
-    """Fetch a query once, rejecting JSON exports with infinite MAP keys."""
-    risky: list[tuple[int, str, object, str]] = []
+    """Fetch a query once, rejecting JSON exports with infinite MAP keys.
+
+    DuckDB checks each typed key predicate in the same projection that supplies
+    the exported rows, so a volatile query executes once and Python never sees
+    a dict whose keys collided. The predicate walks MAP keys and values, lists,
+    named and unnamed struct fields by position, and active UNION members.
+    """
+    risky: dict[int, tuple[str, object, str]] = {}
     for position, (col, column_type) in enumerate(zip(columns, column_types), start=1):
         if _lossy_map_key_type(column_type) is not None:
             continue
         key_type = _infinite_map_key_type(column_type)
         if key_type:
-            risky.append((position, col, column_type, key_type))
+            risky[position] = (col, column_type, key_type)
     if not risky:
         return relation.fetchall()
 
-    if any(_has_unnamed_fields(column_type) for _, _, column_type, _ in risky):
-        raise ValueError(
-            "JSON export cannot verify MAP keys losslessly: an unnamed ROW "
-            "field in a column being checked cannot be inspected by the typed "
-            "probe. Use map_entries(<column>) in SQL to export key-value pairs "
-            "as a list, or CAST the keys to VARCHAR."
-        )
-
     probe = _InfiniteMapKeyProbeSQL()
-    probe_predicates: list[str] = []
-    for position, col, column_type, _key_type in risky:
-        predicate = probe.predicate(f"#{position}", column_type)
-        if predicate is None:
-            raise ValueError(
-                "JSON export cannot verify MAP keys losslessly: "
-                f"column {col!r} has an unsupported nested MAP shape. "
-                f"Use map_entries({_quote_identifier(col)}) in SQL to export "
-                "key-value pairs as a list, or CAST the keys to VARCHAR."
-            )
-        probe_predicates.append(f"coalesce({predicate}, false)")
-
-    table = _quote_identifier(f"__map_key_check_{uuid.uuid4().hex}")
-    risky_positions = {position for position, *_ in risky}
-    unnamed_positions = {
-        position
-        for position, column_type in enumerate(column_types, start=1)
-        if _has_unnamed_structs(column_type)
-    }
-    encoded_positions = {
-        position
-        for position in unnamed_positions
-        if _has_union_with_unnamed_structs(column_types[position - 1])
-    }
-    if unnamed_positions:
-        # DuckDB 1.x cannot materialize an unnamed STRUCT in a temp table. Store
-        # those columns as named STRUCTs and restore fetched cells; preserve the
-        # active UNION tag alongside the value so nested unnamed rows restore
-        # under the right member.
-        projections = []
-        extra_projections = []
-        counter = [0]
-        for position, column_type in enumerate(column_types, start=1):
-            if position in encoded_positions and position not in risky_positions:
-                projection = _materialization_expression(
-                    f"#{position}", column_type, counter
-                )
-                projections.append(f"{projection} AS c{position}")
-                continue
-            if position in unnamed_positions:
-                projection = (
-                    f"CAST(#{position} AS {_materializable_type_sql(column_type)})"
-                )
-            else:
-                projection = f"#{position}"
-            projections.append(f"{projection} AS c{position}")
-            if position in encoded_positions:
-                projection = _materialization_expression(
-                    f"#{position}", column_type, counter
-                )
-                extra_projections.append(f"{projection} AS e{position}")
-        source_sql = (
-            f"WITH __map_source AS MATERIALIZED ({relation.sql_query()}) "
-            f"SELECT {', '.join(projections + extra_projections)} FROM __map_source"
-        )
-    else:
-        source_sql = relation.sql_query()
-    # Materialize the bound relation once so the typed probe and the exported
-    # rows read the same result: a volatile query (nextval(), etc.) must not run
-    # once for the probe and again for the export. DuckDB 2.x already backs
-    # con.sql() with a materialized source; sql_query() points at that source.
-    con.execute(f"CREATE TEMP TABLE {table} AS {source_sql}")
-    try:
-        flags_query = ", ".join(
-            f"coalesce(bool_or({predicate}), false)" for predicate in probe_predicates
-        )
-        flags = con.execute(f"SELECT {flags_query} FROM {table}").fetchone()
-        for (_position, col, _column_type, key_type), flagged in zip(risky, flags):
-            if flagged:
-                hint = f"map_entries({_quote_identifier(col)})"
+    projections: list[str] = []
+    for position, (col, column_type) in enumerate(zip(columns, column_types), start=1):
+        expression = f"#{position}"
+        if position in risky:
+            col, column_type, key_type = risky[position]
+            predicate = probe.predicate(expression, column_type)
+            if predicate is None:
                 raise ValueError(
-                    "JSON export cannot preserve infinite MAP keys: "
-                    f"column {col!r} has {key_type} keys whose infinity values "
-                    "collide with finite boundary keys during fetch. "
-                    f"Use {hint} in SQL to export key-value pairs as a list, "
-                    "or CAST the keys to VARCHAR."
+                    "JSON export cannot verify MAP keys losslessly: "
+                    f"column {col!r} has an unsupported nested MAP shape. "
+                    f"Use map_entries({_quote_identifier(col)}) in SQL to export "
+                    "key-value pairs as a list, or CAST the keys to VARCHAR."
                 )
-        if unnamed_positions:
-            fetch_columns = [
-                f"e{position}"
-                if position in encoded_positions and position in risky_positions
-                else f"c{position}"
-                for position in range(1, len(column_types) + 1)
-            ]
-            rows = con.execute(
-                f"SELECT {', '.join(fetch_columns)} FROM {table}"
-            ).fetchall()
-            rows = [
-                tuple(
-                    _restore_unnamed_structs(value, column_types[index])
-                    if index + 1 in unnamed_positions
-                    else value
-                    for index, value in enumerate(row)
-                )
-                for row in rows
-            ]
-        else:
-            rows = con.execute(f"SELECT * FROM {table}").fetchall()
-        return rows
-    finally:
-        con.execute(f"DROP TABLE IF EXISTS {table}")
+            hint = f"map_entries({_quote_identifier(col)})"
+            message = (
+                "JSON export cannot preserve infinite MAP keys: "
+                f"column {col!r} has {key_type} keys whose infinity values "
+                "collide with finite boundary keys during fetch. "
+                f"Use {hint} in SQL to export key-value pairs as a list, "
+                "or CAST the keys to VARCHAR."
+            )
+            expression = (
+                f"CASE WHEN coalesce({predicate}, false) "
+                f"THEN error({_quote_sql_string(message)}) ELSE {expression} END"
+            )
+        projections.append(f"{expression} AS {_quote_identifier(col)}")
+    return relation.project(", ".join(projections)).fetchall()
 
 
 def _json_key(key: object, column: str) -> str:

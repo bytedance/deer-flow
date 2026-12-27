@@ -568,6 +568,15 @@ def test_json_export_keeps_finite_map_in_returning_dml(analysis, tmp_path):
             "MAP([DATE '2024-01-01'], [1]) AS d",
             [{"l": [{"a": [1, 2]}], "d": {"2024-01-01": 1}}],
         ),
+        (
+            "SELECT CASE WHEN false THEN union_value(x := ROW(1, 2)) END AS u, "
+            "MAP([DATE '2024-01-01'], [1]) AS m",
+            [{"u": None, "m": {"2024-01-01": 1}}],
+        ),
+        (
+            "SELECT ROW(MAP([DATE '2024-01-01'], [1]), 1) AS r",
+            [{"r": [{"2024-01-01": 1}, 1]}],
+        ),
     ],
 )
 def test_json_export_keeps_unrelated_unnamed_row_columns(
@@ -646,7 +655,7 @@ def test_json_export_infinite_map_probe_uses_column_position(analysis, tmp_path)
         (
             "SELECT ROW(m, 1) AS r FROM (SELECT "
             "MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m)",
-            "cannot verify MAP keys losslessly",
+            "infinite MAP keys",
         ),
         (
             "SELECT UNION_VALUE(d := m) AS u FROM (SELECT "
