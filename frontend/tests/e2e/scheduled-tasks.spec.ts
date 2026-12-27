@@ -756,13 +756,27 @@ test("editing only the title keeps the one-time instant and the agent untouched"
         assistant_id: "research-bot",
         title: "Original title",
         schedule_type: "once",
-        schedule_spec: { run_at: "2027-06-01T12:30:45Z" },
-        timezone: "America/New_York",
-        next_run_at: "2027-06-01T12:30:45Z",
+        schedule_spec: { run_at: "2027-03-28T02:30:45.123456" },
+        timezone: "US/Eastern",
+        next_run_at: "2027-03-28T06:30:45.123456Z",
       }),
     ],
   });
   await detail(page).getByRole("button", { name: "Edit" }).click();
+  const timezone = form(page).getByTestId("schedule-timezone");
+  await expect(timezone).toHaveText("US/Eastern");
+  async function selectZone(name: string) {
+    await timezone.press("ArrowDown");
+    await page.getByRole("option", { name, exact: true }).click();
+    await expect(timezone).toHaveText(name);
+  }
+  // Berlin skips 02:30 that day. Returning to the saved alias must keep the full timestamp.
+  await selectZone("Europe/Berlin");
+  await expect(
+    form(page).getByRole("button", { name: "Save changes" }),
+  ).toBeDisabled();
+  await selectZone("UTC");
+  await selectZone("US/Eastern");
   await form(page).getByLabel("Title", { exact: true }).fill("Renamed task");
   await form(page).getByRole("button", { name: "Save changes" }).click();
   await expect(detail(page).getByRole("heading")).toHaveText("Renamed task");
