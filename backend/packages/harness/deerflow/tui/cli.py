@@ -391,11 +391,11 @@ def _report_json_error(error_text: str) -> int:
 
 def _run_print(plan: LaunchPlan) -> int:
     _replace_unencodable_stdout()
-    message = _resolve_message(plan)
-    if not message:
-        print("No message provided.", file=sys.stderr)
-        return 2
     try:
+        message = _resolve_message(plan)
+        if not message:
+            print("No message provided.", file=sys.stderr)
+            return 2
         session = _make_session()
         thread_id = session.resolve_thread(plan)
         outcome = _RunOutcome()
@@ -418,11 +418,11 @@ def _run_print(plan: LaunchPlan) -> int:
 
 
 def _run_json(plan: LaunchPlan) -> int:
-    message = _resolve_message(plan)
-    if not message:
-        print("No message provided.", file=sys.stderr)
-        return 2
     try:
+        message = _resolve_message(plan)
+        if not message:
+            print("No message provided.", file=sys.stderr)
+            return 2
         session = _make_session()
         thread_id = session.resolve_thread(plan)
         outcome = _RunOutcome()

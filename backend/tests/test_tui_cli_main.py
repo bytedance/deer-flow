@@ -85,6 +85,19 @@ def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
     assert "No message provided." in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_undecodable_piped_message_reports_a_headless_error(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8"))
+    monkeypatch.setattr(cli, "_make_session", lambda: pytest.fail("invalid input should not start a session"))
+    assert cli.main([mode]) == 1
+    captured = capsys.readouterr()
+    assert "utf-8" in captured.err and "Traceback" not in captured.err
+    if mode == "--json":
+        assert json.loads(captured.out) == {"type": "error", "data": {"message": captured.err.removeprefix("Error: ").strip()}}
+    else:
+        assert captured.out == ""
+
+
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_make_session", _FakeSession)
     rc = cli.main(["--recursion-limit", "250", "--print", "hello"])
