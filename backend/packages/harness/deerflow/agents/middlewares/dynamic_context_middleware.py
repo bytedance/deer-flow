@@ -843,11 +843,16 @@ class DynamicContextMiddleware(AgentMiddleware):
         except Exception:
             logger.debug("Failed to record effective memory context", exc_info=True)
 
-    @override
-    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
+    def assemble_request_context(self, request: ModelRequest) -> tuple[ModelRequest, str | None, str | None]:
+        """Render request-only context without recording delivery or updating state."""
         request, project_block, documents_block = self._assemble_project_request(request)
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
+        return request, project_block, documents_block
+
+    @override
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
+        request, project_block, documents_block = self.assemble_request_context(request)
         # Worker references require the async Gateway runtime to read task snapshots.
         response = handler(request)
         # Record only after the call succeeded: a failed assembly must not
@@ -857,9 +862,7 @@ class DynamicContextMiddleware(AgentMiddleware):
 
     @override
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
-        request, project_block, documents_block = self._assemble_project_request(request)
-        request = self._assemble_client_request(request)
-        request = self._assemble_language_request(request)
+        request, project_block, documents_block = self.assemble_request_context(request)
         request = await assemble_worker_references_request(request, pii_redaction_config=self._pii_redaction_config(), cache=self._worker_reference_cache)
         response = await handler(request)
         self._record_context_event(request.messages, getattr(request, "runtime", None), project_block, documents_block)
