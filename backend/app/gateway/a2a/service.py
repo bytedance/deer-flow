@@ -53,11 +53,11 @@ from app.gateway.deps import get_run_event_store, get_run_manager, get_stream_br
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
+    _TERMINAL_STREAM_MISSING,
     _TERMINAL_STREAM_PRODUCER_EXPIRED,
     _TERMINAL_STREAM_RECOVERED,
     _cleanup_expired_stream_producer,
     _orphan_recovery_observed_after_heartbeat,
-    _terminal_record_stream_missing,
     read_wait_run_result,
     start_run_reporting_reuse,
     wait_for_run_completion,
@@ -308,6 +308,12 @@ def _message_type(message: Any) -> str:
     return str(raw) if raw is not None else ""
 
 
+# Content block types that carry user-visible text. Structured reasoning blocks
+# (``{"type": "reasoning", "text": ...}``) also have a ``text`` field and must
+# not reach clients; untyped legacy blocks stay visible.
+_VISIBLE_TEXT_BLOCK_TYPES = (None, "text", "output_text")
+
+
 def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -316,14 +322,14 @@ def _content_text(content: Any) -> str:
         for block in content:
             if isinstance(block, str):
                 parts.append(block)
-            elif isinstance(block, dict):
+            elif isinstance(block, dict) and block.get("type") in _VISIBLE_TEXT_BLOCK_TYPES:
                 text = block.get("text")
                 if isinstance(text, str):
                     parts.append(text)
                 elif isinstance(block.get("content"), str):
                     parts.append(block["content"])
         return "".join(parts)
-    if isinstance(content, dict):
+    if isinstance(content, dict) and content.get("type") in _VISIBLE_TEXT_BLOCK_TYPES:
         for key in ("text", "content"):
             value = content.get(key)
             if isinstance(value, str):
@@ -445,7 +451,15 @@ async def _read_durable_final_text(request: Request, record: RunRecord) -> str:
 
 
 async def _resolve_task_content(request: Request, record: RunRecord) -> tuple[str, str | None]:
-    """Return ``(final_ai_text, status_message)`` for a run record."""
+    """Return ``(final_ai_text, status_message)`` for a terminal run record.
+
+    An active run returns no content. Reading the journal or the
+    ``last_ai_message`` fallback for it races with completion: the shared
+    record can flip to a terminal status while the read is in flight, and the
+    caller would report a completed task built from the truncated summary.
+    """
+    if not is_terminal_run_status(record.status):
+        return "", None
     result: Any = None
     if record.status in (RunStatus.success, RunStatus.waiting_for_input) and record.final_checkpoint_id and not record.ownership_lost:
         try:
@@ -474,6 +488,27 @@ async def _resolve_task_content(request: Request, record: RunRecord) -> tuple[st
     return final_text, status_message
 
 
+def _stored_user_prompt(record: RunRecord) -> str | None:
+    """Return the complete user prompt stored with the run's admitted input.
+
+    ``first_human_message`` is a journal summary capped at 2,000 characters;
+    the persisted run input keeps the original prompt so task history can
+    restore it for older run records too.
+    """
+    kwargs = record.kwargs if isinstance(record.kwargs, dict) else {}
+    run_input = kwargs.get("input")
+    messages = run_input.get("messages") if isinstance(run_input, dict) else None
+    if not isinstance(messages, list):
+        return None
+    for message in messages:
+        if not isinstance(message, dict) or _message_type(message) not in {"human", "user"}:
+            continue
+        text = _content_text(message.get("content"))
+        if text:
+            return text
+    return None
+
+
 async def _task_response(
     request: Request,
     record: RunRecord,
@@ -481,8 +516,11 @@ async def _task_response(
     user_text: str | None = None,
     history_length: int | None = None,
 ) -> dict[str, Any]:
+    status = record.status
     final_text, status_message = await _resolve_task_content(request, record)
-    artifact_text = final_text if record.status == RunStatus.success else None
+    artifact_text = final_text if status == RunStatus.success else None
+    if user_text is None:
+        user_text = _stored_user_prompt(record)
     history = user_message_history(record, text=user_text, limit=history_length)
     return task_payload(
         record,
@@ -609,15 +647,16 @@ async def _stream_task_events(
                 logger.warning("A2A stream for task %s fell behind the retained bridge buffer", record.run_id)
                 break
             if entry is HEARTBEAT_SENTINEL:
-                if not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
-                    break
+                # Recheck once the subscription goes quiet: the owner can finish
+                # and remove the stream before this subscriber reads anything,
+                # even though its store-only snapshot still says running.
                 completion_reason = await _orphan_recovery_observed_after_heartbeat(
                     record,
                     run_mgr,
                     bridge,
                     check_missing_stream=not stream_entry_seen,
                 )
-                if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
+                if completion_reason in (_TERMINAL_STREAM_MISSING, _TERMINAL_STREAM_RECOVERED) or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                     if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(bridge, record.run_id):
                         expired_heartbeat_seen = False
                         continue

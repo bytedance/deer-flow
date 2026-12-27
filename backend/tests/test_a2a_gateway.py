@@ -426,6 +426,41 @@ def test_tasks_get_respects_history_length() -> None:
 
 
 @pytest.mark.parametrize(
+    "messages",
+    [
+        [{"type": "human", "content": "Original prompt"}],
+        [{"role": "user", "content": "Original prompt"}],
+    ],
+)
+def test_tasks_get_restores_the_original_prompt_from_stored_run_input(messages) -> None:
+    long_prompt = "Summarize the logs: " + "p" * 2500 + " Keep the closing caveat."
+    messages = [{**message, "content": long_prompt} for message in messages]
+    record = _record(
+        kwargs={"input": {"messages": messages}},
+        first_human_message=long_prompt[:2000],
+    )
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("tasks/get", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    history = response.json()["result"]["history"]
+    assert history[0]["parts"] == [{"kind": "text", "text": long_prompt}]
+
+
+def test_tasks_get_falls_back_to_first_human_message_for_older_records() -> None:
+    record = _record(kwargs={}, first_human_message="Legacy summary prompt")
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("tasks/get", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["history"][0]["parts"] == [{"kind": "text", "text": "Legacy summary prompt"}]
+
+
+@pytest.mark.parametrize(
     ("content", "expected"),
     [
         ("<think>private reasoning</think>\nVisible answer.", "Visible answer."),
@@ -452,6 +487,63 @@ def test_tasks_get_applies_visible_answer_rules_to_checkpoint_text(monkeypatch, 
 
     assert response.status_code == 200, response.text
     assert _task_artifact_text(response.json()["result"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ([{"type": "reasoning", "text": "Planning."}, {"type": "text", "text": "Done."}], "Done."),
+        ([{"type": "reasoning", "text": "Planning."}, {"type": "output_text", "text": "Done."}], "Done."),
+        (["Plain ", {"type": "thinking", "text": "Planning."}, "answer."], "Plain answer."),
+        ([{"text": "Untyped legacy block"}], "Untyped legacy block"),
+    ],
+)
+def test_tasks_get_ignores_structured_reasoning_blocks_in_checkpoint_text(monkeypatch, content, expected) -> None:
+    record = _record(final_checkpoint_id="ckpt-1")
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+
+    async def fake_wait_result(request, current):
+        return {
+            "messages": [
+                {"type": "human", "content": "Hello agent"},
+                {"type": "ai", "content": content},
+            ]
+        }
+
+    monkeypatch.setattr(service, "read_wait_run_result", fake_wait_result)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("tasks/get", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    assert _task_artifact_text(response.json()["result"]) == expected
+    assert "Planning." not in response.text
+
+
+def test_message_send_ignores_structured_reasoning_blocks(monkeypatch) -> None:
+    record = _record(status=RunStatus.success, final_checkpoint_id="ckpt-1", last_ai_message="Planning.Done.")
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        return RunStart(record, created=True, reused=False)
+
+    async def fake_wait_result(request, current):
+        return {
+            "messages": [
+                {"type": "human", "content": "Hello agent"},
+                {"type": "ai", "content": [{"type": "reasoning", "text": "Planning."}, {"type": "text", "text": "Done."}]},
+            ]
+        }
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+    monkeypatch.setattr(service, "read_wait_run_result", fake_wait_result)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/send", _send_params()))
+
+    assert response.status_code == 200, response.text
+    assert _task_artifact_text(response.json()["result"]) == "Done."
+    assert "Planning." not in response.text
 
 
 class _StubRunEventStore:
@@ -487,6 +579,24 @@ def test_tasks_get_recovers_full_durable_answer_after_run_record_eviction() -> N
     assert _task_artifact_text(response.json()["result"]) == "A" * 2500
     assert len(event_store.calls) == 2
     assert all(call["user_id"] == USER_ID and call["thread_id"] == THREAD_ID for call in event_store.calls)
+
+
+def test_tasks_get_ignores_structured_reasoning_blocks_in_durable_answer() -> None:
+    blocks = [{"type": "reasoning", "text": "Planning."}, {"type": "text", "text": "Done."}]
+    rows = [
+        {"run_id": RUN_ID, "seq": 1, "event_type": "llm.human.input", "content": {"type": "human", "content": "Hello agent"}, "metadata": {"caller": "lead_agent"}},
+        {"run_id": RUN_ID, "seq": 2, "event_type": "llm.ai.response", "content": {"type": "ai", "content": blocks}, "metadata": {"caller": "lead_agent"}},
+    ]
+    record = _record(status=RunStatus.success, last_ai_message="Planning.Done.", final_checkpoint_id=None)
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+    app.state.run_event_store = _StubRunEventStore(rows)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("tasks/get", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    assert _task_artifact_text(response.json()["result"]) == "Done."
+    assert "Planning." not in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -977,6 +1087,35 @@ def test_message_stream_preserves_literal_think_tags_in_answer(monkeypatch) -> N
     assert results[-1]["status"]["state"] == "completed"
 
 
+def test_message_stream_ignores_structured_reasoning_blocks(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, bridge = _make_app(records={RUN_ID: record})
+    content = [{"type": "reasoning", "text": "Planning."}, {"type": "text", "text": "Done."}]
+
+    async def producer() -> None:
+        await asyncio.sleep(0.05)
+        await bridge.publish(RUN_ID, "messages", [{"type": "AIMessageChunk", "id": "m1", "content": content}, {"id": "m1"}])
+        record.status = RunStatus.success
+        record.last_ai_message = "Done."
+        await bridge.publish_end(RUN_ID)
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        asyncio.get_running_loop().create_task(producer())
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    assert response.status_code == 200, response.text
+    assert "Planning." not in response.text
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Done."]
+    assert results[-1]["status"]["state"] == "completed"
+
+
 class _ProducerLeaseBridge:
     producer_lease_recovery_enabled = True
 
@@ -1060,6 +1199,62 @@ def test_message_stream_keeps_waiting_while_producer_lease_is_active(monkeypatch
     artifacts = [result for result in results if result["kind"] == "artifact-update"]
     assert artifacts[0]["artifact"]["parts"][0]["text"] == "Late"
     assert results[-1]["status"]["state"] == "completed"
+
+
+class _StoreOnlySnapshotRunManager(_FakeRunManager):
+    """First read returns the peer's stale store-only snapshot; later reads see the durable record."""
+
+    def __init__(self, snapshot: RunRecord, refreshed: RunRecord) -> None:
+        super().__init__({refreshed.run_id: refreshed})
+        self.snapshot = snapshot
+        self.refreshed = refreshed
+
+    async def get(self, run_id: str, *, user_id: str | None = None):
+        self.get_calls.append((run_id, user_id))
+        return self.snapshot if len(self.get_calls) == 1 else self.refreshed
+
+
+class _PeerStreamGoneBridge:
+    """Cross-process bridge whose peer finished and removed the stream before the first read."""
+
+    supports_cross_process = True
+
+    async def stream_exists(self, run_id: str) -> bool:
+        return False
+
+    async def subscribe(self, run_id: str, *, last_event_id=None):
+        while True:
+            yield HEARTBEAT_SENTINEL
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_tasks_resubscribe_recovers_when_peer_stream_is_gone_before_first_entry() -> None:
+    import anyio
+    import httpx
+
+    snapshot = _record(status=RunStatus.running, last_ai_message=None, final_checkpoint_id=None, store_only=True)
+    refreshed = _record(status=RunStatus.success, last_ai_message="Recovered answer.", final_checkpoint_id=None)
+    app, _run_manager, _bridge = _make_app()
+    run_manager = _StoreOnlySnapshotRunManager(snapshot, refreshed)
+    app.state.run_manager = run_manager
+    app.state.stream_bridge = _PeerStreamGoneBridge()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        with anyio.fail_after(2):
+            response = await client.post("/api/a2a", json=_rpc("tasks/resubscribe", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    results = [event["result"] for event in _parse_sse(response.text)]
+    assert results[0]["kind"] == "task"
+    assert results[0]["status"]["state"] == "working"
+    assert "artifacts" not in results[0]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Recovered answer."]
+    assert results[-1]["kind"] == "status-update"
+    assert results[-1]["status"]["state"] == "completed"
+    assert results[-1]["final"] is True
+    assert len(run_manager.get_calls) >= 2
 
 
 def test_tasks_resubscribe_streams_existing_active_task(monkeypatch) -> None:

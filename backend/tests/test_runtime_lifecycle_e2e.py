@@ -85,7 +85,7 @@ class _ScriptedAgent:
         controller: _RunController,
         *,
         title: str,
-        answer: str,
+        answer: str | list[dict[str, Any]],
         block_after_first_chunk: bool = False,
         block_before_checkpoint: bool = False,
         write_title: bool = True,
@@ -1813,11 +1813,12 @@ def test_a2a_message_send_runs_agent_and_tasks_get_returns_artifact(isolated_app
 
 
 def test_a2a_evicted_run_keeps_full_answer_after_followup_turn(isolated_app):
-    """After eviction, tasks/get and a retried message/send recover the full durable answer."""
+    """After eviction, tasks/get and a retried message/send recover the full durable answer and prompt."""
     from starlette.testclient import TestClient
 
     controller = _RunController()
     long_answer = "A2A full answer: " + "x" * 2600
+    long_prompt = "A2A first turn prompt: " + "p" * 2500 + " Keep the closing instruction."
     factory = _make_agent_factory(controller, title="A2A Eviction", answer=long_answer)
 
     with (
@@ -1846,12 +1847,17 @@ def test_a2a_evicted_run_keeps_full_answer_after_followup_turn(isolated_app):
                 headers=headers,
             )
 
-        first = send("a2a-evict-msg-1", "First turn prompt")
+        first = send("a2a-evict-msg-1", long_prompt)
         assert first.status_code == 200, first.text
         first_task = first.json()["result"]
         assert first_task["status"]["state"] == "completed"
         assert first_task["artifacts"][0]["parts"][0]["text"] == long_answer
+        assert first_task["history"][0]["parts"] == [{"kind": "text", "text": long_prompt}]
         first_task_id = first_task["id"]
+
+        fetched_before_eviction = get_task(first_task_id)
+        assert fetched_before_eviction.status_code == 200, fetched_before_eviction.text
+        assert fetched_before_eviction.json()["result"]["history"][0]["parts"] == [{"kind": "text", "text": long_prompt}]
 
         second = send("a2a-evict-msg-2", "Second turn prompt")
         assert second.status_code == 200, second.text
@@ -1866,13 +1872,15 @@ def test_a2a_evicted_run_keeps_full_answer_after_followup_turn(isolated_app):
         fetched_task = fetched.json()["result"]
         assert fetched_task["status"]["state"] == "completed"
         assert fetched_task["artifacts"][0]["parts"][0]["text"] == long_answer
+        assert fetched_task["history"][0]["parts"] == [{"kind": "text", "text": long_prompt}]
 
-        retried = send("a2a-evict-msg-1", "First turn prompt")
+        retried = send("a2a-evict-msg-1", long_prompt)
         assert retried.status_code == 200, retried.text
         retried_task = retried.json()["result"]
         assert retried_task["id"] == first_task_id
         assert retried_task["status"]["state"] == "completed"
         assert retried_task["artifacts"][0]["parts"][0]["text"] == long_answer
+        assert retried_task["history"][0]["parts"] == [{"kind": "text", "text": long_prompt}]
 
 
 def test_a2a_nonblocking_send_returns_task_id_before_agent_released(isolated_app):
@@ -1927,3 +1935,145 @@ def test_a2a_nonblocking_send_returns_task_id_before_agent_released(isolated_app
             assert time.monotonic() < deadline, result
             time.sleep(0.05)
         assert result["artifacts"][0]["parts"][0]["text"] == "Released answer."
+
+
+def test_a2a_reasoning_blocks_never_reach_task_answers(isolated_app):
+    """Structured reasoning blocks are excluded from message/send and tasks/get, before and after eviction."""
+    from starlette.testclient import TestClient
+
+    controller = _RunController()
+    answer_blocks = [{"type": "reasoning", "text": "Planning."}, {"type": "text", "text": "Done."}]
+    factory = _make_agent_factory(controller, title="A2A Reasoning", answer=answer_blocks)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        TestClient(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email="a2a-reasoning-e2e@example.com")
+        headers = {"X-CSRF-Token": csrf_token}
+
+        def send(message_id: str, text: str):
+            params = {
+                "message": {
+                    "kind": "message",
+                    "messageId": message_id,
+                    "role": "user",
+                    "contextId": "a2a-thread-reasoning",
+                    "parts": [{"kind": "text", "text": text}],
+                }
+            }
+            return client.post("/api/a2a", json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": params}, headers=headers)
+
+        def get_task(task_id: str):
+            return client.post(
+                "/api/a2a",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"id": task_id}},
+                headers=headers,
+            )
+
+        sent = send("a2a-reasoning-msg-1", "Answer with reasoning blocks")
+        assert sent.status_code == 200, sent.text
+        sent_task = sent.json()["result"]
+        assert sent_task["status"]["state"] == "completed"
+        assert sent_task["artifacts"][0]["parts"] == [{"kind": "text", "text": "Done."}]
+        assert "Planning." not in sent.text
+        task_id = sent_task["id"]
+
+        fetched = get_task(task_id)
+        assert fetched.status_code == 200, fetched.text
+        assert fetched.json()["result"]["artifacts"][0]["parts"] == [{"kind": "text", "text": "Done."}]
+        assert "Planning." not in fetched.text
+
+        followup = send("a2a-reasoning-msg-2", "Second turn")
+        assert followup.status_code == 200, followup.text
+        client.portal.call(partial(isolated_app.state.run_manager.cleanup, task_id, delay=0))
+
+        evicted = get_task(task_id)
+        assert evicted.status_code == 200, evicted.text
+        evicted_task = evicted.json()["result"]
+        assert evicted_task["status"]["state"] == "completed"
+        assert evicted_task["artifacts"][0]["parts"] == [{"kind": "text", "text": "Done."}]
+        assert "Planning." not in evicted.text
+
+
+def test_a2a_tasks_get_returns_a_consistent_snapshot_while_run_completes(isolated_app):
+    """An active tasks/get never reports completed with the truncated summary when the run finishes mid-read."""
+    from starlette.testclient import TestClient
+
+    controller = _RunController()
+    long_answer = "A2A complete answer: " + "z" * 2600
+    factory = _make_agent_factory(
+        controller,
+        title="A2A Consistent Snapshot",
+        answer=long_answer,
+        block_before_checkpoint=True,
+    )
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        TestClient(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email="a2a-snapshot-race-e2e@example.com")
+        headers = {"X-CSRF-Token": csrf_token}
+        params = {
+            "message": {
+                "kind": "message",
+                "messageId": "a2a-snapshot-race-1",
+                "role": "user",
+                "contextId": "a2a-thread-snapshot-race",
+                "parts": [{"kind": "text", "text": "Start without waiting"}],
+            },
+            "configuration": {"blocking": False},
+        }
+        started = client.post("/api/a2a", json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": params}, headers=headers)
+        assert started.status_code == 200, started.text
+        started_task = started.json()["result"]
+        task_id = started_task["id"]
+        assert started_task["status"]["state"] in {"submitted", "working"}
+        assert controller.started.wait(5), "fake agent did not start"
+
+        event_store = isolated_app.state.run_event_store
+        journal_reads = 0
+
+        async def complete_run_during_journal_read(*args, **kwargs):
+            nonlocal journal_reads
+            journal_reads += 1
+            # Finish the run while the (now stale) journal read is in flight;
+            # the read itself saw no rows.
+            controller.release.set()
+            deadline = time.monotonic() + 5
+            while True:
+                record = await isolated_app.state.run_manager.get(task_id)
+                if record is not None and record.status.value == "success":
+                    return []
+                assert time.monotonic() < deadline, "run did not complete"
+                await asyncio.sleep(0.02)
+
+        with patch.object(event_store, "list_messages_by_run", complete_run_during_journal_read):
+            active = client.post(
+                "/api/a2a",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"id": task_id}},
+                headers=headers,
+            )
+
+        assert active.status_code == 200, active.text
+        active_task = active.json()["result"]
+        assert active_task["status"]["state"] in {"submitted", "working"}
+        assert "artifacts" not in active_task
+        assert journal_reads == 0
+
+        controller.release.set()
+        deadline = time.monotonic() + 5
+        while True:
+            fetched = client.post(
+                "/api/a2a",
+                json={"jsonrpc": "2.0", "id": 3, "method": "tasks/get", "params": {"id": task_id}},
+                headers=headers,
+            )
+            assert fetched.status_code == 200, fetched.text
+            completed_task = fetched.json()["result"]
+            if completed_task["status"]["state"] == "completed":
+                break
+            assert time.monotonic() < deadline, completed_task
+            time.sleep(0.02)
+        assert completed_task["artifacts"][0]["parts"][0]["text"] == long_answer

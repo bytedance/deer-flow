@@ -186,10 +186,10 @@ curl -N http://localhost:2026/api/a2a \
 If the task is already terminal when the stream starts, the response is a single
 `Task` event. If a stream falls behind the Gateway's retained event buffer, it
 ends without a final event; call `tasks/get` for the durable task state. When a
-worker dies before publishing the stream end marker, the stream detects the
-expired producer lease, refreshes the run, and emits the final status. A client
-disconnect does not cancel the run (`on_disconnect` is `continue`); cancel
-explicitly with `tasks/cancel`.
+worker dies before publishing the stream end marker, or the run finishes and its
+stream is cleaned up before this subscriber reads anything, the stream refreshes
+the run and emits the final status. A client disconnect does not cancel the run
+(`on_disconnect` is `continue`); cancel explicitly with `tasks/cancel`.
 
 `tasks/resubscribe` joins an existing task's stream using the same event shapes.
 
@@ -207,6 +207,12 @@ explicitly with `tasks/cancel`.
 task that is already completed or failed returns `-32002` Task not cancelable;
 cancelling an already-cancelled task returns the canceled task. `historyLength:
 0` omits the task history.
+
+`tasks/get` on an active task returns its current status snapshot (`submitted`
+or `working`) without reading final text. Poll again to observe completion; the
+response that first reports `completed` carries the complete final answer. The
+task history repeats the complete original user message from the admitted run
+input.
 
 Run states map to A2A task states as follows:
 
@@ -230,8 +236,9 @@ Run states map to A2A task states as follows:
   conversation history; it starts a new task/run.
 - The response artifact contains the final assistant text, not generated files
   or workspace artifacts. Use the native thread APIs to download files. Leading
-  `<think>` reasoning blocks are removed while literal tags inside the answer
-  stay intact.
+  `<think>` reasoning blocks and structured reasoning content blocks (such as
+  `{"type": "reasoning", "text": ...}`) are excluded; only visible text blocks
+  are returned, while literal tags inside the answer stay intact.
 - `tasks/get` and `message/send` keep returning the complete final answer from
   durable run messages after the run record is evicted from memory.
 - A run waiting for input is reported as `input-required`; answer it through the
