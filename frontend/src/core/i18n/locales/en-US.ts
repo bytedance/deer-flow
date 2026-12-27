@@ -169,6 +169,8 @@ export const enUS: Translations = {
     message: "Message this Bot…",
     send: "Send",
     waiting: "Waiting for a reply…",
+    partialReply:
+      "Showing the latest part. The full reply will appear when saved.",
     empty: "Send a message to start this Bot.",
     blocked:
       "This Bot is paused by an error. Check Bot Host before continuing.",

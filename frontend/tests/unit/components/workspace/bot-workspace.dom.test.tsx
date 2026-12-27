@@ -1,6 +1,7 @@
 import { afterEach, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -10,6 +11,7 @@ import {
 
 import { BotHandoff } from "@/components/workspace/bots/bot-handoff";
 import { BotWorkspace } from "@/components/workspace/bots/bot-workspace";
+import { getAPIClient } from "@/core/api/api-client";
 import { enUS } from "@/core/i18n/locales/en-US";
 
 const navigation = rs.hoisted(() => ({
@@ -488,14 +490,38 @@ test("blocked cleanup offers retry without loading conversation or settings", as
   expect(screen.getByText(enUS.bots.remove)).toBeTruthy();
 });
 
-test("Bot joins use only the current desk identity and abort on switch", async () => {
+test("Classic → Bot A → Bot B → Classic keeps streams and credentials isolated", async () => {
   const second = { ...bot, bot: "bot-2", route: "desk-2" };
   const client = new QueryClient();
   const signals: AbortSignal[] = [];
   const bodies: unknown[] = [];
   const unexpected: string[] = [];
+  const classic = getAPIClient({ kind: "classic" });
+  const classicReads: Array<RequestCredentials | undefined> = [];
+  async function readClassic() {
+    const client = getAPIClient({ kind: "classic" });
+    expect(client).toBe(classic);
+    const events: unknown[] = [];
+    for await (const event of client.runs.joinStream("bot-bot-1", "run-1")) {
+      events.push(event.data);
+    }
+    expect(events).toEqual(["classic only", null]);
+  }
   let settled = false;
   globalThis.fetch = async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    if (path.startsWith("/api/langgraph/threads/bot-bot-1/runs/run-1")) {
+      classicReads.push(options?.credentials);
+      return path.endsWith("/stream")
+        ? new Response(
+            'event: custom\ndata: "classic only"\n\nevent: end\ndata: null\n\n',
+            {
+              headers: { "Content-Type": "text/event-stream" },
+            },
+          )
+        : Response.json({ status: "running" });
+    }
+    expect(options?.credentials).toBe("omit");
     if (input === url + "/bots") return Response.json([bot, second]);
     const request = JSON.parse(String(options?.body)) as { bot: string };
     bodies.push(request);
@@ -545,6 +571,7 @@ test("Bot joins use only the current desk identity and abort on switch", async (
       </QueryClientProvider>
     );
   };
+  await readClassic();
   const view = render(desk(bot.bot));
   await screen.findByText("bot-1 partial");
   view.rerender(desk(second.bot));
@@ -566,8 +593,128 @@ test("Bot joins use only the current desk identity and abort on switch", async (
   expect(screen.queryByText("bot-2 partial")).toBeNull();
   expect(signals[1]?.aborted).toBe(true);
   expect(signals).toHaveLength(2);
+  view.unmount();
+  await readClassic();
+  expect(classicReads).toEqual(Array(4).fill("include"));
   expect(unexpected).toEqual([]);
 });
+
+test("a dropped stream replays without duplicates and follows only a pinned timeline", async () => {
+  let push!: (text: string) => void;
+  let settled = false;
+  const joins: string[] = [];
+  globalThis.fetch = async (input, options) => {
+    if (input === url + "/bots") return Response.json([bot]);
+    if (input === url + "/history")
+      return Response.json([
+        {
+          seq: 1,
+          text: "hello",
+          run_id: "run-1",
+          reply: settled ? "complete" : null,
+        },
+      ]);
+    joins.push(String(input));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const emit = (event: string, data: unknown) => {
+          controller.enqueue(
+            new TextEncoder().encode(
+              "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n",
+            ),
+          );
+        };
+        const partial = joins.length > 1;
+        emit("metadata", { partial });
+        push = (content) =>
+          emit("messages", [
+            { type: "AIMessageChunk", id: "run-1-0", content },
+            { partial },
+          ]);
+        push("start");
+        if (!partial) controller.close();
+        else
+          options!.signal!.addEventListener("abort", () => controller.close(), {
+            once: true,
+          });
+      },
+    });
+    return new Response(stream, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+  const client = workspace("bot=bot-1");
+  await screen.findByText(enUS.bots.partialReply, {}, { timeout: 3000 });
+  const panel = screen
+    .getByText("start")
+    .closest<HTMLDivElement>("[aria-live]")!;
+  let height = 1000;
+  Object.defineProperties(panel, {
+    scrollHeight: { get: () => height },
+    clientHeight: { value: 300 },
+  });
+  push(" more");
+  await screen.findByText("start more");
+  await waitFor(() => expect(panel.scrollTop).toBe(1000));
+  panel.scrollTop = 100;
+  fireEvent.scroll(panel);
+  height = 1300;
+  push(" words");
+  await screen.findByText("start more words");
+  expect(panel.scrollTop).toBe(100);
+  panel.scrollTop = 1000;
+  fireEvent.scroll(panel);
+  height = 1600;
+  push(" here");
+  await waitFor(() => expect(panel.scrollTop).toBe(1600));
+  settled = true;
+  await client.invalidateQueries({
+    queryKey: ["bot-history", url, bot.bot, bot.route],
+  });
+  await screen.findByText("complete");
+  expect(screen.queryByText(enUS.bots.partialReply)).toBeNull();
+  expect(joins).toEqual([url + "/stream", url + "/stream"]);
+});
+
+test.each([409, 200])(
+  "joins are bounded and never repeated after end (%s)",
+  async (status) => {
+    const calls: string[] = [];
+    globalThis.fetch = async (input) => {
+      if (input === url + "/bots") return Response.json([bot]);
+      if (input === url + "/history")
+        return Response.json([
+          { seq: 1, text: "hello", run_id: "run-1", reply: null },
+        ]);
+      calls.push(String(input));
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode("event: end\ndata: null\n\n"),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+    rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      workspace("bot=bot-1");
+      for (let step = 0; step < 12; step++) {
+        await act(() => rs.advanceTimersByTimeAsync(3000));
+      }
+      expect(calls).toEqual(
+        Array(status === 200 ? 1 : 4).fill(url + "/stream"),
+      );
+    } finally {
+      cleanup();
+      rs.useRealTimers();
+    }
+  },
+);
 
 test("a stale Bot join falls back to durable history without creating a Run", async () => {
   const calls: string[] = [];

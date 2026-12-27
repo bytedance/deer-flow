@@ -131,6 +131,7 @@ export interface Translations {
     message: string;
     send: string;
     waiting: string;
+    partialReply: string;
     empty: string;
     blocked: string;
     sleeping: string;

@@ -151,6 +151,7 @@ export const zhCN: Translations = {
     message: "给这个 Bot 发消息…",
     send: "发送",
     waiting: "等待回复…",
+    partialReply: "当前仅显示最新片段，保存后将显示完整回复。",
     empty: "发送第一条消息，唤醒这个 Bot。",
     blocked: "此 Bot 因错误暂停，请检查 Bot Host。",
     sleeping: "休眠中",

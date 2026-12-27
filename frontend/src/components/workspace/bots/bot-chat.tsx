@@ -2,7 +2,7 @@ import { useStream } from "@langchain/langgraph-sdk/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription } from "@/components/ui/empty";
@@ -72,11 +72,33 @@ function RetryQueue({ url, bot }: { url: string; bot: Bot }) {
 
 type BotRun = Extract<ChatTransportScope, { kind: "bot" }>;
 
-function StreamingReply({ scope }: { scope: BotRun }) {
+type ReplyProps = { scope: BotRun; follow: () => void };
+
+function StreamingReply(props: ReplyProps) {
+  const [attempt, setAttempt] = useState(0);
+  return (
+    <StreamAttempt
+      key={attempt}
+      {...props}
+      attempt={attempt}
+      setAttempt={setAttempt}
+    />
+  );
+}
+
+function StreamAttempt({
+  scope,
+  follow,
+  attempt,
+  setAttempt,
+}: ReplyProps & { attempt: number; setAttempt: (next: number) => void }) {
   const {
     t: { bots },
   } = useI18n();
   const cache = useQueryClient();
+  const [partial, setPartial] = useState(false);
+  const [disconnected, setDisconnected] = useState(false);
+  const ended = useRef(false);
   const [client] = useState(() => getAPIClient(scope));
   const stream = useStream({
     client,
@@ -84,6 +106,7 @@ function StreamingReply({ scope }: { scope: BotRun }) {
     threadId: "bot-" + scope.bot,
     throttle: true,
     reconnectOnMount: false,
+    onError: () => setDisconnected(true),
     thread: {
       data: [],
       isLoading: false,
@@ -92,6 +115,7 @@ function StreamingReply({ scope }: { scope: BotRun }) {
         await cache.invalidateQueries({
           queryKey: ["bot-history", scope.apiUrl, scope.bot, scope.route],
         });
+        if (!ended.current) setDisconnected(true);
         return [];
       },
     },
@@ -103,6 +127,16 @@ function StreamingReply({ scope }: { scope: BotRun }) {
       void joinStream(scope.runId, undefined, {
         streamMode: "messages-tuple",
         filter: ({ event, data }) => {
+          if (event === "end") ended.current = true;
+          if (
+            event === "metadata" &&
+            data &&
+            typeof data === "object" &&
+            "partial" in data &&
+            data.partial === true
+          ) {
+            setPartial(true);
+          }
           if (event !== "messages" || !Array.isArray(data)) return false;
           const message: unknown = data[0];
           return (
@@ -118,15 +152,34 @@ function StreamingReply({ scope }: { scope: BotRun }) {
             typeof message.content === "string"
           );
         },
-      });
+      }).catch(() => setDisconnected(true));
     }, 0);
     return () => {
       window.clearTimeout(timer);
       void stop();
     };
   }, [scope.runId]);
+  useEffect(() => {
+    if (!disconnected || ended.current || attempt >= 3) return;
+    const timer = window.setTimeout(
+      () => setAttempt(attempt + 1),
+      500 * 2 ** attempt,
+    );
+    return () => window.clearTimeout(timer);
+  }, [attempt, disconnected, setAttempt]);
   const text = stream.messages.at(-1)?.content;
-  return typeof text === "string" && text ? text : bots.waiting;
+  useEffect(follow, [follow, partial, text]);
+  if (typeof text !== "string" || !text) return bots.waiting;
+  return (
+    <>
+      {partial && (
+        <span className="text-muted-foreground block text-sm">
+          {bots.partialReply}
+        </span>
+      )}
+      {text}
+    </>
+  );
 }
 
 export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
@@ -150,11 +203,12 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
       sendMessage(url, bot, id, text),
     retry: false,
   });
-  const latest = messages.data?.at(-1);
-  useEffect(() => {
+  const pinned = useRef(true);
+  const follow = useCallback(() => {
     const panel = timeline.current;
-    if (panel) panel.scrollTop = panel.scrollHeight;
-  }, [latest?.seq, latest?.reply]);
+    if (panel && pinned.current) panel.scrollTop = panel.scrollHeight;
+  }, []);
+  useEffect(follow, [follow, messages.data]);
   const blocked = bot.phase === "blocked";
   return (
     <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 pb-5">
@@ -179,6 +233,10 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
       </div>
       <div
         ref={timeline}
+        onScroll={({ currentTarget: panel }) => {
+          pinned.current =
+            panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 24;
+        }}
         className="min-h-0 flex-1 space-y-5 overflow-y-auto"
         aria-live="polite"
       >
@@ -206,6 +264,7 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
                 (turn.run_id && !blocked ? (
                   <StreamingReply
                     key={turn.run_id}
+                    follow={follow}
                     scope={{
                       kind: "bot",
                       apiUrl: url,
@@ -248,6 +307,7 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
             { id, text },
             {
               onSuccess: () => {
+                pinned.current = true;
                 setDraft("");
                 void messages.refetch();
               },
