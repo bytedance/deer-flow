@@ -3,6 +3,7 @@
 import json
 import os
 import select
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -24,11 +25,12 @@ RESULT = {
     "evidence": ["The old help line changed."],
     "next_step": "Confirm the documented command.",
 }
-AMBIENT_CREDENTIALS = {
+EXCLUDED_ENV = {
     name: "SENSITIVE-MARKER"
     for name in (
         "GH_TOKEN",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
         "ANTHROPIC_API_KEY",
         "AWS_ACCESS_KEY_ID",
         "CODEX_API_KEY",
@@ -72,21 +74,30 @@ class TestPrTriageScript(TestCase):
         self.assertIn("--timeout must be positive", run.stderr)
         self.assertEqual(run.stdout, "")
 
-    def test_resolves_relative_path_before_changing_directory(self):
+    def test_rejects_non_utf8_snapshot_text_before_cli_lookup(self):
+        invalid_text = b"\xff".decode("utf-8", errors="surrogateescape")
+        for field in ("title", "diff"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_inputs(root, None, {**SNAPSHOT, field: invalid_text})
+                run = self._invoke(root, timeout="5")
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertEqual(json.loads(run.stdout)["status"], "invalid_input")
+
+    def test_resolves_launcher_and_codex_home_before_changing_directory(self):
         with tempfile.TemporaryDirectory(prefix="deerflow triage ") as directory:
             root = Path(directory)
-            self._write_inputs(root, f"p.write_text({json.dumps(RESULT)!r}, encoding='utf-8')")
-            run = subprocess.run(
-                self._command(root, "5"),
-                cwd=root,
-                env={**self._environment(root), "PATH": "."},
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
+            home = root / "user"
+            home.mkdir()
+            self._write_inputs(
+                root,
+                f"assert Path(os.environ['CODEX_HOME']).samefile({str(home)!r})\np.write_text({json.dumps(RESULT)!r}, encoding='utf-8')",
             )
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertEqual(json.loads(run.stdout)["analysis"], RESULT)
+            for codex_home in (str(home), "./user"):
+                with self.subTest(codex_home=codex_home):
+                    run = self._invoke(root, timeout="5", PATH=".", CODEX_HOME=codex_home)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(json.loads(run.stdout)["analysis"], RESULT)
 
     @skipUnless(os.name == "posix", "POSIX FIFO and process group required")
     def test_timeout_stops_launcher_child(self):
@@ -134,7 +145,7 @@ class TestPrTriageScript(TestCase):
         result_json = json.dumps(RESULT)
         cases = {
             "ok": valid_result,
-            "clean_env": f"assert not ({set(AMBIENT_CREDENTIALS)!r} & os.environ.keys()); assert os.environ['CODEX_HOME']; {valid_result}",
+            "clean_env": f"assert not ({set(EXCLUDED_ENV)!r} & os.environ.keys()); assert os.environ['CODEX_HOME']; {valid_result}",
             "quota": f"if '--json' not in sys.argv:\n    sys.exit(2)\nprint({json.dumps(quota)!r}); sys.exit(1)",
             "quota_before_bad_request": f"print({json.dumps(quota)!r}); print({json.dumps(bad_request)!r}); sys.exit(1)",
             "quota_before_malformed_failure": f"print({json.dumps(quota)!r}); print({json.dumps(malformed_failure)!r}); sys.exit(1)",
@@ -168,9 +179,8 @@ class TestPrTriageScript(TestCase):
         (root / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
         if fake_body is None:
             return
-        fake = root / ("fake_codex.py" if os.name == "nt" else "codex")
+        fake = root / "fake_codex.py"
         fake.write_text(
-            f"#!{sys.executable}\n"
             "import os, subprocess, sys, time\n"
             "from pathlib import Path\n"
             "assert 'GH_TOKEN' not in os.environ\n"
@@ -188,7 +198,12 @@ class TestPrTriageScript(TestCase):
                 encoding="mbcs",
             )
         else:
-            fake.chmod(0o700)
+            launcher = root / "codex"
+            launcher.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fake))} "$@"\n',
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
 
     def _command(self, root, timeout):
         script = root / SCRIPT.name
@@ -204,16 +219,17 @@ class TestPrTriageScript(TestCase):
     def _environment(self, root):
         return {
             **os.environ,
-            **AMBIENT_CREDENTIALS,
+            **EXCLUDED_ENV,
             "PATH": str(root),
             "HOME": str(root),
             "CODEX_HOME": str(root / ".codex"),
         }
 
-    def _invoke(self, root, timeout):
+    def _invoke(self, root, timeout, **env):
         return subprocess.run(
             self._command(root, timeout),
-            env=self._environment(root),
+            cwd=root,
+            env={**self._environment(root), **env},
             capture_output=True,
             text=True,
             timeout=8,

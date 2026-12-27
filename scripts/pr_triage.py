@@ -98,6 +98,12 @@ def read_snapshot(path: Path) -> dict:
         or not diff.strip()
     ):
         raise ValueError("snapshot requires repository, number, full head_sha, title and diff")
+    # JSON escapes can represent lone surrogates even in a valid UTF-8 file.
+    try:
+        title.encode("utf-8")
+        diff.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("snapshot title and diff must be valid UTF-8") from error
     return {"repository": repository, "number": number, "head_sha": sha, "title": title, "diff": diff}
 
 
@@ -187,6 +193,8 @@ def analyze(snapshot: dict, timeout: int) -> tuple[str, dict | str]:
     # the Codex process. Saved login state is available via HOME or CODEX_HOME.
     env = {key: value for key, value in os.environ.items() if key in CODEX_ENV_KEYS}
     # Resolve before changing cwd, including npm's codex.cmd via Windows PATHEXT.
+    if env.get("CODEX_HOME"):
+        env["CODEX_HOME"] = str(Path(env["CODEX_HOME"]).absolute())
     launcher = shutil.which("codex", path=env.get("PATH", ""))
     if launcher is None:
         return "unavailable", "Codex CLI was not found"
