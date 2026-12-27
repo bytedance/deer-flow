@@ -2296,6 +2296,10 @@ class SubagentExecutor:
                 # fallback carries no tool_calls, so no guard hard-stop can have
                 # co-occurred on the FAILED branch anyway.
                 stop_reason = self._consume_guard_stop_reason()
+                if direct_results is not None and stop_reason == "time_capped":
+                    # The notice asked for an early report, but a direct-return
+                    # tool delivered the complete answer instead.
+                    stop_reason = None
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,
