@@ -173,6 +173,23 @@ def test_tree_does_not_guess_another_branch(monkeypatch, fallback_client):
     assert asked == ["/repos/owner/repo/git/trees/HEAD"]
 
 
+def test_tree_keeps_each_name_on_one_line(fallback_client):
+    client, _ = fallback_client
+    tree = [
+        {"path": "src\r\nv2", "type": "tree"},
+        {"path": "src\r\nv2/note\nREADME.md", "type": "blob"},
+        {"path": r"note\nREADME.md", "type": "blob"},
+        {"path": "文档 guide.md", "type": "blob"},
+    ]
+
+    assert client.format_tree({"tree": tree}).splitlines() == [
+        r"'src\r\nv2'/",
+        r"  'note\nREADME.md'",
+        r"'note\\nREADME.md'",
+        "文档 guide.md",
+    ]
+
+
 @pytest.mark.parametrize("truncated", [False, True])
 def test_tree_reports_upstream_truncation(fallback_client, truncated):
     client, _ = fallback_client

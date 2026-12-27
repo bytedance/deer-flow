@@ -5,7 +5,7 @@ from __future__ import annotations
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from deerflow.agents.human_input import read_human_input_response
-from deerflow.utils.messages import UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import UNTRUSTED_INPUT_KEY, is_synthetic_hint_message
 
 _SUMMARY_MESSAGE_NAME = "summary"
 
@@ -18,7 +18,7 @@ def is_genuine_user_message(message: object) -> bool:
     """
     if not isinstance(message, HumanMessage):
         return False
-    if message.name == _SUMMARY_MESSAGE_NAME:
+    if message.name == _SUMMARY_MESSAGE_NAME or is_synthetic_hint_message(message):
         return False
     if message.additional_kwargs.get("hide_from_ui") and read_human_input_response(message.additional_kwargs) is None:
         return False

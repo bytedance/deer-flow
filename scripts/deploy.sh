@@ -6,9 +6,11 @@
 #   deploy.sh                    — build + start
 #   deploy.sh build              — build all images (mode-agnostic)
 #   deploy.sh start              — start from pre-built images
+#   deploy.sh start-nightly      — pull and start upstream nightly images
 #   deploy.sh down               — stop and remove containers
 #
 # Sandbox mode (local / aio / provisioner) is auto-detected from config.yaml.
+# Set DEER_FLOW_COMPOSE_POSTGRES=1 in the deployment env file to include PostgreSQL.
 #
 # Examples:
 #   deploy.sh                    # build + start
@@ -21,11 +23,11 @@
 set -e
 
 case "${1:-}" in
-    build|start|down)
+    build|start|start-nightly|down)
         CMD="$1"
         if [ -n "${2:-}" ]; then
             echo "Unknown argument: $2"
-            echo "Usage: deploy.sh [build|start|down]"
+            echo "Usage: deploy.sh [build|start|start-nightly|down]"
             exit 1
         fi
         ;;
@@ -34,7 +36,7 @@ case "${1:-}" in
         ;;
     *)
         echo "Unknown argument: $1"
-        echo "Usage: deploy.sh [build|start|down]"
+        echo "Usage: deploy.sh [build|start|start-nightly|down]"
         exit 1
         ;;
 esac
@@ -57,11 +59,15 @@ if [ -n "$ENV_FILE_SELECTOR" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ]
 fi
 export DEER_FLOW_COMPOSE_ENV_FILE="$ENV_FILE"
 DOCKER_DIR="$REPO_ROOT/docker"
+source "$REPO_ROOT/scripts/compose-dotenv.sh"
 COMPOSE_ENV_FILE_ARGS=()
 if [ -f "$ENV_FILE" ]; then
     COMPOSE_ENV_FILE_ARGS=(--env-file "$ENV_FILE")
 fi
 COMPOSE_CMD=(docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" -p deer-flow -f "$DOCKER_DIR/docker-compose.yaml")
+if [ "$CMD" = "start-nightly" ]; then
+    COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.nightly.yaml")
+fi
 
 load_uv_extras_from_dotenv() {
     local line=""
@@ -87,13 +93,12 @@ load_uv_extras_from_dotenv() {
 load_uv_extras_from_dotenv
 
 # Read one key from $ENV_FILE the way compose --env-file interpolates it, so the
-# final summary reports the values the stack actually came up with. The shell
-# does not source $ENV_FILE, so reading these from the environment alone would
-# report "loopback only" for a stack that .env exposed to the network.
+# socket preflight and the final summary use the values the stack actually came
+# up with. The shell does not source $ENV_FILE, so reading these from the
+# environment alone would report "loopback only" for a stack that .env exposed
+# to the network. Compose does the parsing (inline comments, quotes, ${VAR}).
 read_dotenv_value() {
     local key="$1"
-    local line=""
-    local value=""
 
     # An exported shell variable wins, matching compose precedence.
     if [ -n "${!key+x}" ]; then
@@ -101,20 +106,12 @@ read_dotenv_value() {
         return 0
     fi
 
-    [ -f "$ENV_FILE" ] || return 0
+    # A dotenv entry spells out its key, so a file that never names the key
+    # cannot set it, and the common case needs no Compose call.
+    [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE" || return 0
 
-    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$ENV_FILE" | tail -n 1 || true)"
-    [ -n "$line" ] || return 0
-
-    value="${line#*=}"
-    value="${value%$'\r'}"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    case "$value" in
-        \"*\") value="${value#\"}"; value="${value%\"}" ;;
-        \'*\') value="${value#\'}"; value="${value%\'}" ;;
-    esac
-    printf '%s' "$value"
+    compose_dotenv_path "$key"
+    printf '%s' "$_DOTENV_PATH"
 }
 
 # ── Colors ────────────────────────────────────────────────────────────────────
@@ -147,18 +144,11 @@ NC='\033[0m'
 compose_dotenv_path() {
     local key="$1"
     local dollar='$'
-    local rendered=""
     local rest=""
     local char=""
     local code=""
 
-    if ! rendered="$(printf 'services:\n  probe:\n    image: scratch\n    environment:\n      DEER_FLOW_PROBE_VALUE: ${%s}\n' "$key" \
-        | docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
-        echo -e "${RED}✗ docker compose could not resolve $key from the environment and $ENV_FILE:${NC}" >&2
-        printf '%s\n' "$rendered" >&2
-        exit 1
-    fi
-    rest="$(printf '%s\n' "$rendered" | sed -n 's/^[[:space:]]*"DEER_FLOW_PROBE_VALUE": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)"
+    rest="$(compose_dotenv_json_value "$key" "$ENV_FILE" docker compose)" || exit 1
     rest="${rest//"$dollar$dollar"/$dollar}"
 
     _DOTENV_PATH=""
@@ -204,6 +194,16 @@ compose_dotenv_path() {
     _DOTENV_PATH+="$rest"
 }
 
+if [ "$CMD" = "down" ]; then
+    # Stop the project's bundled service even if its opt-in env file is gone.
+    compose_postgres=1
+else
+    compose_postgres="$(compose_postgres_mode "$ENV_FILE" docker compose)"
+fi
+if [ "$compose_postgres" = "1" ]; then
+    COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml")
+fi
+
 resolve_runtime_path() {
     local key="$1"
     local value="${!1:-}"
@@ -234,6 +234,7 @@ if [ "$CMD" = "down" ]; then
     # mounts are unavailable. The placeholders are only for interpolation.
     export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
     export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
+    export DEER_FLOW_POSTGRES_PASSWORD=placeholder
     "${COMPOSE_CMD[@]}" down
     exit 0
 fi
@@ -460,7 +461,7 @@ fi
 # adds the --extra prefix itself. Convert the detector's uv flag string
 # ("--extra postgres --extra discord") to a comma-joined name token.
 
-if [ -z "$UV_EXTRAS" ]; then
+if [ "$CMD" = "start-nightly" ] || [ -z "$UV_EXTRAS" ]; then
     _detect_python=""
     for _python in python3 python; do
         if command -v "$_python" >/dev/null 2>&1 && \
@@ -471,7 +472,30 @@ if [ -z "$UV_EXTRAS" ]; then
     done
 fi
 
-if [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
+if [ "$CMD" = "start-nightly" ]; then
+    if [ -z "$_detect_python" ]; then
+        echo "Python 3 is required to check the nightly image's optional dependencies." >&2
+        exit 1
+    fi
+    _extras_detector="$REPO_ROOT/scripts/detect_uv_extras.py"
+    # Check config-derived extras even when UV_EXTRAS overrides build detection.
+    _nightly_extras="$(UV_EXTRAS="" "$_detect_python" "$_extras_detector")"
+    if [ -n "$UV_EXTRAS" ]; then
+        _nightly_extras+=" $("$_detect_python" "$_extras_detector")"
+    fi
+    # The detector emits validated names as space-separated --extra flags.
+    # shellcheck disable=SC2086
+    for _extra in $_nightly_extras; do
+        # Keep this list in sync with nightly.yaml and the Dockerfile's base extras.
+        case "$_extra" in
+            --extra|postgres|opensandbox|redis) ;;
+            *)
+                echo "The nightly Gateway image does not include the '$_extra' extra. Run make up to build with the required extras." >&2
+                exit 1
+                ;;
+        esac
+    done
+elif [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
     _uv_extras_flags="$("$_detect_python" "$REPO_ROOT/scripts/detect_uv_extras.py" 2>/dev/null || true)"
     _uv_extras=""
     set -- $_uv_extras_flags
@@ -547,10 +571,9 @@ fi
 # appended here, so the default (local) and provisioner modes never expose the
 # host daemon. Mounting the socket = root-equivalent host control; see SECURITY.md.
 
-docker_socket="$(read_dotenv_value DEER_FLOW_DOCKER_SOCKET)"
-docker_socket="${docker_socket:-/var/run/docker.sock}"
-
 if [ "$sandbox_mode" = "aio" ]; then
+    docker_socket="$(read_dotenv_value DEER_FLOW_DOCKER_SOCKET)"
+    docker_socket="${docker_socket:-/var/run/docker.sock}"
     if [ ! -S "$docker_socket" ]; then
         # On Windows (Git Bash / MSYS), Docker Desktop mounts the default
         # /var/run/docker.sock into containers even though no host socket file exists.
@@ -574,11 +597,23 @@ if [ "$sandbox_mode" = "aio" ]; then
     COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.dood.yaml")
 fi
 
+# Resolve the summary values before starting, so a dotenv problem stops the
+# deploy up front instead of failing it after the stack is already running.
+RESOLVED_PORT="$(read_dotenv_value PORT)"
+RESOLVED_PORT="${RESOLVED_PORT:-2026}"
+RESOLVED_BIND_HOST="$(read_dotenv_value BIND_HOST)"
+RESOLVED_BIND_HOST="${RESOLVED_BIND_HOST:-127.0.0.1}"
+
 echo ""
 
 # ── Start / Up ───────────────────────────────────────────────────────────────
 
 report_startup_failure() {
+    local log_services=(gateway)
+    if [ "$compose_postgres" = "1" ]; then
+        log_services+=(postgres)
+    fi
+
     echo -e "${RED}✗ DeerFlow services failed to become ready.${NC}" >&2
     echo '  If Docker Compose reports "unknown flag: --wait", upgrade to a version that' >&2
     echo '  supports `docker compose up --wait`.' >&2
@@ -586,11 +621,19 @@ report_startup_failure() {
     echo "  Container status:" >&2
     "${COMPOSE_CMD[@]}" ps >&2 || true
     echo "" >&2
-    echo "  Recent Gateway logs:" >&2
-    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 gateway >&2 || true
+    echo "  Recent service logs (${log_services[*]}):" >&2
+    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 "${log_services[@]}" >&2 || true
 }
 
-if [ "$CMD" = "start" ]; then
+if [ "$CMD" = "start-nightly" ]; then
+    echo "Pulling nightly images and starting containers..."
+    echo ""
+    # shellcheck disable=SC2086
+    if ! "${COMPOSE_CMD[@]}" up --no-build --pull always -d --remove-orphans --wait --wait-timeout 180 $services; then
+        report_startup_failure
+        exit 1
+    fi
+elif [ "$CMD" = "start" ]; then
     echo "Starting containers (no rebuild)..."
     echo ""
     # shellcheck disable=SC2086
@@ -614,11 +657,6 @@ echo "=========================================="
 echo "  DeerFlow is running!"
 echo "=========================================="
 echo ""
-RESOLVED_PORT="$(read_dotenv_value PORT)"
-RESOLVED_PORT="${RESOLVED_PORT:-2026}"
-RESOLVED_BIND_HOST="$(read_dotenv_value BIND_HOST)"
-RESOLVED_BIND_HOST="${RESOLVED_BIND_HOST:-127.0.0.1}"
-
 echo "  🌐 Application: http://localhost:${RESOLVED_PORT}"
 echo "  📡 API Gateway: http://localhost:${RESOLVED_PORT}/api/*"
 echo "  🤖 Runtime:     Gateway embedded"

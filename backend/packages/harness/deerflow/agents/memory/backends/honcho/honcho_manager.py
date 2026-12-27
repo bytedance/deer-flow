@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import threading
@@ -275,7 +276,12 @@ class HonchoMemoryManager(MemoryManager):
         if workspace is None or not user_id:
             return ""
         representation = self._read_or_fallback("", lambda: self._client.working_representation(workspace, self._user_peer(user_id), max_conclusions=25))
-        return representation.strip()[: self._config.max_injection_chars]
+        # Truncate first, then escape (DeerMem's order), so no escaped entity is
+        # split. This text renders into element-text position of the lead-agent
+        # <memory> block, so a value like "</memory>" must not pass through raw
+        # (DeerMem escapes the same block; see #4097). The escaped string may be
+        # slightly longer than max_injection_chars.
+        return html.escape(representation.strip()[: self._config.max_injection_chars], quote=False)
 
     # ── Tier 2 ───────────────────────────────────────────────────────────
     def search(

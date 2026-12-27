@@ -1,3 +1,5 @@
+import { queryObjects } from "node:v8";
+
 import { expect, it, rs } from "@rstest/core";
 
 import type { UploadResponse } from "@/core/uploads/api";
@@ -6,12 +8,15 @@ import {
   AttachmentUploadSession,
 } from "@/core/uploads/attachment-upload-session";
 
-const part = (name: string) => ({
+const part = (
+  name: string,
+  file = new File([name], name, { type: "text/plain" }),
+) => ({
   type: "file" as const,
   filename: name,
   mediaType: "text/plain",
   url: `blob:${name}`,
-  file: new File([name], name, { type: "text/plain" }),
+  file,
 });
 const response = (name: string): UploadResponse => ({
   success: true,
@@ -26,6 +31,23 @@ const response = (name: string): UploadResponse => ({
   ],
   message: "ok",
   skipped_files: [],
+});
+
+it("does not keep the original files alive after the draft drops them", async () => {
+  class DraftFile extends File {}
+  const attachment = (name: string) =>
+    part(name, new DraftFile([name], name, { type: "text/plain" }));
+  const session = new AttachmentUploadSession(async (_thread, files) =>
+    response(files[0]!.name),
+  );
+  const stillAttached = attachment("keep.txt");
+  await session.uploadAll("thread", [stillAttached, attachment("sent.txt")]);
+  session.cancel(attachment("removed.txt"));
+
+  // Count just this test's File subclass after a full GC, with the session
+  // and one draft attachment still reachable.
+  expect(queryObjects(DraftFile, { format: "count" })).toBe(1);
+  expect(session.status(stillAttached)).toBe("uploaded");
 });
 
 it("retains success, retries only the failed file and never conflates equal filenames", async () => {
@@ -73,11 +95,37 @@ it("ignores a cancelled request's late success and prevents cross-thread reuse",
 });
 
 it("deactivation cancels uploads and rejects late submissions", async () => {
-  const session = new AttachmentUploadSession();
-  session.deactivate();
+  let uploadSignal: AbortSignal | undefined;
+  const session = new AttachmentUploadSession(
+    async (_thread, files, signal) => {
+      uploadSignal = signal;
+      session.deactivate();
+      return response(files[0]!.name);
+    },
+  );
+  const file = part("active.txt");
+  await expect(session.uploadAll("thread", [file])).rejects.toMatchObject({
+    code: "not_ready",
+  });
+  expect(uploadSignal?.aborted).toBe(true);
+  expect(session.status(file)).toBe("cancelled");
   await expect(session.uploadAll("thread", [part("one.txt")])).rejects.toThrow(
     "inactive",
   );
+});
+
+it("reuses the upload receipt by URL when the part has no original File", async () => {
+  const file = {
+    type: "file" as const,
+    filename: "legacy.txt",
+    mediaType: "text/plain",
+    url: "data:text/plain,legacy",
+  };
+  const upload = rs.fn(async () => response(file.filename));
+  const session = new AttachmentUploadSession(upload);
+  await session.uploadAll("thread", [file]);
+  await session.uploadAll("thread", [{ ...file }]);
+  expect(upload).toHaveBeenCalledTimes(1);
 });
 
 it("retains every failed attachment and its original cause independently of error text", async () => {

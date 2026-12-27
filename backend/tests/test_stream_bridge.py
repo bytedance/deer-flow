@@ -23,7 +23,7 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # RedisStreamBridge is no longer re-exported from deerflow.runtime (redis is an
 # optional extra; see the NOTE in runtime/stream_bridge/__init__.py). Import it
 # directly from the submodule.
-from deerflow.runtime.stream_bridge.redis import RedisStreamBridge
+from deerflow.runtime.stream_bridge.redis import _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
 
 _INVALID_NUMERIC_REDIS_CURSORS = [
     pytest.param("9" * 5000 + "-0", id="oversized-milliseconds"),
@@ -35,9 +35,9 @@ _INVALID_NUMERIC_REDIS_CURSORS = [
 
 
 def _stream_id_gt(left: str, right: str) -> bool:
-    left_ms, left_seq = left.split("-", 1)
-    right_ms, right_seq = right.split("-", 1)
-    return (int(left_ms), int(left_seq)) > (int(right_ms), int(right_seq))
+    left_ms, left_separator, left_seq = left.partition("-")
+    right_ms, right_separator, right_seq = right.partition("-")
+    return (int(left_ms), int(left_seq) if left_separator else 0) > (int(right_ms), int(right_seq) if right_separator else 0)
 
 
 class _FakeRedis:
@@ -116,6 +116,9 @@ class _FakeRedis:
     def _has_end_marker(self, stream_key):
         return any(fields.get("kind") == "end" for _event_id, fields in self.streams.get(stream_key, []))
 
+    def _end_already_present(self, stream_key, legacy_scan_enabled):
+        return self._tail_is_end(stream_key) or (int(legacy_scan_enabled) and self._has_end_marker(stream_key))
+
     async def eval(self, script, numkeys, *args):
         # Redis executes a Lua script atomically. Keep the fake's assertion
         # surface faithful even though individual emulated commands yield.
@@ -125,12 +128,15 @@ class _FakeRedis:
     async def _eval(self, script, numkeys, *args):
         keys = args[:numkeys]
         values = args[numkeys:]
-        if numkeys == 2 and not values:
-            tracking_key, active_key = keys
+        if script == _RECOVER_EXPIRED_PRODUCER_SCRIPT:
+            tracking_key, active_key, stream_key = keys
+            (legacy_scan_enabled,) = values
             if active_key in self.values:
                 return 0
             if tracking_key not in self.values:
                 return 2
+            if stream_key in self.streams and not self._end_already_present(stream_key, legacy_scan_enabled):
+                await self.xadd(stream_key, {"kind": "end", "event": "", "data": ""})
             self.values.pop(tracking_key, None)
             self.deleted.append(tracking_key)
             return 1
@@ -156,7 +162,7 @@ class _FakeRedis:
             if kind == "end" and stream_key not in self.streams:
                 return 2
             if kind == "end":
-                if self._tail_is_end(stream_key) or (int(legacy_scan_enabled) and self._has_end_marker(stream_key)):
+                if self._end_already_present(stream_key, legacy_scan_enabled):
                     return 1
             elif self._tail_is_end(stream_key):
                 return 1
@@ -192,7 +198,7 @@ class _FakeRedis:
             if self.values.get(active_key) != token or self.values.get(tracking_key) != token:
                 return 0
             if kind == "end":
-                if self._tail_is_end(stream_key) or (int(legacy_scan_enabled) and self._has_end_marker(stream_key)):
+                if self._end_already_present(stream_key, legacy_scan_enabled):
                     return 1
             elif self._tail_is_end(stream_key):
                 return 1
@@ -1025,8 +1031,10 @@ async def test_redis_initial_subscriber_yields_gap_when_first_wake_falls_behind(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cursor_format", ["{ms}-0", "{ms}", "0{ms}-00"])
 async def test_redis_recovery_cursor_at_end_yields_end_immediately(
     redis_bridge: RedisStreamBridge,
+    cursor_format: str,
 ):
     """The latest gap cursor may be the internal end marker."""
     run_id = "redis-run-end-cursor"
@@ -1035,16 +1043,13 @@ async def test_redis_recovery_cursor_at_end_yields_end_immediately(
     key = redis_bridge._stream_key(run_id)
     end_id = redis_bridge._redis.streams[key][-1][0]
 
-    received = [
-        entry
-        async for entry in redis_bridge.subscribe(
-            run_id,
-            last_event_id=end_id,
-            heartbeat_interval=0.01,
-        )
-    ]
-
-    assert received == [END_SENTINEL]
+    milliseconds, sequence = end_id.split("-")
+    assert sequence == "0"
+    cursor = cursor_format.format(ms=milliseconds)
+    subscriber = redis_bridge.subscribe(run_id, last_event_id=cursor, heartbeat_interval=0.01)
+    assert await anext(subscriber) is END_SENTINEL
+    with pytest.raises(StopAsyncIteration):
+        await anext(subscriber)
 
 
 @pytest.mark.anyio
@@ -1204,6 +1209,7 @@ async def test_redis_recovery_cleanup_deletes_only_expired_tracking_marker():
     await bridge.finish_producer_lease(run_id)
     assert await bridge.cleanup_expired_producer(run_id) is True
     assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.untracked
+    assert not await bridge.stream_exists(run_id)
     await bridge.cleanup(run_id)
 
 
@@ -1817,6 +1823,195 @@ async def test_redis_close_honors_abort_intent_declared_while_stopping():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("retry_via", "delete_before_cancel"),
+    [
+        pytest.param("finish", False, id="before-delete-finish"),
+        pytest.param("close", False, id="before-delete-close"),
+        pytest.param("finish", True, id="after-delete-finish"),
+    ],
+)
+async def test_redis_cancelled_finish_fences_producer_and_retries_release(retry_via: str, delete_before_cancel: bool):
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    run_id = f"redis-run-cancel-finish-{retry_via}"
+    assert await bridge.start_producer_lease(run_id)
+
+    active_key = bridge._producer_active_key(run_id)
+    release_paused = asyncio.Event()
+    allow_release = asyncio.Event()
+    original_eval = fake.eval
+    delete_attempts = 0
+
+    async def pause_first_active_delete(script, numkeys, *args):
+        nonlocal delete_attempts
+        if numkeys == 1 and args[0] == active_key:
+            delete_attempts += 1
+            if delete_attempts == 1:
+                result = await original_eval(script, numkeys, *args) if delete_before_cancel else None
+                release_paused.set()
+                await allow_release.wait()
+                if delete_before_cancel:
+                    return result
+        return await original_eval(script, numkeys, *args)
+
+    fake.eval = pause_first_active_delete
+    finish_task = asyncio.create_task(bridge.finish_producer_lease(run_id))
+    try:
+        await asyncio.wait_for(release_paused.wait(), timeout=2.0)
+        finish_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await finish_task
+
+        if delete_before_cancel:
+            assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.expired
+            with pytest.raises(RuntimeError, match="already has a local stream producer"):
+                await bridge.start_producer_lease(run_id)
+        else:
+            assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.active
+        with pytest.raises(RuntimeError, match="lease was already stopped"):
+            await bridge.publish(run_id, "late-event", {})
+        with pytest.raises(RuntimeError, match="lease was already stopped"):
+            await bridge.publish_end(run_id)
+        assert not await bridge.stream_exists(run_id)
+
+        if retry_via == "finish":
+            await bridge.finish_producer_lease(run_id)
+        else:
+            await bridge.close()
+
+        assert delete_attempts == 2
+        assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.expired
+    finally:
+        allow_release.set()
+        if not finish_task.done():
+            finish_task.cancel()
+        await asyncio.gather(finish_task, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+async def test_redis_cancelled_owner_finish_releases_active_key_via_owner_cleanup():
+    """When an owner task is cancelled mid-finish_producer_lease, owner_done still releases Redis active key."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    run_id = "redis-run-cancel-owner-finish"
+
+    first_delete_started = asyncio.Event()
+    block_first_delete = asyncio.Event()
+    second_delete_done = asyncio.Event()
+    original_delete = bridge._delete_if_token
+    delete_calls = 0
+
+    async def intercept_active_delete(name, token):
+        nonlocal delete_calls
+        if name == bridge._producer_active_key(run_id):
+            delete_calls += 1
+            if delete_calls == 1:
+                first_delete_started.set()
+                await block_first_delete.wait()
+            result = await original_delete(name, token)
+            second_delete_done.set()
+            return result
+        return await original_delete(name, token)
+
+    bridge._delete_if_token = intercept_active_delete
+
+    async def producer_owner() -> None:
+        await bridge.start_producer_lease(run_id)
+        await bridge.finish_producer_lease(run_id)
+
+    owner_task = asyncio.create_task(producer_owner())
+    try:
+        await asyncio.wait_for(first_delete_started.wait(), timeout=2.0)
+        owner_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner_task
+
+        await asyncio.wait_for(second_delete_done.wait(), timeout=2.0)
+        await bridge.close()
+        assert await bridge.producer_lease_state(run_id) == StreamProducerLeaseState.expired
+        assert not bridge._owner_cleanup_tasks
+    finally:
+        block_first_delete.set()
+        if not owner_task.done():
+            owner_task.cancel()
+        await asyncio.gather(owner_task, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+async def test_redis_close_drains_owner_cleanup_before_closing_client():
+    """close() must retain and drain owner_done cleanup tasks before calling aclose() on owned Redis client."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    bridge._owns_client = True
+    run_id = "redis-run-close-drains-owner-cleanup"
+
+    lease_started = asyncio.Event()
+    allow_owner_exit = asyncio.Event()
+    close_delete_started = asyncio.Event()
+    allow_close_delete = asyncio.Event()
+    aclose_called = asyncio.Event()
+    cleanup_task_box: list[asyncio.Task] = []
+    cleanup_done_before_aclose: list[bool] = []
+    original_delete = bridge._delete_if_token
+
+    async def block_close_delete(name, token):
+        if name == bridge._producer_active_key(run_id):
+            close_delete_started.set()
+            await allow_close_delete.wait()
+        return await original_delete(name, token)
+
+    async def record_aclose():
+        cleanup_done_before_aclose.append(bool(cleanup_task_box) and cleanup_task_box[0].done())
+        aclose_called.set()
+
+    bridge._delete_if_token = block_close_delete
+    fake.aclose = record_aclose
+
+    async def producer_owner() -> None:
+        await bridge.start_producer_lease(run_id)
+        lease_started.set()
+        await allow_owner_exit.wait()
+
+    owner_task = asyncio.create_task(producer_owner())
+    close_task: asyncio.Task | None = None
+    try:
+        await asyncio.wait_for(lease_started.wait(), timeout=2.0)
+        close_task = asyncio.create_task(bridge.close())
+        await asyncio.wait_for(close_delete_started.wait(), timeout=2.0)
+
+        # Let the owner task exit while close() holds the lease lock in _delete_if_token,
+        # triggering owner_done to schedule a cleanup task for the same run.
+        allow_owner_exit.set()
+        await asyncio.wait_for(owner_task, timeout=2.0)
+
+        expected_name = f"redis-stream-producer-owner-cleanup:{run_id}"
+        cleanup_task = next(task for task in asyncio.all_tasks() if task.get_name() == expected_name)
+        cleanup_task_box.append(cleanup_task)
+        cleanup_tracked = cleanup_task in getattr(bridge, "_owner_cleanup_tasks", ())
+
+        allow_close_delete.set()
+        await asyncio.wait_for(close_task, timeout=2.0)
+
+        assert aclose_called.is_set()
+        assert cleanup_done_before_aclose == [True]
+        assert cleanup_tracked is True
+        assert cleanup_task.done()
+        assert not bridge._owner_cleanup_tasks
+    finally:
+        allow_owner_exit.set()
+        allow_close_delete.set()
+        if not owner_task.done():
+            owner_task.cancel()
+        await asyncio.gather(owner_task, return_exceptions=True)
+        if close_task is not None and not close_task.done():
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_redis_publish_refreshes_stream_ttl():
     """Redis stream TTL should be rolling on publish and publish_end."""
     fake = _FakeRedis()
@@ -2136,6 +2331,24 @@ def test_parse_event_seq(event_id, expected):
 )
 def test_parse_stream_id(event_id, expected):
     assert RedisStreamBridge._parse_stream_id(event_id) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("event_id", "expected"),
+    [("0", True), ("0-0", True), ("123", True), ("123-4", True), ("abc", False), ("", False), (None, False), ("18446744073709551616-0", False)],
+)
+async def test_redis_is_replay_cursor_matches_subscribe_gap_detection(redis_bridge, event_id, expected):
+    run_id = "redis-run-cursor-format"
+    await redis_bridge.publish(run_id, "values", {"step": 1})
+    await redis_bridge.publish_end(run_id)
+    with anyio.fail_after(2):
+        entries = [entry async for entry in redis_bridge.subscribe(run_id, last_event_id=event_id)]
+
+    assert isinstance(entries[0], StreamGap) is expected
+    if expected:
+        assert entries[0].requested_event_id == event_id
+    assert redis_bridge.is_replay_cursor(event_id) is expected
 
 
 @pytest.mark.anyio
@@ -2467,6 +2680,39 @@ async def test_redis_integration_end_is_idempotent_across_independent_clients():
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
+async def test_redis_integration_expired_producer_recovery_preserves_replay(real_redis_bridge):
+    bridge = real_redis_bridge
+    client = bridge._redis
+    run_id = "integ-expired-producer"
+    key = bridge._stream_key(run_id)
+    peer = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=bridge._key_prefix, queue_maxsize=2)
+    try:
+        await bridge.publish(run_id, "metadata", {})
+        await peer.cleanup_expired_producer(run_id)
+        await bridge.start_producer_lease(run_id)
+        assert not await peer.cleanup_expired_producer(run_id)
+        await bridge.publish(run_id, "values", {"tail": True})
+        await bridge.finish_producer_lease(run_id)
+        before = await client.xrange(key)
+        assert [fields["kind"] for _, fields in before] == ["event", "event"]
+        await client.expire(key, 60)
+
+        await asyncio.gather(bridge.cleanup_expired_producer(run_id), peer.cleanup_expired_producer(run_id))
+        entries = await client.xrange(key)
+        assert entries[:-1] == before
+        assert entries[-1][1]["kind"] == "end"
+        assert 0 < await client.ttl(key) <= 60
+        assert await peer.producer_lease_state(run_id) == StreamProducerLeaseState.untracked
+        with anyio.fail_after(2):
+            assert [entry async for entry in peer.subscribe(run_id, last_event_id=before[-1][0])] == [END_SENTINEL]
+    finally:
+        await bridge.finish_producer_lease(run_id)
+        await peer.close()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
 async def test_redis_integration_recovery_end_cannot_race_active_owner(real_redis_bridge):
     """Recovery may append END only after the valid producer's lease is released."""
     from redis.asyncio import Redis
@@ -2573,6 +2819,9 @@ async def test_redis_integration_legacy_midstream_end_allows_data_but_deduplicat
         assert len(entries) == 3
         assert entries[-1][1]["event"] == "current-data"
         await bridge.publish_end(run_id)
+        if owned:
+            await bridge.finish_producer_lease(run_id)
+            await bridge.cleanup_expired_producer(run_id)
         assert await client.xrange(key) == entries
     finally:
         if owned:

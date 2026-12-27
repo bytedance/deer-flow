@@ -75,8 +75,9 @@ their credentials and enabled state stay per user.
   finding is redacted.
 - **A rule change needs both directions tested.** Each rule has cases that must
   trigger and look-alike cases that must stay quiet, for example a real API key
-  inside a Bearer header versus a placeholder. Keep regex alternatives disjoint so
-  that a long non-matching input cannot cause quadratic backtracking.
+  inside a Bearer header versus a placeholder. Keep regex alternatives disjoint,
+  and keep a later match attempt from starting inside text that an earlier attempt
+  already scanned, so that a long non-matching input costs linear time.
 - **The review core is read-only.** It does not import `app.*` and does not execute
   the scripts of the skill it reviews.
 

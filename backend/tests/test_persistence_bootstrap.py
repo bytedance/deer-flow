@@ -651,8 +651,15 @@ async def test_versioned_branch_is_noop_at_head(tmp_path: Path) -> None:
         # First bootstrap takes us through the empty branch.
         await bootstrap_schema(engine, backend="sqlite")
         cols_before = await _runs_columns(engine)
-        # Second call hits the versioned branch.
-        await bootstrap_schema(engine, backend="sqlite")
+        # Inspection, direct upgrades and Gateway startup at head are read-only.
+        async with engine.begin() as writer:
+            await writer.exec_driver_sql("BEGIN IMMEDIATE")
+            cfg = _get_alembic_config(engine)
+            await asyncio.to_thread(command.current, cfg)
+            await asyncio.to_thread(command.show, cfg, "current")
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+            await asyncio.to_thread(command.upgrade, cfg, "heads")
+            await bootstrap_schema(engine, backend="sqlite")
         cols_after = await _runs_columns(engine)
         assert cols_after == cols_before
         assert await _alembic_version(engine) == HEAD
@@ -1074,13 +1081,7 @@ async def test_legacy_backfill_duplicate_channel_connections_does_not_crash(
 
 class TestDecideState:
     def test_empty(self):
-        assert _decide_state({"has_alembic_version": False, "has_deerflow_tables": False}) == "empty"
-
-    def test_empty_with_unrelated_tables(self):
-        # LangGraph checkpointer tables present but DeerFlow has nothing yet.
-        # ``has_deerflow_tables`` is derived from the metadata intersection in
-        # production, so the only thing the decision function needs is the
-        # bool itself.
+        # A fresh DB and one with only unrelated tables both have no managed tables.
         assert _decide_state({"has_alembic_version": False, "has_deerflow_tables": False}) == "empty"
 
     def test_legacy(self):

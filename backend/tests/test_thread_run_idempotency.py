@@ -18,7 +18,7 @@ from app.gateway.auth.models import User
 from app.gateway.routers import thread_runs
 from app.gateway.run_models import RunCreateRequest
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-from deerflow.runtime import DisconnectMode, RunManager, RunRecord, RunStatus
+from deerflow.runtime import DisconnectMode, RunManager, RunRecord, RunStatus, StreamBridge
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
@@ -54,7 +54,7 @@ def _make_client(monkeypatch, user: User, admissions: dict[str, RunRecord]) -> T
     monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
     app = make_authed_test_app(user_factory=lambda: user)
     app.include_router(thread_runs.router)
-    app.state.stream_bridge = MagicMock(stream_exists=AsyncMock(return_value=False))
+    app.state.stream_bridge = MagicMock(stream_exists=AsyncMock(return_value=False), is_replay_cursor=MagicMock(return_value=False))
     app.state.run_manager = MagicMock()
     return TestClient(app)
 
@@ -187,6 +187,7 @@ def test_oversized_idempotency_key_is_rejected(monkeypatch):
 
 class _LocalBridge:
     supports_cross_process = False
+    is_replay_cursor = StreamBridge.is_replay_cursor
 
     async def stream_exists(self, run_id):
         del run_id
@@ -225,7 +226,6 @@ def test_wait_reused_store_only_run_does_not_return_stale_checkpoint(monkeypatch
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -274,7 +274,6 @@ def test_wait_reused_completed_run_does_not_return_later_checkpoint(monkeypatch)
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -301,6 +300,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
     bridge = MemoryStreamBridge()
     record = RunRecord(
         run_id="run-a",
+        final_checkpoint_id="cp-a",
         thread_id="thread-1",
         assistant_id=None,
         status=RunStatus.running,
@@ -311,6 +311,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
     record.task = asyncio.create_task(asyncio.Event().wait())
     snapshot = SimpleNamespace(
         config={"configurable": {"checkpoint_id": "cp-a"}},
+        metadata={"step": 1},
         values={"messages": [{"type": "ai", "content": "FIRST_RUN_RESULT"}]},
     )
     request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
@@ -333,7 +334,6 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
             "build_checkpoint_state_accessor",
             lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
         ),
-        patch.object(thread_runs, "serialize_channel_values_for_api", lambda values: values),
     ):
         wait_task = asyncio.create_task(
             call_unwrapped(
@@ -459,7 +459,7 @@ def test_stream_reused_store_only_running_run_returns_409(monkeypatch):
             idempotency_reused=True,
         )
 
-    monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -783,26 +783,39 @@ async def test_start_run_reports_only_the_admitting_request_as_creator(_stub_app
 
 
 @pytest.mark.anyio
-async def test_start_run_rejects_reused_key_with_different_input(_stub_app_config):
+@pytest.mark.parametrize(
+    ("original_assistant", "retry_assistant", "retry_text"),
+    [
+        pytest.param(None, None, "translate", id="changed-input"),
+        pytest.param("finance", None, "summarize", id="changed-assistant"),
+        pytest.param("finance", "ops", "summarize", id="changed-to-valid-assistant"),
+    ],
+)
+async def test_start_run_rejects_reused_key_with_different_request(_stub_app_config, original_assistant, retry_assistant, retry_text):
     from app.gateway.services import start_run
+    from deerflow.config.agents_config import AgentConfig
 
+    agents = {name: AgentConfig(name=name) for name in ("finance", "ops")}
     store = MemoryRunStore()
     owner = RunManager(store=store, worker_id="worker-a")
     peer = RunManager(store=store, worker_id="worker-b")
     await owner.create_or_reject(
         "thread-1",
+        assistant_id=original_assistant,
         user_id=None,
         idempotency_key="http-run:same",
         kwargs={"input": {"messages": [{"role": "user", "content": "summarize"}]}, "config": None},
     )
 
     with (
+        # Without a valid 'ops' config, the retry returns 422 before the 409 check at admission.
+        patch("app.gateway.services.load_agent_config", side_effect=lambda name, **_: agents[name]),
         patch("app.gateway.services.resolve_agent_factory", return_value=object()),
         patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not attach")),
         pytest.raises(HTTPException) as excinfo,
     ):
         await start_run(
-            RunCreateRequest(input={"messages": [{"role": "user", "content": "translate"}]}),
+            RunCreateRequest(assistant_id=retry_assistant, input={"messages": [{"role": "user", "content": retry_text}]}),
             "thread-1",
             _make_start_run_request(peer),
             idempotency_key="http-run:same",
@@ -2139,7 +2152,6 @@ async def test_wait_retry_after_later_run_does_not_return_later_checkpoint(monke
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)

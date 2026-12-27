@@ -288,6 +288,17 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             if not isinstance(raw_cron, str):
                 raise scheduler_error(422, "invalid_schedule", "cron schedule requires schedule_spec.cron")
             schedule_spec["cron"] = normalize_cron_expression(raw_cron)
+            # Older stored rows may not have gone through the current API.
+            # Normalize a copy for comparison; a valid edit must still be
+            # able to replace a malformed historical definition.
+            if existing["schedule_type"] == "cron" and isinstance(previous_spec, dict):
+                previous_spec = dict(previous_spec)
+                previous_cron = previous_spec.get("cron")
+                if isinstance(previous_cron, str):
+                    try:
+                        previous_spec["cron"] = normalize_cron_expression(previous_cron)
+                    except ValueError:
+                        pass
         if schedule_type == "interval":
             every_seconds = validate_interval_seconds(schedule_spec, scheduler_config.min_once_delay_seconds)
             previous_seconds = None
@@ -303,6 +314,10 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
                 upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
         else:
             upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
+            # A PATCH may echo the cron definition while changing only metadata.
+            # Keep the enabled cursor: the next poll may not have claimed it yet.
+            if schedule_type == existing["schedule_type"] == "cron" and existing["status"] == "enabled" and schedule_spec == previous_spec and timezone == existing["timezone"] and existing.get("next_run_at") is not None:
+                upcoming = _as_datetime(existing["next_run_at"])
     except (ValueError, OverflowError) as exc:
         raise scheduler_error(422, "invalid_schedule", str(exc)) from exc
     # An unchanged future instant already passed admission; editing other fields does not re-apply the creation-time minimum delay.
@@ -316,6 +331,11 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
     # its safety cap (limits_exhausted).
     if upcoming is not None and existing["status"] in TERMINAL_TASK_STATUSES:
         updates["status"] = "enabled"
+
+
+def expected_schedule_for_update(existing: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any] | None:
+    """Timing edits validate the next occurrence and limits against the stored schedule."""
+    return existing if {"next_run_at", "end_at", "max_runs"} & updates.keys() else None
 
 
 async def validate_scheduled_task_update(
@@ -350,7 +370,7 @@ async def validate_scheduled_task_update(
             raise scheduler_error(422, "reuse_thread_requires_thread", "reuse_thread requires thread_id")
         if not await thread_store.check_access(str(effective_thread_id), user_id, require_existing=True):
             raise scheduler_error(404, "thread_not_found", "Thread not found")
-    elif effective_context_mode == "fresh_thread_per_run":
+    elif effective_context_mode == "fresh_thread_per_run" and ("context_mode" in updates or "thread_id" in updates):
         updates["thread_id"] = None
     if "timezone" in updates:
         try:

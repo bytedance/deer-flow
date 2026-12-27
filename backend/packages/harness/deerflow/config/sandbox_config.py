@@ -2,12 +2,14 @@ import ipaddress
 import logging
 import math
 import re
-from typing import Literal
+from collections.abc import Mapping
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config.reload_boundary import format_field_description
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +24,18 @@ SandboxNetworkApproval = Literal["deny", "prompt"]
 _REDIS_MAX_SAFE_TTL_MILLISECONDS = (2**63 - 1) // 2
 
 
-def is_local_sandbox_use(use: str) -> bool:
-    """Identify the built-in local provider by its configured class path."""
-    return use.endswith(":LocalSandboxProvider") and "deerflow.sandbox.local" in use
+def is_local_sandbox_use(use: object) -> bool:
+    """Identify the built-in local provider by short ID or class path."""
+    if not isinstance(use, str):
+        return False
+    # Local import avoids an import-time cycle with `deerflow.sandbox`.
+    from deerflow.sandbox.catalog import is_local_namespace_module, resolve_sandbox_descriptor
+
+    descriptor = resolve_sandbox_descriptor(use)
+    if descriptor is not None:
+        return descriptor.id == "local"
+    module_path, separator, _attr_name = use.strip().partition(":")
+    return bool(separator) and is_local_namespace_module(module_path)
 
 
 def normalize_container_path(value: str) -> str:
@@ -43,6 +54,8 @@ def normalize_container_path(value: str) -> str:
 
 class SandboxNetworkConfig(BaseModel):
     """Outbound network policy for locally managed AIO sandboxes."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     mode: SandboxNetworkMode = Field(
         default="open",
@@ -79,29 +92,33 @@ class SandboxNetworkConfig(BaseModel):
     def _normalize_allow_domains(cls, values: list[str]) -> list[str]:
         normalized: list[str] = []
         seen: set[str] = set()
-        for raw in values:
+        for idx, raw in enumerate(values):
             value = raw.strip().lower().rstrip(".")
             suffix = value[2:] if value.startswith("*.") else value
             if not value or value == "*" or not suffix or "://" in value or "/" in value or ":" in value or "*" in suffix or suffix.startswith(".") or suffix.endswith("."):
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
+            ascii_suffix: str | None = None
             try:
-                suffix.encode("idna")
-            except UnicodeError as exc:
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}") from exc
+                ascii_suffix = suffix.encode("idna").decode("ascii")
+            except UnicodeError:
+                ascii_suffix = None
+            if ascii_suffix is None:
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
+            is_ip = False
             try:
                 ipaddress.ip_address(suffix)
+                is_ip = True
             except ValueError:
-                pass
-            else:
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
-            ascii_suffix = suffix.encode("idna").decode("ascii")
+                is_ip = False
+            if is_ip:
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
             labels = ascii_suffix.split(".")
             if (
                 len(labels) < 2
                 or len(ascii_suffix) > 253
                 or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") or any(not (char.isascii() and (char.isalnum() or char == "-")) for char in label) for label in labels)
             ):
-                raise ValueError(f"invalid sandbox network allowlist domain: {raw!r}")
+                raise ValueError(f"invalid sandbox network allowlist domain at index {idx}")
             canonical = ("*." if value.startswith("*.") else "") + ascii_suffix
             if canonical not in seen:
                 seen.add(canonical)
@@ -139,6 +156,8 @@ class SandboxOwnershipConfig(BaseModel):
     adopts another's live container and later idle-destroys it. This selects
     where that ownership state lives.
     """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     type: SandboxOwnershipType = Field(
         default="memory",
@@ -215,6 +234,8 @@ class SandboxOwnershipConfig(BaseModel):
 class VolumeMountConfig(BaseModel):
     """Configuration for a volume mount."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     host_path: str = Field(
         ...,
         description=(
@@ -245,6 +266,8 @@ class SandboxConfig(BaseModel):
 
     Common options:
         use: Class path of the sandbox provider (required)
+        options: Startup-only provider-specific configuration namespace for
+            new, external, and migrated sandbox providers (default: {}).
 
     AioSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, and
     LocalSandboxProvider shared options:
@@ -263,9 +286,13 @@ class SandboxConfig(BaseModel):
     AioSandboxProvider specific options:
         port: Base port for sandbox containers (default: 8080)
         container_prefix: Prefix for container names (default: deer-flow-sandbox)
+        auto_restart: Replace crashed cached containers before reuse (default: true).
         mounts: List of volume mounts to share directories with the container
         thread_data_mounts: Override whether thread data is already visible to
             the sandbox through shared mounts. Omit to auto-detect from the backend.
+        provisioner_api_key: API key sent to the provisioner service.
+        provisioner_url: Base URL of the sandbox provisioner. A non-empty value
+            selects remote provisioner mode instead of local containers.
 
     AioSandboxProvider and E2BSandboxProvider shared options:
         ownership: Cross-instance sandbox ownership store (memory | redis). Multi-instance
@@ -300,7 +327,7 @@ class SandboxConfig(BaseModel):
             ``access_key`` / ``secret_key`` / ``session_token`` (or ``*_env``),
             ``sandbox_access_token``, ``cpu_milli``, ``memory_mb``,
             ``timeout_minutes``, ``ready_timeout``, ``request_timeout``,
-            ``allow_insecure_http``, ``tos_mount``, ``metadata``,
+            ``allow_insecure_http``, ``command``, ``tos_mount``, ``metadata``,
             ``snapshot_id``, ``pause_on_idle``, ``auto_pause``,
             ``snapshot_on_idle``, ``snapshot_type``, ``snapshot_retention_days``,
             ``snapshot_timeout``, ``max_snapshots_per_sandbox``,
@@ -407,6 +434,10 @@ class SandboxConfig(BaseModel):
         default_factory=list,
         description="List of volume mounts to share directories between host and container",
     )
+    auto_restart: bool = Field(
+        default=True,
+        description="startup-only: AioSandboxProvider replaces crashed cached containers before reuse. Set false to skip liveness-based replacement.",
+    )
     thread_data_mounts: bool | None = Field(
         default=None,
         description=("AioSandboxProvider: override whether /mnt/user-data is already visible through shared mounts. Omitted uses backend auto-detection; true skips explicit upload synchronization; false forces it."),
@@ -462,5 +493,43 @@ class SandboxConfig(BaseModel):
             "The provisioner rejects all /api/* requests when the key is unset or mismatched."
         ),
     )
+    provisioner_url: str | None = Field(
+        default=None,
+        description=(
+            "Base URL of the sandbox provisioner (e.g. http://provisioner:8002). "
+            "A non-empty value selects AioSandboxProvider's remote provisioner mode; "
+            "empty, null or absent selects local Docker containers. The URL is not "
+            "validated here: the documented mode detection treats any non-empty "
+            "string as provisioner mode."
+        ),
+    )
+    options: dict[str, Any] = Field(
+        default_factory=dict,
+        description=format_field_description(
+            "sandbox.options",
+            field_doc="Provider-specific startup configuration namespace for new, external, and migrated sandbox providers.",
+        ),
+    )
 
-    model_config = ConfigDict(extra="allow")
+    @field_validator("options", mode="before")
+    @classmethod
+    def _validate_options(cls, value: object) -> dict[str, Any]:
+        # Keep key rules in sync with ``deerflow.sandbox.config_validation._validate_raw_options``.
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("sandbox.options must be a mapping")
+        for key in value:
+            if not isinstance(key, str) or not key or key != key.strip():
+                raise ValueError("sandbox.options keys must be non-empty strings without surrounding whitespace")
+            valid_utf8 = True
+            try:
+                key.encode("utf-8")
+            except UnicodeEncodeError:
+                valid_utf8 = False
+            if not valid_utf8:
+                raise ValueError("sandbox.options keys must be valid UTF-8 strings")
+        return dict(value)
+
+    # Validation errors may be logged at startup or reload; resolved inputs can contain secrets.
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)

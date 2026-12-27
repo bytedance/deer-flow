@@ -3,9 +3,9 @@
 Assembles the tool list of an agent (`get_available_tools`) and holds the
 built-in tools: task delegation, tool search, clarification, scheduling,
 conversation reading, skill management, ACP agents and the artifact registry.
-Search, fetch and sandbox providers are in `../community/<provider>/`, each with
-its own guide. The tools themselves, their parameters and their limits are in
-the code and in each tool description.
+Existing search, fetch and sandbox providers live in `../community/<provider>/`,
+each with its own guide. The tools themselves, their parameters and their limits
+are in the code and in each tool description.
 Background: [tool artifacts](../agents/middlewares/TOOL_ARTIFACTS.md),
 [file upload](../../../../docs/FILE_UPLOAD.md).
 
@@ -29,6 +29,10 @@ make test-blocking-io
   allowlist of natural-language confirmations.
 - **Subagent, bootstrap and embedded assembly get a narrower list.** Check which
   assembly a new tool belongs to before you add it to all of them.
+- **`setup_agent` without an agent name writes deployment-wide state.** It
+  replaces the `SOUL.md` that every user's default agent reads, so the Gateway
+  admits that bootstrap run only for an admin. The Gateway checks the run
+  context because the tool reads the name there; read it from the same place.
 - **A scheduled background run has no clarification tool.** It runs under the
   non-interactive policy, and only an internally authenticated caller can set
   that context.

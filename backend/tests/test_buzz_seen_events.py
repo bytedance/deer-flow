@@ -168,18 +168,18 @@ def test_replayed_connect_is_not_reprocessed(tmp_path):
     """A replayed /connect must not be re-answered with 'code invalid or expired'."""
     store = BuzzSeenEventStore(tmp_path / "seen.json")
     ch, captured = _started_with_store(store)
-    replies = []
+    bindings = []
 
-    async def fake_bind(code, author, channel_id):
-        replies.append(code)
+    async def fake_bind(code, author, channel_id, event_id):
+        bindings.append((code, event_id))
 
     ch._bind_connection = fake_bind
     ch._connection_repo = object()  # /connect is only consulted when connections are configured
     ev = _event(sk=SK_OWNER, content="/connect abc123", mentions=(PK3_HEX,))
     _dispatch(ch, ev)
-    assert replies == ["abc123"]
+    assert bindings == [("abc123", ev["id"])]
     _dispatch(ch, ev)  # replay
-    assert replies == ["abc123"]
+    assert bindings == [("abc123", ev["id"])]
 
 
 def test_default_config_uses_memory_only_store():

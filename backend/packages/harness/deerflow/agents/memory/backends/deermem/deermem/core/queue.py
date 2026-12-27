@@ -208,6 +208,8 @@ class MemoryUpdateQueue:
         # A forced flush's deadline must survive same-key coalescing.
         if existing is not None and existing.due_at <= now:
             due_at = existing.due_at
+        if existing is not None and callable(self._config.merge_queue_messages):
+            messages = self._config.merge_queue_messages(existing.messages, messages)
         context = ConversationContext(
             thread_id=thread_id,
             messages=messages,

@@ -31,12 +31,15 @@ import logging
 import os
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 import jwt
+
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +149,22 @@ def _app_signing_key() -> Any:
         return key
 
 
+async def _open_temporary_client() -> httpx.AsyncClient:
+    """Build the temporary client off-loop and close it if construction outlives cancellation."""
+    construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_late_client() -> None:
+            client = await construction
+            await client.aclose()
+
+        with suppress(Exception, asyncio.CancelledError):
+            await await_drained(close_late_client())
+        raise
+
+
 def mint_app_jwt(*, now: float | None = None) -> str:
     """Sign a short-lived JWT identifying this App to GitHub.
 
@@ -195,8 +214,8 @@ async def _request_new_installation_token(
         return _CachedToken(token=token, expires_at=expires_at)
 
     if client is None:
-        async with httpx.AsyncClient() as c:
-            return await _do(c)
+        async with await _open_temporary_client() as temporary:
+            return await _do(temporary)
     return await _do(client)
 
 

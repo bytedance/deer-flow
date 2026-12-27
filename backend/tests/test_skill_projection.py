@@ -122,6 +122,173 @@ def test_projection_copies_instead_of_hardlinking_source_files(projection_env) -
     assert source.read_text(encoding="utf-8") != "MUTATED\n"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native Windows path-length regression")
+def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> None:
+    from deerflow.utils.host_paths import extended_length_path
+
+    env = projection_env
+    source_root = env.skills_root / "public" / "lesson"
+    _write_skill(env.skills_root / "public", "lesson")
+    support = Path("scripts", "nested-" + "a" * 40, "outputs-" + "b" * 40, "projected-lesson-output.txt")
+    source_support = extended_length_path(source_root / support)
+    source_support.parent.mkdir(parents=True, exist_ok=True)
+    source_support.write_text("projected through a long thread path\n", encoding="utf-8")
+
+    thread_id = "thread-" + "c" * 57
+    probe_root = env.paths.thread_skills_view_dir(thread_id, user_id="u")
+    # Ensure the projection lock directory itself exceeds Windows' legacy
+    # 248-character CreateDirectory limit when LongPathsEnabled is 0 (#9047).
+    projection_user_id = "u" * (1 + max(0, 248 - len(str(probe_root.parent))))
+    projection_storage = UserScopedSkillStorage(
+        projection_user_id,
+        host_path=str(env.skills_root),
+        app_config=env.config,
+    )
+    expected_root = env.paths.thread_skills_view_dir(
+        thread_id,
+        user_id=projection_user_id,
+    )
+    lock_path = expected_root.parent / f".{expected_root.name}.projection.lock"
+    target = expected_root / "public" / "lesson" / support
+    manifest_temp = expected_root / ".projection-manifest-xxxxxxxx.tmp"
+    assert len(str(lock_path.parent)) >= 248
+    assert len(str(lock_path)) >= 260
+    assert len(str(manifest_temp)) >= 260
+    assert len(str(target)) >= 300
+
+    real_open = projection.os.open
+    real_mkdir = os.mkdir
+    real_stat = os.stat
+    real_scandir = os.scandir
+    real_path_open = Path.open
+    real_rmtree = projection.shutil.rmtree
+    real_mkstemp = projection.tempfile.mkstemp
+
+    def legacy_path_error(path, *, limit: int = 260, winerror: int = 206) -> OSError | None:
+        value = os.fspath(path)
+        if str(value).startswith("\\\\?\\"):
+            return None
+        ordinary = Path(value)
+        if len(str(ordinary.absolute())) >= limit and ordinary.is_relative_to(expected_root.parent):
+            if winerror == 3:
+                error: OSError = FileNotFoundError(2, "The system cannot find the path specified", str(ordinary))
+            else:
+                error = OSError(206, "The filename or extension is too long")
+            error.winerror = winerror
+            return error
+        return None
+
+    def strict_mkdir(path, *args, **kwargs):
+        error = legacy_path_error(path, limit=248, winerror=3)
+        if error is not None:
+            raise error
+        return real_mkdir(path, *args, **kwargs)
+
+    def strict_stat(path, *args, **kwargs):
+        if not isinstance(path, int):
+            error = legacy_path_error(path)
+            if error is not None:
+                raise error
+        return real_stat(path, *args, **kwargs)
+
+    def strict_scandir(path=".", *args, **kwargs):
+        if not isinstance(path, int):
+            error = legacy_path_error(path)
+            if error is not None:
+                raise error
+        return real_scandir(path, *args, **kwargs)
+
+    def strict_path_open(self, *args, **kwargs):
+        error = legacy_path_error(self)
+        if error is not None:
+            raise error
+        return real_path_open(self, *args, **kwargs)
+
+    def strict_open(path, *args, **kwargs):
+        error = legacy_path_error(path)
+        if error is not None:
+            raise error
+        return real_open(path, *args, **kwargs)
+
+    def strict_rmtree(path, *args, **kwargs):
+        value = os.fspath(path)
+        if not str(value).startswith("\\\\?\\") and target.is_relative_to(Path(value).absolute()) and len(str(target)) >= 260:
+            error = OSError(206, "The filename or extension is too long")
+            error.winerror = 206
+            raise error
+        return real_rmtree(path, *args, **kwargs)
+
+    def strict_mkstemp(*args, **kwargs):
+        directory = kwargs.get("dir")
+        if directory is not None:
+            candidate = Path(directory) / (str(kwargs.get("prefix", "")) + "x" * 8 + str(kwargs.get("suffix", "")))
+            error = legacy_path_error(candidate)
+            if error is not None:
+                raise error
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", strict_mkdir)
+    monkeypatch.setattr(os, "stat", strict_stat)
+    monkeypatch.setattr(os, "scandir", strict_scandir)
+    monkeypatch.setattr(Path, "open", strict_path_open)
+    monkeypatch.setattr(projection.os, "open", strict_open)
+    monkeypatch.setattr(projection.shutil, "rmtree", strict_rmtree)
+    monkeypatch.setattr(projection.tempfile, "mkstemp", strict_mkstemp)
+
+    projected = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
+
+    assert projected is not None
+    assert projected.public == expected_root / "public"
+    assert not str(projected.public).startswith("\\\\?\\")
+    assert projection.thread_skill_projection_exists(projection_storage, thread_id) is True
+    assert extended_length_path(target).read_text(encoding="utf-8") == "projected through a long thread path\n"
+
+    # Pin/publish flows enumerate and parse the projected tree under the same
+    # simulated legacy Windows path limits.
+    assert projection.thread_projection_skill_names(projected, app_config=env.config) == {"lesson"}
+    published_names, published_revision = projection.read_published_thread_skill_view(
+        projected,
+        {"lesson"},
+        app_config=env.config,
+    )
+    assert published_names == {"lesson"}
+    assert published_revision is not None
+    pin = projection.pin_thread_skill_view(
+        projection_storage,
+        thread_id,
+        published_revision,
+        skills=("lesson",),
+        owner="long-path-owner",
+        holder="long-path-holder",
+        ttl_seconds=60.0,
+        preserves=lambda _sig: True,
+        app_config=env.config,
+    )
+    assert pin is not None
+    pin.release()
+
+    # Unchanged long-path projection must be recognized as fresh without rebuilding.
+    rebuilds = 0
+    real_rebuild = projection._rebuild_thread_locked
+
+    def count_rebuild(*args, **kwargs):
+        nonlocal rebuilds
+        rebuilds += 1
+        return real_rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(projection, "_rebuild_thread_locked", count_rebuild)
+    cached = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
+    assert cached is not None
+    assert rebuilds == 0
+
+    source_support.write_text("rebuilt through the same long thread path\n", encoding="utf-8")
+    rebuilt = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
+
+    assert rebuilt is not None
+    assert rebuilds == 1
+    assert extended_length_path(target).read_text(encoding="utf-8") == "rebuilt through the same long thread path\n"
+
+
 def test_view_tampering_triggers_automatic_repair_on_ensure(projection_env) -> None:
     env = projection_env
     source = _write_skill(env.skills_root / "public", "demo-skill")
@@ -1455,3 +1622,430 @@ def test_distinct_projection_paths_can_hold_locks_in_parallel(tmp_path, projecti
         first.result(timeout=10)
         second.result(timeout=10)
     assert not projection_locks
+
+
+def _published_view(env, thread_id: str, allowed: set[str]):
+    paths = ensure_thread_skill_projection(env.storage, thread_id, allowed)
+    names, revision = projection.read_published_thread_skill_view(paths, allowed)
+    assert revision is not None
+    return paths, revision
+
+
+def _pin(env, thread_id, revision, skills, *, owner="item-1:worker", ttl=60, preserves=lambda _signature: True):
+    return projection.pin_thread_skill_view(env.storage, thread_id, revision, skills=skills, owner=owner, holder="batch b-1", ttl_seconds=ttl, preserves=preserves)
+
+
+def test_pin_requires_the_published_revision_its_exact_skills_and_the_provider(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    _, revision = _published_view(env, "thread-pin", {"alpha"})
+
+    assert _pin(env, "thread-pin", revision, ("alpha", "beta")) is None
+    wrong = projection.ThreadSkillViewRevision(revision.policy, revision.source_signature, "0" * 64)
+    assert _pin(env, "thread-pin", wrong, ("alpha",)) is None
+    assert _pin(env, "thread-missing", revision, ("alpha",)) is None
+    asked = []
+    assert _pin(env, "thread-pin", revision, ("alpha",), preserves=lambda signature: asked.append(signature) or False) is None
+    assert asked == [revision.view_signature]
+
+    pin = _pin(env, "thread-pin", revision, ("alpha",))
+    assert pin is not None
+    assert pin.skills == ("alpha",)
+
+
+def test_pin_after_a_catalog_change_checks_only_that_its_skills_were_not_revoked(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _, revision = _published_view(env, "thread-source", {"alpha"})
+    first = _pin(env, "thread-source", revision, ("alpha",), owner="item-1:worker")
+    assert first is not None
+
+    # The rule refresh applies: an edit waits for the pins, so a later item of
+    # the same batch still gets the view the first one shares.
+    _write_skill(env.skills_root / "public", "alpha", marker="v2")
+    assert first.refresh() is True
+    assert _pin(env, "thread-source", revision, ("alpha",), owner="item-2:worker") is not None
+
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=False)
+    assert _pin(env, "thread-source", revision, ("alpha",), owner="item-3:worker") is None
+
+
+def test_pin_is_refused_after_the_view_was_edited(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-edit", {"alpha"})
+
+    (paths.public / "alpha" / "SKILL.md").write_text(_skill_content("alpha", "edited"), encoding="utf-8")
+
+    assert _pin(env, "thread-edit", revision, ("alpha",)) is None
+
+
+def test_pinned_view_blocks_rebuilds_until_released(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    paths, revision = _published_view(env, "thread-hold", {"alpha"})
+    first = _pin(env, "thread-hold", revision, ("alpha",), owner="item-1:worker")
+    second = _pin(env, "thread-hold", revision, ("alpha",), owner="item-2:worker")
+    assert first is not None and second is not None
+
+    # The same policy finds the view fresh and does not need to rebuild it.
+    assert ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha"}) == paths
+    with pytest.raises(projection.SkillViewPinnedError, match=r"2 pin\(s\) of batch b-1"):
+        ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha", "beta"})
+    with pytest.raises(projection.SkillViewPinnedError):
+        ensure_thread_skill_projection(env.storage, "thread-hold", None)
+    assert projection.thread_projection_skill_names(paths) == {"alpha"}
+    assert projection.read_published_thread_skill_view(paths, {"alpha"}) == ({"alpha"}, revision)
+
+    first.release()
+    with pytest.raises(projection.SkillViewPinnedError, match=r"1 pin\(s\)"):
+        ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha", "beta"})
+    second.release()
+    ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha", "beta"})
+    assert projection.thread_projection_skill_names(paths) == {"alpha", "beta"}
+    assert second.refresh() is False
+
+
+def test_a_run_of_the_pinned_policy_keeps_the_pinned_view_after_catalog_changes(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-same", {"alpha"})
+    pin = _pin(env, "thread-same", revision, ("alpha",))
+    assert pin is not None
+
+    # Edits to its own and to other skills wait for the pin; the same Agent
+    # keeps working on the view its batch items share.
+    _write_skill(env.skills_root / "public", "alpha", marker="v2")
+    _write_skill(env.skills_root / "public", "beta")
+    assert ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"}) == paths
+    assert "v2" not in (paths.public / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+    assert projection.read_published_thread_skill_view(paths, {"alpha"}) == ({"alpha"}, revision)
+    with pytest.raises(projection.SkillViewPinnedError, match="batch b-1"):
+        ensure_thread_skill_projection(env.storage, "thread-same", {"alpha", "beta"})
+
+    # A pin without its revision, such as a damaged one, keeps blocking.
+    legacy = projection._pins_dir(paths.public.parent) / "legacy.json"
+    legacy.write_text(json.dumps({"holder": "batch b-0", "expires_at": projection._now() + 60}), encoding="utf-8")
+    with pytest.raises(projection.SkillViewPinnedError, match="batch b-0"):
+        ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"})
+    legacy.unlink()
+
+    # Once a pinned skill is revoked, no run keeps the pinned view.
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=False)
+    with pytest.raises(projection.SkillViewPinnedError):
+        ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"})
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=True)
+
+    pin.release()
+    ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"})
+    assert "v2" in (paths.public / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_a_pin_released_during_its_refresh_is_not_rewritten(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-released", {"alpha"})
+    pin = _pin(env, "thread-released", revision, ("alpha",))
+    assert pin is not None
+    enabled_names = projection._enabled_policy_skill_names
+
+    def release_meanwhile(*args, **kwargs):
+        # The worker releases the pin while the heartbeat's refresh runs.
+        pin.release()
+        return enabled_names(*args, **kwargs)
+
+    monkeypatch.setattr(projection, "_enabled_policy_skill_names", release_meanwhile)
+
+    assert pin.refresh() is False
+    assert list(projection._pins_dir(paths.public.parent).glob("*.json")) == []
+
+
+def test_pinned_view_is_kept_when_its_freshness_check_fails(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-broken", {"alpha"})
+    assert _pin(env, "thread-broken", revision, ("alpha",)) is not None
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("Projected skill file changed type")
+
+    monkeypatch.setattr(projection, "_thread_projection_is_fresh", broken)
+    # The run fails with the error itself; the pinned view is not cleared.
+    with pytest.raises(ValueError, match="changed type"):
+        ensure_thread_skill_projection(env.storage, "thread-broken", {"alpha"})
+
+    assert projection.thread_projection_skill_names(paths) == {"alpha"}
+
+
+def test_expired_and_malformed_pins_do_not_block(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    paths, revision = _published_view(env, "thread-expire", {"alpha"})
+    pin = _pin(env, "thread-expire", revision, ("alpha",), ttl=30)
+    assert pin is not None
+    pins_dir = projection._pins_dir(paths.public.parent)
+    (pins_dir / "corrupt.json").write_text("{", encoding="utf-8")
+
+    now = projection._now()
+    monkeypatch.setattr(projection, "_now", lambda: now + 31)
+    ensure_thread_skill_projection(env.storage, "thread-expire", {"alpha", "beta"})
+
+    assert list(pins_dir.glob("*.json")) == []
+    assert pin.refresh() is False
+
+
+def test_a_pin_that_cannot_be_read_still_blocks_rebuilds(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    paths, _ = _published_view(env, "thread-unreadable", {"alpha"})
+    unreadable = projection._pins_dir(paths.public.parent) / "unreadable.json"
+    unreadable.mkdir(parents=True)  # reading it raises an OSError, not bad content
+
+    with pytest.raises(projection.SkillViewPinnedError, match=r"an unreadable pin \(.*unreadable\.json\)"):
+        ensure_thread_skill_projection(env.storage, "thread-unreadable", {"alpha", "beta"})
+    assert unreadable.is_dir()
+    assert projection.thread_projection_skill_names(paths) == {"alpha"}
+
+
+def test_refresh_extends_a_pin_on_an_unchanged_view(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    _, revision = _published_view(env, "thread-refresh", {"alpha"})
+    pin = _pin(env, "thread-refresh", revision, ("alpha",), ttl=30)
+    assert pin is not None
+    first_expiry = pin.expires_at
+
+    now = projection._now()
+    monkeypatch.setattr(projection, "_now", lambda: now + 20)
+    assert pin.refresh() is True
+    assert pin.expires_at > first_expiry
+
+    # 40s after pinning, the original pin would have expired; the refresh holds it.
+    monkeypatch.setattr(projection, "_now", lambda: now + 40)
+    with pytest.raises(projection.SkillViewPinnedError):
+        ensure_thread_skill_projection(env.storage, "thread-refresh", {"alpha", "beta"})
+
+
+def test_refresh_does_not_revive_an_expired_pin(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-lapsed", {"alpha"})
+    pin = _pin(env, "thread-lapsed", revision, ("alpha",), ttl=30)
+    assert pin is not None
+    expiry = pin.expires_at
+
+    # A stalled heartbeat resumes after expiry; the pin file and the view are unchanged.
+    monkeypatch.setattr(projection, "_now", lambda: expiry + 1)
+    assert pin.is_live() is False
+    assert projection._pin_path(paths.public.parent, "item-1:worker").is_file()
+    assert pin.refresh() is False
+    assert pin.expires_at == expiry
+
+
+def test_refresh_fails_once_a_pinned_skill_is_revoked(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    _, revision = _published_view(env, "thread-revoke", {"alpha"})
+    pin = _pin(env, "thread-revoke", revision, ("alpha",))
+    assert pin is not None
+
+    # Other catalog changes wait for the pin; the item keeps its verified view.
+    _write_skill(env.skills_root / "public", "beta", marker="v2")
+    _write_skill(env.skills_root / "public", "alpha", marker="v2")
+    assert pin.refresh() is True
+
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=False)
+    assert pin.refresh() is False
+
+
+def test_refresh_that_raises_keeps_the_pin_only_until_it_expires(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _, revision = _published_view(env, "thread-raise", {"alpha"})
+    pin = _pin(env, "thread-raise", revision, ("alpha",), ttl=30)
+    assert pin is not None
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("catalog unavailable")
+
+    monkeypatch.setattr(projection, "_enabled_policy_skill_names", broken)
+    assert pin.refresh() is True
+    now = projection._now()
+    monkeypatch.setattr(projection, "_now", lambda: now + 31)
+    assert pin.refresh() is False
+
+
+def test_pins_live_outside_the_published_scope(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-outside", {"alpha"})
+    scope_root = paths.public.parent
+    before = sorted(path.relative_to(scope_root) for path in scope_root.rglob("*"))
+
+    assert _pin(env, "thread-outside", revision, ("alpha",)) is not None
+
+    # Providers mount or upload the scope root; a pin adds nothing to it.
+    assert sorted(path.relative_to(scope_root) for path in scope_root.rglob("*")) == before
+    assert list(projection._pins_dir(scope_root).glob("*.json"))
+    assert ensure_thread_skill_projection(env.storage, "thread-outside", {"alpha"}) == paths
+
+
+@pytest.mark.anyio
+async def test_batch_item_shares_the_lead_view_only_while_it_holds_a_pin_on_it(projection_env, monkeypatch) -> None:
+    import importlib
+    import sys
+
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from deerflow import subagents
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.exceptions import SandboxRuntimeError
+    from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+    from deerflow.sandbox.middleware import SandboxMiddleware
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
+    from deerflow.sandbox.tools import read_file_tool
+    from deerflow.skills.projection import SkillViewPinnedError
+    from deerflow.subagents.batch_service import pin_parent_sandbox_skill_view
+    from deerflow.subagents.config import SubagentConfig
+
+    monkeypatch.setattr(subagents, "executor", None, raising=False)
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+
+    class ReadModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    class RemoteWorkspaceProvider(LocalSandboxProvider):
+        # Like copy-based providers, it cannot give a subagent a separate skill
+        # view; like OpenSandbox, it can vouch for the revision it shows.
+        uses_thread_data_mounts = False
+        supports_skill_view_pinning = True
+        preserves = True
+
+        def can_preserve_skill_view(self, thread_id, *, user_id, view_signature):
+            return self.preserves
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="test-model", use="langchain_openai:ChatOpenAI", model="test-model")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider", allow_host_bash=False),
+    )
+    app_config.authorization.enabled = False
+    app_config.skills.path = str(projection_env.skills_root)
+    _write_skill(projection_env.skills_root / "public", "my-skill")
+    _write_skill(projection_env.skills_root / "public", "other-skill")
+
+    thread_id, user_id = "thread-batch", "alice"
+    projection_env.paths.ensure_thread_dirs(thread_id, user_id=user_id)
+    (projection_env.paths.sandbox_work_dir(thread_id, user_id=user_id) / "handoff.txt").write_text("shared workspace contents", encoding="utf-8")
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.sandbox.security.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.agents.middlewares.thread_data_middleware.get_paths", lambda: projection_env.paths)
+    monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: projection_env.storage)
+    provider = RemoteWorkspaceProvider()
+    set_sandbox_provider(provider)
+
+    def make_model(**_kwargs):
+        return ReadModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "/mnt/user-data/workspace/handoff.txt"}, "id": "handoff"}]),
+                AIMessage(content="Done"),
+            ]
+        )
+
+    async def run(agent, state, *, is_subagent):
+        context = {"thread_id": thread_id, "user_id": user_id, "is_subagent": is_subagent}
+        result = await agent.ainvoke(state, config={"recursion_limit": 100}, context=context)
+        read = next(message for message in result["messages"] if isinstance(message, ToolMessage))
+        return read, context.get(SHARED_THREAD_SKILL_VIEW_KEY), context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
+
+    async def lead(available_skills):
+        middlewares = build_middlewares({"configurable": {"subagent_enabled": True}}, model_name=None, available_skills=available_skills, app_config=app_config, user_id=user_id)
+        agent = create_agent(
+            model=make_model(),
+            tools=[read_file_tool],
+            middleware=[m for m in middlewares if isinstance(m, (ThreadDataMiddleware, SandboxMiddleware, ToolErrorHandlingMiddleware))],
+        )
+        return await run(agent, {"messages": [HumanMessage(content="Read the handoff.")]}, is_subagent=False)
+
+    async def batch_item(recorded_view, owner):
+        # What the durable worker builds: no sandbox state, only the pinned view.
+        pin = pin_parent_sandbox_skill_view(recorded_view, item_skills=["my-skill"], thread_id=thread_id, user_id=user_id, app_config=app_config, owner=owner, holder="batch b-1", ttl_seconds=60)
+        executor = executor_module.SubagentExecutor(
+            config=SubagentConfig(name="worker", description="Read the handoff.", model="test-model", skills=["my-skill"]),
+            tools=[read_file_tool],
+            app_config=app_config,
+            thread_id=thread_id,
+            user_id=user_id,
+            parent_sandbox_skills=pin.skills if pin is not None else None,
+        )
+        state, tools, deferred = await executor._build_initial_state("Read the handoff.")
+        read, _, _ = await run(await executor._create_agent(tools=tools, deferred_setup=deferred), state, is_subagent=True)
+        return pin, read, executor.shares_parent_sandbox_view
+
+    monkeypatch.setattr(executor_module, "create_chat_model", make_model)
+    try:
+        lead_read, lead_view, lead_revision = await lead({"my-skill"})
+        assert lead_read.status == "success"
+        assert lead_view == ("my-skill",)
+        assert lead_revision is not None and lead_revision.policy == ("my-skill",)
+        recorded = {"skills": list(lead_view), "revision": lead_revision.to_json()}
+
+        pin, read, shares = await batch_item(recorded, "item-1")
+        assert pin is not None and pin.skills == ("my-skill",)
+        assert shares is True
+        assert read.status == "success"
+        assert read.content == "shared workspace contents"
+
+        # While the item holds the pin, a run with the same view still works,
+        # and a run that would rebuild the view fails instead of changing it.
+        assert (await lead({"my-skill"}))[0].status == "success"
+        with pytest.raises(SandboxRuntimeError, match="batch b-1") as pinned:
+            await lead({"my-skill", "other-skill"})
+        assert isinstance(pinned.value.__cause__, SkillViewPinnedError)
+        assert projection.thread_projection_skill_names(projection.get_thread_skill_projection_paths(projection_env.storage, thread_id)) == {"my-skill"}
+        pin.release()
+
+        # A provider that cannot vouch for its copy keeps the item on its own view.
+        provider.preserves = False
+        pin, read, _ = await batch_item(recorded, "item-4")
+        assert pin is None
+        assert read.status == "error"
+        provider.preserves = True
+
+        # Without a recorded view the item needs its own skill view, which this provider cannot give.
+        pin, read, _ = await batch_item(None, "item-2")
+        assert pin is None
+        assert read.status == "error"
+        assert "cannot share the thread workspace" in str(read.content)
+
+        # Once released, a later lead run rebuilds the view: the recorded revision is stale.
+        await lead({"my-skill", "other-skill"})
+        pin, read, _ = await batch_item(recorded, "item-3")
+        assert pin is None
+        assert read.status == "error"
+
+        # A provider that cannot pin views records no revision, and its items never pin.
+        provider.supports_skill_view_pinning = False
+        _, view, revision = await lead({"my-skill"})
+        assert view == ("my-skill",)
+        assert revision is None
+        recorded = {"skills": list(lead_view), "revision": lead_revision.to_json()}
+        assert (await batch_item(recorded, "item-5"))[0] is None
+    finally:
+        reset_sandbox_provider()

@@ -25,6 +25,7 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from deerflow.persistence.coordination.model import CoordinationTaskRow
 from deerflow.persistence.projects.model import ProjectDocumentRow, ProjectRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
@@ -195,6 +196,10 @@ class ProjectRepository:
                 # the same transaction and lock — never an active row pointing
                 # at a deleted project. No filesystem work.
                 await ProjectDocumentRepository.trash_all_for_project(session, project_id, project_name=locked.name, user_id=resolved_user_id)
+                coordination_tasks = update(CoordinationTaskRow).where(CoordinationTaskRow.project_id == project_id)
+                if resolved_user_id is not None:
+                    coordination_tasks = coordination_tasks.where(CoordinationTaskRow.owner_id == resolved_user_id)
+                await session.execute(coordination_tasks.values(project_id=None))
                 if resolved_user_id is not None:
                     await session.execute(update(ThreadMetaRow).where(ThreadMetaRow.project_id == project_id, ThreadMetaRow.user_id == resolved_user_id).values(project_id=None, updated_at=ThreadMetaRow.__table__.c.updated_at))
                     result = await session.execute(sa_delete(ProjectRow).where(ProjectRow.id == project_id, ProjectRow.user_id == resolved_user_id))

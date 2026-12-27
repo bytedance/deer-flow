@@ -194,6 +194,35 @@ test("preserves external bases and escaped external CSS references", async () =>
   expect(result.content).toContain("a\\)b.png");
 });
 
+test.each([
+  ["assets/", url.replace("report.html", "assets/")],
+  ["", url],
+  ["http://[", url],
+])(
+  "resolves a report's base href %j against its artifact URL",
+  async (href, expectedBase) => {
+    request.mockResolvedValue(new Response("image"));
+    const result = await prepareHtmlPreview(
+      `<base href="${href}"><img src="image.png"><a href="#details">Section</a><a href="details.html">More</a>`,
+      url,
+    );
+    const parsed = new DOMParser().parseFromString(result.content, "text/html");
+    expect(parsed.querySelector("base[href]")?.getAttribute("href")).toBe(
+      href === "" ? "" : expectedBase,
+    );
+    expect(request).toHaveBeenCalledWith(
+      new URL("image.png", expectedBase).href,
+      expect.anything(),
+    );
+    if (href === "") {
+      expect(parsed.querySelector('a[href="#details"]')).not.toBeNull();
+      expect(parsed.querySelectorAll("a")[1]?.getAttribute("href")).toBe(
+        new URL("details.html", url).href,
+      );
+    }
+  },
+);
+
 test("supports responsive pictures, SVG fragments and CSS escaped filenames", async () => {
   request.mockImplementation(async () => new Response("image"));
   const result = await prepareHtmlPreview(
@@ -333,20 +362,25 @@ test("aborts late responses before exposing prepared HTML", async () => {
   ).rejects.toThrow();
 });
 
-test("validates original integrity before rewriting resources", async () => {
-  request.mockImplementation(async () => new Response("body"));
-  const result = await prepareHtmlPreview(
-    '<link rel="stylesheet" href="style.css" integrity="sha256-original"><script src="app.js" integrity="sha256-script"></script><link rel="stylesheet" href="https://cdn.example/style.css" integrity="sha256-external">',
-    url,
-  );
-  expect(request.mock.calls.map(([, init]) => init?.integrity)).toEqual([
-    "sha256-original",
-    "sha256-script",
-  ]);
-  expect(result.content).not.toContain("sha256-original");
-  expect(result.content).not.toContain("sha256-script");
-  expect(result.content).toContain("sha256-external");
-});
+test.each(["", '<base href="">'])(
+  "validates original integrity before rewriting resources with base %j",
+  async (base) => {
+    request.mockImplementation(async () => new Response("body"));
+    const result = await prepareHtmlPreview(
+      `${base}<link rel="stylesheet" href="style.css" integrity="sha256-original"><script src="app.js" integrity="sha256-script"></script><link rel="stylesheet" href="https://cdn.example/style.css" integrity="sha256-external"><script src="/public/app.js" integrity="sha256-public-script"></script><link rel="stylesheet" href="/public/style.css" integrity="sha256-public-style">`,
+      url,
+    );
+    expect(request.mock.calls.map(([, init]) => init?.integrity)).toEqual([
+      "sha256-original",
+      "sha256-script",
+    ]);
+    expect(result.content).not.toContain("sha256-original");
+    expect(result.content).not.toContain("sha256-script");
+    expect(result.content).toContain("sha256-external");
+    expect(result.content).toContain('integrity="sha256-public-script"');
+    expect(result.content).toContain('integrity="sha256-public-style"');
+  },
+);
 
 test("never reuses an unverified resource for a distinct integrity constraint", async () => {
   request.mockImplementation(async (_input, init) => {

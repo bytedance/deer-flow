@@ -25,7 +25,7 @@ from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
+from deerflow.sandbox.search import GrepCoverage, GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
 from deerflow.utils.atomic_write import publish_bytes_atomically
 
 logger = logging.getLogger(__name__)
@@ -1437,12 +1437,16 @@ class LocalSandbox(Sandbox):
             # bash runs it, while a document's bytes must survive the write.
             translate_paths = _content_path_translation_applies(path, content, append=append, resolved_path=resolved_path)
             resolved_content = self._resolve_paths_in_content(content) if translate_paths else content
-            if append or sys.platform not in {"darwin", "linux"}:
-                # Other hosts retain their existing write/ACL semantics.
-                with open(resolved_path, "a" if append else "w", encoding="utf-8", newline="") as f:
+            if append:
+                with open(resolved_path, "a", encoding="utf-8", newline="") as f:
                     f.write(resolved_content)
-            else:
+            elif sys.platform in {"darwin", "linux"}:
                 _publish_file_revision(resolved_path, resolved_content)
+            else:
+                # Keep in-place writes and ACLs, but encode before opening truncates the file.
+                data = resolved_content.encode("utf-8")
+                with open(resolved_path, "wb") as f:
+                    f.write(data)
             # Track this path so read_file knows to reverse-resolve on read.
             # Only agent-written files get reverse-resolved; user uploads and
             # external tool output are left untouched.
@@ -1553,6 +1557,7 @@ class LocalSandbox(Sandbox):
         literal: bool = False,
         case_sensitive: bool = False,
         max_results: int = 100,
+        coverage: GrepCoverage | None = None,
     ) -> tuple[list[GrepMatch], bool]:
         user_data = self._is_user_data_path(path)
         try:
@@ -1570,6 +1575,7 @@ class LocalSandbox(Sandbox):
                         relative_prefix=child,
                         user_data=user_data,
                         display_line=self._grep_line_with_virtual_paths,
+                        coverage=coverage,
                     )
                     results.extend(GrepMatch(path=f"{path.rstrip('/')}/{child}/{Path(match.path).relative_to(root).as_posix()}", line_number=match.line_number, line=match.line) for match in matches)
                     if len(results) > max_results:
@@ -1585,6 +1591,7 @@ class LocalSandbox(Sandbox):
                 max_results=max_results,
                 user_data=user_data,
                 display_line=self._grep_line_with_virtual_paths,
+                coverage=coverage,
             )
         except OSError as e:
             if e.filename is None:

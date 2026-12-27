@@ -52,6 +52,26 @@ def test_actual_tool_json_errors_are_still_classified(name, status):
     assert meta["recommended_next_action"] == "try_alternative"
 
 
+@pytest.mark.parametrize("ranged", [False, True])
+def test_a_marked_read_failure_is_an_error_result(monkeypatch, ranged):
+    from deerflow.sandbox import tools as sandbox_tools
+    from deerflow.sandbox.read_failure import ReadFailureText
+
+    runtime = SimpleNamespace(tool_call_id="read-1", state={}, context={})
+    failure = ReadFailureText("Error: No such file or directory")
+    if ranged:
+        monkeypatch.setattr(sandbox_tools, "_read_file_from_sandbox", lambda *_args, **_kwargs: failure)
+    else:
+        monkeypatch.setattr(sandbox_tools, "read_current_file_content", lambda *_args: failure)
+
+    result = sandbox_tools.read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/missing.txt", start_line=1 if ranged else None, end_line=2 if ranged else None)
+
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+    assert result.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert result.content == str(failure)
+
+
 @pytest.mark.parametrize("source", ["exception", "tool_return", "custom"])
 def test_read_file_preserves_explicit_failure_metadata(source):
     metadata = {"status": "error", "source": source, "error_type": "auth"}
