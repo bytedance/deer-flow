@@ -2288,9 +2288,10 @@ class TestClientMcpSelection:
         assert not discovery_session.opened
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("timing", ["between_turns", "after_discovery"])
+    @pytest.mark.parametrize("timing", ["between_turns", "after_discovery", "during_refresh", "failed_refresh"])
     def test_cached_graph_refreshes_after_peer_reinstalls_stdio_server(self, offline_client, discovery_session, monkeypatch, timing):
         from _agent_e2e_helpers import build_single_tool_call_model
+        from langchain_mcp_adapters import sessions
 
         from deerflow.mcp import cache
 
@@ -2320,15 +2321,31 @@ class TestClientMcpSelection:
             reinstall()
         else:
             discover = cache.get_cached_mcp_tools
+            connect = sessions.stdio_client
 
             def reinstall_after_discovery():
                 tools = discover()
                 reinstall()
                 return tools
 
-            with patch.object(cache, "get_cached_mcp_tools", side_effect=reinstall_after_discovery) as lookup:
+            def open_session(*args, **kwargs):
+                if opened.call_count == 2:
+                    if timing == "during_refresh":
+                        reinstall()
+                    elif timing == "failed_refresh":
+                        raise OSError("offline")
+                return connect(*args, **kwargs)
+
+            with patch.object(cache, "get_cached_mcp_tools", side_effect=reinstall_after_discovery), patch.object(sessions, "stdio_client", side_effect=open_session) as opened:
                 client.chat("search")
-            lookup.assert_called_once()
+            if timing == "after_discovery":
+                assert discovery_session.calls == [("search", None)]
+                assert len(discovery_session.listed) == 2
+                refreshed = client._agent
+                assert refreshed is not None
+                assert turn() is refreshed
+                return
+            assert opened.call_count == 2
             assert not discovery_session.calls
             initial = client._agent
             assert initial is None
@@ -2336,6 +2353,34 @@ class TestClientMcpSelection:
         refreshed = turn()
         assert refreshed is not initial
         assert turn() is refreshed
+
+    @pytest.mark.no_auto_user
+    def test_reinstall_refresh_respects_selection_without_hiding_other_servers(self, offline_client, discovery_session, monkeypatch):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.mcp import cache
+
+        client, path = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_definition", lambda *args, **kwargs: AgentDefinition(AgentConfig(name="researcher", mcp_plugins=["work"])))
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+        servers = {name: {"type": "stdio", "command": name, "capability": {"id": name}} for name in ("work", "other")}
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        peer = DeerFlowClient(model_name="offline")
+        discover = cache.get_cached_mcp_tools
+
+        def reinstall_both():
+            tools = discover()
+            peer.update_mcp_config({})
+            peer.update_mcp_config(servers)
+            return tools
+
+        with patch.object(cache, "get_cached_mcp_tools", side_effect=reinstall_both):
+            client.chat("search")
+        assert discovery_session.calls == [("search", None)]
+        assert len(discovery_session.listed) == 3  # Both initially, only work on refresh.
+        assert {tool.name for tool in discover()} == {"work_search", "other_search"}
+        assert len(discovery_session.listed) == 4
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
