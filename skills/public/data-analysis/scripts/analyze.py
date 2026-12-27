@@ -200,18 +200,31 @@ def open_analysis_cache(files: list[str]):
         # Never expose a database still owned by a writer, including the first
         # invocation's analysis action. Other processes may already be readers.
         con = duckdb.connect(str(database), read_only=True)
-        destination = root / f"{files_hash}.json"
-        with _prepare_cache_manifest(root, generation, table_map) as temporary:
-            # Replacement may succeed before an interruption reaches Python.
-            possibly_published = True
-            try:
-                os.replace(temporary, destination)
-            except BaseException:
-                # A successful replacement consumes this unique source even
-                # if a concurrent builder has since replaced the destination.
-                if os.path.exists(temporary):
-                    possibly_published = False
-                raise
+        if compute_files_hash(files) != files_hash:
+            # An input changed between hashing and loading, so the tables
+            # may hold a newer (or mixed) version than the cache key
+            # describes. Publishing would serve them to later calls whose
+            # inputs still match that key, including an untouched copy of
+            # the same name and contents in another directory. Serve this
+            # run from the private generation and discard it afterwards;
+            # the next call rebuilds under the current contents' key.
+            logger.warning(
+                "Input files changed during loading; "
+                "not publishing the analysis cache"
+            )
+        else:
+            destination = root / f"{files_hash}.json"
+            with _prepare_cache_manifest(root, generation, table_map) as temporary:
+                # Replacement may succeed before an interruption reaches Python.
+                possibly_published = True
+                try:
+                    os.replace(temporary, destination)
+                except BaseException:
+                    # A successful replacement consumes this unique source even
+                    # if a concurrent builder has since replaced the destination.
+                    if os.path.exists(temporary):
+                        possibly_published = False
+                    raise
         logger.info("Loaded %s table(s): %s", len(table_map), ", ".join(table_map))
         yield con, table_map
     finally:

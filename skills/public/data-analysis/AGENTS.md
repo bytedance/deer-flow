@@ -32,6 +32,9 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   Metadata is never published while a writer owns the database.
 - **Validate the manifest and the physical tables before reuse.** An invalid
   entry is rebuilt.
+- **Re-verify input identity before publication.** If an input changed
+  between hashing and loading, serve the private generation for that run
+  only and discard it; never publish it under the pre-load hash.
 - **Keep a generation when publication may have happened.** Another process may
   be reading it. Concurrent cold builders can repeat work, and they never share
   a writable database.
