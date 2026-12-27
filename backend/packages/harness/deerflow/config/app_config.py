@@ -546,9 +546,12 @@ class AppConfig(BaseModel):
         # Check config version before processing
         cls._check_config_version(config_data, resolved_path)
 
+        # Decide the legacy budget fallback on the raw values: it shares its
+        # normalization with the upgrade script, which never sees resolved ones.
+        cls._apply_legacy_lead_agent_budget_defaults(config_data)
+
         config_data = cls.resolve_env_variables(config_data)
         cls._apply_database_defaults(config_data)
-        cls._apply_legacy_lead_agent_budget_defaults(config_data)
 
         # Load circuit_breaker config if present
         if "circuit_breaker" in config_data:
@@ -633,9 +636,9 @@ class AppConfig(BaseModel):
 
     @classmethod
     def _apply_legacy_lead_agent_budget_defaults(cls, config_data: dict[str, Any]) -> None:
-        """Preserve raw recursion limits in unmigrated pre-v71 configs.
+        """Preserve raw recursion limits in unmigrated pre-v72 configs.
 
-        ``lead_agent.max_turns`` (default 50) is new in v71. A legacy config
+        ``lead_agent.max_turns`` (default 50) is new in v72. A legacy config
         loaded directly (for example Docker Compose without running
         ``config-upgrade``) that customized ``recursion_limit`` or
         ``max_recursion_limit`` must keep its old raw-step behavior instead of
@@ -651,14 +654,26 @@ class AppConfig(BaseModel):
             merged = {}
         else:
             return
-        if not cls._has_custom_recursion_limits(config_data):
+        if not cls.has_custom_recursion_limits(config_data):
             return
         merged["max_turns"] = None
         config_data["lead_agent"] = merged
 
-    @staticmethod
-    def _has_custom_recursion_limits(config_data: Mapping[str, Any]) -> bool:
-        def differs(value: Any, default: int) -> bool:
+    @classmethod
+    def has_custom_recursion_limits(cls, config_data: Mapping[str, Any]) -> bool:
+        """Whether raw config data sets the recursion limits away from their defaults.
+
+        Takes the values exactly as they appear in ``config.yaml``, unresolved:
+        a ``$VAR`` reference is resolved the way :meth:`resolve_env_variables`
+        does and numeric strings compare as integers. The loader and the
+        upgrade script both decide through this one function, so a quoted
+        ``"100"`` or an environment reference that resolves to a default is
+        not mistaken for a customized limit. An unset referenced variable
+        raises ``ValueError`` here, as it would when the file is loaded.
+        """
+
+        def differs(key: str, default: int) -> bool:
+            value = cls.resolve_env_variables(config_data.get(key))
             if value is None:
                 return False
             try:
@@ -666,7 +681,7 @@ class AppConfig(BaseModel):
             except (TypeError, ValueError):
                 return True
 
-        return differs(config_data.get("recursion_limit"), 100) or differs(config_data.get("max_recursion_limit"), 1000)
+        return differs("recursion_limit", 100) or differs("max_recursion_limit", 1000)
 
     @classmethod
     def _check_config_version(cls, config_data: dict, config_path: Path) -> None:

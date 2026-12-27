@@ -29,6 +29,7 @@ fi
 CONFIG="$(cd "$REPO_ROOT/backend" && REPO_ROOT_WIN_PATH="$REPO_ROOT_WIN" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
 import os
 import sys
+from pathlib import Path
 
 try:
     from deerflow.env import load_selected_env_file
@@ -45,8 +46,9 @@ try:
 
         load_dotenv(os.path.join(os.environ['REPO_ROOT_WIN_PATH'], '.env'))
 
+    import yaml
+
     from deerflow.config.app_config import AppConfig
-    import yaml  # noqa: F401
 except ModuleNotFoundError as exc:
     sys.exit(
         f"ERROR: Backend Python environment is missing '{exc.name}'. "
@@ -54,8 +56,9 @@ except ModuleNotFoundError as exc:
     )
 
 os.environ.setdefault('DEER_FLOW_PROJECT_ROOT', os.environ['REPO_ROOT_WIN_PATH'])
+config_path = ''
 try:
-    sys.stdout.write(str(AppConfig.resolve_config_path()))
+    config_path = AppConfig.resolve_config_path()
 except FileNotFoundError as exc:
     # An explicit DEER_FLOW_CONFIG_PATH that does not exist stops the Gateway
     # too; never upgrade a fallback file in its place.
@@ -63,8 +66,26 @@ except FileNotFoundError as exc:
         sys.exit(f'ERROR {exc}')
 except ValueError as exc:
     sys.exit(f'ERROR {exc}')
+sys.stdout.write(f'{config_path}\n')
+if config_path:
+    # Line 2 is the loader's verdict on whether the raw recursion limits are
+    # customized. The turn-budget migration must read quoted numbers and
+    # environment references exactly as the Gateway does, so the verdict is
+    # reached here, with the Gateway's env loaded and the loader's own
+    # normalization, rather than re-derived from the YAML text below.
+    try:
+        raw = yaml.safe_load(Path(config_path).read_text(encoding='utf-8')) or {}
+        limits = 'custom' if AppConfig.has_custom_recursion_limits(raw) else 'default'
+    except ValueError:
+        # A referenced variable is unset here; the migration keeps the raw limits.
+        limits = 'unresolved'
+    sys.stdout.write(f'{limits}\n')
 DEERFLOW_UPGRADE_PY
 )"
+
+# The probe prints the config path and, when one exists, the recursion-limit verdict.
+CUSTOM_RECURSION_LIMITS="$(printf '%s\n' "$CONFIG" | sed -n '2p')"
+CONFIG="$(printf '%s\n' "$CONFIG" | sed -n '1p')"
 
 if [ ! -f "$EXAMPLE" ]; then
     echo "✗ config.example.yaml not found at $EXAMPLE"
@@ -87,7 +108,7 @@ else
     EXAMPLE_WIN="$EXAMPLE"
 fi
 
-cd "$REPO_ROOT/backend" && CONFIG_WIN_PATH="$CONFIG_WIN" EXAMPLE_WIN_PATH="$EXAMPLE_WIN" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
+cd "$REPO_ROOT/backend" && CONFIG_WIN_PATH="$CONFIG_WIN" EXAMPLE_WIN_PATH="$EXAMPLE_WIN" CUSTOM_RECURSION_LIMITS="$CUSTOM_RECURSION_LIMITS" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
 import os
 import sys, shutil, copy, re, secrets
 from pathlib import Path
@@ -232,12 +253,18 @@ MIGRATIONS[47] = {
 
 
 def migrate_lead_agent_turn_budget(data):
-    # v71 adds lead_agent.max_turns (50 in config.example.yaml). An existing
+    # v72 adds lead_agent.max_turns (50 in config.example.yaml). An existing
     # installation that customized recursion_limit / max_recursion_limit keeps
     # its raw super-step policy by pinning max_turns to null until an operator
     # opts into the turn budget explicitly.
-    custom_limits = data.get('recursion_limit', 100) != 100 or data.get('max_recursion_limit', 1000) != 1000
-    if not custom_limits:
+    #
+    # "Customized" is decided by the loader (CUSTOM_RECURSION_LIMITS, set from
+    # the probe above), never from this raw text: a quoted "100" or a $VAR
+    # reference that resolves to a default is not a customized limit, and the
+    # Gateway must not read the file differently after the upgrade. Only the
+    # decision uses resolved values; what is written back keeps the references.
+    verdict = os.environ.get('CUSTOM_RECURSION_LIMITS')
+    if verdict not in ('custom', 'unresolved'):
         return []
     lead_agent = data.get('lead_agent')
     if not isinstance(lead_agent, dict):
@@ -245,10 +272,12 @@ def migrate_lead_agent_turn_budget(data):
     if 'max_turns' in lead_agent:
         return []
     lead_agent['max_turns'] = None
+    if verdict == 'unresolved':
+        return ['lead_agent.max_turns set to null (a variable referenced by recursion_limit or max_recursion_limit is unset here, so the raw limits are kept; set a positive max_turns to opt in)']
     return ['lead_agent.max_turns set to null (preserves custom recursion limits; set a positive max_turns to opt in)']
 
 
-MIGRATIONS[71] = {
+MIGRATIONS[72] = {
     'description': 'Keep custom recursion limits unchanged until the operator opts into lead_agent.max_turns',
     'data_transform': migrate_lead_agent_turn_budget,
 }
