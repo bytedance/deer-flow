@@ -85,8 +85,9 @@ analysis fails if no tables can be loaded.
 If the reader skips an unreadable workbook or a failed sheet, `query` and
 `summary` can still use the readable tables. The next run retries the import.
 Because a recovered sheet can change which table a SQL name refers to,
-`inspect` stops before listing tables. Run it again after fixing the input
-or with only the readable files.
+`inspect` stops before listing tables. If a query fails or a summary cannot
+find its table during a partial import, the error directs you to run
+`inspect` again after fixing the input or with only the readable files.
 
 The data-analysis console displays carriage returns and line feeds as `\r`
 and `\n` in table and column names, sample rows (`inspect`), query results

@@ -99,7 +99,12 @@ def test_legacy_xls_cache_reopens_complete_read_only_tables(
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(tmp_path / "cache")
     for _ in range(2):
-        with analysis["open_analysis_cache"]([str(FIXTURE)]) as (con, table_map):
+        with analysis["open_analysis_cache"]([str(FIXTURE)]) as (
+            con,
+            table_map,
+            complete,
+        ):
+            assert complete
             assert table_map == {"owner's sales": "owner_s_sales", "Mixed": "Mixed"}
             output = analysis["action_query"](
                 con,
@@ -135,7 +140,8 @@ def test_failed_sheet_is_retried_without_advertising_a_temporary_sql_name(
 
     with monkeypatch.context() as patch:
         patch.setattr(pandas.ExcelFile, "parse", fail_sales)
-        with analysis["open_analysis_cache"](files) as (con, tables):
+        with analysis["open_analysis_cache"](files) as (con, tables, complete):
+            assert not complete
             assert tables == {"Mixed": "Mixed", "owner_s_sales": "owner_s_sales"}
             assert con.execute("SELECT SUM(amount) FROM owner_s_sales").fetchone() == (
                 900,
@@ -143,11 +149,34 @@ def test_failed_sheet_is_retried_without_advertising_a_temporary_sql_name(
             with pytest.raises(duckdb.Error, match="read-only"):
                 con.execute("CREATE TABLE forbidden (value INTEGER)")
 
-        with pytest.raises(SystemExit) as exc:
-            analysis["main"]()
-        assert exc.value.code == 1
-        assert "inspect again" in caplog.text
-        assert not capsys.readouterr().out
+        for command in (
+            ["inspect"],
+            ["summary", "--table", "sales"],
+            ["query", "--sql", "SELECT SUM(amount) FROM sales"],
+            ["query", "--sql", "SELECT SUM(amount) FROM owner_s_sale"],
+        ):
+            patch.setattr(sys, "argv", [*args, *command])
+            caplog.clear()
+            with pytest.raises(SystemExit) as exc:
+                analysis["main"]()
+            assert exc.value.code == 1
+            diagnostic = caplog.records[-1].getMessage()
+            assert "inspect again" in diagnostic
+            assert "owner_s_sales" not in diagnostic
+            assert "Did you mean" not in diagnostic
+            assert "Available tables" not in diagnostic
+            assert not capsys.readouterr().out
+
+        patch.setattr(
+            sys,
+            "argv",
+            [*args, "query", "--sql", "SELECT SUM(amount) FROM owner_s_sales"],
+        )
+        analysis["main"]()
+        assert capsys.readouterr().out.splitlines()[2].strip() == "900"
+        patch.setattr(sys, "argv", [*args, "summary", "--table", "owner_s_sales"])
+        analysis["main"]()
+        assert "Total rows: 2" in capsys.readouterr().out
 
     assert not list((cache / "generations-v1").iterdir())
     # The recovered sheet takes the name the CSV held during the partial load.
@@ -160,6 +189,11 @@ def test_failed_sheet_is_retried_without_advertising_a_temporary_sql_name(
     monkeypatch.setattr(sys, "argv", [*args, "query", "--sql", sql])
     analysis["main"]()
     assert capsys.readouterr().out.splitlines()[2].replace(" ", "") == "10|900"
+
+    # A complete cache hit can safely list the stable names.
+    monkeypatch.setattr(sys, "argv", [*args, "summary", "--table", "sales"])
+    analysis["main"]()
+    assert "owner_s_sales_1" in capsys.readouterr().out
 
 
 def test_missing_legacy_dependency_cleans_unpublished_cache(

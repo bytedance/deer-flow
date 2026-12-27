@@ -43,6 +43,10 @@ except ImportError:
 
 # Cache directory for persistent DuckDB databases
 CACHE_DIR = os.path.join(tempfile.gettempdir(), ".data-analysis-cache")
+INCOMPLETE_IMPORT = (
+    "Incomplete Excel import. SQL table names may change on retry. "
+    "Run inspect again after fixing the input or with only readable files."
+)
 
 
 class ExportOverInputError(ValueError):
@@ -168,7 +172,7 @@ def _prepare_cache_manifest(
 
 @contextmanager
 def open_analysis_cache(files: list[str], *, require_complete: bool = False):
-    """Own a read-only analysis connection backed by an immutable generation."""
+    """Yield a read-only connection, its table map and whether all inputs loaded."""
     files_hash = compute_files_hash(files)
     root = Path(CACHE_DIR) / "generations-v1"
     root.mkdir(parents=True, exist_ok=True)
@@ -177,7 +181,7 @@ def open_analysis_cache(files: list[str], *, require_complete: bool = False):
         con, table_map = cached
         logger.info("Cache hit! Using complete cached generation")
         try:
-            yield con, table_map
+            yield con, table_map, True
         finally:
             con.close()
         return
@@ -197,10 +201,7 @@ def open_analysis_cache(files: list[str], *, require_complete: bool = False):
             raise SystemExit(1)
         if require_complete and not complete:
             # A recovered sheet can claim a SQL name assigned to a later input.
-            raise ValueError(
-                "Incomplete Excel import. SQL table names may change on retry. "
-                "Run inspect again after fixing the input or with only readable files."
-            )
+            raise ValueError(INCOMPLETE_IMPORT)
         con.close()
         con = None
         # Never expose a database still owned by a writer, including the first
@@ -210,7 +211,7 @@ def open_analysis_cache(files: list[str], *, require_complete: bool = False):
             # Keep the readable tables for this action. The next call must
             # retry failed sheets even if the input bytes have not changed.
             logger.warning("Skipping cache publication after an Excel import failure.")
-            yield con, table_map
+            yield con, table_map, False
             return
 
         destination = root / f"{files_hash}.json"
@@ -226,7 +227,7 @@ def open_analysis_cache(files: list[str], *, require_complete: bool = False):
                     possibly_published = False
                 raise
         logger.info("Loaded %s table(s): %s", len(table_map), ", ".join(table_map))
-        yield con, table_map
+        yield con, table_map, True
     finally:
         if con is not None:
             con.close()
@@ -529,6 +530,7 @@ def action_query(
     output_file: str | None = None,
     *,
     input_files: Sequence[str] = (),
+    complete: bool = True,
 ) -> str:
     """Execute a SQL query and return/export results."""
     try:
@@ -545,6 +547,11 @@ def action_query(
         column_types = [desc[1] for desc in result.description]
         rows = result.fetchall()
     except Exception as e:
+        if not complete:
+            # DuckDB's own error can suggest a name from the partial import.
+            raise ValueError(
+                f"SQL Error ({type(e).__name__}). {INCOMPLETE_IMPORT}"
+            ) from None
         error_msg = f"SQL Error: {e}\n\nAvailable tables:\n"
         for orig, tbl in table_map.items():
             cols = con.execute(f"DESCRIBE {_quote_identifier(tbl)}").fetchall()
@@ -835,6 +842,8 @@ def action_summary(
     con: duckdb.DuckDBPyConnection,
     table_name: str,
     table_map: dict[str, str],
+    *,
+    complete: bool = True,
 ) -> str:
     """Generate statistical summary for a table."""
     # Resolve table name
@@ -843,6 +852,8 @@ def action_summary(
     try:
         columns = con.execute(f"DESCRIBE {resolved}").fetchall()
     except Exception:
+        if not complete:
+            raise ValueError(INCOMPLETE_IMPORT) from None
         available = ", ".join(f'"{t}" ({o})' for o, t in table_map.items())
         msg = f"Table '{table_name}' not found. Available tables: {available}"
         print(msg)
@@ -994,15 +1005,20 @@ def main():
 
         with open_analysis_cache(
             args.files, require_complete=args.action == "inspect"
-        ) as (con, table_map):
+        ) as (con, table_map, complete):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
                 action_query(
-                    con, args.sql, table_map, args.output_file, input_files=args.files
+                    con,
+                    args.sql,
+                    table_map,
+                    args.output_file,
+                    input_files=args.files,
+                    complete=complete,
                 )
             elif args.action == "summary":
-                action_summary(con, args.table, table_map)
+                action_summary(con, args.table, table_map, complete=complete)
     except ExportOverInputError as exc:
         parser.error(str(exc))
     except ValueError as exc:

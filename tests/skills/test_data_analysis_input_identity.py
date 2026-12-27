@@ -66,7 +66,8 @@ def test_cache_reopen_keeps_all_duplicate_inputs(analysis, tmp_path):
 
     # Exercise the production generation manifest and read-only reopening.
     for _ in range(2):
-        with analysis["open_analysis_cache"](files) as (con, restored):
+        with analysis["open_analysis_cache"](files) as (con, restored, complete):
+            assert complete
             assert restored == {"report": "report", "report_1": "report_1"}
             output = analysis["action_query"](
                 con,
