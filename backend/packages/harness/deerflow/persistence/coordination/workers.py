@@ -959,6 +959,9 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 run = await session.get(RunRow, run_id)
                 if run is None or run.status not in ("interrupted", "error") or run.cancel_action is not None or run.cancel_requested_at is not None:
                     return False
+                # Only the successor can consume these inputs. Retire the
+                # predecessor's receipts in the same transaction as the handoff.
+                previous.decision = {"replaced_before_start": True}
                 messages = list(previous.frozen_input["messages"])
                 covered_seq = await self._append_queued_inputs(session, task_id, covered_seq, messages)
                 frozen_input = {**previous.frozen_input, "messages": messages}
@@ -1040,7 +1043,12 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
 
     @staticmethod
     def _admitted_run(task_id, sequence):
-        return select(Execution.run_id).where(Execution.task_id == task_id, Execution.covered_seq >= sequence, Execution.run_id.is_not(None)).order_by(Execution.turn).limit(1)
+        return (
+            select(Execution.run_id)
+            .where(Execution.task_id == task_id, Execution.covered_seq >= sequence, Execution.run_id.is_not(None), Execution.decision["replaced_before_start"].as_boolean().is_not(True))
+            .order_by(Execution.turn)
+            .limit(1)
+        )
 
     async def list_worker_inputs(self, owner, task_id, *, after, limit):
         async with self._sessions() as session:

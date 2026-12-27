@@ -2540,6 +2540,41 @@ async def test_managed_worker_replays_accepted_inputs_after_grant_expires(worker
 
 
 @pytest.mark.asyncio
+async def test_recovered_worker_chat_receipts_identify_the_successor(worker_gateway, monkeypatch):
+    import asyncio
+
+    client, _, state, _, owner = worker_gateway
+    created = (await client.post("/api/coordination/tasks", json={"request_id": "restart", "objective": "First turn"})).raise_for_status().json()
+    task_id, thread = created["task"]["id"], created["assignment"]["thread_id"]
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    parked = asyncio.Event()
+    release = asyncio.Event()
+    start = state.run_manager.try_start
+
+    async def pause(run_id):
+        parked.set()
+        await release.wait()
+        return await start(run_id)
+
+    monkeypatch.setattr(state.run_manager, "try_start", pause)
+    url = f"/api/threads/{thread}/runs"
+    body = {"input": {"messages": [{"role": "user", "id": "stable-follow-up", "content": "Review the results"}]}}
+    try:
+        original = (await client.post(url, json=body)).raise_for_status().json()
+        await asyncio.wait_for(parked.wait(), 10)
+        await _restart_coordination(state)
+    finally:
+        release.set()
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded", after_execution_id=created["execution"]["id"])
+    successor = finished["execution"]["run_id"]
+    assert successor != original["run_id"]
+    assert (await state.run_store.get(successor, user_id=owner))["status"] == "success"
+    repeated = (await client.post(url, json=body)).raise_for_status().json()
+    (receipt,) = (await client.get(f"/api/coordination/tasks/{task_id}/inputs")).raise_for_status().json()
+    assert (repeated["run_id"], receipt["run_id"]) == (successor, successor)
+
+
+@pytest.mark.asyncio
 async def test_managed_stateless_wait_replays_input_with_consistent_status_before_and_after_eviction(worker_gateway, monkeypatch):
     from app.gateway import coordination_workers
 

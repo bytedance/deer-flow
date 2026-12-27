@@ -193,7 +193,8 @@ and retries frozen admissions with their original idempotency key.
 After shutdown or orphan recovery, the Gateway retries an ordinary worker
 message turn only when the database confirms its Run never started. The retry
 sends the frozen messages first, followed by queued inputs in sequence order.
-Starting the Run atomically clears eligibility for this retry. A started
+Input receipts follow the replacement Run. Until it is admitted the inputs
+are pending. Starting the Run atomically clears eligibility for this retry. A started
 worker can continue from its own pending checkpoint. Without a safe
 continuation, the task fails and queued inputs remain unadmitted. Pending
 approvals still require an explicit response. Recovery finishes outstanding

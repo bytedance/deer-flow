@@ -731,7 +731,7 @@ async def test_worker_restart_replays_frozen_inputs_once_before_new_inputs(repo)
     await workers.settle("alice", dependency["id"], research["id"], None, "success", [], result_text="Findings")
     task = await workers.create("alice", request_id="report", objective="Report", depends_on=[dependency["id"]])
     task_id = task["id"]
-    await workers.append_input("alice", task_id, request_id="earlier", content="Cover Q2")
+    await workers.append_input("alice", task_id, request_id="run-input:source:earlier", content="Cover Q2")
     worker, first, _ = await workers.prepare("alice", task_id, "lead_agent")
     admission = dict(thread_id=worker["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None)
     await runs.create_thread_operation_atomic("pending", **admission, idempotency_key=RUN_KEY_PREFIX + first["id"])
@@ -742,11 +742,15 @@ async def test_worker_restart_replays_frozen_inputs_once_before_new_inputs(repo)
     assert sorted(recovered) == [False, True]
     _, retry, _ = await workers.prepare("alice", task_id)
     assert retry["turn"] == 2 and retry["covered_seq"] == 2
+    assert await workers.run_for_input("alice", task_id, 1) is None
     assert [message["content"] for message in retry["frozen_input"]["messages"]] == ["Report", f"Result from prerequisite task {dependency['id']} (Research):\nFindings", "Cover Q2", "Use Spanish"]
     await runs.create_thread_operation_atomic("started", **admission, idempotency_key=RUN_KEY_PREFIX + retry["id"])
     assert await runs.start_run("started")
     assert await runs.update_status("started", "interrupted", stop_reason=WORKER_SHUTDOWN)
     assert not await workers.recover_checkpoint("alice", task_id, retry["id"], "started", None)
+    receipts, _, _ = await workers.input_receipts("alice", task_id)
+    assert [run_id for _, run_id in receipts] == ["started"]
+    assert await workers.run_for_input("alice", task_id, 1) == "started"
 
 
 @pytest.mark.asyncio
