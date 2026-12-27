@@ -61,7 +61,7 @@ Filtering happens before pagination. `limit` (1–200, default 50) and `offset` 
 
 Current MVP limits:
 
-- No text-only notification jobs
+- Literal reminders are limited to one-time replies in a linked private Telegram chat.
 - No channel or GitHub dispatch targets (result push above is not a dispatch target)
 
 Enable background polling with `config.yaml -> scheduler.enabled`. Manual trigger uses the same scheduled-task resource and execution path.
@@ -69,6 +69,14 @@ Enable background polling with `config.yaml -> scheduler.enabled`. Manual trigge
 In the task form, switching an hourly, daily, weekly, or monthly schedule to **Custom cron** starts from its current timing, including selected weekdays or day of the month. Switching back to Custom cron after preset edits uses those edits rather than an older expression.
 
 Presets cover minute 0-59, hour 0-23 and day of month 1-31. An expression outside those ranges stays Custom and keeps its original text. Creating or duplicating a task with an invalid expression, or updating its schedule configuration while the expression is invalid, returns `422` from the Gateway. Editing only other fields, such as the title, leaves the schedule configuration out of the update request and does not revalidate the unchanged expression.
+
+## One-time private reminders
+
+With the scheduler, conversation tools and channel connections enabled, link your Telegram account and ask the bot in a private chat, for example, “Tomorrow at 09:00 Asia/Shanghai, remind me: Call the dentist.” Supply the exact text in the current message (up to 2,000 characters). The scheduling tool uses `reminder_text` instead of `prompt` with a `once` schedule. When due, it queues the plain text for that same private chat without starting an agent run. This does not enable general Telegram notifications.
+
+You can reschedule, pause, resume or delete a reminder. The usual minimum delay and timezone rules apply. Manual trials, standing notes, group destinations and recurring reminders are unavailable. Completion records the handoff to the delivery queue. The worker checks the original binding and current owner permissions before sending. Reconnecting after a disconnect requires a new reminder. Deleting or rescheduling cancels waiting deliveries. A send already in progress can still arrive. Temporary failures are retried, so a lost acknowledgment can lead to a duplicate.
+
+Upgrade all scheduler and delivery workers together before creating reminders. Older workers can interpret the saved text as agent instructions. Stop the workers and delete all reminders before downgrading past migration `0071_static_reminders`.
 
 ## Control proactive IM notifications
 

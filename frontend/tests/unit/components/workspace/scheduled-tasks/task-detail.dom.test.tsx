@@ -164,6 +164,25 @@ function renderDetail(
 }
 
 describe("TaskDetail", () => {
+  test("a reminder cannot be run or duplicated as an agent task", async () => {
+    renderDetail(
+      task({
+        is_reminder: true,
+        schedule_type: "once",
+        schedule_spec: { run_at: "2099-01-01T09:00:00Z" },
+      }),
+    );
+    await screen.findByText("No runs yet");
+    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+    expect(screen.queryByTestId("scheduled-task-stops-when")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run once now" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("button", { name: "More actions" }), {
+      key: "Enter",
+    });
+    await screen.findByRole("menu");
+    expect(screen.queryByRole("menuitem", { name: "Duplicate" })).toBeNull();
+  });
+
   test("shows the additional group's name, never its binding or chat identifier", async () => {
     listConnections.mockResolvedValue([
       {

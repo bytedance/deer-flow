@@ -308,21 +308,23 @@ export function ScheduledTaskCard({
           )}
         </Row>
 
-        <Row icon={<Flag className="size-3.5" />} label={st.card.stopsWhen}>
-          <p data-testid="scheduled-task-card-stops">
-            {stops.primary}
-            {stops.reached && (
-              <span className="ml-1.5 font-medium text-sky-700 dark:text-sky-400">
-                ✓ {stops.reached}
-              </span>
-            )}
-          </p>
-          {capLines.length > 0 && (
-            <p className="text-muted-foreground text-xs">
-              {capLines.join(" · ")}
+        {!task.is_reminder && (
+          <Row icon={<Flag className="size-3.5" />} label={st.card.stopsWhen}>
+            <p data-testid="scheduled-task-card-stops">
+              {stops.primary}
+              {stops.reached && (
+                <span className="ml-1.5 font-medium text-sky-700 dark:text-sky-400">
+                  ✓ {stops.reached}
+                </span>
+              )}
             </p>
-          )}
-        </Row>
+            {capLines.length > 0 && (
+              <p className="text-muted-foreground text-xs">
+                {capLines.join(" · ")}
+              </p>
+            )}
+          </Row>
+        )}
 
         {task.goal_objective && (
           <Row icon={<Target className="size-3.5" />} label={st.detail.goal}>
@@ -334,13 +336,17 @@ export function ScheduledTaskCard({
 
         <Row
           icon={<MessageSquare className="size-3.5" />}
-          label={st.card.results}
+          label={task.is_reminder ? st.detail.reminder : st.card.results}
         >
-          <p>
-            {task.context_mode === "reuse_thread"
-              ? st.card.resultsReuse
-              : st.card.resultsFresh}
-          </p>
+          {task.is_reminder ? (
+            <p className="break-words whitespace-pre-wrap">{task.prompt}</p>
+          ) : (
+            <p>
+              {task.context_mode === "reuse_thread"
+                ? st.card.resultsReuse
+                : st.card.resultsFresh}
+            </p>
+          )}
         </Row>
 
         {!feature.isLoading && !feature.running && (
@@ -392,16 +398,18 @@ export function ScheduledTaskCard({
         )}
 
         <footer className="flex flex-wrap items-center gap-2 border-t px-4 py-3">
-          <WithReason reason={runNowReason}>
-            <Button
-              size="sm"
-              disabled={actions.runNow.disabled || trigger.isPending}
-              onClick={doTrigger}
-            >
-              <Play aria-hidden />
-              {st.actions.runNow}
-            </Button>
-          </WithReason>
+          {!task.is_reminder && (
+            <WithReason reason={runNowReason}>
+              <Button
+                size="sm"
+                disabled={actions.runNow.disabled || trigger.isPending}
+                onClick={doTrigger}
+              >
+                <Play aria-hidden />
+                {st.actions.runNow}
+              </Button>
+            </WithReason>
+          )}
           {actions.pause.visible && (
             <WithReason reason={pauseReason}>
               <Button
@@ -436,7 +444,9 @@ export function ScheduledTaskCard({
           </Button>
         </footer>
       </section>
-      <p className="text-muted-foreground text-xs">{st.card.footer}</p>
+      <p className="text-muted-foreground text-xs">
+        {task.is_reminder ? st.detail.reminderHint : st.card.footer}
+      </p>
     </div>
   );
 }

@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from typing import Any
 
 from app.channels.allowed_users import parse_allowed_users
-from app.channels.base import Channel, ChannelStopTimeout
+from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, InvalidNotificationTarget
 from app.channels.connection_identity import attach_connection_identity
 from app.channels.inbound_files import coerce_file_size, safe_inbound_filename
 from app.channels.message_bus import (
@@ -148,12 +148,8 @@ class TelegramChannel(Channel):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._bootstrap_task: asyncio.Task[None] | None = None
         self._polling_cleanup_started = False
-        # Dedicated Bot for inbound file downloads. The Application's Bot is
-        # built on the manager/main loop (see start()), so its httpx
-        # connection pool is bound to that loop; opening a fresh download
-        # connection from the Telegram loop then trips "Event bound to a
-        # different event loop". A Bot initialized on the Telegram loop keeps
-        # its pool on the loop that performs the download.
+        # Downloads and reminders share a Bot owned by the Telegram loop.
+        # Ordinary replies use the Application's Bot on the gateway loop.
         self._download_bot: Any = None
         self._download_bot_lock = asyncio.Lock()
         # The first stop() owns this Telegram-loop cleanup. A bounded or
@@ -312,6 +308,31 @@ class TelegramChannel(Channel):
         # thread is joining its cleanup after bootstrap cancellation/failure.
         if not self._polling_cleanup_started:
             loop.stop()
+
+    async def send_reminder(self, *, target: str, text: str) -> None:
+        """Send a literal reply without Markdown parsing or an implicit reply target."""
+        user_id = _parse_telegram_user_id(target)
+        if user_id is None or not self._check_user(user_id):
+            raise InvalidNotificationTarget("Invalid or disallowed Telegram reminder recipient")
+        if not self.is_running or self._application is None or not self._application.running or self._tg_loop is None or not self._tg_loop.is_running():
+            raise ChannelUnavailable("Telegram is not running")
+
+        async def send_on_telegram_loop() -> None:
+            # Keep initialization and the request on the same loop. The
+            # application pool may hold a live gateway-loop connection.
+            bot = await self._get_download_bot()
+            if bot is None or not self.is_running:
+                raise ChannelUnavailable("Telegram is not running")
+            await bot.send_message(chat_id=user_id, text=text)
+
+        try:
+            await self._run_on_telegram_loop(send_on_telegram_loop())
+        except asyncio.CancelledError:
+            # A transport restart cancels the cross-loop future. Only a
+            # cancellation of the worker itself should stop the outbox poller.
+            if asyncio.current_task().cancelling():
+                raise
+            raise ChannelUnavailable("Telegram delivery interrupted") from None
 
     async def send(self, msg: OutboundMessage, *, _max_retries: int = 3) -> None:
         if not self._application:
@@ -764,11 +785,8 @@ class TelegramChannel(Channel):
     async def _get_download_bot(self) -> Any:
         """Return a PTB Bot whose httpx client is bound to the Telegram loop.
 
-        The Application's Bot is constructed on the manager/main loop, so its
-        shared connection pool is bound there; opening a fresh download
-        connection from the Telegram loop fails with "bound to a different
-        event loop". This dedicated Bot is created and initialized on the
-        Telegram loop, keeping its pool on the loop that performs downloads.
+        The Application's Bot also serves gateway-loop replies. Use this
+        loop-local client for file downloads and literal reminder delivery.
         """
         if self._download_bot is not None:
             return self._download_bot
@@ -833,7 +851,7 @@ class TelegramChannel(Channel):
             if done:
                 await asyncio.gather(*done, return_exceptions=True)
             if still_pending:
-                logger.warning("[Telegram] %d inbound file download task(s) did not cancel promptly", len(still_pending))
+                logger.warning("[Telegram] %d bridge task(s) did not cancel promptly", len(still_pending))
 
     async def _shutdown_telegram_resources(self) -> None:
         """Drain startup and PTB work, then close both Bots on their owner loop.

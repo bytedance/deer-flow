@@ -203,6 +203,44 @@ const card = () => screen.getByTestId("scheduled-task-card");
 const button = (name: RegExp) => screen.getByRole("button", { name });
 
 describe("ScheduledTaskCard", () => {
+  test("shows the private reminder without agent actions across refresh", async () => {
+    api.fetchScheduledTask.mockResolvedValue(
+      liveTask({
+        title: "Updated reminder",
+        schedule_type: "once",
+        schedule_spec: { run_at: "2099-10-07T09:00:00Z" },
+        context_mode: "reuse_thread",
+        is_reminder: true,
+        prompt: "Do not water the plants",
+        stop_condition: null,
+        max_runs: null,
+      }),
+    );
+    renderCard(
+      toolResult({
+        task: {
+          id: TASK_ID,
+          title: "Reminder",
+          schedule_type: "once",
+          schedule_spec: { run_at: "2099-10-07T09:00:00Z" },
+          context_mode: "reuse_thread",
+          reminder_text: "Do not water the plants",
+        },
+      }),
+    );
+    expect(card().textContent).toContain("Private reminder");
+    expect(card().textContent).toContain("Do not water the plants");
+    expect(card().textContent).not.toContain("Posted in this chat");
+    expect(screen.queryByTestId("scheduled-task-card-stops")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Run once now/ })).toBeNull();
+    expect(screen.getByText(/queued for delivery/)).toBeTruthy();
+    await waitFor(() =>
+      expect(card().textContent).toContain("Updated reminder"),
+    );
+    expect(card().textContent).toContain("Do not water the plants");
+    expect(screen.queryByRole("button", { name: /Run once now/ })).toBeNull();
+  });
+
   test("renders the schedule, stop rule and safety cap without raw identifiers", async () => {
     api.fetchScheduledTask.mockResolvedValue(liveTask());
     renderCard();

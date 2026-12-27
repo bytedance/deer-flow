@@ -16,6 +16,8 @@ class ScheduledTaskRow(Base):
     user_id: Mapped[str] = mapped_column(String(64), index=True)
     thread_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     origin_thread_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    # A one-time literal reply to this private binding. Keep the ID on disconnect.
+    reminder_binding_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     goal_objective: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The user's normalized "stop when ..." rule; never part of ``prompt``.
     stop_condition: Mapped[str | None] = mapped_column(Text, nullable=True)

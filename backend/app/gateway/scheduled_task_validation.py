@@ -359,13 +359,19 @@ async def validate_scheduled_task_update(
     updates = {key: value for key, value in fields.items() if value is not None or key in CLEARABLE_FIELDS}
     if "assistant_id" in fields:
         updates["assistant_id"] = await assistant_resolver(fields["assistant_id"], user_id=user_id)
+    is_reminder = existing.get("reminder_binding_id") is not None
+    if is_reminder:
+        changed = {key for key, value in updates.items() if value != existing.get(key)}
+        if changed - {"title", "schedule_spec", "timezone"}:
+            raise scheduler_error(422, "invalid_schedule", "Only the title and delivery time of a one-time reminder can be edited")
     if "context_mode" in updates and updates["context_mode"] not in CONTEXT_MODES:
         raise scheduler_error(422, "invalid_context_mode", "Unsupported context_mode")
     if "schedule_type" in updates and updates["schedule_type"] not in SCHEDULE_TYPES:
         raise scheduler_error(422, "invalid_schedule_type", "Unsupported schedule_type")
     effective_context_mode = str(updates.get("context_mode", existing["context_mode"]))
     effective_thread_id = updates.get("thread_id", existing.get("thread_id"))
-    if effective_context_mode == "reuse_thread":
+    # Static delivery needs only the saved binding. The original chat can be deleted.
+    if effective_context_mode == "reuse_thread" and not is_reminder:
         if not effective_thread_id:
             raise scheduler_error(422, "reuse_thread_requires_thread", "reuse_thread requires thread_id")
         if not await thread_store.check_access(str(effective_thread_id), user_id, require_existing=True):
@@ -412,6 +418,8 @@ def prepare_resume_updates(existing: dict[str, Any], renewal: dict[str, Any], *,
     if existing.get("status") == "enabled":
         return {}
     renewal = {key: value for key, value in renewal.items() if key in {"max_runs", "end_at"}}
+    if existing.get("reminder_binding_id") is not None and any(value is not None for value in renewal.values()):
+        raise scheduler_error(422, "invalid_schedule", "One-time reminders do not support run limits")
     schedule_spec = _require_schedule_object(existing["schedule_spec"])
     upcoming = _as_datetime(existing.get("next_run_at"))
     if upcoming is None or upcoming <= now:

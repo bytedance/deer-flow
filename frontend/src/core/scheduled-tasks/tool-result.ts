@@ -44,6 +44,7 @@ export type ScheduleToolTask = {
   next_run_local?: string | null;
   active_run_status?: ScheduledTaskActiveRunStatus | null;
   prompt?: string | null;
+  reminder_text?: string;
   stop_condition?: string | null;
   goal_objective?: string | null;
   max_runs?: number | null;
@@ -153,7 +154,8 @@ export function snapshotToTask(snapshot: ScheduleToolTask): ScheduledTask {
     context_mode: snapshot.context_mode ?? "fresh_thread_per_run",
     assistant_id: null,
     title: snapshot.title ?? "",
-    prompt: snapshot.prompt ?? "",
+    prompt: snapshot.reminder_text ?? snapshot.prompt ?? "",
+    is_reminder: typeof snapshot.reminder_text === "string",
     schedule_type: snapshot.schedule_type ?? "once",
     schedule_spec: snapshot.schedule_spec ?? {},
     timezone: snapshot.timezone ?? "UTC",

@@ -375,6 +375,7 @@ function TaskForm({
   const id = (name: string) => `${ids}-${name}`;
   const { mode, task } = request;
   const editing = mode === "edit" && task !== undefined;
+  const reminder = task?.is_reminder === true;
   const [initial] = useState(() =>
     initialFormState(request, st.form.copySuffix),
   );
@@ -506,7 +507,7 @@ function TaskForm({
           {editing ? st.form.editTitle : st.form.createTitle}
         </DialogTitle>
         <DialogDescription className="sr-only">
-          {st.form.instructionsHint}
+          {reminder ? st.detail.reminderHint : st.form.instructionsHint}
         </DialogDescription>
       </DialogHeader>
       {/* Not a <form>: the schedule input's toggle buttons have no type. */}
@@ -545,12 +546,13 @@ function TaskForm({
 
         <Field
           id={id("prompt")}
-          label={st.form.instructions}
-          hint={st.form.instructionsHint}
+          label={reminder ? st.detail.reminder : st.form.instructions}
+          hint={reminder ? st.detail.reminderHint : st.form.instructionsHint}
         >
           <Textarea
             id={id("prompt")}
             rows={4}
+            readOnly={reminder}
             value={state.prompt}
             aria-describedby={`${id("prompt")}-hint`}
             onChange={(event) => set("prompt", event.target.value)}
@@ -570,7 +572,7 @@ function TaskForm({
           />
         </fieldset>
 
-        {toolEnabled && (
+        {!reminder && toolEnabled && (
           <Field
             id={id("stop")}
             label={st.form.stopCondition}
@@ -586,85 +588,89 @@ function TaskForm({
           </Field>
         )}
 
-        <Field
-          id={id("goal")}
-          label={st.form.goal}
-          hint={reuse ? st.form.goalNeedsFresh : st.form.goalHint}
-        >
-          <Textarea
+        {!reminder && (
+          <Field
             id={id("goal")}
-            ref={goalRef}
-            rows={2}
-            value={state.goal}
-            // In an existing chat a goal can't be saved; keep the field
-            // editable while it still holds text so the user can clear it.
-            disabled={reuse && !state.goal}
-            aria-describedby={`${id("goal")}-hint`}
-            onChange={(event) => set("goal", event.target.value)}
-          />
-        </Field>
+            label={st.form.goal}
+            hint={reuse ? st.form.goalNeedsFresh : st.form.goalHint}
+          >
+            <Textarea
+              id={id("goal")}
+              ref={goalRef}
+              rows={2}
+              value={state.goal}
+              // In an existing chat a goal can't be saved; keep the field
+              // editable while it still holds text so the user can clear it.
+              disabled={reuse && !state.goal}
+              aria-describedby={`${id("goal")}-hint`}
+              onChange={(event) => set("goal", event.target.value)}
+            />
+          </Field>
+        )}
 
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field
-            id={id("max-runs")}
-            label={st.form.maxRuns}
-            hint={fill(st.form.maxRunsHint, { used })}
-          >
-            <div className="flex gap-2">
-              <Input
-                id={id("max-runs")}
-                type="number"
-                inputMode="numeric"
-                min={1}
-                value={state.maxRuns}
-                aria-describedby={`${id("max-runs")}-hint`}
-                onChange={(event) => set("maxRuns", event.target.value)}
-              />
-              {state.maxRuns && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-label={`${st.form.clear} ${st.form.maxRuns}`}
-                  onClick={() => set("maxRuns", "")}
-                >
-                  {st.form.clear}
-                </Button>
-              )}
-            </div>
-          </Field>
-          <Field
-            id={id("end-at")}
-            label={fill(st.form.labelWithZone, {
-              label: st.form.endAt,
-              tz: timeZone,
-            })}
-            hint={initial.endAtDropped ? st.form.endAtPassed : undefined}
-          >
-            <div className="flex gap-2">
-              <Input
-                id={id("end-at")}
-                type="datetime-local"
-                value={state.endAtLocal}
-                aria-describedby={
-                  initial.endAtDropped ? `${id("end-at")}-hint` : undefined
-                }
-                onChange={(event) => set("endAtLocal", event.target.value)}
-              />
-              {state.endAtLocal && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-label={`${st.form.clear} ${st.form.endAt}`}
-                  onClick={() => set("endAtLocal", "")}
-                >
-                  {st.form.clear}
-                </Button>
-              )}
-            </div>
-          </Field>
-        </div>
+        {!reminder && (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              id={id("max-runs")}
+              label={st.form.maxRuns}
+              hint={fill(st.form.maxRunsHint, { used })}
+            >
+              <div className="flex gap-2">
+                <Input
+                  id={id("max-runs")}
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  value={state.maxRuns}
+                  aria-describedby={`${id("max-runs")}-hint`}
+                  onChange={(event) => set("maxRuns", event.target.value)}
+                />
+                {state.maxRuns && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`${st.form.clear} ${st.form.maxRuns}`}
+                    onClick={() => set("maxRuns", "")}
+                  >
+                    {st.form.clear}
+                  </Button>
+                )}
+              </div>
+            </Field>
+            <Field
+              id={id("end-at")}
+              label={fill(st.form.labelWithZone, {
+                label: st.form.endAt,
+                tz: timeZone,
+              })}
+              hint={initial.endAtDropped ? st.form.endAtPassed : undefined}
+            >
+              <div className="flex gap-2">
+                <Input
+                  id={id("end-at")}
+                  type="datetime-local"
+                  value={state.endAtLocal}
+                  aria-describedby={
+                    initial.endAtDropped ? `${id("end-at")}-hint` : undefined
+                  }
+                  onChange={(event) => set("endAtLocal", event.target.value)}
+                />
+                {state.endAtLocal && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`${st.form.clear} ${st.form.endAt}`}
+                    onClick={() => set("endAtLocal", "")}
+                  >
+                    {st.form.clear}
+                  </Button>
+                )}
+              </div>
+            </Field>
+          </div>
+        )}
         {showFrequentWarning && (
           <p
             role="note"
@@ -675,97 +681,101 @@ function TaskForm({
           </p>
         )}
 
-        <NotificationGroupSelect
-          id={id("notification-group")}
-          value={state.notificationGroupConnectionId}
-          onChange={(value) => set("notificationGroupConnectionId", value)}
-        />
+        {!reminder && (
+          <NotificationGroupSelect
+            id={id("notification-group")}
+            value={state.notificationGroupConnectionId}
+            onChange={(value) => set("notificationGroupConnectionId", value)}
+          />
+        )}
 
-        <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-          <CollapsibleTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="-ml-2 w-fit"
-            >
-              <ChevronDown
-                className={cn(
-                  "size-4 transition-transform",
-                  !advancedOpen && "-rotate-90",
-                )}
-                aria-hidden
-              />
-              {st.form.advanced}
-            </Button>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="mt-2 flex flex-col gap-4">
-            <Field id={id("agent")} label={st.form.agent}>
-              <Select
-                value={state.assistantId}
-                onValueChange={(value) => set("assistantId", value)}
+        {!reminder && (
+          <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+            <CollapsibleTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="-ml-2 w-fit"
               >
-                <SelectTrigger
-                  id={id("agent")}
-                  className="w-full"
-                  data-testid="scheduled-task-form-agent"
-                  aria-label={st.form.agent}
+                <ChevronDown
+                  className={cn(
+                    "size-4 transition-transform",
+                    !advancedOpen && "-rotate-90",
+                  )}
+                  aria-hidden
+                />
+                {st.form.advanced}
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-2 flex flex-col gap-4">
+              <Field id={id("agent")} label={st.form.agent}>
+                <Select
+                  value={state.assistantId}
+                  onValueChange={(value) => set("assistantId", value)}
                 >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {agentOptions.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            <div
-              className="flex flex-wrap gap-2"
-              role="group"
-              aria-label={st.form.contextLabel}
-            >
-              <Button
-                type="button"
-                size="sm"
-                variant={reuse ? "outline" : "default"}
-                aria-pressed={!reuse}
-                onClick={() => set("contextMode", "fresh_thread_per_run")}
+                  <SelectTrigger
+                    id={id("agent")}
+                    className="w-full"
+                    data-testid="scheduled-task-form-agent"
+                    aria-label={st.form.agent}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {agentOptions.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <div
+                className="flex flex-wrap gap-2"
+                role="group"
+                aria-label={st.form.contextLabel}
               >
-                {st.form.contextFresh}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={reuse ? "default" : "outline"}
-                aria-pressed={reuse}
-                onClick={() => set("contextMode", "reuse_thread")}
-              >
-                {st.form.contextReuse}
-              </Button>
-            </div>
-            {reuse && (
-              <>
-                <Field id={id("chat")} label={st.form.chatId}>
-                  <Input
-                    id={id("chat")}
-                    value={state.chatId}
-                    onChange={(event) => set("chatId", event.target.value)}
-                  />
-                </Field>
-                <Alert className="border-amber-500/50 bg-amber-500/10">
-                  <TriangleAlert className="text-amber-600 dark:text-amber-400" />
-                  <AlertTitle>{st.form.reuseNoticeTitle}</AlertTitle>
-                  <AlertDescription>
-                    {st.form.reuseNoticeDescription}
-                  </AlertDescription>
-                </Alert>
-              </>
-            )}
-          </CollapsibleContent>
-        </Collapsible>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={reuse ? "outline" : "default"}
+                  aria-pressed={!reuse}
+                  onClick={() => set("contextMode", "fresh_thread_per_run")}
+                >
+                  {st.form.contextFresh}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={reuse ? "default" : "outline"}
+                  aria-pressed={reuse}
+                  onClick={() => set("contextMode", "reuse_thread")}
+                >
+                  {st.form.contextReuse}
+                </Button>
+              </div>
+              {reuse && (
+                <>
+                  <Field id={id("chat")} label={st.form.chatId}>
+                    <Input
+                      id={id("chat")}
+                      value={state.chatId}
+                      onChange={(event) => set("chatId", event.target.value)}
+                    />
+                  </Field>
+                  <Alert className="border-amber-500/50 bg-amber-500/10">
+                    <TriangleAlert className="text-amber-600 dark:text-amber-400" />
+                    <AlertTitle>{st.form.reuseNoticeTitle}</AlertTitle>
+                    <AlertDescription>
+                      {st.form.reuseNoticeDescription}
+                    </AlertDescription>
+                  </Alert>
+                </>
+              )}
+            </CollapsibleContent>
+          </Collapsible>
+        )}
 
         {error && (
           <p role="alert" className="text-destructive text-sm">

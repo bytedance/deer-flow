@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import operator
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -296,6 +297,7 @@ class ScheduledTaskRunRepository:
         expected_task_updated_at: datetime | str | None = None,
         expected_task_lease_owner: str | None = None,
         release_task_lease_status: str | None = None,
+        enqueue_reminder: Callable[[AsyncSession, ScheduledTaskRow, ScheduledTaskRunRow], Awaitable[bool]] | None = None,
     ) -> dict[str, Any]:
         row = ScheduledTaskRunRow(
             id=run_record_id,
@@ -362,6 +364,28 @@ class ScheduledTaskRunRepository:
                 task.lease_expires_at = None
                 task.updated_at = datetime.now(UTC)
             try:
+                if coordinate_with_task and task is not None and task.reminder_binding_id is not None:
+                    # A literal reply needs no execution slot. Commit the occurrence,
+                    # parent transition and outbox obligation under the admission lock.
+                    if trigger != "scheduled" or task.schedule_type != "once" or enqueue_reminder is None:
+                        raise ScheduledTaskAdmissionRejected(task_id, reason="stale")
+                    row.started_at = scheduled_for
+                    row.launch_accounted = True
+                    task.run_count += 1
+                    task.last_run_at = scheduled_for
+                    task.next_run_at = None
+                    await session.flush()
+                    enqueued = await enqueue_reminder(session, task, row)
+                    await finalize_occurrence(
+                        session,
+                        task,
+                        row,
+                        status="success" if enqueued else "failed",
+                        error=None if enqueued else "reminder_destination_unavailable",
+                        finished_at=scheduled_for,
+                        run_id=None,
+                        observer=self._finalization_observer,
+                    )
                 await session.commit()
             except IntegrityError:
                 await session.rollback()

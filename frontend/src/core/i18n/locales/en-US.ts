@@ -1421,6 +1421,9 @@ export const enUS: Translations = {
       runs: "Runs",
       stopsWhen: "Stops when",
       does: "Does",
+      reminder: "Private reminder",
+      reminderHint:
+        "The original chat receives this text. Completed means queued for delivery.",
       goal: "Each run's goal",
       notes: "Notes from chat",
       history: "History",

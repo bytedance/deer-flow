@@ -86,6 +86,16 @@ def test_tool_assembly_rejects_data_shaped_like_a_capability(capability):
 
 
 @pytest.mark.asyncio
+async def test_one_time_reminder_forwards_literal_text_without_an_agent_prompt():
+    from deerflow.tools.scheduled_tasks import schedule_task
+
+    capability = _capability()
+    fields = {"title": "Meeting", "reminder_text": "Join the call", "schedule_type": "once", "schedule_spec": {"run_at": "2030-05-01T09:00:00"}, "timezone": "Asia/Shanghai"}
+    await schedule_task.coroutine(runtime=_runtime(capability=capability), action="create", **fields)
+    capability.manage.assert_awaited_once_with(action="create", request={**fields, "context_mode": "fresh_thread_per_run"})
+
+
+@pytest.mark.asyncio
 async def test_create_passes_only_definition_fields_to_host_capability():
     from deerflow.tools.scheduled_tasks import schedule_task
 
