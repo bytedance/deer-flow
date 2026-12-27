@@ -192,7 +192,11 @@ and retries frozen admissions with their original idempotency key. A Run
 interrupted by Gateway shutdown can continue from a pending checkpoint written
 by that Run. When the checkpoint is missing, the Gateway settles the execution
 from the Run's durable outcome. Pending approvals still require an
-explicit response. Recovery also continues work already fenced for cancellation.
+explicit response. If a reply failed before graph entry after the original Run
+acknowledged it, the recovered checkpoint offers only rejection. An unsupported
+decision leaves the pause intact. A title-only update preserves the original
+approval task and its earlier replies. Recovery also continues work already
+fenced for cancellation.
 
 A background worker's update is linked to its parent Run in the admission
 transaction. At startup the Gateway checks that the update still belongs to
