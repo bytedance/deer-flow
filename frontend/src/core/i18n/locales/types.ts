@@ -44,6 +44,33 @@ export interface Translations {
     previewNote: string;
     previewLimited: string;
   };
+  bots: {
+    title: string;
+    create: string;
+    name: string;
+    example: string;
+    instructions: string;
+    hint: string;
+    intro: string;
+    local: string;
+    privacy: string;
+    disabled: string;
+    offline: string;
+    retry: string;
+    missing: string;
+    failed: string;
+    sendFailed: string;
+    back: string;
+    message: string;
+    send: string;
+    waiting: string;
+    empty: string;
+    blocked: string;
+    sleeping: string;
+    active: string;
+    history: string;
+    creating: string;
+  };
   usage: {
     title: string;
     description: string;

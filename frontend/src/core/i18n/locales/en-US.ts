@@ -61,6 +61,39 @@ export const enUS: Translations = {
     previewLimited:
       "Preview shows the first 512 KiB. Download for the complete file.",
   },
+  bots: {
+    title: "Bots",
+    create: "Create Bot",
+    name: "Bot name",
+    example: "Research assistant",
+    instructions: "Instructions",
+    hint: "Describe what this Bot does and how it should respond…",
+    intro:
+      "Each Bot has its own conversation, memory and files, separate from regular chats.",
+    local: "Local Bot Host · Single-user preview",
+    privacy:
+      "Instructions are saved locally and sent to the model. Do not include secrets.",
+    disabled:
+      "Bots require a local single-user workspace with the Bot Host integration enabled.",
+    offline:
+      "Cannot reach Bot Host. Check the local service and allowed workspace origin.",
+    retry: "Retry",
+    missing: "This Bot is no longer available.",
+    failed: "Creation not confirmed. Check your Bots before trying again.",
+    sendFailed:
+      "Delivery not confirmed. Retry the same message to check its receipt.",
+    back: "All Bots",
+    message: "Message this Bot…",
+    send: "Send",
+    waiting: "Waiting for a reply…",
+    empty: "Send a message to start this Bot.",
+    blocked:
+      "This Bot is paused by an error. Check Bot Host before continuing.",
+    sleeping: "Sleeping",
+    active: "Active",
+    history: "Latest 50 messages",
+    creating: "Creating…",
+  },
   usage: {
     title: "Token usage",
     description: "View input, output and cache-hit token usage.",

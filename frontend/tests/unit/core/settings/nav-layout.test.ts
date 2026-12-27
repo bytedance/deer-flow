@@ -17,6 +17,7 @@ const ctx: NavGateContext = {
   user: null,
   staticMode: false,
   agentsEnabled: true,
+  botsEnabled: false,
 };
 
 const items: NavItemShape[] = [

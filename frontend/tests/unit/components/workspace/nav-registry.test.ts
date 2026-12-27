@@ -12,6 +12,7 @@ function ctx(overrides: Partial<NavGateContext> = {}): NavGateContext {
     user: null,
     staticMode: false,
     agentsEnabled: true,
+    botsEnabled: false,
     ...overrides,
   };
 }
@@ -21,6 +22,7 @@ test("registry defines the shipped menu in order", () => {
     "new-chat",
     "search",
     "chats",
+    "bots",
     "agents",
     "scheduled-tasks",
     "usage",
@@ -56,6 +58,7 @@ test("search and the page entries are configurable", () => {
   ).toEqual([
     "search",
     "chats",
+    "bots",
     "agents",
     "scheduled-tasks",
     "usage",
@@ -68,6 +71,18 @@ test("every item has a localized label, an icon and a target", () => {
     expect(item.label(enUS).length).toBeGreaterThan(0);
     expect(item.icon).toBeDefined();
     expect(item.target).toBeDefined();
+  }
+});
+
+test("Bots is a distinct opt-in destination alongside chats", () => {
+  const bots = NAV_ITEMS.find((item) => item.key === "bots");
+  expect(bots?.isEnabled?.(ctx())).toBe(false);
+  expect(bots?.isEnabled?.(ctx({ botsEnabled: true }))).toBe(true);
+  expect(bots?.target.kind).toBe("link");
+  if (bots?.target.kind === "link") {
+    expect(bots.target.href).toBe("/workspace/bots");
+    expect(bots.target.matches("/workspace/chats/new")).toBe(false);
+    expect(bots.target.matches("/workspace/bots/new")).toBe(true);
   }
 });
 

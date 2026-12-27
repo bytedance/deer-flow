@@ -5,9 +5,11 @@ import { redirect } from "next/navigation";
 
 import { GatewayOfflineFallback } from "@/components/workspace/gateway-offline-fallback";
 import { WorkspaceLoginRedirect } from "@/components/workspace/workspace-login-redirect";
+import { isAuthDisabledMode } from "@/core/auth/auth-disabled-user";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import { getServerSideUser } from "@/core/auth/server";
 import { ACCOUNT_DISABLED_LOGIN_URL, assertNever } from "@/core/auth/types";
+import { BotDeskProvider } from "@/core/bots/use-bot-desk-url";
 import { I18nProvider } from "@/core/i18n/context";
 import { detectLocaleServer } from "@/core/i18n/server";
 
@@ -27,7 +29,9 @@ export default async function WorkspaceLayout({
     case "authenticated":
       content = (
         <AuthProvider initialUser={result.user}>
-          <WorkspaceContent>{children}</WorkspaceContent>
+          <BotDeskProvider value={isAuthDisabledMode()}>
+            <WorkspaceContent>{children}</WorkspaceContent>
+          </BotDeskProvider>
         </AuthProvider>
       );
       break;

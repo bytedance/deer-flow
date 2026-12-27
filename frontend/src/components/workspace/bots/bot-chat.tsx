@@ -1,0 +1,130 @@
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { ArrowUp } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
+import { type Bot, history, sendMessage } from "@/core/bots/api";
+import { useI18n } from "@/core/i18n/hooks";
+
+export function BotChat({ url, bot }: { url: string; bot: Bot }) {
+  const {
+    t: { bots },
+  } = useI18n();
+  const [draft, setDraft] = useState("");
+  const timeline = useRef<HTMLDivElement>(null);
+  const messages = useQuery({
+    queryKey: ["bot-history", url, bot.route],
+    queryFn: ({ signal }) => history(url, bot.route, signal),
+    refetchInterval: 2000,
+    retry: false,
+    gcTime: 0,
+  });
+  const send = useMutation({
+    mutationFn: ({ id, text }: { id: string; text: string }) =>
+      sendMessage(url, bot.route, id, text),
+    retry: false,
+  });
+  const latest = messages.data?.at(-1);
+  useEffect(() => {
+    const panel = timeline.current;
+    if (panel) panel.scrollTop = panel.scrollHeight;
+  }, [latest?.seq, latest?.reply]);
+  const blocked = bot.phase === "blocked";
+  return (
+    <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 pb-5">
+      <div>
+        <h1 className="text-xl font-semibold wrap-anywhere">
+          {bot.display_name || bot.bot}
+        </h1>
+        {bot.instructions && (
+          <details className="text-muted-foreground mt-1 text-sm">
+            <summary className="cursor-pointer">{bots.instructions}</summary>
+            <p className="max-h-32 overflow-auto wrap-anywhere whitespace-pre-wrap">
+              {bot.instructions}
+            </p>
+          </details>
+        )}
+      </div>
+      <div
+        ref={timeline}
+        className="min-h-0 flex-1 space-y-5 overflow-y-auto"
+        aria-live="polite"
+      >
+        {messages.isPending && <Skeleton className="h-16" />}
+        {messages.data?.length === 0 && (
+          <Empty>
+            <EmptyDescription>{bots.empty}</EmptyDescription>
+          </Empty>
+        )}
+        {messages.data?.length === 50 && (
+          <p className="text-muted-foreground text-center text-sm">
+            {bots.history}
+          </p>
+        )}
+        {messages.data?.map((turn) => (
+          <div
+            key={turn.seq}
+            className="space-y-4 wrap-anywhere whitespace-pre-wrap"
+          >
+            <p className="bg-secondary ml-auto w-fit max-w-[85%] rounded-xl px-4 py-2">
+              {turn.text}
+            </p>
+            <p>{turn.reply ?? bots.waiting}</p>
+          </div>
+        ))}
+      </div>
+      {(blocked || send.isError || messages.isError) && (
+        <p className="text-destructive text-sm" role="alert">
+          {blocked
+            ? bots.blocked
+            : send.isError
+              ? bots.sendFailed
+              : bots.offline}
+        </p>
+      )}
+      <form
+        className="flex items-end gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const text = draft.trim();
+          if (!text || blocked || send.isPending) return;
+          const id =
+            send.isError && send.variables.text === text
+              ? send.variables.id
+              : crypto.randomUUID();
+          send.mutate(
+            { id, text },
+            {
+              onSuccess: () => {
+                setDraft("");
+                void messages.refetch();
+              },
+            },
+          );
+        }}
+      >
+        <Textarea
+          className="max-h-36 min-h-11"
+          aria-label={bots.message}
+          placeholder={bots.message}
+          value={draft}
+          maxLength={1500}
+          disabled={blocked || send.isPending}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+        <Button
+          type="submit"
+          size="icon"
+          className="size-11"
+          disabled={blocked || send.isPending || !draft.trim()}
+          aria-label={bots.send}
+        >
+          <ArrowUp />
+        </Button>
+      </form>
+    </section>
+  );
+}

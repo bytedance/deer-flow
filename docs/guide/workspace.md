@@ -139,6 +139,18 @@ If a background worker’s authorization expires, select **Renew authorization**
 in its panel or full conversation to resume sending messages and replying to
 requests.
 
+## Local Bots preview
+
+The **Bots** sidebar entry opens `/workspace/bots` alongside **Chats**. Each Bot has a separate conversation, memory and files in an external Bot Host. Creating a Bot does not create a regular Thread or change an existing one. This preview is off by default; it requires the companion Bot Host with workspace support, not just the DeerFlow Gateway.
+
+Use only a trusted local, single-user development environment with synthetic data. The desk has no account authentication. Do not enable it for a shared service or expose it through a tunnel. It accepts one configured workspace origin; every page at that origin can access the local Bot catalog. The browser talks directly to the desk without sending Gateway credentials.
+
+1. In an already configured [Bot Host checkout](https://github.com/YukoOshima/deerflow-bot-host/pull/9), start `.venv/bin/python host.py --backend process serve`. In another terminal in the same directory, run `.venv/bin/python desk.py --port 8787 --workspace-origin http://localhost:2026`. Both commands must use the same state directory.
+2. For a local DeerFlow development stack already running in single-user mode (`DEER_FLOW_AUTH_DISABLED=1`), set `NEXT_PUBLIC_BOT_DESK_PORT=8787` before starting the frontend. Restart it after changing the port. The entry is unavailable on static sites, in authenticated workspaces and on non-loopback hosts.
+3. Open `http://localhost:2026/workspace/bots`. Match the origin exactly: localhost and 127.0.0.1 are different. Choose **Create Bot**, enter a name and optional instructions, then send the first message to wake the Bot. Use **All Bots** to switch and **Chats** to return to regular Threads.
+
+The desk returns up to 50 recent turns. Instructions are stored locally and included in the model prompt; keep secrets out. The offline fixture echoes text with the configured name and accepts commands such as `remember cedar` and `recall`. A real model must be configured on Bot Host to interpret free-form instructions. Profiles are set at creation, not editable in this preview. If creation is not confirmed, check **All Bots** before submitting again.
+
 ## Customize the sidebar menu
 
 Open the **More** entry in the sidebar and choose **Customize menu**. Drag the
