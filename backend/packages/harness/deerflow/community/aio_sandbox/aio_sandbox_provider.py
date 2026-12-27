@@ -503,8 +503,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
     # ── Cross-instance ownership leases ───────────────────────────────────
 
-    def _publish_ownership(self, sandbox_id: str) -> None:
-        """Take responsibility for *sandbox_id* on the acquire path.
+    def _publish_ownership(self, sandbox_id: str) -> int:
+        """Take responsibility for *sandbox_id* and return this acquire's epoch.
 
         Takes over from whichever instance served this thread last — the
         container is deterministic per (user, thread), so a turn routing here is
@@ -538,6 +538,11 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             OwnershipBackendError: ownership could not be published.
         """
         with self._lock:
+            if self._being_torn_down_locally(sandbox_id):
+                raise SandboxBeingDestroyedError(sandbox_id)
+            tracked = self._sandbox_infos.get(sandbox_id)
+            if tracked is not None and tracked.pending_recovery is not None and tracked.pending_recovery.ownership_lost:
+                raise SandboxRecoveryDeferredError(sandbox_id, "ownership was lost during acquisition")
             self._acquire_inflight[sandbox_id] = self._acquire_inflight.get(sandbox_id, 0) + 1
         try:
             if not self._ownership.take(sandbox_id):
@@ -546,6 +551,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 self._acquire_epoch_counter += 1
                 self._acquire_epoch[sandbox_id] = self._acquire_epoch_counter
                 self._clear_grace_locked(sandbox_id)
+                return self._acquire_epoch_counter
         finally:
             # A count rather than a set: acquires for one id are serialized by
             # the per-thread lock today, so a set would be equivalent — but that
@@ -599,6 +605,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 return False
             self._local_teardown.add(sandbox_id)
             return True
+
+    def _reserve_untracked_teardown(self, sandbox_id: str, *, grace_epoch: int | None = None) -> bool:
+        """Reserve teardown only while the sandbox is untracked and its decision is current."""
+        return self._reserve_local_teardown(
+            sandbox_id,
+            lambda: self._grace_decision_is_valid_locked(sandbox_id, grace_epoch) and sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool,
+        )
 
     def _finish_local_teardown(self, sandbox_id: str) -> None:
         with self._lock:
@@ -988,10 +1001,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         with self._grace_decision(info, now) as (adoptable, grace_epoch):
             if not adoptable:
                 return False
-            if not self._reserve_local_teardown(
-                info.sandbox_id,
-                lambda: self._grace_decision_is_valid_locked(info.sandbox_id, grace_epoch) and info.sandbox_id not in self._sandboxes and info.sandbox_id not in self._sandbox_infos and info.sandbox_id not in self._warm_pool,
-            ):
+            if not self._reserve_untracked_teardown(info.sandbox_id, grace_epoch=grace_epoch):
                 return False
             try:
                 with self._lock:
@@ -1034,16 +1044,23 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             self._refresh_grace_after_failed_enumeration()
             return
 
-        # Forget grace timers for containers that no longer exist, so a
-        # long-lived instance does not accumulate an entry per destroyed
-        # container. Runs before the empty-list return so it also drains.
-        # Only a successful enumeration reaches this point: a failed one raises
-        # above, and must not be read as proof that every container is gone.
+        # Remote enumeration lists Services. A partially deleted, fenced
+        # Pod can outlive its Service across many ticks. Keep its UID's
+        # grace while unowned, or a shorter idle tick would reset it forever.
         running_ids = {info.sandbox_id for info in running}
         with self._lock:
             epochs, _ = self._grace_maps_locked()
-            for sid in self._unowned_since.keys() | epochs.keys():
-                if sid not in running_ids:
+            missing = {sid: (epochs.get(sid), self._unowned_since.get(sid)) for sid in (self._unowned_since.keys() | epochs.keys()) - running_ids}
+        for sid, (epoch, timer) in missing.items():
+            if isinstance(self._backend, RemoteSandboxBackend) and timer and timer[1]:
+                try:
+                    if self._quarantine_store().contains_generation(SandboxInfo(sid, "", container_id=timer[1])):
+                        self._confirmed_unowned(sid, context="while checking an unlisted quarantined Pod")
+                        continue
+                except OSError:
+                    logger.warning("Could not read quarantine for %s. Resetting recovery grace", sid)
+            with self._lock:
+                if epochs.get(sid) == epoch:
                     self._clear_grace_locked(sid)
 
         if not running:
@@ -1698,7 +1715,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             # and promoted the id, and the answer is about the lease we held then.
             epoch = self._acquire_epoch_of(sandbox_id)
             if not self._refresh_ownership(sandbox_id):
-                logger.warning("Lost sandbox ownership lease for %s; dropping it from this instance", sandbox_id)
+                logger.warning("Lost sandbox ownership lease for %s", sandbox_id)
                 self._forget_lost_sandbox(sandbox_id, expected_epoch=epoch)
 
     def _forget_lost_sandbox(self, sandbox_id: str, *, expected_epoch: int | None = None) -> None:
@@ -1718,7 +1735,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         check would notice. Dropping it then closes a client mid-turn and leaves
         the agent holding an id whose tool calls fail until the next turn.
         """
-        with self._lock:
+        # A cold handoff takes the reaping lease before its final status GET.
+        # It can still fail and release the lease. Keep executing clients
+        # tracked so the next renewal can reclaim a lapse or retry retirement.
+        remote = isinstance(self._backend, RemoteSandboxBackend)
+        reservation = get_sandbox_lease_manager(self).reserve_idle_teardown(sandbox_id) if remote else contextlib.nullcontext(True)
+        with reservation as idle, self._lock:
             # A warm teardown deliberately keeps its entry visible until the
             # backend stop succeeds. Its own `del:` marker makes `renew()` report
             # LOST, but that is not a peer takeover and must not pop the retained
@@ -1743,6 +1765,15 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 logger.info("Not dropping sandbox %s: this instance re-acquired it after the lease check", sandbox_id)
                 return
 
+            # Direct SDK operations do not necessarily have a manager lease.
+            client = self._sandboxes.get(sandbox_id)
+            if not idle or (remote and client is not None and not client.try_seal_for_recovery()):
+                # Existing holders keep their exact transport. New callers must rediscover even if renewal later recovers the lease.
+                info = self._sandbox_infos.get(sandbox_id)
+                if info is not None:
+                    previous = info.pending_recovery
+                    info.pending_recovery = PendingRecovery(previous.evidence if previous else SandboxFailureEvidence.SUSPECT, ownership_lost=True)
+                return
             sandbox = self._sandboxes.pop(sandbox_id, None)
             info = self._sandbox_infos.pop(sandbox_id, None)
             self._active_sandbox_identity.pop(sandbox_id, None)
@@ -1758,7 +1789,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         # itself stays up for its new owner.
         if sandbox is not None:
             try:
-                if info is not None and info.pending_recovery is not None:
+                if remote or (info is not None and info.pending_recovery is not None):
                     sandbox.close_transport()
                 else:
                     sandbox.close()
@@ -2214,6 +2245,21 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             post_lock=True,
         )
 
+    def _release_failed_discovery(self, sandbox_id: str, epoch: int) -> None:
+        """Release only this handoff's lease, never a local teardown or a newer acquire."""
+        if not self._reserve_untracked_teardown(sandbox_id):
+            return
+        try:
+            with self._lock:
+                if sandbox_id in self._acquire_inflight or self._acquire_epoch.get(sandbox_id) != epoch:
+                    return
+                self._acquire_epoch.pop(sandbox_id)
+            # Store release is owner-conditional. The reservation excludes a
+            # same-process take or destroy while the release is in flight.
+            self._release_ownership(sandbox_id)
+        finally:
+            self._finish_local_teardown(sandbox_id)
+
     def _register_discovered_sandbox(self, thread_id: str, info: SandboxInfo, *, user_id: str) -> str:
         """Track a sandbox discovered through the backend.
 
@@ -2240,16 +2286,25 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             self._assert_active_identity_available_locked(info.sandbox_id, key)
             self._assert_warm_identity_available_locked(info.sandbox_id, key)
 
+        remote = self._backend if isinstance(self._backend, RemoteSandboxBackend) else None
+        if remote is not None:
+            remote.probe_discovered(info)
         sandbox = self._new_client(info)
-        # Ownership first, so a failure cannot leave a tracked-but-unowned sandbox.
-        # There is no container to roll back (we did not create it), but the
-        # host-side HTTP client constructed above is ours and must not leak —
-        # same close-on-failure as `_register_created_sandbox`.
+        epoch = None
         try:
-            self._publish_ownership(info.sandbox_id)
+            # A previous owner's idle reaper can finish and release its
+            # teardown marker after the probe. Only trust a subsequent read
+            # once take() excludes that reaper.
+            epoch = self._publish_ownership(info.sandbox_id)
+            if remote is not None:
+                remote.recheck_discovered(info)
             self._check_sandbox_reuse_policy(info, user_id)
             if info.requires_replacement:
                 raise SandboxPolicyReplacementDeferredError(info.sandbox_id)
+            # A slow read may outlive our lease. Reclaiming a lapsed lease
+            # would open the same window again.
+            if remote is not None and self._ownership.renew(info.sandbox_id) is not RenewOutcome.RENEWED:
+                raise SandboxRecoveryDeferredError(info.sandbox_id, "ownership changed during cold adoption")
             with self._lock:
                 if self._being_torn_down_locally(info.sandbox_id):
                     # The pre-publish reservation check is only an early-out: a
@@ -2257,6 +2312,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     # trip. Do not install a client for a container that reaper
                     # has already committed to stopping.
                     raise SandboxBeingDestroyedError(info.sandbox_id)
+                if remote is not None and self._acquire_epoch.get(info.sandbox_id) != epoch:
+                    raise SandboxRecoveryDeferredError(info.sandbox_id, "another acquire superseded cold adoption")
                 self._assert_active_identity_available_locked(info.sandbox_id, key)
                 self._assert_warm_identity_available_locked(info.sandbox_id, key)
                 self._raise_if_shutting_down()
@@ -2279,7 +2336,9 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             try:
                 sandbox.close()
             except Exception as e:
-                logger.warning(f"Error closing sandbox {info.sandbox_id} after failed ownership publish: {e}")
+                logger.warning(f"Error closing sandbox {info.sandbox_id} after failed discovery: {e}")
+            if remote is not None and epoch is not None:
+                self._release_failed_discovery(info.sandbox_id, epoch)
             raise
 
         logger.info(f"Discovered existing sandbox {info.sandbox_id} for user/thread {user_id}/{thread_id} at {info.sandbox_url}")
@@ -2403,7 +2462,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 previous = info.pending_recovery
                 if previous is not None and previous.evidence is SandboxFailureEvidence.GONE:
                     evidence = previous.evidence
-                info.pending_recovery = PendingRecovery(evidence, previous.retry_after if previous else 0.0)
+                info.pending_recovery = PendingRecovery(evidence, previous.retry_after if previous else 0.0, ownership_lost=previous is not None and previous.ownership_lost)
 
     @staticmethod
     def _accept_observation(info: SandboxInfo, observed: PendingRecovery | None) -> None:
@@ -2426,6 +2485,17 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 if info.pending_recovery is None:
                     info.pending_recovery = PendingRecovery(SandboxFailureEvidence.SUSPECT)
                 observation = info.pending_recovery
+        if observation.ownership_lost:
+            # The old endpoint may now serve a different Pod. Retire only the local transport and fall through to cold admission.
+            with self._lock:
+                if self._sandbox_infos.get(info.sandbox_id) is not info:
+                    return False, None
+                epoch = self._acquire_epoch.get(info.sandbox_id, 0)
+            self._forget_lost_sandbox(info.sandbox_id, expected_epoch=epoch)
+            with self._lock:
+                if self._sandbox_infos.get(info.sandbox_id) is info:
+                    raise SandboxRecoveryDeferredError(info.sandbox_id, "the previous client is still draining after ownership loss")
+            return False, None
         if observation.retry_after > time.monotonic():
             raise SandboxRecoveryDeferredError(info.sandbox_id, "runtime health remains unverified")
 
@@ -2551,6 +2621,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 self._defer_probe(info, "the observed client still has outstanding work")
             if remove_runtime:
                 if not resuming_teardown:
+                    if isinstance(self._backend, RemoteSandboxBackend):
+                        self._require_pod_teardown_ownership(sandbox_id)
                     store.mark(info)
                 remote_generation = info.generation if isinstance(self._backend, RemoteSandboxBackend) else None
                 if remote_generation is not None:
@@ -2825,6 +2897,108 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
         return await self._create_sandbox_async(thread_id, sandbox_id, user_id=user_id)
 
+    def _discover_for_acquire(self, sandbox_id: str, *, user_id: str) -> SandboxInfo | None:
+        """Resolve a cold miss under the thread lock, off the event loop."""
+        remote = isinstance(self._backend, RemoteSandboxBackend)
+        if remote:
+            # Resume a known teardown before a missing Service defers discovery.
+            self._resume_quarantined_pod(sandbox_id)
+        info = self._backend.discover(sandbox_id)
+        if info is None:
+            return None
+        self._check_sandbox_reuse_policy(info, user_id)
+        if not info.requires_replacement:
+            return info
+        if not remote:
+            if not self._replace_incompatible_sandbox(info, time.time()):
+                raise SandboxPolicyReplacementDeferredError(sandbox_id)
+            return None
+
+        if info.pending_recovery is not None and not self._config.get("auto_restart", True):
+            self._defer_probe(info, "the discovered Pod cannot be replaced yet")
+        with self._cold_pod_teardown(info):
+            self._replace_discovered_pod(info, user_id)
+
+        # A same-name successor must supply its own readiness and binding proof.
+        current = self._backend.discover(sandbox_id)
+        if current is not None:
+            self._check_sandbox_reuse_policy(current, user_id)
+            if current.requires_replacement:
+                self._defer_probe(current, "the discovered replacement is not usable")
+        return current
+
+    @contextlib.contextmanager
+    def _cold_pod_teardown(self, info: SandboxInfo):
+        """Require the same unowned grace and idle checks for new and resumed stops."""
+        sandbox_id = info.sandbox_id
+        with self._grace_decision(info, time.time()) as (adoptable, grace_epoch):
+            if not adoptable:
+                self._defer_probe(info, "the discovered Pod cannot be replaced yet")
+            with get_sandbox_lease_manager(self).reserve_idle_teardown(sandbox_id) as idle:
+                if not idle or not self._reserve_untracked_teardown(sandbox_id, grace_epoch=grace_epoch):
+                    self._defer_probe(info, "the discovered Pod is still in use or its recovery grace was reset")
+                try:
+                    if not self._claim_ownership(sandbox_id, for_destroy=True):
+                        self._defer_probe(info, "could not reserve the Pod for teardown")
+                    with self._held_teardown_lease(sandbox_id):
+                        with self._lock:
+                            grace_is_current = self._grace_decision_is_valid_locked(sandbox_id, grace_epoch)
+                        if not grace_is_current:
+                            self._defer_probe(info, "the discovered Pod's recovery grace was reset")
+                        yield
+                finally:
+                    self._finish_local_teardown(sandbox_id)
+
+    def _replace_discovered_pod(self, info: SandboxInfo, user_id: str) -> None:
+        """Re-establish the reason for replacement under the teardown lease."""
+        backend = cast(RemoteSandboxBackend, self._backend)
+        current = backend.discover(info.sandbox_id)
+        if current is None or current.generation != info.generation:
+            return
+        failed = info.pending_recovery is not None
+        if (current.pending_recovery is not None) != failed or current.sandbox_url != info.sandbox_url or current.lark_cli_broker is not info.lark_cli_broker:
+            self._defer_probe(info, "Pod status or serving configuration changed before replacement")
+        store = self._quarantine_store()
+        self._check_sandbox_reuse_policy(current, user_id)
+        # A concurrent fence also sets requires_replacement. It cannot
+        # establish policy drift or authorize a deletion of this UID.
+        if not current.requires_replacement or store.contains(current):
+            self._defer_probe(info, "the reason for Pod replacement changed")
+        if not failed:
+            backend.probe_discovered(current)
+            if store.contains(current):
+                self._defer_probe(info, "a quarantine appeared during the endpoint probe")
+        self._require_pod_teardown_ownership(info.sandbox_id)
+        store.mark(current)
+        self._complete_quarantined_teardown(info.sandbox_id, store, retire_replaced=True, expected_remote_generation=current.generation)
+
+    def _require_pod_teardown_ownership(self, sandbox_id: str) -> None:
+        # A reset can erase the held marker during a probe. Reclaiming it would reuse evidence from before the loss.
+        try:
+            owner = self._ownership.owner(sandbox_id)
+        except OwnershipBackendError:
+            raise SandboxRecoveryDeferredError(sandbox_id, "could not verify Pod teardown ownership") from None
+        if owner != self._owner_id:
+            raise SandboxRecoveryDeferredError(sandbox_id, "ownership changed during Pod teardown")
+
+    def _resume_quarantined_pod(self, sandbox_id: str) -> None:
+        """A missing Service can hide a partially deleted Pod from discovery."""
+        store = self._quarantine_store()
+        if not store.contains(SandboxInfo(sandbox_id, "")):
+            return
+        try:
+            current = self._backend.inspect_runtime(sandbox_id)
+        except (RuntimeError, ValueError):
+            raise SandboxRecoveryDeferredError(sandbox_id, "could not verify the quarantined Pod's identity") from None
+        if current is None or not store.contains(current):
+            # Leave stale records alone. A live successor can already be
+            # owned by another Gateway and needs no teardown claim.
+            return
+        if not store.contains_generation(current):
+            self._defer_probe(current, "cannot verify the quarantined Pod UID")
+        with self._cold_pod_teardown(current):
+            self._complete_quarantined_teardown(sandbox_id, store, retire_replaced=True, expected_remote_generation=current.generation)
+
     def _discover_or_create_with_lock(self, thread_id: str, sandbox_id: str, *, user_id: str | None = None) -> str:
         """Discover an existing sandbox or create a new one under a cross-process file lock.
 
@@ -2849,14 +3023,9 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
                 self._resume_docker_teardowns(sandbox_id)
                 # Backend discovery: another process may have created the container.
-                discovered = self._backend.discover(sandbox_id)
+                discovered = self._discover_for_acquire(sandbox_id, user_id=effective_user_id)
                 if discovered is not None:
-                    self._check_sandbox_reuse_policy(discovered, effective_user_id)
-                    if discovered.requires_replacement:
-                        if not self._replace_incompatible_sandbox(discovered, time.time()):
-                            raise SandboxPolicyReplacementDeferredError(sandbox_id)
-                    else:
-                        return self._register_discovered_sandbox(thread_id, discovered, user_id=effective_user_id)
+                    return self._register_discovered_sandbox(thread_id, discovered, user_id=effective_user_id)
 
                 return self._create_sandbox(thread_id, sandbox_id, user_id=effective_user_id)
             finally:
@@ -2894,22 +3063,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             # Docker and perform a health check; keep it off the event loop.
             if self._uses_docker:
                 await run_sync_lifecycle_operation(self._resume_docker_teardowns, sandbox_id)
-            discovered = await run_sync_lifecycle_operation(self._backend.discover, sandbox_id)
+            discovered = await run_sync_lifecycle_operation(self._discover_for_acquire, sandbox_id, user_id=effective_user_id)
             if discovered is not None:
-                await run_sync_lifecycle_operation(self._check_sandbox_reuse_policy, discovered, effective_user_id)
-                if discovered.requires_replacement:
-                    replaced = await run_sync_lifecycle_operation(
-                        self._replace_incompatible_sandbox,
-                        discovered,
-                        time.time(),
-                    )
-                    if not replaced:
-                        raise SandboxPolicyReplacementDeferredError(sandbox_id)
-                else:
-                    # Registration publishes ownership, which is blocking store
-                    # IO (filesystem or network depending on the backend) — same
-                    # reason every other step in this coroutine is offloaded.
-                    return await run_sync_lifecycle_operation(self._register_discovered_sandbox, thread_id, discovered, user_id=effective_user_id)
+                # Registration publishes ownership and probes a remote endpoint.
+                return await run_sync_lifecycle_operation(self._register_discovered_sandbox, thread_id, discovered, user_id=effective_user_id)
 
             # Keep the entire async create lifecycle under the cross-process flock.
             # Shielding only individual to_thread workers is insufficient: cancellation
@@ -2955,10 +3112,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         adopt/acquire can slip between them (same pairing as
         ``_destroy_warm_entry``).
         """
-        if not self._reserve_local_teardown(
-            sandbox_id,
-            lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool,
-        ):
+        if not self._reserve_untracked_teardown(sandbox_id):
             logger.warning(
                 "Not destroying unready sandbox %s: adopted or being torn down by this instance",
                 sandbox_id,
@@ -2985,10 +3139,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         store = self._quarantine_store()
         if not store.contains(info):
             return
-        if not self._reserve_local_teardown(
-            sandbox_id,
-            lambda: sandbox_id not in self._sandboxes and sandbox_id not in self._sandbox_infos and sandbox_id not in self._warm_pool,
-        ):
+        if not self._reserve_untracked_teardown(sandbox_id):
             raise SandboxPolicyReplacementDeferredError(
                 sandbox_id,
                 reason="is quarantined and still tracked; its cleanup is deferred until the in-flight teardown finishes",
@@ -3000,7 +3151,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     reason="is quarantined and owned by a peer; its cleanup is deferred until that owner releases it",
                 )
             with self._held_teardown_lease(sandbox_id):
-                self._complete_quarantined_teardown(sandbox_id, store, retire_replaced=True)
+                if isinstance(self._backend, RemoteSandboxBackend):
+                    # Cold discovery already handles live fences. A Pod
+                    # arriving just before create has had no recovery grace.
+                    if not self._backend.is_absent(sandbox_id):
+                        self._defer_probe(info, "a Pod appeared before creation")
+                    self._finish_absent_quarantine(sandbox_id, store)
+                else:
+                    self._complete_quarantined_teardown(sandbox_id, store, retire_replaced=True)
         finally:
             self._finish_local_teardown(sandbox_id)
 
@@ -3049,13 +3207,28 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # cleanup must also remove its previous policy resources.
                 current.requires_replacement = True
                 if isinstance(self._backend, RemoteSandboxBackend):
+                    if not store.contains_generation(current):
+                        raise SandboxRecoveryDeferredError(sandbox_id, "cannot verify the quarantined Pod UID")
+                    self._require_pod_teardown_ownership(sandbox_id)
                     self._backend.destroy_generation(current)
                 else:
                     self._destroy_discovered_instance(current)
             # DELETE acceptance cannot prove the Pod/container vanished.
             # Also recheck when it disappeared between our observations.
             if current is not None and expected_remote_generation is not None and isinstance(self._backend, RemoteSandboxBackend):
-                absent = self._backend.wait_for_pod_removal(sandbox_id)
+                absent = self._backend.wait_for_pod_removal(sandbox_id, expected_uid=expected_remote_generation)
+                if absent:
+                    successor = self._backend.inspect_runtime(sandbox_id)
+                    if successor is not None:
+                        if successor.sandbox_id != sandbox_id or not successor.generation:
+                            raise SandboxRecoveryDeferredError(sandbox_id, "could not verify the Pod after deletion")
+                        if successor.generation != expected_remote_generation:
+                            if retire_replaced:
+                                store.retire_replaced_generations(successor)
+                                with self._lock:
+                                    getattr(self, "_cleanup_retry_ids", set()).discard(sandbox_id)
+                            return False
+                        absent = False
             else:
                 absent = self._backend.is_absent(sandbox_id)
             if absent is not True:
@@ -3063,11 +3236,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     sandbox_id,
                     reason="is quarantined and its previous runtime is still present; the fence is retained",
                 )
+        self._finish_absent_quarantine(sandbox_id, store)
+        return True
+
+    def _finish_absent_quarantine(self, sandbox_id: str, store: SandboxQuarantine) -> None:
         self._backend.complete_absent_teardown(sandbox_id)
         store.retire(SandboxInfo(sandbox_id, ""))
         with self._lock:
             getattr(self, "_cleanup_retry_ids", set()).discard(sandbox_id)
-        return True
 
     def _create_sandbox(self, thread_id: str | None, sandbox_id: str, *, user_id: str | None = None) -> str:
         """Create a new sandbox via the backend.
