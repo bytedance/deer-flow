@@ -285,8 +285,8 @@ async def test_recovery_keeps_the_cron_cursor_already_advanced_by_queue_expiry(o
     await tasks.create(
         task_id="daily",
         user_id="user-order",
-        thread_id=None,
-        context_mode="fresh_thread_per_run",
+        thread_id="thread-order",
+        context_mode="reuse_thread",
         assistant_id=None,
         title="Daily",
         prompt="test",
