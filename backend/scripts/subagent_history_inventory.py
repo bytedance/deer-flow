@@ -14,29 +14,17 @@ from uuid import UUID
 # Both aggregates belong to the same SELECT, so a WAL commit cannot split the
 # snapshot. Group each table independently: joining individual writes to
 # checkpoints would multiply counts and omit namespaces with writes alone.
-# Keep every execution claim, including duplicates, without multiplying rows.
-# Hex keeps malformed UTF-8 out of the JSON aggregate.
-# X'' marks an ambiguous or invalid parent, distinct from a missing/null one.
+# Group by the decoded identity only, keeping every execution claim.
 _INVENTORY = """
-    WITH scoped AS (
-        SELECT checkpoint_ns,
-               CASE WHEN json_valid(CAST(metadata AS TEXT)) AND df_valid_metadata(CAST(metadata AS BLOB))
-                    THEN CAST(metadata AS TEXT) END AS meta
-        FROM checkpoints
-        WHERE thread_id = :thread AND checkpoint_ns GLOB :pattern
-    )
     SELECT checkpoint_ns,
-           (SELECT json_group_array(CASE WHEN type = 'text' THEN hex(atom) END)
-            FROM json_each(meta) WHERE key = 'deerflow_subagent_execution_id') AS execution_claims,
-           (SELECT CASE WHEN count(*) > 1 THEN X''
-                        WHEN max(type) = 'text' THEN max(CAST(atom AS BLOB))
-                        WHEN max(type) != 'null' THEN X'' END
-            FROM json_each(meta) WHERE key = 'deerflow_parent_run_id') AS parent_run_id,
+           CASE WHEN json_valid(CAST(metadata AS TEXT))
+                THEN df_identity(CAST(metadata AS BLOB)) END AS identity,
            count(*) AS checkpoint_rows, 0 AS write_rows
-    FROM scoped
-    GROUP BY checkpoint_ns, execution_claims, parent_run_id
+    FROM checkpoints
+    WHERE thread_id = :thread AND checkpoint_ns GLOB :pattern
+    GROUP BY checkpoint_ns, identity
     UNION ALL
-    SELECT checkpoint_ns, NULL, NULL, 0, count(*)
+    SELECT checkpoint_ns, NULL, 0, count(*)
     FROM writes
     WHERE thread_id = :thread AND checkpoint_ns GLOB :pattern
     GROUP BY checkpoint_ns
@@ -106,30 +94,41 @@ def _verify(history: dict, proof: sqlite3.Row) -> str | None:
     return None
 
 
-def _valid_metadata(raw: bytes | None) -> bool:
-    # SQLite's json_valid can stop at a raw NUL and accept invalid UTF-8.
-    # Parse the complete bytes, leaving duplicate identity keys to json_each.
-    if raw is None:
-        return False
+def _id_or_empty(value: object) -> str:
+    # An invalid ID must stay distinct from an absent or null parent.
+    if not isinstance(value, str) or "\x00" in value:
+        return ""
     try:
-        return isinstance(json.loads(raw.decode("utf-8")), dict)
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # Lone surrogate in an escaped JSON string.
+        return ""
+    return value
+
+
+def _identity(raw: bytes) -> str | None:
+    # Match subagent_closure._matches_writer even on SQLite versions where
+    # json_each truncates keys and values at NUL. Keep duplicate claims.
+    try:
+        pairs = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
     except (ValueError, RecursionError):
-        return False
-
-
-def _decode_id(value: bytes | None) -> str | None:
-    # SQLite JSON strings can contain invalid UTF-8, including lone surrogates.
-    try:
-        return value.decode("utf-8") if value is not None else None
-    except UnicodeDecodeError:
         return None
+    if not isinstance(pairs, tuple):
+        return None
+    claims = [_id_or_empty(value) for key, value in pairs if key == "deerflow_subagent_execution_id"]
+    parents = [value for key, value in pairs if key == "deerflow_parent_run_id"]
+    parent = None
+    if len(parents) > 1:
+        parent = ""
+    elif parents and parents[0] is not None:
+        parent = _id_or_empty(parents[0])
+    return json.dumps((claims, parent))
 
 
 def inspect_thread(db_path: Path, thread_id: str) -> list[dict]:
     """Return logical row counts for exact child namespaces, without loading payloads."""
     uri = db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        db.create_function("df_valid_metadata", 1, _valid_metadata, deterministic=True)
+        db.create_function("df_identity", 1, _identity, deterministic=True)
         db.row_factory = sqlite3.Row
         # Preserve malformed TEXT as distinct, unmatchable code points. A
         # corrupt writer ID must not prevent inspection of its siblings.
@@ -152,17 +151,19 @@ def inspect_thread(db_path: Path, thread_id: str) -> list[dict]:
         counts = list(group)
         checkpoints = [row for row in counts if row["checkpoint_rows"]]
         execution_ids = set()
+        parents = set()
         for row in checkpoints:
-            claims = json.loads(row["execution_claims"])
+            claims, parent_id = json.loads(row["identity"]) if row["identity"] is not None else ([], None)
+            parents.add(parent_id)
             if len(claims) != 1:
                 # Missing or repeated keys cannot establish identity, even
                 # when every copy happens to have the same value.
                 execution_ids.add(None)
-            execution_ids.update(_decode_id(bytes.fromhex(claim)) if claim is not None else None for claim in claims)
+            execution_ids.update(claims)
         # A conflicting namespace can still claim an execution in its
         # metadata. Do not certify either side of such an ambiguity.
         addresses.update(execution_ids | {namespace_id})
-        parent_ids = {_decode_id(row["parent_run_id"]) for row in checkpoints if row["parent_run_id"]}
+        parent_ids = parents - {None, ""}
         matches = execution_ids == {namespace_id}
         reason = "No durable record confirms the checkpoint writer has finished."
         if not matches:
@@ -172,8 +173,7 @@ def inspect_thread(db_path: Path, thread_id: str) -> list[dict]:
         elif incompatible:
             reason = incompatible
         elif namespace in proofs:
-            parents = {row["parent_run_id"] for row in checkpoints}
-            if len(parents) != 1 or any(value is not None and not _decode_id(value) for value in parents):
+            if len(parents) != 1 or "" in parents:
                 reason = "Checkpoint metadata has missing or invalid parent run IDs."
             elif f"|{_CHILD_PREFIX}" in parent:
                 reason = "Nested subagent histories have no supported closure protocol."

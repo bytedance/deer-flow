@@ -170,7 +170,7 @@ class SubagentClosureStore:
             return None
         store = cls(source)
         if await await_drained(store._install_guards()):
-            await source.conn.create_function("df_valid_metadata", 1, _valid_metadata, deterministic=True)
+            await source.conn.create_function("df_matches_writer", 3, _matches_writer, deterministic=True)
             return store
         return None
 
@@ -282,37 +282,30 @@ class SubagentClosureStore:
             return ClosureRecord(seq, closed_at)
 
 
-def _valid_metadata(raw: bytes | None) -> bool:
-    # SQLite's json_valid can stop at a raw NUL and accept invalid UTF-8.
-    # Parse the complete bytes, leaving duplicate identity keys to json_each.
+def _matches_writer(raw: bytes | None, execution_id: str, parent_run_id: str | None) -> bool:
+    # SQLite 3.40's json_each truncates decoded keys and values at NUL.
+    # Preserve duplicate keys and distinguish objects (tuples) from arrays (lists).
     if raw is None:
         return False
     try:
-        return isinstance(json.loads(raw.decode("utf-8")), dict)
+        pairs = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
     except (ValueError, RecursionError):
         return False
+    if not isinstance(pairs, tuple):
+        return False
+    executions = [value for key, value in pairs if key == "deerflow_subagent_execution_id"]
+    parents = [value for key, value in pairs if key == "deerflow_parent_run_id"]
+    return executions == [execution_id] and (parents == [parent_run_id] or (not parents and parent_run_id is None))
 
 
 async def _check_history(conn: aiosqlite.Connection, params: dict) -> None:
     """Reject missing, malformed and conflicting identities without reading checkpoint payloads."""
-    # json_extract picks the first duplicate key, whereas LangGraph's JSON
-    # decoder keeps the last. Count the decoded top-level keys before trusting
-    # either identity. Keep the standalone inventory's checks in sync.
     rows = await conn.execute_fetchall(
-        """WITH history AS (
-               SELECT CAST(metadata AS TEXT) AS meta, CAST(metadata AS BLOB) AS raw FROM checkpoints
-                WHERE thread_id = :thread_id AND checkpoint_ns = :checkpoint_ns
+        """SELECT count(*), count(*) FILTER (
+               WHERE json_valid(CAST(metadata AS TEXT))
+                 AND df_matches_writer(CAST(metadata AS BLOB), :execution_id, :parent_run_id)
            )
-           SELECT count(*), count(CASE WHEN json_valid(meta) AND df_valid_metadata(raw) THEN
-               CASE WHEN (SELECT count(*) = 1 AND max(type = 'text' AND atom = :execution_id)
-                          FROM json_each(meta) WHERE key = 'deerflow_subagent_execution_id')
-                      AND (SELECT CASE count(*)
-                                      WHEN 0 THEN :parent_run_id IS NULL
-                                      WHEN 1 THEN max(type IN ('text', 'null') AND atom IS :parent_run_id)
-                                  END
-                           FROM json_each(meta) WHERE key = 'deerflow_parent_run_id')
-                    THEN 1 END END)
-           FROM history""",
+           FROM checkpoints WHERE thread_id = :thread_id AND checkpoint_ns = :checkpoint_ns""",
         params,
     )
     total, matching = rows[0]

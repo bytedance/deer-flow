@@ -167,7 +167,7 @@ END;
 
 先同步 seal，等待已登记操作全部结束。确认生产者结束、至少一个 checkpoint 写入成功、无失败标记和命名空间歧义。之后取得源 saver 的写事务。**不要在该事务中再调用会自行提交的 saver 方法。**
 
-1. `BEGIN IMMEDIATE`。校验协议版本、保护触发器、登记身份和当前 `threads_meta.incarnation`。在同一快照中，只检查精确地址的元数据，沿用 [inventory 的防御性解析](../../backend/scripts/subagent_history_inventory.py)。对每个 checkpoint 用 `json_each` 检查顶层字段。服务端执行 ID 必须恰好出现一次，父运行标识最多出现一次，两者都要与宿主身份匹配。即使重复值相同也拒绝签发，inventory 对旧凭证执行相同检查。要求至少一个 checkpoint，且每个 writes 引用都有对应 checkpoint。任何不确定都回滚。
+1. `BEGIN IMMEDIATE`。校验协议版本、保护触发器、登记身份和当前 `threads_meta.incarnation`。在同一快照中，只检查精确地址的元数据，沿用 [inventory 的防御性解析](../../backend/scripts/subagent_history_inventory.py)。用 Python 解码每个 checkpoint 的 UTF-8 JSON，保留重复键，比较完整的顶层身份键和值，避免旧版 SQLite 在转义 NUL 处截断字符串。服务端执行 ID 必须恰好出现一次，父运行标识最多出现一次，两者都要与宿主身份匹配。即使重复值相同也拒绝签发，inventory 对旧凭证执行相同检查。要求至少一个 checkpoint，且每个 writes 引用都有对应 checkpoint。任何不确定都回滚。
 2. 以下 SQL 表达完整条件。实际实现先在 `BEGIN IMMEDIATE` 内验证归属、版本及历史，再在同一事务中按地址、版本及未关闭状态更新。绑定的 `:expected` 来自执行自身的确认计数，时间由宿主生成。SQLite 串行化写事务，同线程同代次并发完成的子任务会得到不同的关闭序号。
 
 ```sql

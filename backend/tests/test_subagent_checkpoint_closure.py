@@ -226,6 +226,39 @@ async def test_duplicate_identity_keys_prevent_closure_and_invalidate_old_proofs
     assert row["checkpoint_rows"] == 1
 
 
+@pytest.mark.parametrize("field", ["deerflow_subagent_execution_id", "deerflow_parent_run_id"])
+@pytest.mark.parametrize("part", ["key", "value"])
+@pytest.mark.parametrize("stage", ["close", "reopen"])
+async def test_escaped_nul_in_identity_prevents_closure_and_invalidates_old_proofs(history, field, part, stage):
+    config, owner = history
+    path = Path(config.database.sqlite_path)
+    metadata = _metadata(owner)
+    if part == "key":
+        metadata[field + "\x00extra"] = metadata.pop(field)
+    else:
+        metadata[field] += "\x00extra"
+
+    async with make_checkpointer(config) as saver:
+        store = await SubagentClosureStore.install(saver, config)
+        await store.register(owner)
+        # The saver strips NULs from string values. Write the exact JSON an older verifier could see.
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "INSERT INTO checkpoints(thread_id, checkpoint_ns, checkpoint_id, metadata) VALUES (?, ?, 'id', ?)",
+                (owner.thread_id, owner.checkpoint_ns, json.dumps(metadata).encode()),
+            )
+        if stage == "close":
+            with pytest.raises(ClosureError, match="metadata"):
+                await store.close_writer(owner, expected_revision=1)
+    with closing(sqlite3.connect(path)) as db, db:
+        assert _state(db, owner) == (1, None, None)
+        if stage == "reopen":
+            db.execute("UPDATE subagent_checkpoint_writers SET closure_seq=1, closed_at_ms=123")
+    [row] = inspect_thread(path, owner.thread_id)
+    assert row["status"] == "unknown / retained"
+    assert "closure_seq" not in row and "closed_at_ms" not in row
+
+
 @pytest.mark.parametrize("damage", ["nul_tail", "invalid_utf8"])
 @pytest.mark.parametrize("stage", ["close", "reopen"])
 async def test_corrupt_metadata_prevents_closure_and_invalidates_old_proofs(history, damage, stage):

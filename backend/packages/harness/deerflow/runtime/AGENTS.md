@@ -49,6 +49,8 @@ make test-blocking-io
   Register before writing. On clean stream exit, seal and drain calls and commits while registered.
   Check acknowledged counts. Keep [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
   and inventory digest. Block peers until rollback succeeds.
+  Both closure and the standalone inventory must compare complete decoded
+  identity keys and values in Python, preserving duplicate top-level keys.
   Clones share a writer. Scope delta keys by allowlist and keep the thread prefix.
 
 ## Admission and terminal commit
