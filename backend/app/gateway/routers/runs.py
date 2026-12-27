@@ -15,6 +15,7 @@ from app.gateway.deps import get_feedback_repo, get_run_event_store, get_run_man
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
+    _refresh_store_backed_run,
     read_wait_run_result,
     serialize_wait_run_status,
     sse_consumer,
@@ -68,14 +69,21 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
     started = await start_run_reporting_reuse(body, thread_id, request)
-    record = started.record
+    record, reused = started.record, started.reused
 
-    completed = True
-    if record.task is not None:
+    if getattr(record, "store_only", False) and not getattr(bridge, "supports_cross_process", False):
+        record = await _refresh_store_backed_run(run_mgr, record)
+        return serialize_wait_run_status(record)
+
+    if record.task is not None or getattr(record, "store_only", False):
         completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
+    else:
+        completed = True
 
     if completed:
-        return await read_wait_run_result(request, record)
+        record = await _refresh_store_backed_run(run_mgr, record)
+        if not reused:
+            return await read_wait_run_result(request, record)
 
     return serialize_wait_run_status(record)
 

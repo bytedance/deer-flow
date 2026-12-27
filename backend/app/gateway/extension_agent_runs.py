@@ -783,7 +783,18 @@ class _BoundAgentRuns:
                     row = await get_run_store(request).get(run_id, user_id=self._user_id)
                     if row is None or row["thread_id"] != thread_id or row.get("operation_kind", "run") != "run":
                         raise AgentRunError(404, f"Run {run_id} not found")
-                    if row["status"] not in ("pending", "running"):
+                    if row["status"] not in ("pending", "running") and not await self._blocks_next_run(request, run_id):
                         return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
+
+    async def _blocks_next_run(self, request: Request, run_id: str) -> bool:
+        """Whether this process still rejects a new run because of a stored outcome.
+
+        The worker finishes its cleanup, such as the finalization of a scheduled
+        goal, after the store commits the status.
+        """
+        from app.gateway.deps import get_run_manager
+
+        record = await get_run_manager(request).get(run_id, user_id=self._user_id)
+        return record is not None and (record.status in ("pending", "running") or record.finalizing or record.scheduled_goal_cleanup_pending)

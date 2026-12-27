@@ -414,6 +414,9 @@ its first event, `/wait` returns the durable status after completion, not the
 status at admission time. The original creating `/wait` still
 reads the checkpoint identified by its worker, even if a later run finishes first.
 If that checkpoint is unavailable, it returns the run status and error.
+Stateless `/api/runs/wait` returns that same durable status payload for a reused
+or store-backed run instead of a checkpoint, refreshing store-backed state and
+waiting on cross-process streams the same way.
 Retrying a finished run whose SSE log is gone emits a `gap` frame
 (`stream_replay_gap`, `recovery: reload_durable_state`) on the creating
 `/runs/stream` endpoint and closes without an `end` frame; reload durable
