@@ -14,6 +14,7 @@ from fastapi import HTTPException
 
 from app.gateway.checkpoint_lineage import hitl_approval_payloads, is_hitl_approval_payload
 from deerflow.approvals.protocol import combine_approval_payloads
+from deerflow.runtime.checkpoint_classification import is_duration_only_checkpoint
 from deerflow.runtime.checkpoint_history import recent_checkpoint_history
 
 logger = logging.getLogger(__name__)
@@ -93,17 +94,27 @@ async def _selected_checkpoint_ancestry(checkpointer: Any, read_config: dict[str
         current = getattr(checkpoint, "parent_config", None)
 
 
-def _is_interrupt_title_update(head: Any, parent: Any) -> bool:
+def _preserves_worker_approval(head: Any, parent: Any) -> bool:
     if "writes" in head.metadata:
         writes = head.metadata["writes"]
-        return isinstance(writes, Mapping) and set(writes) == {"runtime_interrupt_title"}
+        if not isinstance(writes, Mapping) or len(writes) != 1:
+            return False
+        if "runtime_interrupt_title" in writes:
+            return True
+        if "runtime_run_duration" not in writes:
+            return False
 
-    # Postgres drops writes. _ensure_interrupted_title fills an empty title
-    # and advances only that channel on a copy of the pinned parent.
     versions = head.checkpoint.get("channel_versions")
     previous = parent.checkpoint.get("channel_versions")
     if not isinstance(versions, dict) or not isinstance(previous, dict) or not previous:
         return False
+    # History reads can cache durations or message attribution above a pause.
+    # Even with an explicit marker, require an unchanged channel map.
+    if is_duration_only_checkpoint(head, parent=parent):
+        return versions == previous
+
+    # Postgres drops writes. _ensure_interrupted_title fills an empty title
+    # and advances only that channel on a copy of the pinned parent.
     title = (head.checkpoint.get("channel_values") or {}).get("title")
     return (
         isinstance(title, str)
@@ -116,17 +127,20 @@ def _is_interrupt_title_update(head: Any, parent: Any) -> bool:
 
 
 async def worker_approval_checkpoint(saver: Any, thread_id: str, checkpoint_id: str) -> Any:
-    """Find the original LangGraph task for a worker pause under a title update."""
+    """Find the original worker pause through title and history updates."""
+    head = await saver.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+    if head is None or head.checkpoint["id"] != checkpoint_id:
+        return None
+    return await _worker_pause_ancestor(saver, thread_id, head)
+
+
+async def _worker_pause_ancestor(saver: Any, thread_id: str, head: Any) -> Any:
+    """Follow only the asking run's pinned parents, never a chronological sibling."""
     from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
 
     scope = {"thread_id": thread_id, "checkpoint_ns": ""}
-    head = await saver.aget_tuple({"configurable": scope})
-    if head is None or head.checkpoint["id"] != checkpoint_id:
-        return None
-    # Shutdown may have written just a title on top of the asking
-    # run. Follow only its pinned parents, never a chronological sibling.
     run_id = head.metadata.get(WORKER_CHECKPOINT_RUN)
-    seen = {checkpoint_id}
+    seen = {head.checkpoint["id"]}
     while not any(len(write) >= 2 and write[1] in ("__resume__", "__interrupt__") for write in head.pending_writes or ()):
         if not run_id or head.metadata.get("source") != "update":
             return None
@@ -138,7 +152,7 @@ async def worker_approval_checkpoint(saver: Any, thread_id: str, checkpoint_id: 
         previous = await saver.aget_tuple({"configurable": {**scope, "checkpoint_id": parent_id}})
         if previous is None or previous.checkpoint["id"] != parent_id or previous.metadata.get(WORKER_CHECKPOINT_RUN) != run_id:
             return None
-        if not _is_interrupt_title_update(head, previous):
+        if not _preserves_worker_approval(head, previous):
             return None
         head = previous
     return head
@@ -280,6 +294,7 @@ async def find_pending_interrupts(
 
     from app.gateway.checkpoint_lineage import task_interrupts_by_id
     from app.gateway.deps import get_checkpointer, get_run_store
+    from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
 
     if state_read is not None:
         snapshot = state_read.snapshot
@@ -331,6 +346,18 @@ async def find_pending_interrupts(
             if not isinstance(exc, AttributeError) and exc.status_code != 503:
                 raise
     if checkpointer is not None:
+        # A worker pause may be older than the recent history window. Read
+        # from the selected snapshot, even if the live head has since moved.
+        metadata = getattr(snapshot, "metadata", None) or {}
+        selected = (getattr(snapshot, "config", None) or {}).get("configurable", {})
+        checkpoint_id = selected.get("checkpoint_id")
+        if metadata.get(WORKER_CHECKPOINT_RUN) and metadata.get("source") == "update" and checkpoint_id and not selected.get("checkpoint_ns"):
+            head = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": "", "checkpoint_id": checkpoint_id}})
+            if head is not None and head.checkpoint["id"] == checkpoint_id:
+                pause = await _worker_pause_ancestor(checkpointer, thread_id, head)
+                if pause is not None:
+                    return _interrupts_from_writes(list(pause.pending_writes or ()), worker=True) or {}
+
         grouped = await _pending_interrupts_from_checkpoint_history(
             checkpointer,
             read_config or {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
@@ -484,7 +511,7 @@ async def validate_resume_request(*, request: Any, thread_id: str, accessor: Any
         }
 
     if all_reject:
-        # A title update has a different task id and no previous replies.
+        # Title and history updates have no record of the earlier replies.
         # Resume the original task so earlier approvals cannot be asked again.
         if worker and not has_waiting_run and (getattr(snapshot, "metadata", None) or {}).get("source") == "update":
             checkpoint = await worker_approval_checkpoint(accessor.checkpointer, thread_id, head_checkpoint_id)

@@ -203,7 +203,8 @@ finishes outstanding cancellations without replaying the cancelled work.
 Pending approvals still require an explicit response. If the original Run
 acknowledged a reply that failed before graph entry, the recovered checkpoint
 offers only rejection. An unsupported decision leaves the pause intact.
-A title-only update preserves the original approval task and its earlier replies.
+Generating a title or caching run durations and message attribution preserves
+the original approval task and its earlier replies.
 
 A background worker's update is linked to its parent Run in the admission
 transaction. At startup the Gateway checks that the update still belongs to

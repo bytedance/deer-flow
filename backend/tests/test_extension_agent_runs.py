@@ -2240,7 +2240,7 @@ async def test_worker_recovers_approval_on_shutdown_before_graph_entry(worker_ga
 
 
 @pytest.mark.asyncio
-async def test_worker_approval_without_writes_requires_a_title_only_update():
+async def test_worker_approval_requires_title_or_history_only_updates():
     from app.gateway.hitl_approval import worker_approval_checkpoint
     from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
 
@@ -2255,12 +2255,21 @@ async def test_worker_approval_without_writes_requires_a_title_only_update():
         parent_config={"configurable": {"thread_id": "worker", "checkpoint_id": "pause"}},
         pending_writes=[],
     )
-    saver = SimpleNamespace(aget_tuple=AsyncMock(side_effect=[head, parent, head, parent, head, parent]))
+    saver = SimpleNamespace(aget_tuple=AsyncMock(side_effect=lambda config: parent if config["configurable"].get("checkpoint_id") == "pause" else head))
     assert await worker_approval_checkpoint(saver, "worker", "head") is parent
     head.checkpoint["channel_versions"]["messages"] = "v2"
     assert await worker_approval_checkpoint(saver, "worker", "head") is None
     head.checkpoint["channel_versions"]["messages"] = "v1"
     head.metadata["writes"] = {"other": {}}
+    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+
+    head.metadata["writes"] = {"runtime_run_duration": {}}
+    head.checkpoint["channel_values"] = {}
+    head.checkpoint["channel_versions"] = {"messages": "v2"}
+    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    head.checkpoint["channel_versions"] = {"messages": "v1"}
+    assert await worker_approval_checkpoint(saver, "worker", "head") is parent
+    parent.metadata[WORKER_CHECKPOINT_RUN] = "other"
     assert await worker_approval_checkpoint(saver, "worker", "head") is None
 
 
@@ -2316,14 +2325,26 @@ async def _check_worker_approval_shutdown(worker_gateway, monkeypatch, *, assemb
     assert recovered["execution"]["run_id"] == reply["run_id"]
     assert recovered["execution"]["pending_input"]["request"]["request_id"] == "project-approval"
     assert (await client.post(url, json=body, headers={"Idempotency-Key": "reply"})).raise_for_status().json()["run_id"] == reply["run_id"]
+    if second:
+        # Opening history can backfill the run index above the shutdown title.
+        assert await worker.persist_run_history_metadata(checkpointer=state.checkpointer, thread_id=thread, durations={first["execution"]["run_id"]: 1})
     # A second early failure still points through the first failed reply to the same checkpoint.
     failed = _fail_next_worker_assembly(monkeypatch)
     retry = (await client.post(url, json=body, headers={"Idempotency-Key": "retry"})).raise_for_status().json()
     again = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input", after_execution_id=recovered["execution"]["id"])
     assert failed == [retry["run_id"]] and again["execution"]["pending_input"] == recovered["execution"]["pending_input"]
+    if second:
+        # Successive backfills can move the approval outside the recent history window.
+        for index in range(20):
+            assert await worker.persist_run_history_metadata(checkpointer=state.checkpointer, thread_id=thread, message_run_ids={f"ai-{index}": first["execution"]["run_id"]})
+        refreshed = (await client.get(f"/api/coordination/tasks/{task_id}")).raise_for_status().json()
+        assert refreshed["execution"]["pending_input"] == recovered["execution"]["pending_input"]
     (await client.post(url, json=body, headers={"Idempotency-Key": "final"})).raise_for_status()
     final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
     assert final["execution"]["turn"] == 4 + int(queued) + int(second)
+    if queued:
+        (receipt,) = (await client.get(f"/api/coordination/tasks/{task_id}/inputs")).raise_for_status().json()
+        assert receipt["status"] == "admitted" and receipt["run_id"] == final["execution"]["run_id"]
 
 
 @pytest.mark.asyncio
