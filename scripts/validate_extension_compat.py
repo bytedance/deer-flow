@@ -143,10 +143,12 @@ def _parse_entry(raw: object, index: int) -> Entry:
             raise ReportError(f"Result {index} has no {field}")
     if not isinstance(required, bool):
         raise ReportError(f"Result {index} ({package}) has no boolean required")
-    # Older reports omit applicability. If supplied, a skipped integration
-    # due to API mismatch must explicitly declare an inapplicable host.
+    # Older reports omit applicability. If supplied, it must agree with
+    # whether integration was skipped due to API mismatch or passed.
     if status == "not_applicable" and "applicable" in raw and raw["applicable"] is not False:
         raise ReportError(f"Result {index} ({package}) has not_applicable status without applicable=false")
+    if status == "passed" and "applicable" in raw and raw["applicable"] is not True:
+        raise ReportError(f"Result {index} ({package}) has passed status without applicable=true")
     # The registry emits an explicit null when no CI job exists for the pair.
     ci_url = raw.get("ci_url", "")
     missing_job = status == "missing" and ci_url is None

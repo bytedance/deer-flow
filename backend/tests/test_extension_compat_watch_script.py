@@ -183,6 +183,43 @@ def test_not_applicable_rejects_explicit_contradictory_applicability(applicable)
         validate(report([entry(status="not_applicable", applicable=applicable)]))
 
 
+@pytest.mark.parametrize("applicable", [False, "true", 1, None])
+def test_passed_rejects_explicit_non_true_applicability(applicable):
+    with pytest.raises(watcher.ReportError, match="applicable"):
+        validate(report([entry(status="passed", applicable=applicable)]))
+
+
+def test_passed_accepts_true_or_absent_applicability():
+    _, rows = validate(report([entry(status="passed", applicable=True), entry(status="passed")]))
+    assert [row.status for row in rows] == ["passed", "passed"]
+
+
+def test_contradictory_passed_row_rejected_before_github_writes(monkeypatch):
+    # An already-open regression must not be closed just because both rows
+    # say passed when one explicitly describes an inapplicable host.
+    github = StubGitHub(issues=[{"number": 42, "title": "[compat] deerflow-extension-anysearch @ 2.3.0-dev"}])
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
+    rows = [
+        entry(status="passed", applicable=True, host_version="2.3.0-dev", host_ref="aaa111"),
+        entry(status="passed", applicable=False, host_version="2.3.0-dev", host_ref="bbb222"),
+    ]
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "test/repo")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(watcher, "dt", SimpleNamespace(datetime=FrozenDateTime, timedelta=dt.timedelta, UTC=dt.UTC))
+    monkeypatch.setattr(watcher, "fetch_report", lambda url: report(rows))
+    monkeypatch.setattr(watcher.sys, "argv", ["prog"])
+    monkeypatch.setattr(watcher, "GitHub", lambda repo, token: github)
+    assert watcher.main() == 1
+    assert github.calls == []
+    assert [issue["number"] for issue in github.issues] == [42]
+
+
 def test_not_applicable_accepts_false_or_absent_applicability():
     _, entries = validate(report([entry(status="not_applicable", applicable=False), entry(status="not_applicable")]))
     assert [row.status for row in entries] == ["not_applicable", "not_applicable"]
