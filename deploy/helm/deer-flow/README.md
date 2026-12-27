@@ -640,6 +640,10 @@ interfaces. This is correct for the chart, where the gateway always runs
 in-cluster. For a custom DNS suffix, set `provisioner.clusterDomain` to the
 cluster domain (e.g. `k8s.example.org`, without the `svc.` prefix). This sets
 `K8S_CLUSTER_DOMAIN` on the provisioner. The default is `cluster.local`.
+Keep the full hostname (`sandbox-<id>-svc.<namespace>.svc.<clusterDomain>`)
+within 253 characters, including for existing sandboxes. If a domain change
+exceeds this limit, individual lookups report a configuration error and the
+list endpoint reports `service_without_endpoint` with the affected sandbox ID.
 
 **`NodePort` (Docker-Compose/hybrid escape hatch).** Set
 `provisioner.sandboxServiceType: NodePort` only when the gateway is *not* in K8s

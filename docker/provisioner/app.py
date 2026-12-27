@@ -1021,10 +1021,14 @@ def _svc_name(sandbox_id: str) -> str:
     return f"sandbox-{sandbox_id}-svc"
 
 
+class ClusterServiceHostnameError(ValueError):
+    """The configured cluster domain cannot be used with this Service."""
+
+
 def _cluster_service_hostname(sandbox_id: str) -> str:
     hostname = f"{_svc_name(sandbox_id)}.{K8S_NAMESPACE}.svc.{K8S_CLUSTER_DOMAIN}"
     if len(hostname) > 253:
-        raise ValueError("ClusterIP sandbox Service hostname exceeds the 253-character DNS limit")
+        raise ClusterServiceHostnameError("ClusterIP sandbox Service hostname exceeds the 253-character DNS limit. Check K8S_CLUSTER_DOMAIN.")
     return hostname
 
 
@@ -1705,7 +1709,11 @@ def _read_service_endpoint(sandbox_id: str, *, tolerate_read_errors: bool = Fals
             return None
         raise
 
-    url = _url_from_service(svc, sandbox_id)
+    try:
+        url = _url_from_service(svc, sandbox_id)
+    except ClusterServiceHostnameError as exc:
+        # The Service may have been created with a shorter cluster domain.
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return (svc, url) if url else None
 
 
@@ -2061,7 +2069,7 @@ def create_sandbox(req: CreateSandboxRequest):
     if SANDBOX_SERVICE_TYPE == "ClusterIP":
         try:
             _cluster_service_hostname(sandbox_id)
-        except ValueError as exc:
+        except ClusterServiceHostnameError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     logger.info(
@@ -2322,7 +2330,10 @@ def list_sandboxes():
                 error_code="service_missing_sandbox_id",
                 detail=f"Sandbox Service {name} has no sandbox-id label",
             )
-        sandbox_url = _url_from_service(svc, sid)
+        try:
+            sandbox_url = _url_from_service(svc, sid)
+        except ClusterServiceHostnameError as exc:
+            raise ListingError(error_code="service_without_endpoint", detail=str(exc), sandbox_id=sid) from exc
         if not sandbox_url:
             logger.warning("Sandbox Service for %s has no usable endpoint", sid)
             raise ListingError(
