@@ -589,11 +589,54 @@ class TestCache:
         assert server.count == 3
 
     def test_concurrent_cache_puts_do_not_raise_key_error_or_corrupt_size(self):
-        class _SlowLenCache(OrderedDict):
+        after_http_barrier = threading.Event()
+        first_writer_paused = threading.Event()
+        release_first_writer = threading.Event()
+        coord_lock = threading.Lock()
+        pause_claimed = False
+        in_eviction = False
+        concurrent_eviction_entries = 0
+        lock_attempts_after_barrier = 0
+        timed_out_waiting = False
+
+        class _TrackingLock:
+            def __init__(self, inner: threading.Lock) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> bool:
+                nonlocal lock_attempts_after_barrier
+                if after_http_barrier.is_set():
+                    with coord_lock:
+                        lock_attempts_after_barrier += 1
+                        if lock_attempts_after_barrier == 3:
+                            release_first_writer.set()
+                return self._inner.acquire()
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                self._inner.release()
+
+        class _SynchronizedCache(OrderedDict):
             def __len__(self) -> int:
+                nonlocal pause_claimed, in_eviction, concurrent_eviction_entries, timed_out_waiting
                 length = super().__len__()
                 if length > 1:
-                    time.sleep(0.03)
+                    should_pause = False
+                    with coord_lock:
+                        if in_eviction:
+                            concurrent_eviction_entries += 1
+                            release_first_writer.set()
+                        elif not pause_claimed:
+                            pause_claimed = True
+                            in_eviction = True
+                            should_pause = True
+                    if should_pause:
+                        first_writer_paused.set()
+                        try:
+                            if not release_first_writer.wait(timeout=5.0):
+                                timed_out_waiting = True
+                        finally:
+                            with coord_lock:
+                                in_eviction = False
                 return length
 
         barrier = threading.Barrier(3, timeout=5.0)
@@ -603,20 +646,30 @@ class TestCache:
             args = json.loads(body["state"]["tool_call"]["arguments"])
             if args.get("command") == "ls":
                 barrier.wait()
+                after_http_barrier.set()
             return httpx.Response(200, json=_noul(0.1))
 
         server = _Server(responder)
         provider = _provider(server, cache_size=1)
         provider.evaluate(_request("bash", {"command": "pwd"}))
-        provider._cache = _SlowLenCache(provider._cache)
+        provider._cache = _SynchronizedCache(provider._cache)
+        if hasattr(provider, "_cache_lock"):
+            provider._cache_lock = _TrackingLock(provider._cache_lock)
 
         middleware = GuardrailMiddleware(provider, fail_closed=True)
         handler = MagicMock(return_value="ran")
 
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            futures = [executor.submit(middleware.wrap_tool_call, _tool_call_request(args={"command": "ls"}), handler) for _ in range(3)]
-            results = [future.result(timeout=5.0) for future in futures]
+        try:
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures = [executor.submit(middleware.wrap_tool_call, _tool_call_request(args={"command": "ls"}), handler) for _ in range(3)]
+                results = [future.result(timeout=5.0) for future in futures]
+        finally:
+            release_first_writer.set()
 
+        assert first_writer_paused.is_set()
+        assert not timed_out_waiting
+        assert concurrent_eviction_entries == 0
+        assert lock_attempts_after_barrier == 3
         assert results == ["ran", "ran", "ran"]
         assert handler.call_count == 3
         assert len(provider._cache) == 1
