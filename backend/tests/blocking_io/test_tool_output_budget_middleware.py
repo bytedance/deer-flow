@@ -40,8 +40,6 @@ def _make_tool_request(*, outputs_path: str, tool_name: str = "custom_tool", too
 def _make_blob_model_request(outputs_path: str, data: bytes, *, filename: str = "remote_executor-tc-1.txt") -> SimpleNamespace:
     digest = hashlib.sha256(data).hexdigest()
     ref = BlobRef(
-        backend="memory",
-        key=f"tool-outputs/{digest}",
         sha256=digest,
         size=len(data),
         content_type="text/plain; charset=utf-8",
