@@ -214,8 +214,20 @@ class OrdinaryMcpTaskDriver:
             runtime = None
         self._accepts_runtime = runtime is not None and runtime.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
+    def _destination_digest(self, task: TaskSubmitRequest | TaskReference) -> str | None:
+        # Personal names and agent credentials already bind their destinations.
+        # Custom tool callers may not use the Gateway's deployment configuration.
+        if _connection_scope(task.driver_data) == "personal" or task.driver_data.get("agent_auth") is not None:
+            return None
+        resolve = getattr(self._caller, "deployment_destination_digest", None)
+        return resolve(task.server_name) if resolve is not None else None
+
     async def submit(self, request: TaskSubmitRequest) -> TaskSubmission:
         tool_name = _tool_name(request.driver_data, "submit_tool")
+        driver_data = dict(request.driver_data)
+        destination = self._destination_digest(request)
+        if destination is not None:
+            driver_data["destination_digest"] = destination
         result = await self._caller.call_tool(
             server_name=request.server_name,
             tool_name=tool_name,
@@ -240,7 +252,7 @@ class OrdinaryMcpTaskDriver:
         return TaskSubmission(
             remote_task_id=payload.task_id,
             snapshot=TaskSnapshot(status=TaskStatus.SUBMITTED),
-            driver_data=dict(request.driver_data),
+            driver_data=driver_data,
         )
 
     async def _call_control_tool(self, task: TaskReference, tool_name: str) -> Any:
@@ -248,6 +260,9 @@ class OrdinaryMcpTaskDriver:
         # repository and filesystem scopes before any auth interceptor runs.
         owner = _execution_owner(task)
         with task_control_context(owner):
+            # Never infer a legacy task's destination from today's server name.
+            if task.driver_data.get("destination_digest") != self._destination_digest(task):
+                raise McpTaskConnectionUnavailableError("MCP task destination changed or cannot be verified")
             return await self._caller.call_tool(
                 server_name=task.server_name,
                 tool_name=tool_name,
