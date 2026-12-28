@@ -2610,6 +2610,8 @@ class TestStagnationCycleAndJitterDetection:
             pytest.param("python render.py --output-dir reports --theme dark city{}.csv", "12345", id="files"),
             pytest.param("python train.py --fold {}", "12345", id="one-digit-value"),
             pytest.param("python train.py --fold={}", "12345", id="one-digit-value-after-equals"),
+            pytest.param("python train.py --fold={}>&2", "12345", id="one-digit-value-before-redirection"),
+            pytest.param("(python train.py --fold {} 2>&1);", "12345", id="one-digit-value-with-stderr"),
             pytest.param("mkdir {}", "abcde", id="one-letter-name"),
             pytest.param("touch {}", ("notes", "Notes", "NOTES", "noteS", "NoteS"), id="case"),
             pytest.param("python place.py {}", ("10 20 30", "10 30 20", "20 10 30", "20 30 10", "30 10 20"), id="argument-order"),
@@ -2636,7 +2638,15 @@ class TestStagnationCycleAndJitterDetection:
         assert mw.consume_stop_reason("csv-r") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
 
-    def test_one_successful_command_reworded_without_a_new_target_still_stops(self):
+    @pytest.mark.parametrize(
+        "rewordings",
+        [
+            pytest.param(("{}", "python train.py --fold=1 -v", "{} 2>&1", "python 'train.py' --fold \"1\";", "{} --verbose"), id="quotes-and-flags"),
+            pytest.param(("{}", "{} 2>&1;", "({} 2>&1)", "{} >&2;", "{} 1>&2"), id="descriptors-next-to-separators"),
+            pytest.param(("{} >/dev/null 2>&1", "{} 2>/dev/null", "{} &>/dev/null", "({} 2>>/dev/null)", "{} 1>/dev/null 2>&1;"), id="descriptors-to-dev-null"),
+        ],
+    )
+    def test_one_successful_command_reworded_without_a_new_target_still_stops(self, rewordings):
         ran: list[str] = []
 
         @as_tool
@@ -2645,7 +2655,7 @@ class TestStagnationCycleAndJitterDetection:
             ran.append(command)
             return "done"
 
-        cmds = ["python train.py --fold 1", "python train.py --fold=1 -v", "python  train.py --fold 1 2>&1", "python 'train.py' --fold \"1\";", "python train.py --fold 1 --verbose"]
+        cmds = [rewording.format("python train.py --fold 1") for rewording in rewordings]
         responses = [AIMessage(content="", tool_calls=[{"id": f"same{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
         mw = LoopDetectionMiddleware()
         graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[bash], middleware=[mw])

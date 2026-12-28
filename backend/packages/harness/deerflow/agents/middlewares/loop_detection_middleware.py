@@ -143,8 +143,11 @@ _CJK_KANA_RE = re.compile(rf"[{_CJK_KANA_CLASS}]+")
 # Keep Hangul words intact during tokenization, but distinguish their search targets too.
 _CJK_SEARCH_RE = re.compile(rf"[{_CJK_KANA_CLASS}\uac00-\ud7a3]")
 _TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
-_BASH_NOISE_WORDS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header", "2>&1"})
+_BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
+# `2>&1` whole, and the `2` of `2>/dev/null`. A shell reads digits as a descriptor
+# only where a word starts, so the `1` of `--fold=1>&2` stays an argument.
+_BASH_FD_RE = re.compile(r"(?:(?<![^\s;|&()])\d+)?>&(?:\d+|-)(?![\w./:-])|(?<![^\s;|&()])\d+(?=>>?\s*/dev/null)")
 _BASH_TARGET_WORD_RE = re.compile(r"[\w./:-]+")
 
 type _RunScopeKey = tuple[str, str | None]
@@ -368,7 +371,8 @@ def _tokenize_jitter_text(raw: str) -> frozenset[str]:
 
 def _normalize_bash_command(command: str) -> str:
     """Drop the words that change only what a command prints, and extra whitespace."""
-    return " ".join(part for part in command.split() if part not in _BASH_NOISE_WORDS and not part.startswith(_BASH_NOISE_PREFIXES))
+    parts = _BASH_FD_RE.sub(" ", command).split()
+    return " ".join(part for part in parts if part not in _BASH_NOISE_FLAGS and not part.startswith(_BASH_NOISE_PREFIXES))
 
 
 def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[str]] | None:
