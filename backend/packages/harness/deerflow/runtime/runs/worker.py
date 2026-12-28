@@ -944,6 +944,10 @@ class _SubagentEventBuffer:
         self._consecutive_failures = 0
         self._unconfirmed_events = 0
         self._skipped_events = 0
+        #: Set when flush() drains a host-task cancellation (uncancel() brings
+        #: the count to zero before re-raising), so callers deciding whether a
+        #: CancelledError was an intentional interrupt can still see it.
+        self.host_cancellation_seen = False
         self._affected_tasks: set[str] = set()
 
     async def add(self, chunk: Any) -> None:
@@ -991,6 +995,11 @@ class _SubagentEventBuffer:
                 host_task = asyncio.current_task()
                 if cancellation is None:
                     cancellation = exc
+                if host_task is not None and host_task.cancelling():
+                    # The uncancel() drain below erases the only evidence
+                    # that the host task itself was cancelled; remember it
+                    # explicitly for the interrupt-vs-error decision.
+                    self.host_cancellation_seen = True
                 while host_task is not None and host_task.cancelling():
                     host_task.uncancel()
 
@@ -2247,7 +2256,14 @@ async def run_agent(
         # agent, leaves both untouched — that is a run failure the user
         # can retry, not an interrupt nobody asked for.
         host_task = asyncio.current_task()
-        intentional = record.abort_event.is_set() or record.coordination_shutdown or (host_task is not None and host_task.cancelling() > 0)
+        intentional = (
+            record.abort_event.is_set()
+            or record.coordination_shutdown
+            or (host_task is not None and host_task.cancelling() > 0)
+            # A host cancellation drained by the subagent-event flush has
+            # cancelling() == 0 by the time it re-raises here.
+            or (subagent_events is not None and subagent_events.host_cancellation_seen)
+        )
         if intentional:
             await _finish_cancellation(record.abort_action)
         else:

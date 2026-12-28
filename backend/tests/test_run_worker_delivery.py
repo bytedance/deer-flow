@@ -1394,6 +1394,31 @@ async def test_cancelled_child_task_is_a_run_error_not_an_interrupt():
 
 
 @pytest.mark.anyio
+async def test_subagent_flush_preserves_host_cancellation_signal():
+    """flush() drains cancelling() to zero; the signal must survive for run_agent."""
+    from deerflow.runtime.runs.worker import _SubagentEventBuffer
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingStore:
+        async def put_batch(self, batch):
+            started.set()
+            await release.wait()
+
+    buffer = _SubagentEventBuffer(BlockingStore(), "thread-1", "run-1")
+    buffer._pending = [{"thread_id": "thread-1", "run_id": "run-1", "event_type": "subagent.end"}]
+    flush_task = asyncio.create_task(buffer.flush())
+    await started.wait()
+    flush_task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await flush_task
+    assert buffer.host_cancellation_seen is True
+
+
+@pytest.mark.anyio
 async def test_pending_snapshot_failure_cannot_complete_run_successfully():
     from langgraph.checkpoint.memory import InMemorySaver
 
