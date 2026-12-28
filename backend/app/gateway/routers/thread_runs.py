@@ -2068,38 +2068,33 @@ async def _enrich_thread_message_page(
         return data
 
     run_ids = {row["run_id"] for row in data if isinstance(row.get("run_id"), str)}
-    run_mgr = get_run_manager(request)
-    records = await run_mgr.get_many_by_thread(thread_id, run_ids, user_id=user_id)
-    run_durations = compute_run_durations(records.values())
-
     event_store = get_run_event_store(request)
     last_ai_seq_by_run = await event_store.get_last_visible_ai_seq_by_run(thread_id, run_ids, user_id=user_id)
-    feedback_map: dict[str, dict] = {}
-    feedback_run_ids = {run_id for row in data if isinstance((run_id := row.get("run_id")), str) and row.get("seq") == last_ai_seq_by_run.get(run_id)}
-    if feedback_run_ids:
-        feedback_repo = get_feedback_repo(request)
-        feedback_map = await feedback_repo.list_by_run_ids(thread_id, feedback_run_ids, user_id=user_id)
 
+    # A page can end mid-run. Duration and feedback belong to the same
+    # thread-wide final AI row, even when the reply spans several pages.
+    final_ai_rows = []
     for row in data:
         run_id = row.get("run_id")
         row["feedback"] = None
-        if row.get("seq") == last_ai_seq_by_run.get(run_id):
-            feedback = feedback_map.get(run_id)
-            if feedback:
-                row["feedback"] = {
-                    "feedback_id": feedback["feedback_id"],
-                    "rating": feedback["rating"],
-                    "comment": feedback.get("comment"),
-                }
+        if isinstance(run_id, str) and row["seq"] == last_ai_seq_by_run.get(run_id):
+            final_ai_rows.append(row)
+    if not final_ai_rows:
+        return data
 
-    # ``turn_duration`` is the run's wall-clock lifetime, not model thinking
-    # time — stamp it on the run's LAST visible AI message only so the UI does
-    # not repeat the same number on every intermediate AI message of a
-    # multi-step turn (#4152). The legacy ``GET /messages`` and ``/history``
-    # endpoints already use ``stamp_turn_duration_on_last_ai``; the page
-    # endpoint was inlining the equivalent loop but stamping every AI row,
-    # which #4163 fixed for the other paths and missed here.
-    stamp_turn_duration_on_last_ai(data, run_durations, thread_id=thread_id)
+    final_run_ids = {row["run_id"] for row in final_ai_rows}
+    records = await get_run_manager(request).get_many_by_thread(thread_id, final_run_ids, user_id=user_id)
+    stamp_turn_duration_on_last_ai(final_ai_rows, compute_run_durations(records.values()), thread_id=thread_id)
+
+    feedback_map = await get_feedback_repo(request).list_by_run_ids(thread_id, final_run_ids, user_id=user_id)
+    for row in final_ai_rows:
+        feedback = feedback_map.get(row["run_id"])
+        if feedback:
+            row["feedback"] = {
+                "feedback_id": feedback["feedback_id"],
+                "rating": feedback["rating"],
+                "comment": feedback.get("comment"),
+            }
     return data
 
 

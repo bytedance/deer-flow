@@ -361,7 +361,7 @@ Schema. It is the authoritative field-level reference.
 
 | Consumer | Read path and behavior |
 | --- | --- |
-| Frontend thread history | `GET /api/threads/{thread_id}/messages/page` scans `list_messages()`, removes middleware rows, subagent AI responses, and superseded regenerate runs, then applies frontend message visibility rules. |
+| Frontend thread history | `GET /api/threads/{thread_id}/messages/page` scans `list_messages()`, removes middleware rows, subagent AI responses, and superseded regenerate runs, then applies frontend message visibility rules. Only the page containing a run's final visible AI message carries its `turn_duration` and feedback, on that message. |
 | Per-run message clients | Thread-scoped and stateless run message endpoints call `list_messages_by_run()`. |
 | Run debug/audit | `GET /api/threads/{thread_id}/runs/{run_id}/events` calls `list_events()` and supports `event_types`, `task_id`, `dispatch_message_id`, `limit`, and `after_seq`. |
 | Historical subtask cards | Fetch `subagent.step` through the run-events endpoint, filtered and paginated by `task_id`. A dispatch-specific client can also supply `dispatch_message_id`. |

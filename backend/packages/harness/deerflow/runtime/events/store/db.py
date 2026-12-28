@@ -624,6 +624,7 @@ class DbRunEventStore(RunEventStore):
                 RunEventRow.category == "message",
                 RunEventRow.event_type.in_(("llm.ai.response", "ai_message")),
                 ~func.coalesce(caller, "").like("middleware:%"),
+                ~func.coalesce(caller, "").like("subagent:%"),
             )
             .group_by(RunEventRow.run_id)
         )

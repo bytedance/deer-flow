@@ -479,7 +479,7 @@ class JsonlRunEventStore(RunEventStore):
             for run_id in run_ids:
                 for event in reversed(self._read_run_events(thread_id, run_id)):
                     caller = str((event.get("metadata") or {}).get("caller", ""))
-                    if event.get("category") == "message" and event.get("event_type") in {"llm.ai.response", "ai_message"} and not caller.startswith("middleware:"):
+                    if event.get("category") == "message" and event.get("event_type") in {"llm.ai.response", "ai_message"} and not caller.startswith(("middleware:", "subagent:")):
                         result[run_id] = event["seq"]
                         break
             return result

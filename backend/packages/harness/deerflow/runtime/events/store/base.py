@@ -306,8 +306,9 @@ class RunEventStore(abc.ABC):
         *,
         user_id: str | None | _AutoSentinel = AUTO,
     ) -> dict[str, int]:
-        """Return each run's last non-middleware AI message sequence.
+        """Return each run's last AI sequence visible in thread history.
 
+        Exclude middleware and subagent AI messages, just as the page reader does.
         ``user_id`` follows the same explicit-caller semantics as
         :meth:`list_messages`.
         """

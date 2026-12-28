@@ -464,10 +464,13 @@ def test_thread_page_stamps_turn_duration_on_last_ai_message_only():
     )
     app = _make_app(store, records={"run-multi": record})
     with TestClient(app) as client:
-        response = client.get("/api/threads/thread-1/messages/page")
+        url = "/api/threads/thread-1/messages/page"
+        data = client.get(url).json()["data"]
+        latest = client.get(url, params={"limit": 1}).json()
+        older = client.get(url, params={"limit": 1, "before_seq": latest["next_before_seq"]}).json()
 
-    data = response.json()["data"]
-    # Messages are returned newest-first; the last AI message is data[0].
+    # Splitting the run across pages must not stamp the intermediate AI message.
+    assert older["data"] + latest["data"] == data
     first_row = next(row for row in data if row["content"]["id"] == "first-answer")
     second_row = next(row for row in data if row["content"]["id"] == "second-answer")
     assert second_row["content"]["additional_kwargs"]["turn_duration"] == 7
