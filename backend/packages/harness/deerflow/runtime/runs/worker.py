@@ -130,6 +130,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _THREAD_INCARNATION_UNSET = object()
 _MISSING_BRIDGE_METHOD = object()
+_FINALIZING_CLEAR_MAX_FAILURES = 3
 
 
 def _declared_bridge_method(bridge: Any, name: str) -> Any | None:
@@ -1105,16 +1106,20 @@ async def _clear_run_finalizing_until_done(
     run_manager: Any,
     run_id: str,
     deferred: BaseException | None,
+    *,
+    record: Any | None = None,
 ) -> BaseException | None:
     """Clear the finalizing barrier even if the finalizer is cancelled.
 
     The flag-clear operation runs in its own task so cancellation of the
     finalizer cannot interrupt it while it waits for the registry lock.  A
     cancellation aimed directly at that housekeeping task is also retained
-    and retried until the flag is actually cleared.  The first interrupt is
-    returned so the caller can finish publishing the stream end frame before
-    re-raising it.
+    and retried until the flag is actually cleared.  Ordinary failures are
+    retried a bounded number of times while the record still needs clearing.
+    The first interrupt is returned so the caller can finish publishing the
+    stream end frame before re-raising it.
     """
+    failures = 0
     while True:
         clear_finalizing = asyncio.create_task(
             run_manager.set_finalizing(run_id, False),
@@ -1144,6 +1149,14 @@ async def _clear_run_finalizing_until_done(
                         run_id,
                     )
                     break
+                still_finalizing = record is None or bool(getattr(record, "finalizing", True))
+                if still_finalizing and failures < _FINALIZING_CLEAR_MAX_FAILURES:
+                    failures += 1
+                    logger.warning(
+                        "Clearing finalizing state was interrupted for run %s; retrying",
+                        run_id,
+                    )
+                    break
                 # The coroutine raised CancelledError itself (for example after
                 # clearing the flag); preserve it and continue finalization.
                 logger.warning(
@@ -1152,9 +1165,28 @@ async def _clear_run_finalizing_until_done(
                 )
                 return deferred
             except Exception:
+                failures += 1
+                still_finalizing = record is None or bool(getattr(record, "finalizing", True))
+                if not still_finalizing:
+                    logger.warning(
+                        "Failed to clear finalizing state for run %s, but the flag is already clear",
+                        run_id,
+                        exc_info=True,
+                    )
+                    return deferred
+                if failures < _FINALIZING_CLEAR_MAX_FAILURES:
+                    logger.warning(
+                        "Failed to clear finalizing state for run %s (attempt %d of %d); retrying",
+                        run_id,
+                        failures,
+                        _FINALIZING_CLEAR_MAX_FAILURES,
+                        exc_info=True,
+                    )
+                    break
                 logger.warning(
-                    "Failed to clear finalizing state for run %s (non-fatal)",
+                    "Failed to clear finalizing state for run %s after %d attempts (non-fatal)",
                     run_id,
+                    failures,
                     exc_info=True,
                 )
                 return deferred
@@ -2840,6 +2872,7 @@ async def run_agent(
                         run_manager,
                         run_id,
                         deferred_finalization_interrupt,
+                        record=record,
                     )
 
                 terminal_stream_authorized = not record.ownership_lost and record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True)
