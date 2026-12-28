@@ -29,6 +29,26 @@ These adjustments apply to the preview; downloads preserve the original HTML.
 Deployments can add binary readers through the optional `artifactPreviews` browser
 contribution; see the [plugin contract](../full-stack-plugins.md#artifact-previews).
 
+## What can the model see in an attachment?
+
+Uploading a file to a chat does not automatically send the whole file to the
+model. DeerFlow gives the agent a list of attachments with their names and
+paths under `/mnt/user-data/uploads/`. It can also include a short outline or
+text preview when available.
+
+- **Text and Markdown.** The agent can use `read_file` to read a section or
+  `grep` to find a phrase.
+- **PDF and Office documents.** A browser preview does not give the model the
+  document's contents. If the deployment enables
+  [automatic conversion](../../backend/docs/API.md#upload-files) and conversion
+  succeeds, the agent can read the Markdown copy. Conversion is off by default.
+- **Images.** With a vision-capable model configured with `supports_vision: true`,
+  the agent can call `view_image` to include the image in a subsequent model
+  request. A text-only model cannot see the pixels.
+
+For example, to ask about the colors in a PDF chart, attach a screenshot of
+the chart and ask a vision-capable model to inspect it.
+
 ## Quote and rewrite a passage
 
 Select text in a Markdown artifact or its source editor to open the selection

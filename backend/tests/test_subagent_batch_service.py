@@ -5,11 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import event
-from sqlalchemy.orm import Session
 from support.mcp_agent_auth import child_scope_tool as child_scope_tool
 from support.mcp_agent_auth import real_subagents as real_subagents
 from support.mcp_cache import discovery_session as discovery_session
@@ -2474,27 +2472,35 @@ async def test_execute_leased_item_shutdown_fence_requeues_unstarted_sqlite_clai
     await _assert_unstarted_item_requeued(repo, now=t0)
 
 
-async def _stop_poller_after_claim_commit(service: SubagentBatchService) -> None:
-    # Trigger poller cancellation before the committed claim returns to run_once.
+async def _stop_poller_after_claim_commit(service: SubagentBatchService, claim_method: str) -> None:
+    # Hold the committed result until stop() has cancelled the poller. The
+    # service must drain the in-flight claim and release it without dispatch.
+    repo = service._repository
+    real_claim = getattr(repo, claim_method)
+    committed = asyncio.Event()
+    release = asyncio.Event()
+    claim_count = 0
+
+    async def hold_claim(**kwargs):
+        nonlocal claim_count
+        rows = await real_claim(**kwargs)
+        claim_count = len(rows)
+        committed.set()
+        await release.wait()
+        return rows
+
     stop_task: asyncio.Task[None] | None = None
-    stop_scheduled = asyncio.Event()
-
-    def on_after_commit(_session) -> None:
-        nonlocal stop_task
-        if stop_task is None:
+    with patch.object(repo, claim_method, hold_claim):
+        try:
+            await service.start()
+            await asyncio.wait_for(committed.wait(), timeout=10)
+            assert claim_count == 1
             stop_task = asyncio.create_task(service.stop())
-            stop_scheduled.set()
-
-    event.listen(Session, "after_commit", on_after_commit)
-    try:
-        await service.start()
-        await asyncio.wait_for(stop_scheduled.wait(), timeout=2)
-        assert stop_task is not None
-        await asyncio.wait_for(stop_task, timeout=2)
-    finally:
-        event.remove(Session, "after_commit", on_after_commit)
-        if stop_task is None or not stop_task.done():
-            await asyncio.wait_for(service.stop(), timeout=2)
+            await asyncio.wait_for(service._stop.wait(), timeout=5)
+            assert not stop_task.done(), "stop() returned while the committed claim was still in flight"
+        finally:
+            release.set()
+            await asyncio.wait_for(stop_task if stop_task is not None else service.stop(), timeout=10)
 
 
 @pytest.mark.asyncio
@@ -2514,7 +2520,7 @@ async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preservi
 
     monkeypatch.setattr(service, "_execute_item", fake_execute)
 
-    await _stop_poller_after_claim_commit(service)
+    await _stop_poller_after_claim_commit(service, "claim_items")
     assert spawned == []
     assert service._executions == {}
     await _assert_unstarted_item_requeued(repo, now=datetime.now(UTC))
@@ -2562,7 +2568,7 @@ async def test_start_stop_after_commit_releases_unstarted_sqlite_continuation(ba
         dispatch_continuation=fake_dispatch,
     )
 
-    await _stop_poller_after_claim_commit(service)
+    await _stop_poller_after_claim_commit(service, "claim_continuations")
     assert dispatched == []
     assert service._continuations == {}
     batch = await repo.get_batch("batch-1", user_id="user-1")

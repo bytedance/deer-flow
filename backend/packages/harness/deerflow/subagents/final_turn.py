@@ -1,4 +1,4 @@
-"""Let a subagent report its findings before ``max_turns`` ends the run.
+"""Let a subagent report its findings before its turns or its time run out.
 
 A subagent that is still calling tools when its turns run out never writes a
 report. The executor can then only recover the text next to the last tool calls,
@@ -6,14 +6,20 @@ which is usually empty or a line such as "Let me search for X", so everything
 the subagent gathered is lost to the lead. The results of those last tool calls
 are lost as well, because no model call is left to read them.
 
-This middleware tells the model when it is on its last turn, so that turn is
-spent on the report. The notice exists only in that model request. It is not
-written to state, and no extra turn is granted. ``ContextBudgetMiddleware``
-leaves it out when the gathered results would not fit next to it. A model that
-calls tools anyway runs into the existing ``GraphRecursionError`` handling in
-the executor.
+The same happens when ``timeout_seconds`` elapses: the lead receives only the
+timeout error.
+
+This middleware tells the model when it is on its last turn or when its time is
+almost up, so what is left is spent on the report. The notice exists only in that
+model request. It is not written to state, and no extra turn or time is granted.
+``ContextBudgetMiddleware`` leaves it out when the gathered results would not fit
+next to it. A model that calls tools anyway runs into the existing
+``GraphRecursionError`` handling in the executor, or into the timeout. The clock
+is only read before a model call, so a tool or a reply that is still running when
+the time ends is cut off as before.
 """
 
+import time
 from collections.abc import Awaitable, Callable
 from typing import override
 
@@ -33,35 +39,61 @@ FINAL_TURN_NOTICE = (
     "Write your final report now from what you have already gathered, and state clearly what is unfinished."
 )
 
+TIME_LIMIT_NOTICE = (
+    "[TIME ALMOST UP] The time limit for this task is about to end, and work that is not reported by then is lost. "
+    "Do not call any more tools. "
+    "Write your final report now from what you have already gathered, and state clearly what is unfinished."
+)
+
+# Time kept for the report: a share of the limit, so that a short limit still
+# leaves most of it for work, up to a maximum that is ample for one reply.
+_REPORT_TIME_SHARE = 0.2
+_MAX_REPORT_SECONDS = 180.0
+
+
+def report_start_time(deadline: float, timeout_seconds: float) -> float:
+    """Return the ``time.monotonic()`` value from which to ask for the report."""
+    return deadline - min(timeout_seconds * _REPORT_TIME_SHARE, _MAX_REPORT_SECONDS)
+
 
 class FinalTurnMiddleware(AgentMiddleware[AgentState]):
-    """Ask for the final report on the last turn of one subagent execution.
+    """Ask for the final report when one subagent execution is about to end.
+
+    ``report_at`` is the ``time.monotonic()`` value from which every model call
+    asks for the report, or ``None`` when the execution has no time limit.
 
     Construct a fresh instance per execution: its state covers one run.
     """
 
-    def __init__(self, max_turns: int) -> None:
+    def __init__(self, max_turns: int, *, report_at: float | None = None) -> None:
         super().__init__()
         self._max_turns = max_turns
+        self._report_at = report_at
         self._turn = 0
-        self._report_requested = False
+        self._report_reason: str | None = None
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {"max_turns": self._max_turns}
 
-    @property
-    def _is_final_turn(self) -> bool:
-        # With a single turn there is no earlier work to report, so the notice
+    def _due_report(self) -> tuple[str, str] | None:
+        """Return the notice to send and the stop reason it stands for, if any."""
+        # On the first turn there is no earlier work to report, so a notice
         # would only keep the agent from acting at all.
-        return self._max_turns > 1 and self._turn >= self._max_turns
+        if self._turn <= 1:
+            return None
+        if self._turn >= self._max_turns:
+            return FINAL_TURN_NOTICE, "turn_capped"
+        if self._report_at is not None and time.monotonic() >= self._report_at:
+            return TIME_LIMIT_NOTICE, "time_capped"
+        return None
 
     def consume_stop_reason(self, run_id: str | None) -> str | None:
-        """Report ``turn_capped`` when the model was asked to wrap up.
+        """Report the limit that made the last model call ask for the report.
 
         A last turn without the notice ended on its own, or runs out of turns
         and is marked by the executor.
         """
-        return "turn_capped" if self._report_requested else None
+        return self._report_reason
 
     # Turns are counted here rather than in ``wrap_model_call``, which runs
     # again for every retry of a failed model request.
@@ -73,11 +105,9 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> None:
         self._turn += 1
 
-    def _with_notice(self, request: ModelRequest) -> ModelRequest:
-        if not self._is_final_turn:
-            return request
+    def _with_notice(self, request: ModelRequest, content: str) -> ModelRequest:
         notice = HumanMessage(
-            content=FINAL_TURN_NOTICE,
+            content=content,
             name=FINAL_TURN_MESSAGE_NAME,
             additional_kwargs={"hide_from_ui": True, **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "final_turn")},
         )
@@ -85,16 +115,26 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
 
     @override
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
-        self._report_requested = False
-        request = self._with_notice(request)
+        self._report_reason = None
+        report = self._due_report()
+        if report is None:
+            return handler(request)
+        notice, reason = report
+        request = self._with_notice(request, notice)
         response = handler(request)
-        self._report_requested = ends_with_final_turn_notice(delivered_model_request(request).messages)
+        if ends_with_final_turn_notice(delivered_model_request(request).messages):
+            self._report_reason = reason
         return response
 
     @override
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
-        self._report_requested = False
-        request = self._with_notice(request)
+        self._report_reason = None
+        report = self._due_report()
+        if report is None:
+            return await handler(request)
+        notice, reason = report
+        request = self._with_notice(request, notice)
         response = await handler(request)
-        self._report_requested = ends_with_final_turn_notice(delivered_model_request(request).messages)
+        if ends_with_final_turn_notice(delivered_model_request(request).messages):
+            self._report_reason = reason
         return response
