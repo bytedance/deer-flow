@@ -130,6 +130,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _THREAD_INCARNATION_UNSET = object()
 _MISSING_BRIDGE_METHOD = object()
+_FINALIZING_CLEAR_MAX_FAILURES = 3
 
 
 def _declared_bridge_method(bridge: Any, name: str) -> Any | None:
@@ -1099,6 +1100,103 @@ async def _await_task_stop_after_host_cancellation(
                 # The fan-out task itself was cancelled rather than the host.
                 raise
             deferred = _defer_finalization_interrupt(deferred, exc)
+
+
+async def _clear_run_finalizing_until_done(
+    run_manager: Any,
+    run_id: str,
+    deferred: BaseException | None,
+    *,
+    record: Any | None = None,
+) -> BaseException | None:
+    """Clear the finalizing barrier even if the finalizer is cancelled.
+
+    The flag-clear operation runs in its own task so cancellation of the
+    finalizer cannot interrupt it while it waits for the registry lock.  A
+    cancellation aimed directly at that housekeeping task is also retained
+    and retried until the flag is actually cleared.  Ordinary failures are
+    retried a bounded number of times while the record still needs clearing.
+    The first interrupt is returned so the caller can finish publishing the
+    stream end frame before re-raising it.
+    """
+    failures = 0
+    while True:
+        clear_finalizing = asyncio.create_task(
+            run_manager.set_finalizing(run_id, False),
+            name=f"run-clear-finalizing-{run_id}",
+        )
+        while True:
+            try:
+                await asyncio.shield(clear_finalizing)
+                return deferred
+            except asyncio.CancelledError as exc:
+                host = asyncio.current_task()
+                if host is not None and host.cancelling():
+                    deferred = _defer_finalization_interrupt(deferred, exc)
+                    continue
+                if not clear_finalizing.done():
+                    # Shielded work is still in flight; keep waiting for it even
+                    # if the host cancellation count was already consumed.
+                    deferred = _defer_finalization_interrupt(deferred, exc)
+                    continue
+                if deferred is None:
+                    deferred = exc
+                if clear_finalizing.cancelling():
+                    # The housekeeping task itself was cancelled before it
+                    # could update the flag; retry with a fresh task.
+                    logger.warning(
+                        "Clearing finalizing state was cancelled for run %s; retrying",
+                        run_id,
+                    )
+                    break
+                still_finalizing = record is None or bool(getattr(record, "finalizing", True))
+                if still_finalizing and failures < _FINALIZING_CLEAR_MAX_FAILURES:
+                    failures += 1
+                    logger.warning(
+                        "Clearing finalizing state was interrupted for run %s; retrying",
+                        run_id,
+                    )
+                    break
+                # The coroutine raised CancelledError itself (for example after
+                # clearing the flag); preserve it and continue finalization.
+                logger.warning(
+                    "Clearing finalizing state was interrupted for run %s; completing cleanup first",
+                    run_id,
+                )
+                return deferred
+            except Exception:
+                failures += 1
+                still_finalizing = record is None or bool(getattr(record, "finalizing", True))
+                if not still_finalizing:
+                    logger.warning(
+                        "Failed to clear finalizing state for run %s, but the flag is already clear",
+                        run_id,
+                        exc_info=True,
+                    )
+                    return deferred
+                if failures < _FINALIZING_CLEAR_MAX_FAILURES:
+                    logger.warning(
+                        "Failed to clear finalizing state for run %s (attempt %d of %d); retrying",
+                        run_id,
+                        failures,
+                        _FINALIZING_CLEAR_MAX_FAILURES,
+                        exc_info=True,
+                    )
+                    break
+                logger.warning(
+                    "Failed to clear finalizing state for run %s after %d attempts (non-fatal)",
+                    run_id,
+                    failures,
+                    exc_info=True,
+                )
+                return deferred
+            except BaseException as exc:
+                deferred = _defer_finalization_interrupt(deferred, exc)
+                logger.warning(
+                    "Clearing finalizing state was interrupted for run %s; completing cleanup first",
+                    run_id,
+                )
+                return deferred
 
 
 async def _drain_run_finalization(task: asyncio.Task[None], *, on_host_cancel: Callable[[], None] | None = None) -> None:
@@ -2770,7 +2868,12 @@ async def run_agent(
                             logger.warning("Partial evidence persistence interrupted for %s; completing cleanup first", run_id)
 
                 if record.finalizing:
-                    await run_manager.set_finalizing(run_id, False)
+                    deferred_finalization_interrupt = await _clear_run_finalizing_until_done(
+                        run_manager,
+                        run_id,
+                        deferred_finalization_interrupt,
+                        record=record,
+                    )
 
                 terminal_stream_authorized = not record.ownership_lost and record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True)
                 if terminal_stream_authorized:
@@ -3628,9 +3731,9 @@ class RollbackPoint:
     """Materialized pre-run state used to restore the thread after cancellation.
 
     Raw checkpoint blobs cannot reconstruct Delta-channel messages (their
-    checkpoints omit the materialized value), so rollback preserves those
-    messages plus delta mode's materialized non-message state in addition to
-    the raw pending writes.
+    checkpoints omit the materialized value). Alongside messages and raw
+    pending writes, full mode captures companion fields of pending tool
+    results and delta mode captures all other materialized state.
     """
 
     config: dict[str, Any]
@@ -3970,8 +4073,8 @@ async def _rollback_to_pre_run_checkpoint(
 ) -> bool:
     """Restore the complete pre-run state and report whether it completed.
 
-    Full mode forks the captured pre-run checkpoint and overwrites messages;
-    all other channels inherit from that parent. Delta mode cannot safely fork
+    Full mode forks the pre-run checkpoint and restores messages and pending
+    tool updates. Other channels inherit from the parent. Delta mode cannot safely fork
     once the cancelled path has attached writes to the same parent, so it
     replaces every captured channel on the current head instead. Both writes
     use a state-only mutation graph whose synthetic ``rollback_restore`` node
@@ -4028,7 +4131,10 @@ async def _rollback_to_pre_run_checkpoint(
             **rollback_point.config,
             "configurable": dict(rollback_point.config.get("configurable", {})),
         }
-        replacement_values = {"messages": Overwrite(list(rollback_point.messages))}
+        # The parent blobs predate pending tool writes. Restore their companion
+        # fields alongside the entire pre-run message history.
+        replacement_values = _pending_tool_updates(rollback_point, mutation_graph)
+        replacement_values["messages"] = Overwrite(list(rollback_point.messages))
 
     restore_config["metadata"] = checkpoint_agent_binding_metadata(rollback_point.metadata)
 

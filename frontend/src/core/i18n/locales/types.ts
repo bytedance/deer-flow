@@ -680,11 +680,7 @@ export interface Translations {
     reasoningEffortMaxDescription: string;
     surpriseMe: string;
     surpriseMePrompt: string;
-    followupLoading: string;
-    followupConfirmTitle: string;
-    followupConfirmDescription: string;
-    followupConfirmAppend: string;
-    followupConfirmReplace: string;
+    acceptSuggestion: string;
     suggestionPlaceholderRequired: string;
     goalCommandDescription: string;
     compactCommandDescription: string;
@@ -1128,6 +1124,7 @@ export interface Translations {
       runAt: string;
       invalidRunAt: string;
       timezone: string;
+      unsupportedTimezone: string;
       intervalAmount: string;
       intervalUnit: string;
       intervalUnitSeconds: string;

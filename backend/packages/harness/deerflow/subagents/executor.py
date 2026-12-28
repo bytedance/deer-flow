@@ -1187,6 +1187,9 @@ class SubagentExecutor:
         # until then; ``_aexecute`` falls back to the raw turn count so a test
         # double replacing ``_create_agent`` still produces a runnable config.
         self._recursion_limit: int | None = None
+        # The current execution's timeout, set once a capacity slot has started
+        # it. ``None`` when the caller applies no timeout.
+        self._started_timeout: _ExecutionTimeout | None = None
         # What this subagent was assembled from, published to extension
         # observers at the end of ``_create_agent``. The prompt and skill set
         # are captured while ``_build_initial_state`` renders them because
@@ -1296,7 +1299,12 @@ class SubagentExecutor:
             "agent_name": self.config.name,
             "available_skills": self._available_skill_names,
             "user_id": self.user_id or DEFAULT_USER_ID,
+            "max_turns": self.config.max_turns,
         }
+        if self._started_timeout is not None:
+            from deerflow.subagents.final_turn import report_start_time
+
+            middleware_kwargs["report_at"] = report_start_time(self._started_timeout.deadline, self._started_timeout.seconds)
         if extensions is not None:
             middleware_kwargs["extensions"] = extensions
         authz_provider = getattr(self, "_authz_provider", None)
@@ -1576,7 +1584,8 @@ class SubagentExecutor:
         ``"loop_capped"`` when loop detection forced a stop,
         ``"model_length_capped"`` when the provider cut the response at its
         output limit, ``"model_stream_interrupted"`` when a streamed tool-call
-        reply ended unfinished, otherwise ``None``.
+        reply ended unfinished, ``"turn_capped"`` / ``"time_capped"`` when the
+        report was requested because turns or time ran out, otherwise ``None``.
         Each guard's cap does not raise (the run still completes with a final
         answer), so this is how the executor learns a completion was actually
         capped. Typically at most one guard fires per run, but checking all of
@@ -1881,6 +1890,7 @@ class SubagentExecutor:
                         # The deadline starts at slot grant and includes
                         # principal revalidation and any time before the watcher wakes.
                         timeout.deadline = time.monotonic() + timeout.seconds
+                        self._started_timeout = timeout
                         timeout.admitted.set()
                     if self._principal_resolver is not None:
                         # Durable work can wait behind ordinary subagents after
@@ -2286,6 +2296,10 @@ class SubagentExecutor:
                 # fallback carries no tool_calls, so no guard hard-stop can have
                 # co-occurred on the FAILED branch anyway.
                 stop_reason = self._consume_guard_stop_reason()
+                if direct_results is not None and stop_reason == "time_capped":
+                    # The notice asked for an early report, but a direct-return
+                    # tool delivered the complete answer instead.
+                    stop_reason = None
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,

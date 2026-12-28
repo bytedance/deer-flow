@@ -265,6 +265,23 @@ def test_external_loop_cap_is_rejected(boundary):
 
 
 @pytest.mark.parametrize("boundary", ["run", "state"])
+def test_external_response_context_fingerprints_are_rejected(boundary):
+    """A caller copy could suppress the replay that refreshes request-only context."""
+    from fastapi import HTTPException
+
+    from app.gateway.services import SERVER_OWNED_STATE_CHANNELS, normalize_input, strip_server_owned_state_metadata
+    from deerflow.agents.middlewares.dynamic_context_middleware import DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY
+
+    assert DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY in SERVER_OWNED_STATE_CHANNELS
+    transform = normalize_input if boundary == "run" else strip_server_owned_state_metadata
+    with pytest.raises(HTTPException) as error:
+        transform({DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": "forged"}})
+
+    assert error.value.status_code == 400
+    assert error.value.detail == "External dynamic_context_response_fingerprints state is not allowed"
+
+
+@pytest.mark.parametrize("boundary", ["run", "state"])
 def test_external_shared_thread_skill_view_is_rejected(boundary):
     """A caller copy could make a restricted subagent reuse the lead's sandbox."""
     from fastapi import HTTPException
