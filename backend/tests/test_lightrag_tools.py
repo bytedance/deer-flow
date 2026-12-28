@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 import deerflow.community.lightrag.formatting as lightrag_formatting
 import deerflow.community.lightrag.tools as lightrag_tools
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.community.lightrag.client import LightRAGAPIError, LightRAGClient, LightRAGConnectionError
 from deerflow.community.lightrag.formatting import format_retrieval_result, normalize_retrieval_result
 from deerflow.config.tool_config import ToolConfig
@@ -515,6 +516,44 @@ def _assert_one_query_data_request(requests: list[httpx.Request], query: str) ->
     assert requests[0].url == httpx.URL("http://lightrag.test/query/data")
     assert requests[0].headers["X-API-Key"] == "lightrag-secret"
     assert json.loads(requests[0].content) == {"query": query, "mode": "mix", "top_k": 60}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "body", "category"),
+    [
+        (401, {"detail": "Invalid key lightrag-secret", "debug": "private-body"}, "auth"),
+        (429, "private-body", "rate_limited"),
+        (404, {"detail": "Not Found"}, "not_found"),
+        (503, {"debug": "private-body"}, "transient"),
+        (200, {"status": "failure", "message": "HTTP 401"}, "unknown"),
+        (None, "HTTP 429", "unknown"),
+    ],
+)
+async def test_knowledge_search_classifies_only_http_failures_from_response_status(monkeypatch: pytest.MonkeyPatch, status: int | None, body: dict[str, str] | str, category: str) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status is None:
+            raise httpx.ConnectError(str(body), request=request)
+        return httpx.Response(status, json=body) if isinstance(body, dict) else httpx.Response(status, text=body)
+
+    monkeypatch.setattr(lightrag_tools, "get_app_config", _config)
+    monkeypatch.setattr(lightrag_tools, "LightRAGClient", functools.partial(LightRAGClient, transport=httpx.MockTransport(handler)))
+    message = await lightrag_tools.knowledge_search_tool.ainvoke({"type": "tool_call", "name": "knowledge_search", "id": "search-1", "args": {"query": "leave"}})
+
+    _assert_one_query_data_request(requests, "leave")
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", category)
+    assert message.artifact["knowledge_sources"] == []
+    if status is None or status == 200:
+        assert "deerflow_http_response" not in message.artifact
+    else:
+        assert message.artifact["deerflow_http_response"] == {"status_code": status}
+    assert message.content == await lightrag_tools.knowledge_search("leave")
+    assert "private-body" not in message.content
+    assert "lightrag-secret" not in message.content
 
 
 @pytest.mark.anyio
