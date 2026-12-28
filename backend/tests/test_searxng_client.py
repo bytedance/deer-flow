@@ -3,6 +3,8 @@
 import json
 import logging
 from contextlib import contextmanager
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -41,6 +43,18 @@ def _searxng_pages(pages: dict[int, list[dict]]):
 
         mock_ctx.get = AsyncMock(side_effect=_get)
         yield mock_ctx
+
+
+def _use_httpx_transport(monkeypatch: pytest.MonkeyPatch, respond) -> None:
+    """Route the real SearxngClient through an offline HTTPX transport."""
+    from deerflow.community.searxng import searxng_client
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(
+        searxng_client,
+        "httpx",
+        SimpleNamespace(AsyncClient=client, HTTPStatusError=httpx.HTTPStatusError, RequestError=httpx.RequestError),
+    )
 
 
 @pytest.mark.asyncio
@@ -614,3 +628,39 @@ class TestSearxngTools:
         assert isinstance(message, ToolMessage)
         assert message.artifact is None
         assert json.loads(message.content)[0]["title"] == "t"
+
+    async def test_web_search_tool_keeps_a_later_page_http_error_status(self, monkeypatch):
+        """A paginated search that hits a 429 on page two still records the status.
+
+        Mocking ``search()`` to raise skips pagination and the client's response
+        handling; the real client through an offline transport sees the 429.
+        """
+        pages: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            page = request.url.params["pageno"]
+            pages.append(page)
+            if page != "1":
+                return httpx.Response(429, request=request)
+            return httpx.Response(
+                200,
+                request=request,
+                json={"results": [{"title": "first", "url": "https://example.com/1", "content": "snippet"}]},
+            )
+
+        _use_httpx_transport(monkeypatch, respond)
+        call = ToolCall(type="tool_call", name="web_search", id="searxng-429", args={"query": "test query"})
+        with patch("deerflow.community.searxng.tools._get_tool_config", return_value=None):
+            direct = await tools.web_search_tool.ainvoke(call["args"])
+            message = await tools.web_search_tool.ainvoke(call)
+
+        assert pages == ["1", "2", "1", "2"]
+        assert isinstance(direct, str)
+        assert message.content == direct
+        payload = json.loads(direct)
+        assert set(payload) == {"error", "query"}
+        assert payload["query"] == "test query"
+        assert "429" in payload["error"]
+        assert message.artifact == {"deerflow_http_response": {"status_code": 429}}
+        meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", "rate_limited")
