@@ -2770,8 +2770,15 @@ async def run_agent(
                             logger.warning("Partial evidence persistence interrupted for %s; completing cleanup first", run_id)
 
                 if record.finalizing:
+                    clear_finalizing = asyncio.create_task(
+                        run_manager.set_finalizing(run_id, False),
+                        name=f"run-clear-finalizing-{run_id}",
+                    )
                     try:
-                        await run_manager.set_finalizing(run_id, False)
+                        deferred_finalization_interrupt = await _await_task_stop_after_host_cancellation(
+                            clear_finalizing,
+                            deferred_finalization_interrupt,
+                        )
                     except Exception:
                         logger.warning(
                             "Failed to clear finalizing state for run %s (non-fatal)",
