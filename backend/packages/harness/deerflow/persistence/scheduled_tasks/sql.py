@@ -13,7 +13,7 @@ from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, has_later_cron_cursor, run_metadata_links_occurrence, run_metadata_matches_occurrence, set_next_run
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, cron_resume_day, has_later_cron_cursor, run_metadata_links_occurrence, run_metadata_matches_occurrence, set_next_run
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
@@ -217,12 +217,15 @@ class ScheduledTaskRepository:
             await session.refresh(row)
             return self._row_to_dict(row)
 
-    async def get(self, task_id: str, *, user_id: str) -> dict[str, Any] | None:
+    async def get(self, task_id: str, *, user_id: str, for_schedule_change: bool = False) -> dict[str, Any] | None:
         async with self._sf() as session:
             row = await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
-            return self._row_to_dict(row)
+            data = self._row_to_dict(row)
+            if for_schedule_change and row.schedule_type == "cron" and row.status in {"paused", "completed"}:
+                data["cron_not_before"] = cron_resume_day(row)
+            return data
 
     async def get_internal(self, task_id: str) -> dict[str, Any] | None:
         """Load a task for the internal queue worker without an auth boundary."""
@@ -457,7 +460,8 @@ class ScheduledTaskRepository:
                 # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
                 # Compare the same canonical values returned by get(), including legacy once schedules.
                 current = self._row_to_dict(row)
-                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
+                cursor_changed = "cron_not_before" in expected_schedule and cron_resume_day(row) != expected_schedule["cron_not_before"]
+                if cursor_changed or any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
                     raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             rescheduled = any(key in updates and updates[key] != getattr(row, key) for key in ("schedule_type", "timezone"))
             if not rescheduled and "schedule_spec" in updates:

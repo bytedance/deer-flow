@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm.attributes import flag_modified
 
-from deerflow.scheduler.schedules import cron_cursor_local, fixed_cron_time, pauses_unschedulable, stored_next_run_at
+from deerflow.scheduler.schedules import cron_cursor_local, fixed_cron_time, pauses_unschedulable, saved_cron_day, stored_next_run_at
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -21,20 +21,51 @@ logger = logging.getLogger(__name__)
 
 async def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, rescheduled: bool = False, protect_terminal: bool = False) -> None:
     """Write both halves of the cursor together, preserving a trial or no-op edit."""
-    if not rescheduled and next_at is not None and task.next_run_at is not None and coerce_iso(next_at) == coerce_iso(task.next_run_at):
+    # A manual trial on a completed task echoes None. Its renewal date
+    # must survive that no-op just like an active task's pending instant.
+    if not rescheduled and coerce_iso(next_at) == coerce_iso(task.next_run_at):
         return
     local = None
     if next_at is not None and task.schedule_type == "cron":
         clock = fixed_cron_time(task.schedule_spec)
         if clock is not None:
+            # A fast completion can exhaust the limit before the launch returns.
+            if protect_terminal and task.status == "completed":
+                return
             # A cold ZoneInfo lookup reads from disk. Keep the ORM row on the event loop.
             local = await asyncio.to_thread(cron_cursor_local, clock, task.timezone, next_at)
-    # A fast completion can exhaust the limit before the launch returns.
-    # Keep the fixed-time cursor cleared in that case.
-    if protect_terminal and task.status == "completed" and local is not None:
-        return
     task.next_run_at = next_at
     task.cron_cursor_local = local
+
+
+def cron_resume_day(task: ScheduledTaskRow) -> date | None:
+    """Earliest eligible local day, even if a paused cursor is now overdue."""
+    if task.schedule_type != "cron" or (clock := fixed_cron_time(task.schedule_spec)) is None:
+        return None
+    if task.next_run_at is not None:
+        return saved_cron_day(task.next_run_at, task.cron_cursor_local, clock)
+    # A limit leaves just a date. An older writer may have cleared the
+    # UTC instant and left a stale timestamp, which cannot prove the day.
+    value = task.cron_cursor_local
+    if isinstance(value, str) and len(value) == 10:
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return None
+
+
+def finish_schedule(task: ScheduledTaskRow) -> None:
+    """Clear the instant at a limit, retaining the first eligible day for renewal."""
+    if task.next_run_at is None:
+        return
+    day = cron_resume_day(task)
+    task.next_run_at = None
+    task.cron_cursor_local = day.isoformat() if day is not None else None
+
+
+def is_fixed_cron_occurrence(task: ScheduledTaskRow | None, occurrence: ScheduledTaskRunRow) -> bool:
+    return task is not None and occurrence.trigger == "scheduled" and task.schedule_type == "cron" and fixed_cron_time(task.schedule_spec) is not None
 
 
 def has_later_cron_cursor(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:
@@ -45,14 +76,14 @@ def has_later_cron_cursor(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRo
     even if it has since become overdue.
     """
     due = task.next_run_at
-    if occurrence.trigger != "scheduled" or task.schedule_type != "cron" or due is None:
+    if due is None or not is_fixed_cron_occurrence(task, occurrence):
         return False
     admitted = occurrence.scheduled_for
     if due.tzinfo is None:
         due = due.replace(tzinfo=UTC)
     if admitted.tzinfo is None:
         admitted = admitted.replace(tzinfo=UTC)
-    return due > admitted and fixed_cron_time(task.schedule_spec) is not None
+    return due > admitted
 
 
 async def advance_schedule(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow, *, now: datetime) -> str | None:

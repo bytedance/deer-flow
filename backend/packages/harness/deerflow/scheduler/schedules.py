@@ -39,13 +39,16 @@ def normalize_cron_expression(expr: str) -> str:
 
 
 def comparable_cron_spec(spec: object) -> object:
-    """Ignore whitespace when comparing schedules, leaving legacy rows untouched."""
+    """Ignore whitespace and zero padding of fixed times only for comparison."""
     if isinstance(spec, dict) and isinstance(expr := spec.get("cron"), str):
         try:
-            return {**spec, "cron": normalize_cron_expression(expr)}
+            cron = normalize_cron_expression(expr)
         except ValueError:
             # A valid edit can still replace a malformed stored expression.
-            pass
+            return spec
+        if (clock := fixed_cron_time(spec)) is not None:
+            cron = f"{clock.minute} {clock.hour} {cron.split(' ', 2)[2]}"
+        return {**spec, "cron": cron}
     return spec
 
 
@@ -134,15 +137,24 @@ def cron_cursor_local(clock: time, timezone_name: str, due: datetime) -> str | N
     return None
 
 
-def _consumed_cron_day(due: datetime, local: str | None, zone: ZoneInfo, clock: time) -> date | None:
+def saved_cron_day(due: datetime, local: str | None, clock: time) -> date | None:
+    """Read the nominal day only when the local and UTC cursors still agree."""
     if isinstance(local, str):
         try:
             saved = datetime.fromisoformat(local)
             # An older writer may have advanced just the UTC cursor.
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=UTC)
             if saved.tzinfo is not None and saved.astimezone(UTC) == due:
                 return _cron_day(saved, clock)
         except (ValueError, OverflowError):
             pass
+    return None
+
+
+def _consumed_cron_day(due: datetime, local: str | None, zone: ZoneInfo, clock: time) -> date | None:
+    if (saved := saved_cron_day(due, local, clock)) is not None:
+        return saved
 
     # Legacy rows have no offset. The nearest nominal wall date is unique
     # for a displacement of less than half a day, even across midnight.
@@ -166,13 +178,14 @@ def _next_cron_run(
     now: datetime,
     previous: datetime | str | None = None,
     previous_local: str | None = None,
+    not_before_day: date | None = None,
 ) -> datetime:
     zone = resolve_timezone(timezone_name)
     expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
 
-    clock = fixed_cron_time(schedule_spec) if previous is not None else None
+    clock = fixed_cron_time(schedule_spec) if previous is not None or not_before_day is not None else None
     consumed = None
     if previous is not None and clock is not None:
         due = datetime.fromisoformat(previous) if isinstance(previous, str) else previous
@@ -181,6 +194,13 @@ def _next_cron_run(
         # is already consumed even if recovery reports an earlier start.
         now = max(now, due)
         consumed = _consumed_cron_day(due, previous_local, zone, clock)
+    elif clock is not None and not_before_day is not None and not_before_day > date.min:
+        # A renewed or resumed task may need a new UTC instant, but its
+        # first unconsumed date still bounds the search under today's rules.
+        consumed = not_before_day - timedelta(days=1)
+        # Even at the largest offset, this date cannot start before the
+        # preceding UTC midnight. Avoid scanning years of earlier matches.
+        now = max(now, datetime.combine(consumed, time.min, UTC))
 
     # Use a single expansion of the expression, including random day fields.
     it = croniter(expr, now.astimezone(zone))
@@ -213,9 +233,10 @@ def next_run_at(
     timezone_name: str,
     *,
     now: datetime,
+    cron_not_before: date | None = None,
 ) -> datetime | None:
     if schedule_type == "cron":
-        return _next_cron_run(schedule_spec, timezone_name, now=now)
+        return _next_cron_run(schedule_spec, timezone_name, now=now, not_before_day=cron_not_before)
 
     validate_timezone(timezone_name)
     if now.tzinfo is None:
