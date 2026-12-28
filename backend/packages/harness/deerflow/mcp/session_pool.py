@@ -828,11 +828,27 @@ class MCPSessionPool:
             if existing is not None and not existing.done():
                 return
 
+        pool_teardown_tasks = self._teardown_tasks
+
+        def _cleanup_reaper(done_reaper: asyncio.Task[Any]) -> None:
+            with _teardown_reapers_lock:
+                if _detached_teardown_reapers.get(task) is done_reaper:
+                    _detached_teardown_reapers.pop(task, None)
+                pool_teardown_tasks.discard(done_reaper)
+
         async def _reap() -> None:
             try:
                 await task
             except BaseException:
                 logger.debug("Owner task ended during detached teardown", exc_info=True)
+            finally:
+                # Release before the reaper finishes so an immediate loop.close()
+                # after teardown completes (which discards queued done callbacks)
+                # cannot retain completed tasks and closed loops in the registry.
+                current = asyncio.current_task()
+                if current is not None:
+                    current.remove_done_callback(_cleanup_reaper)
+                    _cleanup_reaper(current)
 
         coro = _reap()
         try:
@@ -841,17 +857,12 @@ class MCPSessionPool:
             coro.close()
             return
 
-        pool_teardown_tasks = self._teardown_tasks
         with _teardown_reapers_lock:
             _detached_teardown_reapers[task] = reaper
             pool_teardown_tasks.add(reaper)
 
-        def _cleanup_reaper(done_reaper: asyncio.Task[Any]) -> None:
-            with _teardown_reapers_lock:
-                if _detached_teardown_reapers.get(task) is done_reaper:
-                    _detached_teardown_reapers.pop(task, None)
-                pool_teardown_tasks.discard(done_reaper)
-
+        # Fallback if the reaper is cancelled before its first step (before _reap
+        # enters try/finally).
         reaper.add_done_callback(_cleanup_reaper)
 
     async def _shutdown(

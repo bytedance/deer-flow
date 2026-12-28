@@ -3928,3 +3928,52 @@ async def test_reset_mcp_tools_cache_retains_detached_owner_teardown_after_pool_
             if leftover:
                 await asyncio.wait_for(asyncio.gather(*leftover, return_exceptions=True), timeout=2.0)
             await asyncio.sleep(0)
+
+
+def test_close_all_sync_releases_teardown_registry_before_immediate_loop_close():
+    """Completing detached teardown and closing the loop immediately must not leak owner or loop."""
+    pool = MCPSessionPool()
+    conn = {"transport": "stdio", "command": "x", "args": []}
+
+    def _run_teardown_and_close_immediately() -> tuple[weakref.ReferenceType[asyncio.Task], weakref.ReferenceType[asyncio.AbstractEventLoop]]:
+        loop = asyncio.new_event_loop()
+        loop_weak = weakref.ref(loop)
+        exiting = asyncio.Event()
+        cm = _GatedExitCm(exiting)
+
+        async def _open_and_close_sync() -> None:
+            await pool.get_session("srv", "immediate-close-scope", conn)
+            pool.close_all_sync()
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+
+        try:
+            with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
+                loop.run_until_complete(_open_and_close_sync())
+            assert cm.owner_weak is not None
+            owner = cm.owner_weak()
+            assert owner is not None
+            assert not owner.done()
+            assert owner in _detached_teardown_reapers
+            # Strong references must keep pending teardown alive across GC.
+            gc.collect()
+            assert cm.owner_weak() is not None
+            assert not owner.done()
+            # Finish teardown and close the loop immediately (discarding queued done callbacks).
+            cm.release_exit()
+            loop.run_until_complete(owner)
+            assert cm.closed is True
+            assert not asyncio.all_tasks(loop)
+            return cm.owner_weak, loop_weak
+        finally:
+            cm.release_exit()
+            if not loop.is_closed():
+                if cm.owner_weak is not None and (live_owner := cm.owner_weak()) is not None and not live_owner.done():
+                    loop.run_until_complete(asyncio.gather(live_owner, return_exceptions=True))
+                loop.close()
+
+    owner_weak, loop_weak = _run_teardown_and_close_immediately()
+    gc.collect()
+    assert not _detached_teardown_reapers
+    assert not pool._teardown_tasks
+    assert owner_weak() is None
+    assert loop_weak() is None
