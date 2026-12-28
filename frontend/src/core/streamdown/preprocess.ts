@@ -109,6 +109,9 @@ export function capMarkdownNesting(markdown: string): string {
 type MathDelimiter = {
   close: "\\)" | "\\]";
   replacement: "$" | "$$";
+  // Line break and indentation around the `$$` of a display formula that spans
+  // several lines. Empty if the delimiters stay where they are.
+  lineBreak: string;
 };
 
 type DelimiterState = {
@@ -124,10 +127,76 @@ function consumeBacktickRun(line: string, index: number): number {
   return runLength;
 }
 
+/** Whether only indentation and list markers come before a formula. */
+function startsText(before: string): boolean {
+  return /^[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*$/.test(before);
+}
+
+/**
+ * Whether the "\(" or "\[" that ends at `start` really opens a formula. A
+ * bracket that is never closed stays text, so it cannot hide what follows.
+ * `column` is where the text of its list item starts.
+ */
+function opensFormula(
+  lines: string[],
+  index: number,
+  start: number,
+  column: number,
+): boolean {
+  const first = lines[index]!;
+  const open = first.slice(start - 2, start);
+  const isDisplay = open === "\\[";
+  let sawBlankLine = false;
+  let inNewParagraph = false;
+  let leftItem = false;
+
+  for (let i = index; i < lines.length; i++) {
+    const text = i === index ? first.slice(start) : lines[i]!;
+    if (i > index) {
+      if (!text.trim()) {
+        sawBlankLine = true;
+        continue;
+      }
+      inNewParagraph = sawBlankLine;
+      leftItem ||= indentOf(text) < column;
+      if (inNewParagraph && (leftItem || !isDisplay)) return false;
+      if (OPENING_FENCE_RE.test(text.trimStart())) return false;
+    }
+    // The next bracket of the same kind decides. "\\" is a TeX line break.
+    for (const [bracket] of text.matchAll(/\\[\\()[\]]/g)) {
+      if (bracket === open) return false;
+      if (bracket === (isDisplay ? "\\]" : "\\)")) return true;
+    }
+  }
+
+  // The message ends first. A display formula may still be streaming in, but
+  // "\[ ] task" is not one. "E[X]" and "(0, 1]" can be part of a formula.
+  const isEscapedBracket = /^[^([\]]*\]/.test(first.slice(start));
+  return isDisplay && !isEscapedBracket && !inNewParagraph && !leftItem;
+}
+
+/** Add a delimiter. With a line break, it gets a line of its own. */
+function addDelimiter(
+  before: string,
+  { replacement, lineBreak }: MathDelimiter,
+  after: string,
+): string {
+  if (!lineBreak) return before + replacement;
+  return (
+    before +
+    (startsText(before) ? "" : lineBreak) +
+    replacement +
+    (after.trim() ? lineBreak : "")
+  );
+}
+
 function convertLatexDelimitersInLine(
-  line: string,
+  lines: string[],
+  index: number,
   state: DelimiterState,
+  lineBreak: string,
 ): { line: string; state: DelimiterState } {
+  const line = lines[index]!;
   let result = "";
   let i = 0;
   let inlineCodeDelimiterLength = state.inlineCodeDelimiterLength;
@@ -162,21 +231,32 @@ function convertLatexDelimitersInLine(
 
     // Close an open math block
     if (!inInlineCode && currentBlock?.close === two) {
-      result += currentBlock.replacement;
-      currentBlock = null;
       i += 2;
+      result = addDelimiter(result, currentBlock, line.slice(i));
+      // Spaces before moved text would add to its indentation.
+      if (currentBlock.lineBreak) {
+        while (line[i] === " " || line[i] === "\t") i += 1;
+      }
+      currentBlock = null;
       continue;
     }
 
     // Open a new math block
-    if (!inInlineCode && !currentBlock && (two === "\\(" || two === "\\[")) {
+    if (
+      !inInlineCode &&
+      !currentBlock &&
+      (two === "\\(" || two === "\\[") &&
+      opensFormula(lines, index, i + 2, lineBreak.length - 1)
+    ) {
+      i += 2;
       const isDisplay = two === "\\[";
+      const needsOwnLine = isDisplay && !line.includes("\\]", i);
       currentBlock = {
         close: isDisplay ? "\\]" : "\\)",
         replacement: isDisplay ? "$$" : "$",
+        lineBreak: needsOwnLine ? lineBreak : "",
       };
-      result += currentBlock.replacement;
-      i += 2;
+      result = addDelimiter(result, currentBlock, line.slice(i));
       continue;
     }
 
@@ -205,6 +285,10 @@ function columnWidth(prefix: string): number {
   return column;
 }
 
+function indentOf(line: string): number {
+  return columnWidth(/^[ \t]*/.exec(line)![0]);
+}
+
 /**
  * Normalize common LLM LaTeX delimiters for remark-math.
  *
@@ -229,17 +313,15 @@ export function normalizeLatexMathDelimiters(markdown: string): string {
   };
   // Marker of the open code fence.
   let fence: string | null = null;
-  // Column where the text of the latest list item starts, 0 outside lists.
-  // Nested items and paragraphs are indented too, so only a line indented four
-  // columns further than this is code.
-  let listColumn = 0;
-  // Column of an open display formula in a list item, otherwise 0.
-  let formulaColumn = 0;
+  // Columns where the text of the open list items starts, outermost first.
+  const itemColumns: number[] = [];
+  // Line break and indentation for text that stays in the current list item.
+  let lineBreak = "";
 
-  return markdown
-    .split("\n")
-    .map((line) => {
-      const indent = columnWidth(/^[ \t]*/.exec(line)![0]);
+  const lines = markdown.split("\n");
+  return lines
+    .map((line, index) => {
+      const indent = indentOf(line);
 
       if (!mathState.openBlock) {
         if (!line.trim()) {
@@ -247,6 +329,11 @@ export function normalizeLatexMathDelimiters(markdown: string): string {
           mathState.inlineCodeDelimiterLength = null;
           return line;
         }
+
+        // Text of the innermost item that this line can still belong to. Nested
+        // items and paragraphs are indented too, so only a line indented four
+        // columns further than this is code.
+        let listColumn = itemColumns.at(-1) ?? 0;
 
         // A line outside the list item ends the item's fence.
         if (fence && indent >= listColumn) {
@@ -257,14 +344,23 @@ export function normalizeLatexMathDelimiters(markdown: string): string {
           return line;
         }
 
-        listColumn = Math.min(listColumn, indent);
-        if (indent >= listColumn + 4) {
+        // Right after a line of text, a less indented line still belongs to that
+        // text, so it is not code.
+        const continuesText =
+          !fence && indent < listColumn && lines[index - 1]!.trim();
+        fence = null;
+        while (indent < listColumn) {
+          itemColumns.pop();
+          listColumn = itemColumns.at(-1) ?? 0;
+        }
+        if (indent >= listColumn + 4 && !continuesText) {
           return line;
         }
 
         const item = LIST_ITEM_RE.exec(line)?.[0];
         if (item) {
           listColumn = columnWidth(item);
+          itemColumns.push(listColumn);
           mathState.inlineCodeDelimiterLength = null;
         }
 
@@ -273,15 +369,21 @@ export function normalizeLatexMathDelimiters(markdown: string): string {
         if (fence) {
           return line;
         }
+
+        // In a quote, every line needs a ">", so leave its lines as they are.
+        lineBreak = text.startsWith(">")
+          ? ""
+          : "\n" + " ".repeat(Math.max(indent, listColumn));
       }
 
-      const converted = convertLatexDelimitersInLine(line, mathState);
-      if (!mathState.openBlock) {
-        // Only a delimiter at the end of its line starts a display formula.
-        const startsFormula = converted.line.trimEnd().endsWith("$$");
-        formulaColumn =
-          listColumn > 0 && startsFormula ? Math.max(indent, listColumn) : 0;
-      } else if (line.trim() && indent < formulaColumn) {
+      const converted = convertLatexDelimitersInLine(
+        lines,
+        index,
+        mathState,
+        lineBreak,
+      );
+      const formulaColumn = (mathState.openBlock?.lineBreak.length ?? 0) - 1;
+      if (line.trim() && indent < formulaColumn) {
         // A less indented line would end the list item before the closing "$$"
         // and turn the rest of the message into a formula.
         converted.line = " ".repeat(formulaColumn - indent) + converted.line;
@@ -328,7 +430,8 @@ function flattenDisplayMathBody(lines: string[]): string[] {
  * responses. Compacting the content between the opening and closing `$$`
  * preserves the LaTeX semantics (visual line breaks still come from `\\`,
  * `aligned`, `matrix`, `cases`, etc.) while keeping the display-math block
- * atomic for Streamdown's splitter.
+ * atomic for Streamdown's splitter. The block keeps its indentation, because
+ * a formula at column 0 would end the list item it belongs to.
  */
 export function compactDisplayMathBlocks(markdown: string): string {
   if (!markdown.includes("$$")) {
@@ -338,8 +441,17 @@ export function compactDisplayMathBlocks(markdown: string): string {
   const output: string[] = [];
   let insideFence = false;
   let mathLines: string[] | null = null;
+  let mathIndent = "";
+  // Column of a formula right after a list marker, otherwise 0.
+  let itemColumn = 0;
 
   for (const line of markdown.split("\n")) {
+    if (mathLines !== null && line.trim() && indentOf(line) < itemColumn) {
+      // The list item ends without a closing "$$".
+      output.push(...mathLines);
+      mathLines = null;
+    }
+
     if (CODE_FENCE_RE.test(line) && mathLines === null) {
       insideFence = !insideFence;
       output.push(line);
@@ -351,27 +463,32 @@ export function compactDisplayMathBlocks(markdown: string): string {
       continue;
     }
 
-    if (line.trim() === "$$") {
-      if (mathLines === null) {
+    if (mathLines === null) {
+      output.push(line);
+      // Opening "$$", alone or right after a list marker.
+      const opener = line.trimEnd();
+      const before = opener.slice(0, -2);
+      if (opener.endsWith("$$") && startsText(before)) {
         mathLines = [];
-      } else {
-        const flattenedMathLines = flattenDisplayMathBody(mathLines);
-        output.push("$$", ...flattenedMathLines, "$$");
-        mathLines = null;
+        mathIndent = " ".repeat(columnWidth(before));
+        itemColumn = before.trim() ? mathIndent.length : 0;
       }
       continue;
     }
 
-    if (mathLines !== null) {
+    if (line.trim() !== "$$") {
       mathLines.push(line);
       continue;
     }
 
-    output.push(line);
+    for (const mathLine of [...flattenDisplayMathBody(mathLines), "$$"]) {
+      output.push(mathIndent + mathLine.trimStart());
+    }
+    mathLines = null;
   }
 
   if (mathLines !== null) {
-    output.push("$$", ...mathLines);
+    output.push(...mathLines);
   }
 
   return output.join("\n");
