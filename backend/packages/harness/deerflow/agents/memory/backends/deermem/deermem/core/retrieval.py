@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import retrieval_index_directory
-from .relevance import cjk_token
+from .relevance import iter_fallback_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -60,28 +60,19 @@ _CJK_RUN_RE = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff]+)")
 
 
 def _tokenize(text: str) -> list[str]:
-    """Tokenize text: jieba for Chinese, CJK bigrams otherwise.
+    """Tokenize text: jieba for Chinese, the shared fallback otherwise.
 
-    Without jieba, whitespace-delimited words are kept verbatim except for
-    their CJK runs, which are split into character bigrams with the same
-    ``relevance.cjk_token`` strategy the relevance ranker uses.  Indexing and
-    querying share this function, so unsegmented Chinese text stays matchable
-    in the default (dependency-free) install.
+    Without jieba, words are split by script the same way the relevance
+    ranker splits them: a word of any script stays whole, a change of script
+    ends a word, and CJK runs become character bigrams.  Indexing and querying
+    share this function, so unsegmented Chinese text and a Latin word next to
+    kana or Hangul stay matchable in the default (dependency-free) install.
     """
     if not text or not text.strip():
         return []
     if _jieba_available:
         return [t for t in jieba.cut(text) if t.strip()]
-    tokens: list[str] = []
-    for word in text.split():
-        for part in _CJK_RUN_RE.split(word):
-            if not part:
-                continue
-            if _CJK_RUN_RE.fullmatch(part):
-                tokens.extend(cjk_token(part))
-            else:
-                tokens.append(part)
-    return tokens
+    return list(iter_fallback_tokens(text))
 
 
 # ── FTS5 query preprocessing ──────────────────────────────────────────

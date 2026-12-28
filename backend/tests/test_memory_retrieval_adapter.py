@@ -88,6 +88,31 @@ def test_chinese_fact_is_recallable_without_memory_zh_extra(tmp_path: Path, monk
         adapter.close()
 
 
+def test_mixed_script_fact_is_recallable_without_memory_zh_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Latin word next to kana or Hangul is its own FTS5 token.
+
+    The no-jieba fallback used to split only on whitespace and CJK ideograph
+    runs, so ``Pythonを`` and ``Python에서`` were indexed as single tokens and a
+    query for ``Python`` silently returned zero hits. Word runs end at a
+    script change, as they already did in the relevance ranker.
+    """
+    monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.retrieval._jieba_available", False)
+    adapter = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3")
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        adapter.upsert(_fact("ja-default", "ユーザーはPythonを使用"), scope=scope, path="")
+        adapter.upsert(_fact("ko-default", "사용자는 Python에서 실행"), scope=scope, path="")
+        for query in ("Python", "python"):
+            results = adapter.search(query, scopes=[scope], top_k=5, mode="fts5", filters=None)
+            assert sorted(item["fact"]["id"] for item in results) == ["ja-default", "ko-default"]
+
+        # The Hangul word beside the Latin identifier stays searchable too.
+        hangul = adapter.search("실행", scopes=[scope], top_k=5, mode="fts5", filters=None)
+        assert [item["fact"]["id"] for item in hangul] == ["ko-default"]
+    finally:
+        adapter.close()
+
+
 def test_score_time_decay_and_advanced_phrase_query(tmp_path: Path) -> None:
     engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
     try:
