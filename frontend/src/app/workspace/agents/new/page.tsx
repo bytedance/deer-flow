@@ -105,6 +105,29 @@ export default function NewAgentPage() {
     [],
   );
 
+  const [acceptedSave, setAcceptedSave] = useState<{
+    attempt: number;
+    previousError: unknown;
+  } | null>(null);
+  const readBackSave = useCallback(
+    (attempt: number) => {
+      void getAgentWithRetry(agentName).then((fetched) => {
+        if (saveAttempt.current !== attempt) {
+          return;
+        }
+        if (fetched) {
+          setSetupAgentStatus("completed");
+          setAgent(fetched);
+          return;
+        }
+
+        setSetupAgentStatus("idle");
+        toast.error(t.agents.agentCreatedPendingRefresh);
+      });
+    },
+    [agentName, t.agents.agentCreatedPendingRefresh],
+  );
+
   const threadId = useMemo(() => uuid(), []);
 
   const metadata = useThreadMetadata(threadId, { enabled: step === "chat" });
@@ -140,21 +163,32 @@ export default function NewAgentPage() {
         toast.error(t.agents.agentSaveFailed);
         return;
       }
-      void getAgentWithRetry(agentName).then((fetched) => {
-        if (saveAttempt.current !== attempt) {
-          return;
-        }
-        if (fetched) {
-          setSetupAgentStatus("completed");
-          setAgent(fetched);
-          return;
-        }
-
-        setSetupAgentStatus("idle");
-        toast.error(t.agents.agentCreatedPendingRefresh);
-      });
+      readBackSave(attempt);
     },
   });
+  useEffect(() => {
+    // A successful approval submission acknowledges creation of the run, not
+    // completion of setup_agent. Reconcile once, only after the run is terminal.
+    if (
+      !acceptedSave ||
+      acceptedSave.attempt !== saveAttempt.current ||
+      !thread.error ||
+      thread.error === acceptedSave.previousError ||
+      thread.isLoading ||
+      hasPendingApproval
+    ) {
+      return;
+    }
+    setAcceptedSave(null);
+    readBackSave(++saveAttempt.current);
+  }, [
+    acceptedSave,
+    hasPendingApproval,
+    readBackSave,
+    thread.error,
+    thread.isLoading,
+  ]);
+
   useEffect(() => {
     if (typeof window === "undefined" || step !== "chat") {
       return;
@@ -305,11 +339,13 @@ export default function NewAgentPage() {
       const attempt = saving ? ++saveAttempt.current : null;
       if (saving) setSetupAgentStatus("requested");
       const accepted = await submitHitlApproval(threadId, request, responses);
-      if (!accepted && attempt === saveAttempt.current)
-        setSetupAgentStatus("idle");
+      if (attempt !== null && attempt === saveAttempt.current) {
+        if (accepted) setAcceptedSave({ attempt, previousError: thread.error });
+        else setSetupAgentStatus("idle");
+      }
       return accepted;
     },
-    [submitHitlApproval, threadId],
+    [submitHitlApproval, thread.error, threadId],
   );
 
   const handleSaveAgent = useCallback(async () => {

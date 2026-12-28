@@ -19,6 +19,8 @@ const mocks = rs.hoisted(() => ({
   checkAgentName: rs.fn(),
   sendMessage: rs.fn(),
   pending: false,
+  streamError: null as Error | null,
+  running: false,
   submitHitlApproval: rs.fn(),
   toastError: rs.fn(),
   toastSuccess: rs.fn(),
@@ -40,7 +42,12 @@ rs.mock("@/core/threads/hooks", () => ({
   useThreadStream: (options: { onFinish: typeof mocks.onFinish }) => {
     mocks.onFinish = options.onFinish;
     return {
-      thread: { isLoading: false, messages: [], values: {} },
+      thread: {
+        isLoading: mocks.running,
+        error: mocks.streamError,
+        messages: [],
+        values: {},
+      },
       sendMessage: mocks.sendMessage,
       submitHitlApproval: mocks.submitHitlApproval,
       hasPendingApproval: mocks.pending,
@@ -137,13 +144,14 @@ function deferred<T>() {
 }
 
 async function openSetup() {
-  const view = render(
+  const wizardElement = () => (
     <I18nContext.Provider
       value={{ locale: "en-US", setLocale: () => undefined, t: enUS }}
     >
       <NewAgentPage />
-    </I18nContext.Provider>,
+    </I18nContext.Provider>
   );
+  const view = render(wizardElement());
   fireEvent.change(
     screen.getByPlaceholderText(enUS.agents.nameStepPlaceholder),
     {
@@ -155,7 +163,7 @@ async function openSetup() {
       screen.getByRole("button", { name: enUS.agents.nameStepContinue }),
     );
   });
-  return view;
+  return { ...view, refresh: () => view.rerender(wizardElement()) };
 }
 
 async function save() {
@@ -212,6 +220,8 @@ beforeEach(() => {
   mocks.toastSuccess.mockReset();
   mocks.onFinish = undefined;
   mocks.pending = false;
+  mocks.running = false;
+  mocks.streamError = null;
   mocks.submitHitlApproval.mockReset().mockResolvedValue(true);
   messages = [];
 });
@@ -239,6 +249,40 @@ describe("New-Agent Save read-back ownership", () => {
     await finish("success");
     expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
   });
+
+  it.each(["written", "absent"] as const)(
+    "reconciles an accepted save after terminal stream failure (agent %s)",
+    async (outcome) => {
+      mocks.pending = true;
+      const view = await openSetup();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Review draft" }));
+      });
+      expect(mocks.submitHitlApproval).toHaveBeenCalledTimes(1);
+      mocks.running = true;
+      mocks.streamError = new Error("resume failed after onCreated");
+      view.refresh();
+      mocks.pending = false;
+      view.refresh();
+      expect(mocks.getAgent).not.toHaveBeenCalled();
+      if (outcome === "written")
+        mocks.getAgent.mockResolvedValueOnce(savedAgent);
+      mocks.running = false;
+      await act(async () => view.refresh());
+      expect(mocks.getAgent).toHaveBeenCalledTimes(1);
+      if (outcome === "written") {
+        expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
+      } else {
+        await act(() => rs.advanceTimersByTimeAsync(4_000));
+        expect(
+          screen
+            .getByRole("button", { name: enUS.agents.save })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+      }
+      expect(mocks.submitHitlApproval).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each(["missing", "found"] as const)(
     "ignores an older %s read-back while a newer Save is requested",
