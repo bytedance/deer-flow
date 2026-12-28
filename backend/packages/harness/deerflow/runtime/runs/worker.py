@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import Context
 from dataclasses import dataclass, field
@@ -836,6 +836,8 @@ class RunContext:
     scheduled_task_runtime: Mapping[str, Any] | None = field(default=None)
     # Host-only preflight under durable run ownership; failures reject execution.
     verify_artifacts: Any | None = field(default=None)
+    # Bound only by the Gateway for a recovered worker approval, never by request config.
+    resolve_worker_approval: Callable[[Any, str, str, Any], Awaitable[list[Mapping[str, Any]]]] | None = None
 
 
 def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> None:
@@ -1542,10 +1544,6 @@ async def run_agent(
             hitl_app_config = get_app_config()
         hitl_config = getattr(hitl_app_config, "hitl_approval", None)
         hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and all_reject_hitl_resume
-        hitl_resume_actions = await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
-        hitl_resume_calls = _hitl_action_calls(hitl_resume_actions)
-        if journal is not None and hitl_resume_calls:
-            journal.adopt_resumed_tool_calls(hitl_resume_calls)
         agent_app_config = ctx.app_config
         if hitl_resume_escape:
             agent_app_config = hitl_app_config.model_copy(deep=True)
@@ -1733,9 +1731,25 @@ async def run_agent(
                     pre_run_checkpoint_id = rollback_point.config.get("configurable", {}).get("checkpoint_id")
                     pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": list(rollback_point.messages)})
 
+                # Recover both execution and journal ownership from the same
+                # live pause. A recent-history scan can miss a deep backfill.
+                verified_worker_pause_id = None
+                target = config.get("configurable", {})
+                if resolve_approval := getattr(ctx, "resolve_worker_approval", None):
+                    selected_id = target.get("checkpoint_id")
+                    if not selected_id or target.get("checkpoint_ns") or not all_reject_hitl_resume:
+                        raise CheckpointResumeRejected(f"Run {run_id} cannot recover this worker approval")
+                    actions = await resolve_approval(checkpointer, thread_id, selected_id, graph_input.resume)
+                    if not actions:
+                        raise CheckpointResumeRejected(f"Run {run_id} no longer targets the pending worker approval")
+                    verified_worker_pause_id = selected_id
+                else:
+                    actions = await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
+                if journal is not None and actions:
+                    journal.adopt_resumed_tool_calls(_hitl_action_calls(actions))
+
                 # Only normal user turns on the current head inherit pending
                 # results. Check the selector before delta replay consumes it.
-                target = config.get("configurable", {})
                 if rollback_point is not None and not _is_edit_replay_run(record) and not target.get("checkpoint_id") and not target.get("checkpoint_ns"):
                     incoming = _graph_input_messages(graph_input)
                     if isinstance(graph_input, dict) and incoming and all(isinstance(message, HumanMessage) for message in incoming):
@@ -1754,6 +1768,7 @@ async def run_agent(
                     thread_id=thread_id,
                     run_id=run_id,
                     resume_command=graph_input is None or _is_resume_command_input(graph_input),
+                    verified_worker_pause_id=verified_worker_pause_id,
                 )
             if resumed_messages is not None:
                 # The graph now starts from the selected state, so the
@@ -3868,6 +3883,7 @@ async def _linearize_delta_checkpoint_resume(
     thread_id: str,
     run_id: str,
     resume_command: bool = False,
+    verified_worker_pause_id: str | None = None,
 ) -> list[Any] | None:
     """Replace a delta-mode checkpoint fork with an equivalent linear write.
 
@@ -3916,6 +3932,12 @@ async def _linearize_delta_checkpoint_resume(
     if configurable.get("checkpoint_ns"):
         # Subgraph namespaces have their own lineage; the Gateway only selects
         # root checkpoints, so leave anything else untouched.
+        return None
+
+    if resume_command and checkpoint_id == verified_worker_pause_id:
+        # Only title/history copies separate this pause from the head. No
+        # sibling wrote messages, and a state rewrite would discard the task
+        # and its earlier answers. Resume it with its pending writes intact.
         return None
 
     head_config: dict[str, Any] = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}

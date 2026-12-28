@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 
 from app.gateway.checkpoint_lineage import hitl_approval_payloads, is_hitl_approval_payload
-from deerflow.approvals.protocol import combine_approval_payloads
+from deerflow.approvals.protocol import approval_responses, combine_approval_payloads
 from deerflow.runtime.checkpoint_classification import is_duration_only_checkpoint
 from deerflow.runtime.checkpoint_history import recent_checkpoint_history
 
@@ -96,13 +96,13 @@ async def _selected_checkpoint_ancestry(checkpointer: Any, read_config: dict[str
 
 
 def _preserves_worker_approval(head: Any, parent: Any) -> bool:
+    if head.pending_writes:
+        return False
     if "writes" in head.metadata:
         writes = head.metadata["writes"]
         if not isinstance(writes, Mapping) or len(writes) != 1:
             return False
-        if "runtime_interrupt_title" in writes:
-            return True
-        if "runtime_run_duration" not in writes:
+        if "runtime_interrupt_title" not in writes and "runtime_run_duration" not in writes:
             return False
 
     versions = head.checkpoint.get("channel_versions")
@@ -165,8 +165,8 @@ def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) 
     from langgraph._internal._constants import NULL_TASK_ID
 
     # Consecutive questions in one node can share a LangGraph interrupt id.
-    # The graph records a text answer both globally and on the interrupted
-    # task. Only the task's own resume history can corroborate that scalar.
+    # LangGraph records a question's answer globally and in the interrupted
+    # task's resume history. Only that history can corroborate a global answer.
     payloads = hitl_approval_payloads(grouped)
     if not payloads or len(payloads) != sum(len(items) for items in grouped.values()):
         return False
@@ -174,7 +174,13 @@ def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) 
         expected = _approval_request_ids(combine_approval_payloads(payloads))
     except HTTPException:
         return False
-    prior_text = {value for write in writes if len(write) >= 3 and write[1] == "__resume__" and str(write[0]) in grouped and isinstance(write[2], (tuple, list)) for value in write[2] if isinstance(value, str) and value}
+
+    def question_answer(value):
+        if isinstance(value, str):
+            return bool(value)
+        return isinstance(value, Mapping) and bool(value) and "responses" not in value and approval_responses(value) is None
+
+    prior_answers = [value for write in writes if len(write) >= 3 and write[1] == "__resume__" and str(write[0]) in grouped and isinstance(write[2], (tuple, list)) for value in write[2] if question_answer(value)]
     for write in writes:
         # Postgres can keep the old control rows when the same task later
         # commits output. An interrupted task writes only interrupt/resume.
@@ -184,15 +190,14 @@ def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) 
             continue
         # A missing or unidentifiable answer cannot prove a recoverable pause.
         values = write[2] if len(write) >= 3 else None
-        if write[0] == NULL_TASK_ID and isinstance(values, str) and values in prior_text:
+        if write[0] == NULL_TASK_ID and values in prior_answers:
             continue
         if not isinstance(values, (tuple, list)) or not values:
             return False
         for value in values:
-            # Text cannot answer a tool approval, which requires responses.
-            if isinstance(value, str) and value and str(write[0]) in grouped:
+            if str(write[0]) in grouped and question_answer(value):
                 continue
-            prior = _responses_of({"resume": value})
+            prior = approval_responses(value)
             if not prior:
                 return False
             for item in prior:
@@ -417,24 +422,36 @@ def _approval_request_ids(payload: dict[str, Any]) -> dict[str, str]:
 
 def matches_unconsumed_approval(checkpoint: Any, command: Any, interrupt_id: str | None) -> bool:
     """A failed node can leave both the old interrupt and its resume on the same checkpoint."""
-    responses = _responses_of(command)
+    return bool(_matching_approval_actions(checkpoint, _responses_of(command), interrupt_id))
+
+
+async def recovered_worker_approval_actions(saver: Any, thread_id: str, checkpoint_id: str, resume: Any) -> list[Mapping[str, Any]]:
+    """Recheck the selected pause under the worker's checkpoint lock before graph entry."""
+    checkpoint = await worker_approval_checkpoint(saver, thread_id, checkpoint_id)
+    if checkpoint is None or checkpoint.checkpoint["id"] != checkpoint_id:
+        return []
+    responses = approval_responses(resume)
+    return _matching_approval_actions(checkpoint, responses, None) if _all_reject(responses) else []
+
+
+def _matching_approval_actions(checkpoint: Any, responses: list[Any] | None, interrupt_id: str | None) -> list[Mapping[str, Any]]:
     if not responses:
-        return False
+        return []
     pending = _interrupts_from_writes(list(checkpoint.pending_writes or ()), worker=True)
     if not pending:
-        return False
+        return []
     approvals = [item for items in pending.values() for item in items if is_hitl_approval_payload(item.value)]
     if not approvals:
-        return False
+        return []
     payload = combine_approval_payloads([item.value for item in approvals])
     try:
         expected = _approval_request_ids(payload)
     except HTTPException:
-        return False
+        return []
     if interrupt_id is not None and interrupt_id not in expected.values() and not any(interrupt_id in (item.id, item.value.get("request_id")) for item in approvals):
-        return False
+        return []
     answered = {item["tool_call_id"]: item.get("request_id") for item in responses if isinstance(item, Mapping) and isinstance(item.get("tool_call_id"), str)}
-    return len(responses) == len(expected) and answered == expected
+    return payload["actions"] if len(responses) == len(expected) and answered == expected else []
 
 
 async def current_approval_request_ids(
@@ -523,9 +540,9 @@ async def validate_resume_request(*, request: Any, thread_id: str, accessor: Any
         }
 
     if all_reject:
-        # Title and history updates have no record of the earlier replies.
-        # Resume the original task so earlier approvals cannot be asked again.
-        if worker and not has_waiting_run and (getattr(snapshot, "metadata", None) or {}).get("source") == "update":
+        # Pin the original task for execution and journal adoption, even at
+        # the head. Its earlier replies can mask the current interrupt.
+        if worker and not has_waiting_run:
             checkpoint = await worker_approval_checkpoint(accessor.checkpointer, thread_id, head_checkpoint_id)
             if checkpoint is None or not matches_unconsumed_approval(checkpoint, body.command, None):
                 raise _error(409, "no_pending_approval", "Worker pause changed")
