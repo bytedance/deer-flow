@@ -15,6 +15,7 @@ import re
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,9 +101,22 @@ def summarize(suite, junit, exit_code):
     failures = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
     skipped = sum(case.find("skipped") is not None for case in cases)
     baseline = data[suite]["baseline_cases"]
-    # A count mismatch is evidence that the sample needs maintenance, not
-    # evidence that production is broken. Do not silently call it a pass.
-    status = "failed" if failures else "incomplete" if exit_code or len(cases) != baseline or skipped else "passed"
+    identity_evidence = {}
+    if suite == "frontend":
+        # Playwright's grep matches the combined file/project/title string.
+        # A suffix collision can produce the right count but the wrong cases.
+        # Compare the exact JUnit titles as multisets, including duplicates.
+        expected_names = [item["selector"] for item in data[suite]["selectors"]]
+        reported_names = [case.get("name", "") for case in cases]
+        identity_evidence = {
+            "expected_case_names": expected_names,
+            "reported_case_names": reported_names,
+            "case_identity_matches": Counter(reported_names) == Counter(expected_names),
+        }
+    # A count or identity mismatch is evidence that the sample needs
+    # maintenance, not evidence that production is broken. Never call it a pass.
+    incomplete = exit_code or len(cases) != baseline or skipped or not identity_evidence.get("case_identity_matches", True)
+    status = "failed" if failures else "incomplete" if incomplete else "passed"
     return {
         "schema_version": 1,
         "candidate_sha": candidate_sha(),
@@ -117,6 +131,7 @@ def summarize(suite, junit, exit_code):
         "passed_cases": sum(all(case.find(tag) is None for tag in ("failure", "error", "skipped")) for case in cases),
         "exit_code": exit_code,
         "status": status,
+        **identity_evidence,
     }
 
 
@@ -137,8 +152,8 @@ def run_suite(suite, junit, report):
         command = ["uv", "run", "--no-sync", "python", "-m", "pytest", "-q", "-ra", "--tb=short", f"--junitxml={junit}", *selectors]
         env = None
     else:
-        # Anchor to the complete test title (Playwright includes the file name
-        # and project before it). The manifest contains titles, not shell code.
+        # Select title suffixes (Playwright includes the file name and project
+        # before them). summarize() verifies exact reported titles and counts.
         grep = "(?:" + "|".join(re.escape(title) for title in selectors) + ")$"
         command = ["pnpm", "exec", "playwright", "test", data[suite]["path"], "--grep", grep, "--workers=1", "--retries=0", "--reporter=github,junit"]
         env = {**os.environ, "PLAYWRIGHT_JUNIT_OUTPUT_FILE": str(junit), "SKIP_ENV_VALIDATION": "1"}

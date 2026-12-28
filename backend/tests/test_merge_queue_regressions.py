@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,21 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/merge_queue_regressions.py"
 MANIFEST = ROOT / ".github/merge-queue-regressions.json"
 WORKFLOW = ROOT / ".github/workflows/merge-queue-regressions.yml"
+FRONTEND_TITLES = [item["selector"] for item in json.loads(MANIFEST.read_text())["frontend"]["selectors"]]
+
+
+def frontend_junit(titles, outcomes=None):
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite")
+    for index, title in enumerate(titles):
+        case = ET.SubElement(
+            suite,
+            "testcase",
+            {"name": title, "classname": "settings-model-sync.spec.ts"},
+        )
+        if outcome := (outcomes or {}).get(index):
+            ET.SubElement(case, outcome)
+    return ET.tostring(root, encoding="unicode")
 
 
 def invoke(*args: str):
@@ -32,7 +48,7 @@ def test_manifest_uses_initial_regression_sample():
     [
         (["README.md"], False),
         (["docs/guide/test.md"], False),
-        (["README.md", "frontend/src/core/settings/store.ts"], True),
+        (["README.md", "frontend/src/__pilot_fixture__.ts"], True),
         (["backend/packages/harness/deerflow/models/factory.py"], True),
         (["new/unknown.py"], True),
         ([], True),
@@ -58,20 +74,67 @@ def test_scope_plan_defaults_to_both_when_base_unavailable(tmp_path):
 @pytest.mark.parametrize(
     "xml,expected",
     [
-        ('<testsuites><testsuite><testcase name="first"/><testcase name="second"/></testsuite></testsuites>', "passed"),
-        ('<testsuite><testcase name="first"/><testcase name="second"><skipped/></testcase></testsuite>', "incomplete"),
-        ('<testsuite><testcase name="first"/></testsuite>', "incomplete"),
-        ('<testsuite><testcase name="first"><failure/></testcase><testcase name="second"/></testsuite>', "failed"),
+        (frontend_junit(FRONTEND_TITLES), "passed"),
+        (frontend_junit(FRONTEND_TITLES[::-1]), "passed"),
+        (frontend_junit(FRONTEND_TITLES, {1: "skipped"}), "incomplete"),
+        (frontend_junit(FRONTEND_TITLES[:1]), "incomplete"),
+        (frontend_junit(FRONTEND_TITLES, {0: "failure"}), "failed"),
+        (frontend_junit(FRONTEND_TITLES, {0: "error"}), "failed"),
         ("not xml", "incomplete"),
     ],
 )
 def test_junit_report_distinguishes_failure_and_incomplete(tmp_path, xml, expected):
     junit = tmp_path / "results.xml"
-    junit.write_text(xml)
+    junit.write_text(xml, encoding="utf-8")
     report = tmp_path / "summary.json"
-    result = invoke("summarize", "--suite", "frontend", "--junit", str(junit), "--exit-code", "0", "--report", str(report))
-    assert json.loads(report.read_text())["status"] == expected
+    result = invoke(
+        "summarize",
+        "--suite",
+        "frontend",
+        "--junit",
+        str(junit),
+        "--exit-code",
+        "0",
+        "--report",
+        str(report),
+    )
+    summary = json.loads(report.read_text())
+    assert summary["status"] == expected
+    if expected == "passed":
+        assert summary["case_identity_matches"] is True
     assert (result.returncode == 0) == (expected == "passed")
+
+
+@pytest.mark.parametrize(
+    "titles",
+    [
+        [FRONTEND_TITLES[0], "restored: " + FRONTEND_TITLES[0]],
+        [FRONTEND_TITLES[0], FRONTEND_TITLES[0]],
+        [FRONTEND_TITLES[0], "unrelated test"],
+        [FRONTEND_TITLES[0], ""],
+    ],
+)
+def test_frontend_report_with_right_count_but_wrong_identities_is_incomplete(tmp_path, titles):
+    junit = tmp_path / "results.xml"
+    junit.write_text(frontend_junit(titles), encoding="utf-8")
+    report = tmp_path / "summary.json"
+    result = invoke(
+        "summarize",
+        "--suite",
+        "frontend",
+        "--junit",
+        str(junit),
+        "--exit-code",
+        "0",
+        "--report",
+        str(report),
+    )
+    summary = json.loads(report.read_text())
+    assert summary["reported_cases"] == summary["baseline_cases"] == 2
+    assert summary["status"] == "incomplete"
+    assert summary["case_identity_matches"] is False
+    assert summary["reported_case_names"] == titles
+    assert result.returncode != 0
 
 
 def test_workflow_keeps_pilot_independent():
@@ -102,7 +165,7 @@ def test_report_checks_exact_checkout_in_ci_container(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_WORKSPACE", str(ROOT))
     monkeypatch.setenv("GITHUB_SHA", head)
     junit = tmp_path / "results.xml"
-    junit.write_text('<testsuite><testcase name="first"/><testcase name="second"/></testsuite>')
+    junit.write_text(frontend_junit(FRONTEND_TITLES), encoding="utf-8")
     report = tmp_path / "summary.json"
     args = ("summarize", "--suite", "frontend", "--junit", str(junit), "--exit-code", "0", "--report", str(report))
     result = invoke(*args)
