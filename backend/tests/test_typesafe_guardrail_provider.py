@@ -12,8 +12,11 @@ import asyncio
 import gzip
 import hashlib
 import json
+import sys
+import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -117,6 +120,17 @@ def _tool_call_request(tool_name: str = "bash", args: dict | None = None, contex
     request.tool_call = {"name": tool_name, "args": args if args is not None else {"command": "rm -rf /tmp/scratch"}, "id": "call_1"}
     request.runtime = _FakeRuntime(context)
     return request
+
+
+def _deeply_nested_dict() -> dict:
+    depth = max(sys.getrecursionlimit() * 5, 5000)
+    root: dict = {}
+    current = root
+    for _ in range(depth):
+        child: dict = {}
+        current["a"] = child
+        current = child
+    return root
 
 
 # --- verdicts -------------------------------------------------------------
@@ -240,6 +254,14 @@ class TestLocalDecisions:
         decision = _provider(server).evaluate(_request(f"bash{chr(0xD800)}"))
         assert decision.allow is False
         assert "cause=unserializable reason=UnicodeEncodeError" in decision.reasons[0].message
+        assert server.count == 0
+
+    def test_deeply_nested_arguments_are_denied_locally(self):
+        server = _Server()
+        decision = _provider(server).evaluate(_request("bash", _deeply_nested_dict()))
+        assert decision.allow is False
+        assert decision.reasons[0].code == "typesafe.state_unusable"
+        assert "cause=unserializable reason=RecursionError digest=unavailable" in decision.reasons[0].message
         assert server.count == 0
 
     def test_local_denials_are_not_cached(self):
@@ -549,6 +571,76 @@ class TestCache:
         provider.evaluate(_request("bash", {"command": "first"}))
         assert server.count == 3
 
+    def test_concurrent_cache_puts_do_not_raise_key_error_or_corrupt_size(self):
+        class _SlowLenCache(OrderedDict):
+            def __len__(self) -> int:
+                length = super().__len__()
+                if length > 1:
+                    time.sleep(0.03)
+                return length
+
+        barrier = threading.Barrier(3, timeout=5.0)
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            args = json.loads(body["state"]["tool_call"]["arguments"])
+            if args.get("command") == "ls":
+                barrier.wait()
+            return httpx.Response(200, json=_noul(0.1))
+
+        server = _Server(responder)
+        provider = _provider(server, cache_size=1)
+        provider.evaluate(_request("bash", {"command": "pwd"}))
+        provider._cache = _SlowLenCache(provider._cache)
+
+        middleware = GuardrailMiddleware(provider, fail_closed=True)
+        handler = MagicMock(return_value="ran")
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(middleware.wrap_tool_call, _tool_call_request(args={"command": "ls"}), handler) for _ in range(3)]
+            results = [future.result(timeout=5.0) for future in futures]
+
+        assert results == ["ran", "ran", "ran"]
+        assert handler.call_count == 3
+        assert len(provider._cache) == 1
+        assert provider.evaluate(_request("bash", {"command": "ls"})).metadata["cached"] is True
+
+    def test_overwriting_existing_cache_entry_refreshes_eviction_order(self):
+        second_a_inflight = threading.Event()
+        release_second_a = threading.Event()
+        a_count = 0
+        a_lock = threading.Lock()
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            nonlocal a_count
+            body = json.loads(request.content)
+            args = json.loads(body["state"]["tool_call"]["arguments"])
+            if args.get("command") == "a":
+                with a_lock:
+                    a_count += 1
+                    hold = a_count == 1
+                if hold:
+                    second_a_inflight.set()
+                    assert release_second_a.wait(timeout=5.0)
+            return httpx.Response(200, json=_noul(0.1))
+
+        server = _Server(responder)
+        provider = _provider(server, cache_size=2)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending_a = executor.submit(provider.evaluate, _request("bash", {"command": "a"}))
+            assert second_a_inflight.wait(timeout=5.0)
+
+            provider.evaluate(_request("bash", {"command": "a"}))
+            provider.evaluate(_request("bash", {"command": "b"}))
+            release_second_a.set()
+            pending_a.result(timeout=5.0)
+
+        provider.evaluate(_request("bash", {"command": "c"}))
+        replay_a = provider.evaluate(_request("bash", {"command": "a"}))
+        assert replay_a.metadata["cached"] is True
+        assert server.count == 4
+
     def test_cache_can_be_disabled(self):
         server = _Server()
         provider = _provider(server, cache_size=0)
@@ -803,6 +895,17 @@ class TestMiddlewareIntegration:
         handler.assert_not_called()
         assert result.status == "error"
         assert "typesafe.state_unusable" in result.content
+
+    def test_deeply_nested_arguments_are_denied_even_when_fail_open(self):
+        server = _Server()
+        middleware = GuardrailMiddleware(_provider(server), fail_closed=False)
+        handler = MagicMock()
+        result = middleware.wrap_tool_call(_tool_call_request(args=_deeply_nested_dict()), handler)
+
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert "typesafe.state_unusable" in result.content
+        assert server.count == 0
 
     def test_allowed_tools_refusal_is_not_governed_by_fail_open(self):
         """The allowed_tools is a permission rule, not a provider error: fail_open only
