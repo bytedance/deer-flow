@@ -311,12 +311,9 @@ class _StorageDir:
     def rename_at(self) -> dict[str, int]:
         return {} if self.fd is None else {"src_dir_fd": self.fd, "dst_dir_fd": self.fd}
 
-    def opener(self) -> Callable[[str, int], int] | None:
-        """Create files relative to the descriptor with ``open()``'s default ``0o666`` mode."""
-        fd = self.fd
-        if fd is None:
-            return None
-        return lambda name, flags: os.open(name, flags, 0o666, dir_fd=fd)
+    def open_private(self, name: str, flags: int) -> int:
+        """Restrict the staging file from creation, before any tool output is written."""
+        return os.open(name, flags, 0o600, **self.at())
 
     def open_read(self, name: str) -> BinaryIO:
         """Open *name* for reading without following a final link or waiting on a pipe.
@@ -371,11 +368,9 @@ def _externalize(
             return None
 
         candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
-        # Exclusive creation keeps per-writer ownership while honoring umask,
-        # unlike NamedTemporaryFile's fixed 0600 mode on mounted outputs.
         # newline="" keeps the bytes equal to the stamped blob ref; Windows
         # text mode would write CRLF and restore would discard the file.
-        with open(storage.entry(candidate_name), "x", encoding="utf-8", newline="", opener=storage.opener()) as f:
+        with open(storage.entry(candidate_name), "x", encoding="utf-8", newline="", opener=storage.open_private) as f:
             tmp_name = candidate_name
             f.write(content)
         os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
@@ -1083,9 +1078,7 @@ def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir |
         if storage is None:
             storage = owned = _StorageDir.open(directory, create=True)
         candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
-        # Match initial publication's creation permissions for mounted sandbox
-        # readers, while retaining the recovering Gateway's restrictive umask.
-        with open(storage.entry(candidate_name), "xb", opener=storage.opener()) as handle:
+        with open(storage.entry(candidate_name), "xb", opener=storage.open_private) as handle:
             tmp_name = candidate_name
             handle.write(data)
             handle.flush()

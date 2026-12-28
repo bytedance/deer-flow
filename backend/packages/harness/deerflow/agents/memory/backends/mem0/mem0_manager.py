@@ -9,6 +9,7 @@ agent_id); thread_id -> mem0 run_id.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 from math import isfinite
@@ -262,7 +263,11 @@ class Mem0Manager(MemoryManager):
             text = str(record.get("memory") or "").strip()
             if not text:
                 continue
-            line = f"- {text}"
+            # Escape before the budget math so the length counted is the length
+            # injected. The provider text renders into element-text position of
+            # the lead-agent <memory> block, so a value like "</memory>" must not
+            # pass through raw (DeerMem escapes the same block; see #4097).
+            line = f"- {html.escape(text, quote=False)}"
             line_len = len(line)
             shortest_line = line_len if shortest_line is None else min(shortest_line, line_len)
             # Truncate on entry boundaries: keep only memories that fit whole

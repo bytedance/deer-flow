@@ -142,6 +142,8 @@ DELETE /api/threads/{thread_id}/uploads/{filename}
 
 旧版二进制 `.doc` / `.ppt` 仍可上传并作为原文件保存，但不会生成 Markdown；请先转换为 `.docx` / `.pptx`，或使用文档转换扩展。
 
+扩展可以通过 `DocumentConverterRegistry` 为其他后缀注册转换器。这些后缀同样只在启用 `uploads.auto_convert_documents: true` 时转换；内置格式始终由 DeerFlow 自身转换。
+
 所有大小的文档都在线程池中解析，避免压缩后较小的 Office 文件长时间占用网关事件循环。取消上传时，会等待转换线程退出后再清理其临时原文件。
 
 转换后的 Markdown 文件会保存在同一目录下，通常使用原文件的主干名加 `.md`；若该名称已被占用，则追加 `_N` 后缀。上传响应中的 `markdown_file` 给出实际名称。

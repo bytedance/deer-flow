@@ -12,15 +12,16 @@ endings as stored, matching the remote providers, and ``str_replace`` spells
 
 import builtins
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
+from langchain.tools import ToolRuntime
 from support.scaling import LINEAR_LIMIT, growth
 
 import deerflow.sandbox.local.local_sandbox as local_sandbox
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.read_file_contract import count_file_lines, slice_file_lines, split_file_lines
 from deerflow.sandbox.tools import _replace_keeping_line_endings, read_current_file_content, str_replace_tool
@@ -28,23 +29,19 @@ from deerflow.sandbox.tools import _replace_keeping_line_endings, read_current_f
 CRLF_SOURCE = b"first\r\nsecond\r\nthird\r\n"
 
 
-def _local_runtime(tmp_path: Path) -> SimpleNamespace:
-    for sub in ("workspace", "uploads", "outputs"):
-        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
-    thread_data = {
-        "workspace_path": str(tmp_path / "workspace"),
-        "uploads_path": str(tmp_path / "uploads"),
-        "outputs_path": str(tmp_path / "outputs"),
-    }
-    return SimpleNamespace(
-        state={"sandbox": {"sandbox_id": "local:t1"}, "thread_data": thread_data},
-        context={"thread_id": "t1"},
-    )
+def _local_runtime(tmp_path: Path) -> ToolRuntime:
+    paths = {f"{name}_path": str(tmp_path / name) for name in ("workspace", "uploads", "outputs")}
+    for directory in paths.values():
+        Path(directory).mkdir(parents=True, exist_ok=True)
+    state = {"sandbox": {"sandbox_id": "local:t1"}, "thread_data": paths}
+    return ToolRuntime(state=state, context={"thread_id": "t1"}, config={}, stream_writer=lambda _: None, tool_call_id=None, store=None, tools=[])
 
 
-def _use_local_sandbox(monkeypatch) -> None:
-    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox("t1"))
+def _use_local_sandbox(monkeypatch) -> LocalSandbox:
+    sandbox = LocalSandbox("t1")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    return sandbox
 
 
 def _str_replace(tmp_path, monkeypatch, source: bytes, *, old_str: str, new_str: str, replace_all: bool = False) -> tuple[str, bytes]:
@@ -61,6 +58,52 @@ def _str_replace(tmp_path, monkeypatch, source: bytes, *, old_str: str, new_str:
         replace_all=replace_all,
     )
     return result, target.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("source", "edits", "expected", "error"),
+    [
+        (b"a\r\nb\nc\r\nd", [{"old_str": "c\nd", "new_str": "C\nD"}, {"old_str": "a\nb", "new_str": "A\nB"}], b"A\r\nB\nC\r\nD", None),
+        (b"abcd", [{"old_str": "cd", "new_str": ""}, {"old_str": "ab", "new_str": "AB"}], b"AB", None),
+        (b"abc", [{"old_str": "a", "new_str": "x"}, {"old_str": "x", "new_str": "y"}], b"abc", "Edit 2"),
+        (b"banana", [{"old_str": "ana", "new_str": "x"}], b"banana", "multiple"),
+        (b"a\r\na\na\r\n", [{"old_str": "a\na", "new_str": "x"}], b"a\r\na\na\r\n", "multiple"),
+        (b"a\r\na\r\na\n", [{"old_str": "a\r\na", "new_str": "x"}], b"a\r\na\r\na\n", "multiple"),
+        (b"abc", [{"old_str": "bc", "new_str": "x"}, {"old_str": "ab", "new_str": "y"}], b"abc", "Edit 1 overlaps edit 2"),
+        (None, [{"old_str": "a", "new_str": "x"}], None, "File not found"),
+        (b"ok\xff", [{"old_str": "ok", "new_str": "x"}], b"ok\xff", "UTF-8"),
+    ],
+)
+def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch, source, edits, expected, error):
+    runtime = _local_runtime(tmp_path)
+    target = tmp_path / "outputs" / "file.txt"
+    if source is not None:
+        target.write_bytes(source)
+    sandbox = _use_local_sandbox(monkeypatch)
+    with patch.object(sandbox, "write_file", wraps=sandbox.write_file) as writes:
+        result = str_replace_tool.invoke({"path": "/mnt/user-data/outputs/file.txt", "runtime": runtime, "edits": edits})
+
+    if error is None:
+        assert result == "OK"
+        writes.assert_called_once()
+    else:
+        assert error in result
+        writes.assert_not_called()
+    actual = target.read_bytes() if target.exists() else None
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_batch_rejects_elided_new_text_before_sandbox_acquisition():
+    placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=900, tool_name="str_replace")
+    edits = [{"old_str": "first", "new_str": "valid"}, {"old_str": "second", "new_str": placeholder}]
+    runtime = ToolRuntime(state={}, context={}, config={}, stream_writer=lambda _: None, tool_call_id=None, store=None, tools=[])
+    payload = {"path": "/mnt/user-data/outputs/file.txt", "runtime": runtime, "edits": edits}
+    with patch("deerflow.sandbox.tools.ensure_sandbox_initialized") as sync_init, patch("deerflow.sandbox.tools.ensure_sandbox_initialized_async") as async_init:
+        for result in (str_replace_tool.invoke(payload), await str_replace_tool.ainvoke(payload)):
+            assert "edit 2 new_str" in result
+        sync_init.assert_not_called()
+        async_init.assert_not_called()
 
 
 def _emulate_windows_text_writes(monkeypatch) -> None:

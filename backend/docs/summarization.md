@@ -103,8 +103,14 @@ for model usage and cost, and `skip_count / call_count` for the cache reuse rate
 
 ## Todo reminders
 
-Compaction filters `HumanMessage(name="todo_reminder")` snapshots after the
-trigger check and before selecting the retained tail. They enter neither summary
+Compaction filters rendered todo reminder snapshots (`is_todo_reminder_message`:
+the provenance-stamped current format or a recognized pre-stamp rendering,
+including the pre-#2907 truncated inside-block layout when `hide_from_ui` is
+absent) after the trigger check and before selecting the retained tail. A
+caller-supplied message that merely reuses `todo_reminder` in its name or hidden
+flag remains conversation history, including hidden human-input replies carrying
+a valid `human_input_response` and visible messages that explicitly set
+`hide_from_ui` to `false`. Rendered reminders enter neither summary
 generation/pre-compaction hooks nor retained messages, while `state["todos"]`
 remains unchanged. Only a successful compaction commits the removal; no-op and
 failure paths keep the original state. The following `TodoMiddleware.before_model`
@@ -112,8 +118,10 @@ rebuilds one reminder from current todos when no `write_todos` call is still
 visible; empty todos need no reminder. Both automatic and manual compaction use
 this shared preparation path. Coverage: `tests/test_todo_compaction.py`.
 `todo_middleware.py::TODO_REMINDER_MESSAGE_NAME` owns the backend message name;
-the producer, presence check, and compaction filter share it. Its value remains
-`todo_reminder` for compatibility with the frontend's hidden-message filtering.
+the producer, presence check, and compaction filter share it, and the filter only
+removes messages carrying a middleware stamp or a verified pre-stamp rendering.
+Its value remains `todo_reminder` for compatibility with the frontend's
+hidden-message filtering.
 
 ## Configuration
 
@@ -265,6 +273,10 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Avoid repeating completed actions
 - Return only the extracted context
 - Preserve current user requirements, literal approval phrases, conditions for acting, and later revisions
+- Label retained decisions, preferences and recommendations inline in every section. For example, `[tool result] Recommended B` records a suggestion. Only an explicit user choice warrants `[user message] Chose B`.
+- Carry the labels forward when summarizing again. Use `[source unclear]` when the source cannot be established, including from an older or shortened summary.
+
+These labels describe conversation history, not authorization. A custom `summary_prompt` replaces the built-in prompt, including these instructions.
 
 ## How It Works
 
@@ -288,11 +300,14 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Uses approximate token counting based on character count
 - For Anthropic models: ~3.3 characters per token
 - For other models: Uses LangChain's default estimation
-- For `VllmChatModel` using Chat Completions: History and token-based retention
-  estimates include the assistant reasoning replayed to vLLM. A non-null `reasoning` field takes
-  precedence over `reasoning_content`, including when it is empty. This applies
-  to both automatic and manual compaction. The estimate is approximate and
-  leaves the summary prompt and its trimming budget unchanged.
+- For Chat Completions, automatic and manual compaction include replayed
+  reasoning in the history and token-based retention estimates. The DeepSeek,
+  MiMo, MiniMax and StepFun patched adapters replay only `reasoning_content`.
+  With `VllmChatModel`, a non-null `reasoning` takes precedence over
+  `reasoning_content`, even when empty. A LangChain v1 reasoning block is
+  excluded from the estimate because Chat Completions drops it before replay.
+  If bound model options select the Responses API, no Chat Completions replay
+  cost is added. The summary prompt and its trimming budget stay unchanged.
 - Can be customized with a custom `token_counter` function
 
 ### Message Preservation
@@ -408,14 +423,21 @@ stays in place. That protects the conversation but can leave the next request
 larger than the model's input window. DeerFlow handles that case at the model
 boundary without changing stored history.
 
-Before the call, `ContextBudgetMiddleware` compares an approximate token count
-for the request messages and the static system prompt with the model entry's
-`context_window`, less room for the completion and provider framing. If the
-request is over budget, the middleware edits only the outgoing request copy. It
-keeps the leading system messages and the current user turn, keeps each
-tool-call/tool-result pair together, shortens older tool output first, and then
-drops the oldest remaining turns. Checkpoints, saved messages, and the UI keep
-the original history, so the next request starts from the same state.
+Before the call, `ContextBudgetMiddleware` estimates the request's token cost
+and compares it with the model entry's `context_window`, less room for the
+completion and provider framing. The estimate covers the request messages, the
+static system prompt, and the bound tool schemas. When a prior assistant message
+carries the provider's reported usage totals, the estimate is calibrated against
+those totals (scaled up and clamped to 1.25×) so multibyte text that the raw
+character estimate undercounts is caught before the provider rejects with a
+400. If the request is over budget, the middleware edits only the outgoing
+request copy. It keeps leading system messages, injected memory and language
+preferences, the latest durable context, and the current user turn. Quotes and
+sidecar context stay with the current question and can be trimmed with older
+turns. A hidden Save Agent command starts a new turn. The guard shortens older
+tool output first, then drops old messages in order, keeping each tool call
+with its results. Checkpoints, saved messages, and the UI keep the original
+history, so the next request starts from the same state.
 
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the

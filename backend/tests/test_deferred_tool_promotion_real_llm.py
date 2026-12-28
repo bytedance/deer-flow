@@ -136,6 +136,7 @@ async def test_real_llm_promotes_then_invokes_with_subagent_reentry(monkeypatch:
     from langchain_openai import ChatOpenAI
 
     from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.thread_state import ThreadState
     from deerflow.tools.builtins.tool_search import build_deferred_tool_setup
     from deerflow.tools.tools import get_available_tools
 
@@ -187,6 +188,7 @@ async def test_real_llm_promotes_then_invokes_with_subagent_reentry(monkeypatch:
         model=model,
         tools=tools,
         middleware=[DeferredToolFilterMiddleware(setup.deferred_names, setup.catalog_hash)],
+        state_schema=ThreadState,
         system_prompt=system_prompt,
     )
 

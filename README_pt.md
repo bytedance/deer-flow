@@ -1629,7 +1629,7 @@ Veja o guia completo em [backend/docs/TUI.md](backend/docs/TUI.md).
 
 - [Guia de contribuição](CONTRIBUTING.md) - Configuração do ambiente de desenvolvimento e fluxo de trabalho
 - [Guia de configuração](backend/docs/CONFIGURATION.md) - Instruções de instalação e configuração
-- [Visão geral da arquitetura](backend/CLAUDE.md) - Detalhes da arquitetura técnica
+- [Visão geral da arquitetura](docs/ARCHITECTURE.md) - Detalhes da arquitetura técnica
 - [Arquitetura do backend](backend/README.md) - Arquitetura do backend e referência da API
 
 ## ⚠️ Aviso de segurança

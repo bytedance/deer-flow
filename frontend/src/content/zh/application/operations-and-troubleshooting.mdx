@@ -60,7 +60,9 @@ curl -i http://localhost:2026/health/ready
 
 不需要在每次 `git pull` 后运行 `make docker-init`，它只用于首次准备 sandbox 镜像。
 如果新版本需要新增配置字段，请在重启前运行 `make config-upgrade`；该命令会保留已有值，
-并在修改前生成 `config.yaml.bak`。
+并在修改前生成 `config.yaml.bak`。注意 `make config-upgrade` 会直接复用宿主机后端环境
+（`uv run --no-sync`），因此仅使用 Docker 部署、本地尚未创建 `backend/.venv` 的仓库，
+请先执行一次 `cd backend && uv sync --locked` 再运行 `make config-upgrade`。
 
 ## 常见问题
 

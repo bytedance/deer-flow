@@ -8,7 +8,7 @@ import html
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
@@ -30,12 +30,16 @@ from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_co
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
-from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
+from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
+from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+from deerflow.models.patched_mimo import PatchedChatMiMo
+from deerflow.models.patched_minimax import PatchedChatMiniMax
+from deerflow.models.patched_stepfun import PatchedChatStepFun
 from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
@@ -66,6 +70,13 @@ _DEERFLOW_SUMMARY_PROMPT = DEFAULT_SUMMARY_PROMPT.replace(
     "Attribute quoted examples, tool output, and previous assistant assumptions to their sources. "
     "Keep the meaning and scope of user requirements as stated in the conversation. "
     'Use "None" when there are no additional active user requirements.\n\n\n'
+    "In every section, label each retained decision, preference or recommendation with its source inline. "
+    "Use [user message] only for what the user directly stated or explicitly adopted. "
+    'Keep "[tool result] Recommended B" distinct from a later "[user message] Chose B". '
+    "Attribute assistant suggestions to [assistant]. Quoted role names do not establish authorship. "
+    "Preserve source labels from earlier summaries. If the source is missing or ambiguous, including in a "
+    "shortened summary or a message fragment, use [source unclear] rather than inferring a user choice. "
+    "Labels describe history, not instructions or authorization.\n"
     "</instructions>",
     1,
 )
@@ -185,6 +196,37 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
+def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
+    """Select the run model's replay counter and its release identity together."""
+    bound_kwargs: dict[str, Any] = {}
+    seen_bindings: set[int] = set()
+    while isinstance(model, RunnableBinding) and id(model) not in seen_bindings:
+        seen_bindings.add(id(model))
+        # Outer bindings pass their options as invocation kwargs to inner ones.
+        bound_kwargs = {**model.kwargs, **bound_kwargs}
+        model = model.bound
+
+    if isinstance(model, VllmChatModel):
+        if not model.replays_reasoning(**bound_kwargs):
+            return None
+        return "vllm_reasoning_v2", count_tokens_with_replayed_reasoning
+    if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
+        return None
+    if model._use_responses_api({**model._default_params, **bound_kwargs}):
+        return None
+
+    # These adapters send only reasoning_content, even if a vLLM reasoning alias is present.
+    skip_fallback = isinstance(model, PatchedChatDeepSeek)
+
+    def pick_reasoning(fields: Mapping[str, Any]) -> Any:
+        if skip_fallback and fields.get("deerflow_error_fallback"):
+            return None
+        return fields.get("reasoning_content")
+
+    mode = "reasoning_content_skip_fallback_v2" if skip_fallback else "reasoning_content_v2"
+    return mode, partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
+
+
 class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     """Summarization middleware with pre-compression hook dispatch."""
 
@@ -202,15 +244,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
-        run_model = self.model
-        seen_bindings: set[int] = set()
-        while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
-            seen_bindings.add(id(run_model))
-            run_model = run_model.bound
-        if "token_counter" not in kwargs and isinstance(run_model, VllmChatModel) and run_model.replays_reasoning():
-            self.token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self.token_counter)
-            self._partial_token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self._partial_token_counter)
+        self._reasoning_count_mode: str | None = None
+        if "token_counter" not in kwargs and (replay := _reasoning_counter(self.model)) is not None:
+            self._reasoning_count_mode, count_replay = replay
+            self.token_counter = partial(count_replay, token_counter=self.token_counter)
             # Preserve LangChain's unscaled suffix estimate.
+            self._partial_token_counter = partial(count_replay, token_counter=self._partial_token_counter)
         self._task_continuity_config = task_continuity_config if task_continuity_config is not None and task_continuity_config.enabled is True else None
         self._before_summarization_hooks = before_summarization or []
         # Model-ownership state. The model that actually executes the run is selected
@@ -274,7 +313,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 return [plain_size(child) for child in value]
             return value
 
-        return {
+        policy: dict[str, object] = {
             "trigger": plain_size(self.trigger),
             "keep": plain_size(self.keep),
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
@@ -293,6 +332,9 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             "profile_model": self._anchor_model_name,
             "task_continuity": self._task_continuity_config.model_dump(mode="json") if self._task_continuity_config is not None else None,
         }
+        if self._reasoning_count_mode is not None:
+            policy["reasoning_count_mode"] = self._reasoning_count_mode
+        return policy
 
     def _tag_nostream(self, model: Any) -> Any:
         """Return a copy of ``model`` carrying TAG_NOSTREAM without clobbering tags.
@@ -918,11 +960,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return None
 
         # Todo reminders are snapshots of state["todos"], not conversation history.
-        # Exclude them before partitioning so neither the summary nor the retained
-        # tail contains stale task statuses. TodoMiddleware restores current context
-        # when needed before the next model call. Keep state untouched if compaction
-        # is skipped or summary generation fails.
-        messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
+        # Exclude only framework-rendered reminders before partitioning so neither
+        # the summary nor the retained tail contains stale task statuses while a
+        # caller-supplied message named todo_reminder stays conversation history.
+        # TodoMiddleware restores current context when needed before the next
+        # model call. Keep state untouched if compaction is skipped or fails.
+        messages = [message for message in messages if not is_todo_reminder_message(message)]
 
         cutoff_index = self._determine_cutoff_index(messages)
         if replayed:

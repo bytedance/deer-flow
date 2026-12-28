@@ -44,10 +44,16 @@ class CoordinationTaskRuntime(Protocol):
 
     async def submit_input(self, owner: str, task_id: str, *, request_id: str, content: str, runs: Any = None, allow_reopen: bool = True) -> dict: ...
 
+    async def resume_task(self, owner: str, task_id: str, *, request_id: str, value: str, expected_execution_id: str, clarification_only: bool) -> dict: ...
+
     async def cancel(self, runs: Any, owner: str, task_id: str, revision: int) -> dict: ...
 
 
-def summarize_pending_input(pending: dict | None) -> dict | None:
+def is_text_clarification(pending: dict) -> bool:
+    return pending.get("kind") == "clarification" and pending.get("resumable_inline") is True and (pending.get("request") or {}).get("source") == "ask_clarification"
+
+
+def summarize_pending_input(pending: dict | None, *, execution_id: str | None = None) -> dict | None:
     if pending is None:
         return None
     request = pending.get("request") or {}
@@ -55,6 +61,8 @@ def summarize_pending_input(pending: dict | None) -> dict | None:
     if kind == "hitl_approval":
         return {"kind": kind, "tools": [str(action.get("name") or action.get("tool_name") or "")[:120] for action in (request.get("actions") or [])[:8]]}
     preview = {"kind": kind, "question": str(request.get("question") or pending.get("prompt") or "")[:1600]}
+    if execution_id and is_text_clarification(pending):
+        preview["reply_to_execution_id"] = execution_id
     if kind == "clarification" and request.get("options"):
         preview["options"] = [str(option.get("label") or "")[:160] for option in request["options"][:6]]
     return preview

@@ -208,7 +208,7 @@ def test_repeated_assembly_cross_model_isolation():
 def test_lead_write_file_budget_matches_constructed_model(monkeypatch, profile_overrides, agent_settings, thinking_enabled, bootstrap, expected):
     """Exercise real model and tool assembly, including override precedence."""
     from deerflow.agents.lead_agent import agent as lead_agent_module
-    from deerflow.config.agents_config import AgentConfig
+    from deerflow.config.agents_config import AgentConfig, AgentDefinition
     from deerflow.config.extensions_config import ExtensionsConfig
 
     model = ModelConfig(
@@ -222,7 +222,7 @@ def test_lead_write_file_budget_matches_constructed_model(monkeypatch, profile_o
     )
     app_config = _build_minimal_app_config([model])
     agent_config = AgentConfig(name="researcher", model="budget-model", model_settings=agent_settings)
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda *args, **kwargs: AgentDefinition(agent_config))
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")

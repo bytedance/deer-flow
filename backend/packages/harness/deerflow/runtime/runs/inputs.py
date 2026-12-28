@@ -143,6 +143,7 @@ class RunInputs:
                 return
             if item.get("run_id") not in (None, run_id):
                 raise InputConflict("Queued input already belongs to another Run")
+            item.pop("dispatch_claims", None)
             item["run_id"] = run_id
             stage = item.get("attachment_stage")
             # Keep polling admitted attachments until the worker publishes them.
@@ -180,6 +181,7 @@ class RunInputs:
             if require_unstarted and stage.get("publishing_attempt") == attempt:
                 return
             item.pop("run_id", None)
+            item.pop("dispatch_claims", None)
             item.update(status="not_applied", attachment_attempt=attempt + 1)
 
         state = await self._change(change)
@@ -211,10 +213,34 @@ class RunInputs:
                 return
             if not retry and (row.get("status") != "success" or row.get("stop_reason") or item["mode"] != "queue" or item["status"] == "not_applied"):
                 raise InputConflict("Queued input requires an explicit retry")
+            if not item.get("run_id"):
+                # Retries may overlap or reconcile an uncertain start. A legacy
+                # dispatching item already has one unresolved claim.
+                previous = item.get("dispatch_claims", 1) if item["status"] == "dispatching" else 0
+                item["dispatch_claims"] = previous + 1
             item["status"] = "dispatching"
 
         state = await self._change(change)
         return next(x for x in state["items"] if x["id"] == input_id)
+
+    async def reject_dispatch(self, input_id: str, *, attempt: int) -> None:
+        """Reopen an unbound input only when every dispatch was definitively rejected."""
+
+        def change(state, row):
+            item = next(x for x in state["items"] if x["id"] == input_id)
+            if item["status"] != "dispatching" or item.get("run_id") or item.get("attachment_attempt", 0) != attempt:
+                return
+            stage = item.get("attachment_stage") or {}
+            if stage.get("published") or stage.get("publishing_attempt") == attempt:
+                return
+            claims = item.get("dispatch_claims", 0)
+            if claims > 1:
+                item["dispatch_claims"] = claims - 1
+            elif claims == 1:
+                item.pop("dispatch_claims")
+                item["status"] = "not_applied"
+
+        await self._change(change)
 
     async def cancel(self, input_id: str) -> dict:
         def change(state, row):

@@ -39,15 +39,15 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.config import get_app_config
 from deerflow.sandbox.acquire_serialization import AcquireSerializer, AcquireSerializerClosed
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.warm_pool import WarmPoolLifecycleMixin
+from deerflow.utils.provider_credentials import resolve_api_key
 
-from ..warm_pool_lifecycle import WarmPoolLifecycleMixin
 from .boxd_sandbox import DEFAULT_COMMAND_TIMEOUT, BoxdSandbox
 
 if TYPE_CHECKING:

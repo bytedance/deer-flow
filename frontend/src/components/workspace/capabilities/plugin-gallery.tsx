@@ -15,7 +15,17 @@ import {
 } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAuth } from "@/core/auth/AuthProvider";
-import { capabilityCopy } from "@/core/capabilities/copy";
+import {
+  COMPUTER_USE_ADAPTER,
+  computerUseState,
+  findComputerUseInstallation,
+  type ComputerUseState,
+} from "@/core/capabilities/computer-use";
+import {
+  capabilityCopy,
+  computerUseCopy,
+  type ComputerUseCopy,
+} from "@/core/capabilities/copy";
 import {
   installationQuery,
   useCapabilityCatalog,
@@ -60,6 +70,22 @@ function getPluginStatusLabel(
   return labels.notConfigured;
 }
 
+/** Computer Use reports enabled and ready separately from an account login. */
+function getComputerUseStatusLabel(
+  state: ComputerUseState,
+  labels: ReturnType<typeof capabilityCopy>,
+  copy: ComputerUseCopy,
+) {
+  if (state === "unavailable") return labels.adapterError;
+  if (state === "ready") return copy.rowReady;
+  if (state === "needsSetup") return copy.rowNeedsSetup;
+  if (state === "off") return copy.rowOff;
+  return labels.notConfigured;
+}
+
+/** Installing these adapters on the Gateway requires an administrator. */
+const ADMIN_INSTALL_ADAPTERS = new Set(["lark", COMPUTER_USE_ADAPTER]);
+
 function getPluginActionLabel(
   adapter: string,
   installed: boolean,
@@ -76,6 +102,7 @@ export function PluginGallery({ query }: { query: string }) {
   const { t, locale } = useI18n();
   const copy = t.capabilities.directory;
   const labels = capabilityCopy(locale);
+  const computerCopy = computerUseCopy(locale);
   const { user } = useAuth();
   const canManage = !!user && !isStaticWebsiteOnly();
   const canManagePlatform = canManage && user?.system_role === "admin";
@@ -154,13 +181,24 @@ export function PluginGallery({ query }: { query: string }) {
                 capabilityId={plugin.id}
               />
             }
-            label={getPluginStatusLabel(
-              plugin.adapter,
-              status,
-              unavailable,
-              t,
-              labels,
-            )}
+            label={
+              plugin.adapter === COMPUTER_USE_ADAPTER
+                ? getComputerUseStatusLabel(
+                    computerUseState(
+                      findComputerUseInstallation(installations, plugin.id),
+                      unavailable,
+                    ),
+                    labels,
+                    computerCopy,
+                  )
+                : getPluginStatusLabel(
+                    plugin.adapter,
+                    status,
+                    unavailable,
+                    t,
+                    labels,
+                  )
+            }
             onDetails={() => setSelectedId(plugin.id)}
             detailsLabel={`${t.capabilities.details} ${catalogText(plugin.name, locale)}`}
           >
@@ -367,7 +405,7 @@ export function PluginGallery({ query }: { query: string }) {
                   onSaved={close}
                   canManage={
                     canManage &&
-                    (selected.adapter !== "lark" ||
+                    (!ADMIN_INSTALL_ADAPTERS.has(selected.adapter) ||
                       user?.system_role === "admin")
                   }
                 />

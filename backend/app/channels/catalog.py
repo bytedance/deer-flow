@@ -72,6 +72,7 @@ CHANNEL_DEFINITIONS: dict[str, ChannelDefinition] = {
             ChannelCredentialField("client_id", "Client ID"),
             ChannelCredentialField("client_secret", "Client secret", secret=True),
         ),
+        proactive_notifications=True,
     ),
     "wechat": ChannelDefinition(
         "WeChat",

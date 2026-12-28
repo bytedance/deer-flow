@@ -5,6 +5,7 @@ import {
   applyThreadModelOverride,
   type LocalSettings,
 } from "./local";
+import type { NavLayout } from "./nav-layout";
 import {
   getBaseSettingsSnapshot,
   getThreadModelSnapshot,
@@ -26,6 +27,23 @@ export function useLocalSettings(): [LocalSettings, LocalSettingsSetter] {
   }, []);
 
   return [settings, setSettings];
+}
+
+/**
+ * Subscribes to the nav layout alone. The settings store also emits for the
+ * thread model, reasoning effort and token usage; a selector keeps those
+ * updates from re-rendering the sidebar and re-resolving the menu.
+ *
+ * `serverLayout` is the layout the workspace layout read from the cookie, so
+ * the server HTML and the hydration pass render the saved order. After
+ * hydration the localStorage snapshot takes over.
+ */
+export function useNavLayout(serverLayout?: NavLayout): NavLayout {
+  return useSyncExternalStore(
+    subscribe,
+    () => getBaseSettingsSnapshot().navLayout,
+    () => serverLayout ?? DEFAULT_LOCAL_SETTINGS.navLayout,
+  );
 }
 
 export function useThreadSettings(

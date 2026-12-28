@@ -13,9 +13,12 @@ from app.gateway.conversation_reader import default_history_hidden_run_ids, read
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.run_origin import is_coordination_worker_thread
 from deerflow.runtime.user_context import DEFAULT_USER_ID
+from deerflow.utils.messages import SUMMARY_MESSAGE_NAME, SYNTHETIC_HINT_MESSAGE_NAMES
 from deerflow.utils.time import coerce_iso
 
 _HIDDEN_BLOCK_OPENING = re.compile(r"<(current_uploads|uploaded_files|slash_skill_activation)>")
+# Transcript rows that are framework control/plumbing, not chat content.
+_HIDDEN_MESSAGE_NAMES = frozenset({SUMMARY_MESSAGE_NAME, "todo_reminder", "todo_completion_reminder"}) | SYNTHETIC_HINT_MESSAGE_NAMES
 
 
 def _strip_hidden_blocks(text: str) -> str:
@@ -45,7 +48,7 @@ def _strip_hidden_blocks(text: str) -> str:
 def visible_search_text(row: dict, *, thread_id: str):
     """Use the transcript reader and the chat UI's display-only exclusions."""
     content = row.get("content")
-    if isinstance(content, dict) and content.get("name") in {"summary", "loop_warning", "todo_reminder", "todo_completion_reminder"}:
+    if isinstance(content, dict) and content.get("name") in _HIDDEN_MESSAGE_NAMES:
         return None
     visible = _visible_text(row, thread_id=thread_id)
     if visible and visible[0] == "user":

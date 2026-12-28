@@ -541,6 +541,7 @@ class DbRunEventStore(RunEventStore):
         *,
         event_types=None,
         task_id=None,
+        dispatch_message_id=None,
         limit=500,
         after_seq=None,
         user_id: str | None | _AutoSentinel = AUTO,
@@ -558,6 +559,8 @@ class DbRunEventStore(RunEventStore):
             # only runs over this run's small candidate set; ``.as_string()``
             # renders to json_extract (SQLite) / ->> (Postgres).
             stmt = stmt.where(RunEventRow.event_metadata["task_id"].as_string() == task_id)
+        if dispatch_message_id is not None:
+            stmt = stmt.where(RunEventRow.event_metadata["dispatch_message_id"].as_string() == dispatch_message_id)
         if after_seq is not None:
             stmt = stmt.where(RunEventRow.seq > after_seq)
         stmt = stmt.order_by(RunEventRow.seq.asc()).limit(limit)

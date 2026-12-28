@@ -14,6 +14,7 @@ from deerflow.runtime.runs.store.base import (
     SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
+    RunRecovery,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
@@ -146,9 +147,12 @@ class MemoryRunStore(RunStore):
         evidence_origin="unknown",
         evidence_agent_id=None,
         idempotency_request=None,
+        recovery: RunRecovery | None = None,
     ):
         now = datetime.now(UTC).isoformat()
         existing = self._runs.get(run_id)
+        if recovery is not None and existing is not None:
+            return existing
         self._runs[run_id] = {
             "run_id": run_id,
             "thread_id": thread_id,
@@ -166,7 +170,7 @@ class MemoryRunStore(RunStore):
             "stop_reason": stop_reason,
             "goal_verdict": copy.deepcopy(goal_verdict),
             "created_at": created_at or now,
-            "updated_at": now,
+            "updated_at": recovery.updated_at if recovery is not None and recovery.updated_at is not None else now,
             "owner_worker_id": owner_worker_id,
             "lease_expires_at": lease_expires_at,
             "idempotency_key": idempotency_key,
@@ -196,6 +200,13 @@ class MemoryRunStore(RunStore):
         if user_id is not None and run.get("user_id") != user_id:
             return None
         return run
+
+    async def find_idempotent_run(self, idempotency_key: str, *, user_id: str | None) -> dict[str, Any] | None:
+        for run_id in self._runs_by_idempotency_key.get(idempotency_key, ()):
+            row = self._runs.get(run_id)
+            if row is not None and row.get("idempotency_key") == idempotency_key and row.get("user_id") == user_id:
+                return copy.deepcopy(row)
+        return None
 
     async def list_changed(
         self,
@@ -289,7 +300,7 @@ class MemoryRunStore(RunStore):
         thread_run_ids = self._runs_by_thread.get(thread_id) or ()
         return {run_id: run for run_id in thread_run_ids if run_id in run_ids and (run := self._runs.get(run_id)) is not None and run.get("operation_kind", "run") == "run" and (user_id is None or run.get("user_id") == user_id)}
 
-    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, owner_worker_id=None):
+    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, pause_metadata=None, owner_worker_id=None):
         run = self._runs.get(run_id)
         if run is None:
             return False
@@ -303,6 +314,8 @@ class MemoryRunStore(RunStore):
         # is included for the rollback path (``interrupted → error`` finalize).
         if run["status"] not in ("pending", "running", "interrupted"):
             return False
+        if status == "waiting_for_input" and pause_metadata is not None:
+            run["metadata"] = copy.deepcopy(pause_metadata)
         run["status"] = status
         if error is not None:
             run["error"] = error
@@ -377,11 +390,15 @@ class MemoryRunStore(RunStore):
             removed += 1
         return removed
 
-    async def update_run_completion(self, run_id, *, status, require_terminal=False, owner_worker_id=None, **kwargs):
+    async def update_run_completion(self, run_id, *, status, require_terminal=False, owner_worker_id=None, recovery: RunRecovery | None = None, pause_metadata=None, **kwargs):
         run = self._runs.get(run_id)
         if run is None:
             return False
         current_status = run.get("status")
+        if recovery is not None and (
+            run["thread_id"] != recovery.thread_id or run.get("user_id") != recovery.user_id or run.get("owner_worker_id") != recovery.owner_worker_id or run["created_at"] != recovery.created_at or current_status != recovery.status
+        ):
+            return False
         if require_terminal and (status in ("pending", "running") or current_status != status or run.get("owner_worker_id") != owner_worker_id):
             return False
         allowed_sources = {"pending", "running", status}
@@ -389,13 +406,16 @@ class MemoryRunStore(RunStore):
             allowed_sources.add("interrupted")
         if current_status not in allowed_sources:
             return False
+        if not require_terminal and status == "waiting_for_input" and pause_metadata is not None:
+            run["metadata"] = copy.deepcopy(pause_metadata)
         run["status"] = status
         for key, value in kwargs.items():
-            if require_terminal and key in ("error", "stop_reason", "goal_verdict"):
+            if key == "updated_at" or (require_terminal and key in ("error", "stop_reason", "goal_verdict")):
                 continue
             if value is not None:
                 run[key] = copy.deepcopy(value) if key == "goal_verdict" else value
-        run["updated_at"] = datetime.now(UTC).isoformat()
+        if not require_terminal and (current_status != status or status not in SETTLED_TOKEN_RUN_STATUSES):
+            run["updated_at"] = datetime.now(UTC).isoformat()
         self._mark_changed(run)
         return True
 
@@ -540,6 +560,7 @@ class MemoryRunStore(RunStore):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> StatusFinalization:
         run = self._runs.get(run_id)
@@ -554,6 +575,8 @@ class MemoryRunStore(RunStore):
             )
         if run["status"] not in ("pending", "running"):
             return StatusFinalization(finalized=False)
+        if status == "waiting_for_input" and pause_metadata is not None:
+            run["metadata"] = copy.deepcopy(pause_metadata)
         run["status"] = status
         if error is not None:
             run["error"] = error

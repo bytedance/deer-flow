@@ -42,10 +42,11 @@ sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 @pytest.fixture
 def run_lease_clock(monkeypatch):
-    """Control run lease timestamps without changing SQLite or PostgreSQL server time."""
+    """Control run and lease timestamps without changing SQLite or PostgreSQL server time."""
     import asyncio
     from datetime import UTC, datetime, timedelta
 
+    from deerflow.persistence.run import model as run_model
     from deerflow.persistence.run import sql as run_sql
     from deerflow.runtime.runs import manager as run_manager
     from deerflow.runtime.runs.store import memory
@@ -81,7 +82,7 @@ def run_lease_clock(monkeypatch):
             asyncio.get_running_loop().call_later(0, elapsed.set)
             await elapsed.wait()
 
-    for module in (run_manager, memory, run_sql, runtime_time):
+    for module in (run_manager, memory, run_model, run_sql, runtime_time):
         monkeypatch.setattr(module, "datetime", Clock)
     return Clock
 
@@ -125,6 +126,53 @@ def provisioner_module():
             sys.modules.pop(spec.name, None)
         else:
             sys.modules[spec.name] = previous_module
+
+
+@pytest.fixture
+def provisioner_kubernetes(monkeypatch, provisioner_module):
+    """Exercise the real Kubernetes SDK with an offline HTTP transport."""
+    import json
+    from urllib.parse import urlsplit
+
+    import urllib3
+
+    configuration = provisioner_module.k8s_client.Configuration()
+    configuration.host = "http://kubernetes.test"
+    configuration.proxy = None
+    with provisioner_module.k8s_client.ApiClient(configuration) as api_client:
+        state = SimpleNamespace(module=provisioner_module, api_client=api_client, calls=[], dispatch=None)
+
+        def request(method, url, *, body=None, **kwargs):
+            path = urlsplit(url).path
+            payload = json.loads(body) if body else None
+            state.calls.append((method, path, payload))
+            assert state.dispatch is not None
+            status, response = state.dispatch(method, path, payload)
+            return urllib3.HTTPResponse(
+                status=status,
+                body=json.dumps(api_client.sanitize_for_serialization(response)).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+
+        monkeypatch.setattr(api_client.rest_client.pool_manager, "request", request)
+        monkeypatch.setattr(provisioner_module, "core_v1", provisioner_module.k8s_client.CoreV1Api(api_client))
+        yield state
+
+
+@pytest.fixture
+def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Keep each test's extensions file and last-known-good cache together."""
+    from deerflow.config.extensions_config import reset_extensions_config
+
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    # Restoring the environment alone leaves the last loaded middleware cached.
+    reset_extensions_config()
+    try:
+        yield path
+    finally:
+        reset_extensions_config()
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +307,45 @@ def _auto_user_context(request):
         yield
     finally:
         reset_current_user(token)
+
+
+@pytest.fixture
+def load_document_converter():
+    """Install one extension document converter as the process's loaded extensions."""
+    from deerflow_extension_api import DocumentConverterRegistry, require_capability
+
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    def load(convert, suffixes=(".hwp",), name="demo") -> None:
+        registry = ExtensionRegistry()
+        with registry.attributed_to("ext-a"):
+            require_capability(registry, DocumentConverterRegistry).document_converter(name, suffixes, convert)
+        set_loaded_extensions(registry.build())
+
+    yield load
+    reset_loaded_extensions()
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """A POSIX file transport standing in for a remote snapshot sandbox.
+
+    Shared by the snapshot protocol suite and the extension agent-run suite,
+    so it lives here instead of either module importing the other's fixtures
+    (which breaks collection under --import-mode=importlib).
+    """
+    import subprocess
+
+    root = tmp_path / "remote"
+    root.mkdir()
+
+    def command(script, **kwargs):
+        # The transport is replaced, not the script executed in the sandbox.
+        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return SimpleNamespace(artifact_root=str(root), execute_command=command)
 
 
 @pytest.fixture(scope="session")

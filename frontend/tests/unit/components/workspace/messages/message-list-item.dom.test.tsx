@@ -364,6 +364,47 @@ describe("MessageListItem edit lock while a goal is set", () => {
 });
 
 describe("MessageListItem worker references during edit replay", () => {
+  it.each([" then ask @bootstrap", ""])(
+    "submits the legacy worker without claiming the skill in 'Use @bootstrap%s'",
+    async (suffix) => {
+      const workers = [{ task_id: "w1", title: "bootstrap" }];
+      const onEditAndRegenerate = rs.fn(async () => true);
+      render(
+        withI18n(
+          <MessageListItem
+            message={{
+              ...makeMessage("human"),
+              content: `Use @bootstrap${suffix}`,
+              additional_kwargs: {
+                skill_references: ["bootstrap"],
+                worker_references: workers,
+              },
+            }}
+            threadId="parent"
+            canEdit
+            onEditAndRegenerate={onEditAndRegenerate}
+          />,
+        ),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: enUS.common.editAndRerun }),
+      );
+      const text = `Please use @bootstrap${suffix}`;
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: text },
+      });
+      await act(async () =>
+        fireEvent.click(
+          screen.getByRole("button", { name: enUS.common.updateAndRerun }),
+        ),
+      );
+      expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+        text,
+        workers,
+      );
+    },
+  );
+
   function editWorkers(
     secondTitle?: string,
     singleWorkerText = "Review @Build",

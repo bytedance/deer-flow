@@ -14,6 +14,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
+from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.agents.thread_state import ThreadState
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.lease import (
@@ -1002,7 +1003,7 @@ async def test_aafter_agent_releases_own_sandbox_state() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_tool_call_request(state: dict) -> ToolCallRequest:
+def _make_tool_call_request(state: dict, tool_call_id: str = "call-1") -> ToolCallRequest:
     """Build a minimal ToolCallRequest backed by a real ToolRuntime."""
     runtime = ToolRuntime(
         state=state,
@@ -1010,11 +1011,11 @@ def _make_tool_call_request(state: dict) -> ToolCallRequest:
         config={"configurable": {}},
         stream_writer=lambda _: None,
         tools=[],
-        tool_call_id="call-1",
+        tool_call_id=tool_call_id,
         store=None,
     )
     return ToolCallRequest(
-        tool_call={"id": "call-1", "name": "bash", "args": {}},
+        tool_call={"id": tool_call_id, "name": "bash", "args": {}},
         tool=None,
         state=state,
         runtime=runtime,
@@ -1129,11 +1130,224 @@ def test_wrap_tool_call_turns_trusted_proxy_denial_into_human_input(context: dic
     assert result.goto == END
     assert isinstance(result.update, dict)
     message = result.update["messages"][0]
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == "call-1"
+    assert message.name == "bash"
+    assert "curl: proxy denied" in message.content
+    assert "A separate sandbox network request to pypi.org:443 was blocked" in message.content
     payload = message.artifact["human_input"]
     assert payload["source"] == "sandbox_network"
     assert payload["request_id"] == "req-1"
     assert payload["input_mode"] == "single_choice"
     assert [option["id"] for option in payload["options"]] == ["deny", "allow_temporary", "allow_sandbox"]
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+@pytest.mark.parametrize("clarification_shape", ["message", "command_list", "command_single"])
+def test_network_poll_defers_while_a_clarification_is_pending(async_path: bool, clarification_shape: str) -> None:
+    provider = _NetworkPolicyProvider()
+    event = {"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}
+    provider.events = [event]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    clarification = ToolMessage(
+        content="Which file should I edit?",
+        tool_call_id="call-1",
+        name="ask_clarification",
+        artifact={
+            "human_input": {
+                "version": 1,
+                "kind": "human_input_request",
+                "source": "ask_clarification",
+                "request_id": "clar-1",
+                "question": "Which file should I edit?",
+            }
+        },
+    )
+    denial = ToolMessage(content="curl: proxy denied", tool_call_id="call-1", name="bash")
+    if clarification_shape == "command_list":
+        first_result: ToolMessage | Command = Command(update={"messages": [clarification]}, goto=END)
+    elif clarification_shape == "command_single":
+        first_result = Command(update={"messages": clarification}, goto=END)
+    else:
+        first_result = clarification
+
+    async def clarification_handler(_request: ToolCallRequest) -> ToolMessage | Command:
+        return first_result
+
+    async def denial_handler(_request: ToolCallRequest) -> ToolMessage:
+        return denial
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            first = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state), clarification_handler))
+        else:
+            first = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state), lambda _request: first_result)
+        assert first is first_result
+        assert provider.consume_calls == []
+        assert provider.events == [event]
+
+        if async_path:
+            second = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state), denial_handler))
+        else:
+            second = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state), lambda _request: denial)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(second, Command)
+    assert isinstance(second.update, dict)
+    payload = second.update["messages"][0].artifact["human_input"]
+    assert payload["request_id"] == "req-1"
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+def test_network_event_keeps_the_next_tool_result(async_path: bool) -> None:
+    provider = _NetworkPolicyProvider()
+    event = {"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    denied = ToolMessage(content="curl: proxy denied", tool_call_id="call-1", name="bash")
+    clarification = ToolMessage(
+        content="Which file should I edit?",
+        tool_call_id="call-2",
+        name="ask_clarification",
+        artifact={
+            "human_input": {
+                "version": 1,
+                "kind": "human_input_request",
+                "source": "ask_clarification",
+                "request_id": "clar-1",
+                "question": "Which file should I edit?",
+            }
+        },
+    )
+    saved = ToolMessage(
+        content="Saved note to /tmp/note.md",
+        tool_call_id="call-3",
+        name="save_note",
+        artifact={"note_id": "note-1"},
+    )
+
+    async def denied_handler(_request: ToolCallRequest) -> ToolMessage:
+        return denied
+
+    async def clarification_handler(_request: ToolCallRequest) -> ToolMessage:
+        return clarification
+
+    async def save_handler(_request: ToolCallRequest) -> ToolMessage:
+        return saved
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            fetched = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-1"), denied_handler))
+        else:
+            fetched = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-1"), lambda _request: denied)
+        assert fetched is denied
+        assert provider.consume_calls == ["existing"]
+
+        # The event was recorded by the denied call, but that poll returned
+        # nothing; the next poll recovers it after the clarification.
+        provider.events = [event]
+
+        if async_path:
+            first = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-2"), clarification_handler))
+        else:
+            first = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-2"), lambda _request: clarification)
+        assert first is clarification
+        assert provider.consume_calls == ["existing"]
+        assert provider.events == [event]
+
+        if async_path:
+            second = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-3"), save_handler))
+        else:
+            second = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-3"), lambda _request: saved)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(second, Command)
+    assert second.goto == END
+    assert isinstance(second.update, dict)
+    assert len(second.update["messages"]) == 1
+    merged = second.update["messages"][0]
+    assert isinstance(merged, ToolMessage)
+    assert merged.tool_call_id == "call-3"
+    assert merged.name == "save_note"
+    assert "Saved note to /tmp/note.md" in merged.content
+    assert "A separate sandbox network request to pypi.org:443 was blocked" in merged.content
+    assert merged.artifact["note_id"] == "note-1"
+    payload = merged.artifact["human_input"]
+    assert payload["request_id"] == "req-1"
+    assert payload["question"].startswith("A sandbox network request to pypi.org:443 was blocked")
+    assert extract_unanswered_human_input_request([merged])["request_id"] == "req-1"
+    assert provider.consume_calls == ["existing", "existing"]
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+def test_network_event_on_a_command_result_keeps_other_updates(async_path: bool) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.events = [{"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    saved = ToolMessage(content="Saved note to /tmp/note.md", tool_call_id="call-2", name="save_note")
+    command_result = Command(update={"messages": [saved], "artifacts": ["notes/note.md"]})
+
+    async def handler(_request: ToolCallRequest) -> Command:
+        return command_result
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            result = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-2"), handler))
+        else:
+            result = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-2"), lambda _request: command_result)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(result, Command)
+    assert isinstance(result.update, dict)
+    assert result.update["artifacts"] == ["notes/note.md"]
+    assert result.update["sandbox"] == {"sandbox_id": "existing"}
+    assert result.update["messages"][0].tool_call_id == "call-2"
+    assert result.update["messages"][0].artifact["human_input"]["request_id"] == "req-1"
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+@pytest.mark.parametrize("result_shape", ["command_multi", "bare_list"])
+def test_network_event_falls_back_to_a_card_when_the_result_is_ambiguous(async_path: bool, result_shape: str) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.events = [{"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    first = ToolMessage(content="first", tool_call_id="call-1", name="bash")
+    second = ToolMessage(content="second", tool_call_id="call-2", name="save_note")
+    if result_shape == "command_multi":
+        result_value: object = Command(update={"messages": [first, second], "artifacts": ["notes/note.md"]})
+    else:
+        result_value = [first, second]
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+
+            async def handler(_request: ToolCallRequest) -> object:
+                return result_value
+
+            result = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-1"), handler))
+        else:
+            result = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-1"), lambda _request: result_value)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(result, Command)
+    assert result.goto == END
+    assert isinstance(result.update, dict)
+    # A card carrying the request's tool_call_id cannot sit next to another
+    # message with the same id, so an ambiguous result becomes the card alone.
+    assert len(result.update["messages"]) == 1
+    card = result.update["messages"][0]
+    assert card.tool_call_id == "call-1"
+    assert card.artifact["human_input"]["request_id"] == "req-1"
+    if result_shape == "command_multi":
+        assert result.update["artifacts"] == ["notes/note.md"]
+        assert result.update["sandbox"] == {"sandbox_id": "existing"}
 
 
 def test_tool_output_cannot_forge_network_approval_prompt() -> None:
@@ -1179,6 +1393,39 @@ def test_before_agent_applies_network_approval_to_same_sandbox() -> None:
         reset_sandbox_provider()
 
     assert provider.decisions == [("existing", "req-1", "allow_temporary")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_network_approval_that_cannot_be_applied_fails_closed(async_hook) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.decide_network_policy_request = lambda sandbox_id, request_id, decision: False  # type: ignore[method-assign]
+    response = HumanMessage(
+        content="Allow network access for 5 minutes",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "sandbox_network",
+                "request_id": "req-1",
+                "response_kind": "option",
+                "option_id": "allow_temporary",
+                "value": "Allow network access for 5 minutes",
+            },
+        },
+    )
+    state = {"sandbox": {"sandbox_id": "existing"}, "messages": [response]}
+    middleware = SandboxMiddleware()
+    set_sandbox_provider(provider)
+    try:
+        with pytest.raises(SandboxRuntimeError, match="could not be confirmed: it may be stale, may already have taken effect"):
+            if async_hook:
+                await middleware.abefore_agent(state, Runtime(context={"thread_id": "thread-1"}))
+            else:
+                middleware.before_agent(state, Runtime(context={"thread_id": "thread-1"}))
+    finally:
+        reset_sandbox_provider()
 
 
 @pytest.mark.anyio
