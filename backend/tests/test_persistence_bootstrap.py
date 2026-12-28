@@ -392,7 +392,7 @@ async def _drift_engine(tmp_path: Path, backend: str):
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 async def test_scheduled_task_delegation_and_cron_cursor_upgrade_retry_and_downgrade(tmp_path, backend):
     previous = "0062_mcp_agent_grants"
-    revision = "0071_scheduled_cron_cursor"
+    revision = "0072_scheduled_cron_cursor"
     engine, schema = await _drift_engine(tmp_path, backend)
     try:
         cfg = _get_alembic_config(engine, postgres_schema=schema or None)

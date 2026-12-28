@@ -24,7 +24,7 @@ from deerflow.agents.middlewares.durable_context_middleware import durable_conte
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
-from deerflow.utils.messages import FINAL_TURN_MESSAGE_NAME, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import FINAL_TURN_MESSAGE_NAME, ORIGINAL_USER_CONTENT_KEY, SUBAGENT_LIMIT_MESSAGE_NAME, UNTRUSTED_INPUT_KEY
 
 CONTEXT_TRIM_POLICY = "preserve_injected_context_v1"
 
@@ -348,12 +348,16 @@ def _active_turn_start(messages: list[Any]) -> int:
     return start
 
 
-def ends_with_final_turn_notice(messages: Any) -> bool:
-    """Return True when the request ends with the subagent's final-turn notice."""
+def _ends_with_notice(messages: Any, *names: str) -> bool:
     if not isinstance(messages, list) or not messages:
         return False
     last = messages[-1]
-    return isinstance(last, HumanMessage) and last.name == FINAL_TURN_MESSAGE_NAME and not _is_caller_input(last)
+    return isinstance(last, HumanMessage) and last.name in names and not _is_caller_input(last)
+
+
+def ends_with_final_turn_notice(messages: Any) -> bool:
+    """Return True when the request ends with the subagent's final-turn notice."""
+    return _ends_with_notice(messages, FINAL_TURN_MESSAGE_NAME)
 
 
 def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
@@ -373,8 +377,9 @@ def _partition_messages(messages: list[Any]) -> tuple[list[Any], list[Any], list
     head_end = 0
     while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
         head_end += 1
-    # The notice asks about the work before it, so it never starts a turn itself.
-    tail_start = _active_turn_start(messages[:-1] if ends_with_final_turn_notice(messages) else messages)
+    # These notices ask about the work before them, so they never start a turn.
+    ends_with_notice = _ends_with_notice(messages, FINAL_TURN_MESSAGE_NAME, SUBAGENT_LIMIT_MESSAGE_NAME)
+    tail_start = _active_turn_start(messages[:-1] if ends_with_notice else messages)
     if tail_start <= head_end:
         return None
     head = list(messages[:head_end])
