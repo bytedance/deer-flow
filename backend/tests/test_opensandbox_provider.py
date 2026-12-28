@@ -814,6 +814,11 @@ class _FakeOpenSandboxServer:
         if request.method == "POST" and parts[4:] == ["renew-expiration"]:
             return httpx.Response(200, json={"expiresAt": "2026-11-30T00:00:00Z"})
         if request.method == "DELETE":
+            if sandbox.pop("timeout_delete", False):
+                raise httpx.ReadTimeout("sandbox deletion timed out", request=request)
+            if sandbox.get("terminate_on_delete"):
+                sandbox["state"] = "Terminated"
+                return httpx.Response(204)
             if sandbox.get("owns_claim"):
                 shutil.rmtree(sandbox["data"])
             sandbox["state"] = "Stopping"
@@ -945,6 +950,71 @@ def test_thread_workspace_hands_off_the_claim_from_an_earlier_process(opensandbo
     assert stale not in server.sandboxes
     # A sandbox holding another scope's claim is left alone.
     assert server.sandboxes[other]["state"] == "Running"
+
+
+def _evict_with_delete_timeout(provider: OpenSandboxProvider, server: _FakeOpenSandboxServer) -> str:
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    remote_id = provider._sandboxes[sandbox_id].remote_id
+    provider.release(sandbox_id)
+    server.sandboxes[remote_id]["timeout_delete"] = True
+
+    assert provider._evict_oldest_warm() == sandbox_id
+    assert server.requests.count(("DELETE", f"/v1/sandboxes/{remote_id}")) == 1
+    assert remote_id in provider._pending_deletions[sandbox_id].values()
+    return remote_id
+
+
+@pytest.mark.parametrize("confirmation", ["poll-404", "poll-terminated", "list-terminated"])
+def test_thread_workspace_handoff_frees_the_evicted_slot(opensandbox_server, confirmation: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "sandbox_timeout": 0})
+    old = _evict_with_delete_timeout(provider, server)
+    assert provider._replica_count() == (2, 1)
+    if confirmation == "list-terminated":
+        server.sandboxes[old]["state"] = "Terminated"
+    elif confirmation == "poll-terminated":
+        server.sandboxes[old]["terminate_on_delete"] = True
+
+    server.requests.clear()
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    replacement = provider._sandboxes[sandbox_id].remote_id
+    if confirmation == "list-terminated":
+        assert ("DELETE", f"/v1/sandboxes/{old}") not in server.requests
+    else:
+        assert ("GET", f"/v1/sandboxes/{old}") in server.requests
+    if confirmation == "poll-404":
+        assert old not in server.sandboxes
+    else:
+        assert server.sandboxes[old]["state"] == "Terminated"
+    assert {key for key, sandbox in server.sandboxes.items() if sandbox["state"] == "Running"} == {replacement}
+    after_handoff = provider._replica_count()
+
+    provider.release(sandbox_id)
+    provider.acquire("thread-2", user_id="user-1")
+    assert replacement in server.sandboxes
+    assert after_handoff == (2, 1)
+    assert provider._retiring == {} and provider._pending_deletions == {}
+    assert provider._replica_count() == (2, 2)
+
+
+def test_thread_workspace_handoff_keeps_unconfirmed_generation_for_retry(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "sandbox_timeout": 0})
+    unconfirmed = _evict_with_delete_timeout(provider, server)
+    # Absence from the claim listing does not confirm deletion of that remote ID.
+    del server.sandboxes[unconfirmed]
+    confirmed = _evict_with_delete_timeout(provider, server)
+    assert provider._replica_count() == (2, 2)
+
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    assert confirmed not in server.sandboxes
+    assert list(provider._pending_deletions[sandbox_id].values()) == [unconfirmed]
+    assert provider._replica_count() == (2, 2)
+
+    server.requests.clear()
+    provider.shutdown()
+    assert ("DELETE", f"/v1/sandboxes/{unconfirmed}") in server.requests
+    assert ("DELETE", f"/v1/sandboxes/{confirmed}") not in server.requests
 
 
 def test_thread_workspace_does_not_create_beside_a_claim_that_stays_held(opensandbox_server) -> None:

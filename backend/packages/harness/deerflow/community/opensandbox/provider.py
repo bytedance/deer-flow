@@ -676,7 +676,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         if workspace is not None:
             claim = _claim_name(workspace, sandbox_id)
             metadata[THREAD_WORKSPACE_METADATA_KEY] = claim
-            self._release_stale_claim_holders(claim)
+            self._release_stale_claim_holders(claim, sandbox_id=sandbox_id)
             volumes = [_thread_workspace_volume(workspace, sandbox_id, discard_new_claim=purge)]
         remote = sandbox_cls.create(
             self._config["image"],
@@ -722,7 +722,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         )
         return sandbox
 
-    def _release_stale_claim_holders(self, claim: str) -> None:
+    def _release_stale_claim_holders(self, claim: str, *, sandbox_id: str) -> None:
         """Terminate remotes that still mount ``claim`` and wait until they are gone.
 
         A remote from an earlier Gateway process (an ungraceful restart) or a
@@ -731,12 +731,26 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         that remote's lifetime ends. Like the warm pool, this assumes one
         Gateway process serves a thread at a time.
         """
+        pending: set[str] = set()
+
+        def confirm_terminated(remote_id: str) -> None:
+            pending.discard(remote_id)
+            # A timed-out eviction may still count this remote alongside other generations.
+            with self._lock:
+                for key, target in list(self._pending_deletions.get(sandbox_id, {}).items()):
+                    if target == remote_id:
+                        self._clear_retiring_locked(sandbox_id, key)
+
         manager_cls, filter_cls = _import_manager()
         _, connection_config_cls, _ = self._get_sdk()
         manager = manager_cls.create(self._new_connection_config(connection_config_cls))
         try:
             infos = manager.list_sandbox_infos(filter_cls(metadata={THREAD_WORKSPACE_METADATA_KEY: claim}, page_size=50)).sandbox_infos
-            pending = {str(info.id) for info in infos if str(info.status.state).lower() != "terminated"}
+            for info in infos:
+                if str(info.status.state).lower() == "terminated":
+                    confirm_terminated(str(info.id))
+                else:
+                    pending.add(str(info.id))
             if not pending:
                 return
             logger.warning("Terminating %d earlier OpenSandbox remote(s) that still mount workspace claim %s", len(pending), claim)
@@ -746,6 +760,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 except Exception as exc:
                     if not _is_not_found(exc):
                         raise
+                    confirm_terminated(remote_id)
             deadline = time.monotonic() + self._config["ready_timeout"]
             while True:
                 for remote_id in sorted(pending):
@@ -756,7 +771,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             raise
                         state = "terminated"
                     if state == "terminated":
-                        pending.discard(remote_id)
+                        confirm_terminated(remote_id)
                 if not pending:
                     return
                 if time.monotonic() >= deadline:
