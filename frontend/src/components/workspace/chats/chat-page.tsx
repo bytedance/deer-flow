@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { type PromptInputMessage } from "@/components/ai-elements/prompt-input";
+import { Button } from "@/components/ui/button";
 import { ArtifactTrigger } from "@/components/workspace/artifacts";
 import { BrowserTrigger } from "@/components/workspace/browser-view";
 import { ContextUsageBadge } from "@/components/workspace/context-usage-badge";
@@ -129,11 +130,19 @@ export default function ChatPage() {
   const hasWorkerThreadId = threadId.startsWith("coord-worker-");
   const workerDataEnabled =
     !isNewThread && !isMock && hasPermission(user, PERMISSIONS.RUNS_READ);
-  const { data: workerTask, error: workerTaskError } =
-    useCoordinationTaskByThread(
-      workerDataEnabled && hasWorkerThreadId ? threadId : undefined,
-    );
-  const { data: taskInputs } = useWorkerTaskInputs(workerTask);
+  const {
+    data: workerTask,
+    error: workerTaskError,
+    refetch: refreshSummary,
+    expectInput,
+  } = useCoordinationTaskByThread(
+    workerDataEnabled && hasWorkerThreadId ? threadId : undefined,
+  );
+  const {
+    data: taskInputs,
+    error: taskInputsError,
+    refetch: refreshInputs,
+  } = useWorkerTaskInputs(workerTask);
   const workerNotFound =
     workerTaskError instanceof GatewayApiError &&
     workerTaskError.status === 404;
@@ -552,7 +561,8 @@ export default function ChatPage() {
         workerFollowUp.current = attempt;
         setWorkerFollowUpBusy(true);
         try {
-          await attempt;
+          const receipt = await attempt;
+          expectInput(workerTask.task.id, receipt.sequence);
         } catch (error) {
           if (workerFollowUp.current === attempt)
             toast.error(t.coordinationTasks.actionFailed);
@@ -706,6 +716,7 @@ export default function ChatPage() {
       canCreateRuns,
       currentKnowledgeScopeSnapshot,
       isManagedWorkerThread,
+      expectInput,
       queryClient,
       refreshWorkerTasks,
       sendMessage,
@@ -1117,6 +1128,26 @@ export default function ChatPage() {
                   )}
                   {mounted ? (
                     <div className="w-full">
+                      {workerTask && (workerTaskError ?? taskInputsError) && (
+                        <div
+                          role="alert"
+                          className="text-muted-foreground mb-2 flex items-center gap-2 px-3 text-sm"
+                        >
+                          {t.coordinationTasks.loadFailed}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              void (workerTaskError
+                                ? refreshSummary()
+                                : refreshInputs())
+                            }
+                          >
+                            {t.coordinationTasks.retry}
+                          </Button>
+                        </div>
+                      )}
                       <ThreadRunInputs
                         inputs={runInputs}
                         taskInputs={taskInputs}

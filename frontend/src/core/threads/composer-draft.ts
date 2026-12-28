@@ -170,6 +170,24 @@ export function clearComposerDraft(
   }
 }
 
+type WorkerDraftReceipt = {
+  key: string;
+  sentTexts: readonly string[];
+  workerInput: NonNullable<ComposerDraft["workerInput"]>;
+};
+
+// Session storage changes do not notify a composer reopened in this tab.
+const workerReceiptListeners = new Set<(receipt: WorkerDraftReceipt) => void>();
+
+export function onWorkerDraftReceipt(
+  listener: (receipt: WorkerDraftReceipt) => void,
+) {
+  workerReceiptListeners.add(listener);
+  return () => {
+    workerReceiptListeners.delete(listener);
+  };
+}
+
 /**
  * Clear a stored draft only while it still holds the text that was sent and
  * has no unfinished template of its own. Identical worker follow-ups can
@@ -195,6 +213,10 @@ export function retireSentComposerDraft(
     return;
   }
   clearComposerDraft(storage, key);
+  if (workerInput) {
+    for (const notify of workerReceiptListeners)
+      notify({ key, sentTexts, workerInput });
+  }
 }
 
 export function resolveComposerDraft(

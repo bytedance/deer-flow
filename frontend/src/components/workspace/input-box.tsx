@@ -128,6 +128,7 @@ import {
   buildComposerDraftKey,
   clearComposerDraft,
   getSessionComposerDraftStorage,
+  onWorkerDraftReceipt,
   readComposerDraft,
   resolveComposerDraft,
   retireSentComposerDraft,
@@ -1278,6 +1279,37 @@ export function InputBox({
     invalidateDraftSaveTimer,
     setSuggestionPlaceholder,
     setTextInput,
+  ]);
+
+  useLayoutEffect(() => {
+    return onWorkerDraftReceipt(({ key, sentTexts, workerInput }) => {
+      const latest = latestDraftRef.current;
+      if (
+        key !== draftKey ||
+        latest?.key !== key ||
+        (workerTaskId && workerTaskId !== workerInput.taskId) ||
+        latest.draft.workerInput?.taskId !== workerInput.taskId ||
+        latest.draft.workerInput.requestId !== workerInput.requestId ||
+        !sentTexts.includes(latest.draft.text) ||
+        latest.draft.text !== textInput.value
+      )
+        return;
+      invalidateDraftSaveTimer();
+      acceptedDraftRef.current = {
+        key,
+        text: latest.draft.text,
+        skillName: null,
+      };
+      pendingDraftSubmissionRef.current = null;
+      latestDraftRef.current = null;
+      setTextInput("");
+    });
+  }, [
+    draftKey,
+    invalidateDraftSaveTimer,
+    setTextInput,
+    textInput.value,
+    workerTaskId,
   ]);
 
   useLayoutEffect(() => {

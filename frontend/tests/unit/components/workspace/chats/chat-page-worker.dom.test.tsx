@@ -402,8 +402,14 @@ function mockWorkerInputs(item: TaskSummary) {
       url === `/api/coordination/tasks/${item.task.id}/inputs` &&
       init.method === "POST"
     ) {
-      return submit(JSON.parse(init.body as string) as WorkerInput);
+      const submitted = item.task;
+      const response = await submit(
+        JSON.parse(init.body as string) as WorkerInput,
+      );
+      if (response.ok) submitted.latest_input_seq = 1;
+      return response;
     }
+    if (url.includes("/inputs?")) return Response.json([]);
     return Response.json(item);
   });
   return submit;
@@ -1268,6 +1274,36 @@ it("restores the unacknowledged request ID with the worker draft after reopening
   expect(workerDraft(threadId)).toBeNull();
 });
 
+it.each(["switch", "remount"])(
+  "retires a worker draft when its receipt arrives after a %s back to the worker",
+  async (navigation) => {
+    const id = "coord-worker-review";
+    const receipt = pendingReceipt();
+    const submit = mockWorkerInputs(task(id)).mockReturnValueOnce(
+      receipt.promise,
+    );
+    const view = showChat(id);
+    await screen.findByRole("link", { name: "Back to parent conversation" });
+    fireEvent.change(composer(), { target: { value: "Verify totals" } });
+    await act(async () => fireEvent.click(send()));
+    expect(submit).toHaveBeenCalledOnce();
+    if (navigation === "switch") {
+      view.switchThread("plain-chat");
+      await waitFor(() => expect(composer().value).toBe(""));
+      view.switchThread(id);
+    } else {
+      view.unmount();
+      showChat(id);
+    }
+    await waitFor(() => expect(composer().value).toBe("Verify totals"));
+    await act(async () => receipt.accept());
+    expect(composer().value).toBe("");
+    fireEvent(window, new Event("pagehide"));
+    expect(workerDraft(id)).toBeNull();
+    expect(submit).toHaveBeenCalledOnce();
+  },
+);
+
 it("keeps a newer identical draft when the original worker receipt arrives late", async () => {
   const id = "coord-worker-review";
   const original = pendingReceipt();
@@ -1289,11 +1325,13 @@ it("keeps a newer identical draft when the original worker receipt arrives late"
   expect(workerDraft(id)).toBeNull();
   fireEvent.change(composer(), { target: { value: content } });
   await act(async () => fireEvent.click(send()));
-  reopened.unmount();
+  fireEvent(window, new Event("pagehide"));
   const newer = submit.mock.calls[2]![0].request_id;
   expect(newer).not.toBe(submit.mock.calls[0]![0].request_id);
   expect(workerDraft(id)?.workerInput?.requestId).toBe(newer);
   await act(async () => original.accept());
+  expect(composer().value).toBe(content);
+  reopened.unmount();
   expect(workerDraft(id)?.workerInput?.requestId).toBe(newer);
 });
 
@@ -1501,6 +1539,71 @@ it("refreshes the coordination task and follows a run admitted after the input r
     queryKey: COORDINATION_TASKS_QUERY_KEY,
   });
 });
+
+it.each(["summary", "receipts", "manual"])(
+  "reconciles the accepted sequence after a failed %s read without resubmitting",
+  async (failure) => {
+    const id = "coord-worker-review";
+    mocks.streaming = failure === "receipts";
+    const item = task(id, false, mocks.streaming ? "running" : "succeeded");
+    item.task.latest_input_seq = 0;
+    const client = new QueryClient({
+      defaultOptions: { queries: { retryDelay: 0 } },
+    });
+    const text = "Check the numbers";
+    let posts = 0;
+    let summaries = 0;
+    let receipts = 0;
+    let offline = failure === "manual";
+    const unavailable = () => new Response(null, { status: 503 });
+    mocks.fetch.mockImplementation(async (url, init) => {
+      if (init.method === "POST") {
+        posts++;
+        return Response.json({ sequence: 2 });
+      }
+      if (url.includes("/inputs?")) {
+        receipts++;
+        if (failure === "receipts" && receipts === 1) return unavailable();
+        return Response.json([
+          { sequence: 2, content: text, source: "task_api", status: "pending" },
+        ]);
+      }
+      if (posts) {
+        summaries++;
+        if (offline || (failure === "summary" && summaries === 1))
+          return unavailable();
+        if (failure === "summary" && summaries === 2)
+          return Response.json(item);
+        item.task.latest_input_seq = 2;
+      }
+      return Response.json(item);
+    });
+    showChat(id, client);
+    await screen.findByRole("link", { name: "Back to parent conversation" });
+    fireEvent.change(composer(), { target: { value: text } });
+    const submit = mocks.streaming
+      ? screen.getByRole("button", { name: enUS.inputBox.queueMode })
+      : send();
+    await act(async () => fireEvent.click(submit));
+    if (offline) {
+      const refresh = await screen.findByRole("button", {
+        name: enUS.coordinationTasks.retry,
+      });
+      expect(summaries).toBe(3);
+      offline = false;
+      await act(async () => fireEvent.click(refresh));
+    }
+    expect((await screen.findByTestId("run-input-item")).textContent).toContain(
+      text,
+    );
+    expect(composer().value).toBe("");
+    expect(posts).toBe(1);
+    expect(receipts).toBe(failure === "receipts" ? 2 : 1);
+    expect(summaries).toBe(
+      failure === "summary" ? 3 : failure === "manual" ? 4 : 1,
+    );
+  },
+);
 
 it("discovers remote queue receipts while streaming and stops polling after completion", async () => {
   const id = "coord-worker-review";
