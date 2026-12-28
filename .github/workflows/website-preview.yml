@@ -1,0 +1,105 @@
+name: Website Preview
+run-name: "Website preview for PR #${{ inputs.pr }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number (drafts welcome)
+        type: number
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: website-preview-${{ inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    if: github.repository == 'bytedance/deer-flow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      PR: ${{ inputs.pr }}
+      IMAGE: node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
+    steps:
+      - name: Resolve the PR head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq 'select(.state == "open") | .head.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Previewing PR #$PR at $sha" >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" --silent \
+            -f context="Website Preview #$PR" -f state=pending -f description="Building preview" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/preview_website.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.head.outputs.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Only the PR checkout enters the container. Do not forward runner
+      # credentials, command files, caches or the Docker socket.
+      - name: Build the standalone site
+        timeout-minutes: 30
+        run: |
+          cp -a source "$RUNNER_TEMP/build"
+          marker=$(openssl rand -hex 24)
+          echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --mount "type=bind,src=$RUNNER_TEMP/build,dst=/work" \
+            -w /work/frontend -e HOME=/work/.preview-home "$IMAGE" bash -eu -c '
+              mkdir -p "$HOME/bin"
+              export PATH="$HOME/bin:$PATH"
+              corepack enable --install-directory "$HOME/bin"
+              corepack prepare pnpm@10.26.2 --activate
+              pnpm install --frozen-lockfile
+              make build-static
+            '
+
+      - name: Install the pinned tunnel client
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o cloudflared
+          echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  cloudflared' | sha256sum -c -
+          chmod +x cloudflared
+
+      - name: Serve the preview for up to 30 minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.head.outputs.sha }}
+        run: bash scripts/preview_website.sh
+
+      - name: Retire the preview link
+        if: always() && steps.head.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.head.outputs.sha }}
+          RESULT: ${{ job.status }}
+        run: |
+          state=success
+          description="Preview expired. Run Website Preview again to refresh."
+          if [[ "$RESULT" != success ]]; then
+            state=error
+            description="Preview $RESULT. See the workflow log."
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+            -f context="Website Preview #$PR" -f state="$state" -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

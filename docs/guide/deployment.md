@@ -514,6 +514,34 @@ locally. Writes are unavailable. To display the homepage GitHub star count, set
 Missing credentials or GitHub failures hide the count. Restart Node after
 changing the token to load the new value.
 
+### Review a website pull request
+
+A maintainer can run **Actions → Website Preview → Run workflow** on
+`main`. Enter the number of an open pull request, including a draft or a
+contribution from a fork. Review the changes before starting the build.
+The workflow runs the pull request's code and exposes the site publicly
+through a temporary Cloudflare Quick Tunnel. Use only public content.
+Treat the preview as untrusted and never enter credentials.
+
+Open **Details** on the **Website Preview** commit status in the pull request.
+During the build it points to the workflow log. After the home page, English
+and Chinese documentation and blog pass their smoke checks, it points to the
+live standalone site. The status includes the abbreviated commit SHA.
+Check the article in both languages with the language selector. The server
+has no outbound internet access, so integrations that call external services
+may be unavailable.
+
+The runner hosts the site for about 30 minutes. Cancel the run to stop it
+early. The workflow checks the pull request every 30 seconds and stops when
+it closes, merges or changes head. Run the workflow again for a new commit
+or to extend the review. A new run replaces the previous run for that pull
+request. When the preview ends, its status points back to the workflow log.
+
+The workflow uses a separate container for each build and a read-only
+container for serving. Neither receives the runner token. The trusted
+workflow on `main` uses that token to read the pull request and update
+commit statuses. No veFaaS function or deployment environment is involved.
+
 ### Official website deployment
 
 The official website, [deerflow.tech](https://deerflow.tech), is this read-only

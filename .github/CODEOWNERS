@@ -9,3 +9,4 @@
 /CODEOWNERS                @YukoOshima @WillemJiang @kevinisbest
 /docs/CODEOWNERS           @YukoOshima @WillemJiang @kevinisbest
 /scripts/deploy_website.py @YukoOshima @WillemJiang @kevinisbest
+/scripts/preview_website.sh @YukoOshima @WillemJiang @kevinisbest

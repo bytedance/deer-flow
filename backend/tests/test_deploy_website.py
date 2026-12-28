@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import urllib.error
 import zipfile
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from support.shell import require_script_bash
 from support.symlinks import symlink_or_skip
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -335,9 +337,10 @@ def _code_owners(path: str, rules: str) -> set[str] | None:
         "CODEOWNERS",
         "docs/CODEOWNERS",
         "scripts/deploy_website.py",
+        "scripts/preview_website.sh",
     ],
 )
-def test_paths_that_can_reach_the_key_belong_to_the_website_maintainers(path: str) -> None:
+def test_website_workflows_and_trusted_scripts_belong_to_the_website_maintainers(path: str) -> None:
     assert _code_owners(path, CODEOWNERS.read_text(encoding="utf-8")) == WEBSITE_MAINTAINERS
 
 
@@ -362,3 +365,71 @@ def test_a_later_broader_rule_takes_the_path_over(later_rule: str, path: str) ->
 
     assert _code_owners(path, rules) != {"@YukoOshima"}
     assert _code_owners("frontend/package.json", rules) in (None, {"@someone"})
+
+
+def test_preview_build_is_separate_from_the_trusted_workflow_and_release() -> None:
+    workflow = yaml.load(WORKFLOW.with_name("website-preview.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read", "pull-requests": "read", "statuses": "write"}
+    assert workflow["concurrency"]["cancel-in-progress"] == "true"
+    job = workflow["jobs"]["preview"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert "environment" not in job and "secrets." not in yaml.safe_dump(job)
+    resolve, trusted, source, build, install, serve, retire = job["steps"]
+    assert trusted["with"]["sparse-checkout"] == "scripts/preview_website.sh"
+    assert "ref" not in trusted["with"]
+    assert source["with"]["ref"] == serve["env"]["SHA"] == retire["env"]["SHA"] == "${{ steps.head.outputs.sha }}"
+    assert source["with"]["path"] == "source"
+    assert all(step["with"]["persist-credentials"] == "false" for step in (trusted, source))
+    assert "GH_TOKEN" not in yaml.safe_dump([build, install])
+    assert "src=$RUNNER_TEMP/build,dst=/work" in build["run"]
+    assert "pnpm install --frozen-lockfile" in build["run"] and "make build-static" in build["run"]
+    assert "state=pending" in resolve["run"] and "always()" in retire["if"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The preview runs on a Linux GitHub runner")
+@pytest.mark.parametrize("event", ["closed", "updated", "stale", "changed_during_smoke", "smoke_failure", "api_failure"])
+def test_preview_only_advertises_a_live_current_head(tmp_path: Path, event: str) -> None:
+    bash = require_script_bash()
+    script = shutil.copy(SCRIPT.with_name("preview_website.sh"), tmp_path)
+    # Change the PR head between probes, as if the author pushed during review.
+    commands = {
+        "gh": """
+if [[ $2 == */statuses/* ]]; then echo "$*" >> statuses; exit 0; fi
+echo probe >> probes
+if [[ $EVENT == api_failure ]]; then exit 1; fi
+count=$(wc -l < probes)
+if [[ $EVENT == stale || ($EVENT == changed_during_smoke && $count -eq 2) || $count -gt 2 ]]; then
+    if [[ $EVENT != closed ]]; then echo new-sha; fi
+else
+    echo "$SHA"
+fi
+""",
+        "docker": 'echo "$*" >> docker.log; if [[ $1 == inspect ]]; then echo 192.0.2.1; fi',
+        "cloudflared": "[[ -z ${GH_TOKEN:-} ]] || exit 1; echo https://test-site.trycloudflare.com; exec /bin/sleep 120",
+        "curl": """
+echo "$*" >> requests
+if [[ $* == *trycloudflare.com* ]]; then
+    if [[ $EVENT == smoke_failure ]]; then echo 503; else echo 200; fi
+fi
+""",
+        "sleep": "if [[ $1 == 1 ]]; then /bin/sleep 0.01; fi",
+    }
+    for name, body in commands.items():
+        path = tmp_path / name
+        path.write_text(f"#!{bash}\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp_path), EVENT=event, GITHUB_REPOSITORY="owner/repo", GH_TOKEN="test-token", SHA="a" * 40, PR="42", IMAGE="node")
+    result = subprocess.run([bash, script], cwd=tmp_path, env=env, timeout=10)
+    assert (result.returncode != 0) == (event in {"smoke_failure", "api_failure"})
+    docker = (tmp_path / "docker.log").read_text().splitlines()
+    assert docker[0] == "network create --internal website-preview"
+    assert "--read-only" in docker[1] and "readonly" in docker[1] and "GH_TOKEN" not in docker[1]
+    assert docker[-2:] == ["rm -f website-preview", "network rm website-preview"]
+    if event in {"closed", "updated"}:
+        status = (tmp_path / "statuses").read_text()
+        assert f"statuses/{env['SHA']}" in status and "target_url=https://test-site.trycloudflare.com" in status
+        requests = (tmp_path / "requests").read_text()
+        assert all(f"trycloudflare.com{path}" in requests for path in ("/en/docs", "/zh/docs", "/blog"))
+    else:
+        assert not (tmp_path / "statuses").exists()
