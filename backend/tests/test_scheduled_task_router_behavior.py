@@ -1763,6 +1763,29 @@ async def test_once_api_stores_explicit_instants_in_utc(http, fixed_schedule_clo
 
 
 @pytest.mark.asyncio
+async def test_duplicate_previews_long_cron_from_saved_task(http, fixed_schedule_clock):
+    path = "/api/scheduled-tasks"
+    minutes, hours, days = (",".join(map(str, values)) for values in (range(60), range(24), range(3, 29)))
+    cron = f"{minutes} {hours} {days} * *"
+    assert len(cron) > 256
+    payload = {**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": cron}}
+    created = await http.client.post(path, json=payload)
+    assert created.status_code == 200, created.text
+    source = created.json()
+    assert source["schedule_spec"]["cron"] == cron
+
+    preview = await http.client.post(f"{path}/preview-cron", json={"cron": source["schedule_spec"]["cron"], "timezone": source["timezone"], "count": 1})
+    assert preview.status_code == 200, preview.text
+    expected = preview.json()["occurrences"][0]["run_at"]
+    duplicate = await http.client.post(path, json={**payload, "title": "Copy", "schedule_spec": source["schedule_spec"], "expected_next_run_at": expected})
+    assert duplicate.status_code == 200, duplicate.text
+    copy = duplicate.json()
+    assert copy["id"] != source["id"]
+    assert copy["schedule_spec"] == source["schedule_spec"]
+    assert _when(copy) == _when(source) == datetime.fromisoformat(expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("server_zone", "hour"), [("Etc/GMT-1", 8), ("UTC", 9)])
 async def test_wall_time_preview_matches_daily_creation_and_dispatch(http, monkeypatch, server_zone, hour):
     from app.gateway import scheduled_task_validation

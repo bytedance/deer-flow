@@ -248,7 +248,7 @@ Authenticated clients with `threads:read` can call `POST /api/scheduled-tasks/pr
 
 The response contains normalized `cron`, `timezone`, the effective UTC `start_at`, and `occurrences` with UTC `run_at` and offset-bearing `local_time`. In this example the first occurrence is `2026-09-14T01:00:00Z` / `2026-09-14T09:00:00+08:00`.
 
-`count` is an integer from 1 to 10 (default 5). Omit `start_at` to use server time, or include a UTC offset. Cron expressions use the scheduler's five-field syntax (maximum 256 characters). Timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. The workspace form requests one occurrence. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution.
+`count` is an integer from 1 to 10 (default 5). Omit `start_at` to use server time, or include a UTC offset. The `cron` field uses the same five-field syntax as task creation and updates, with no separate length limit for preview. Timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. The workspace form requests one occurrence. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution.
 
 ## Upgrade Notes
 

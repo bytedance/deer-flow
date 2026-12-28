@@ -316,7 +316,7 @@ class TimePreviewRequest(BaseModel):
 
 
 class CronPreviewRequest(BaseModel):
-    cron: str = Field(min_length=1, max_length=256)
+    cron: str = Field(min_length=1)
     timezone: str = Field(min_length=1, max_length=128)
     count: int = Field(default=5, ge=1, le=10, strict=True)
     start_at: AwareDatetime | None = None
