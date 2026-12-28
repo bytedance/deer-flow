@@ -59,12 +59,18 @@ Layers are evaluated in that order and the first triggered decision wins.
 
 ## Ping-pong cycles
 
-An `A → B → A → B` alternation has no two identical consecutive calls, so the
-hash layer never accumulates a count. A cycle step is keyed by a semantic
+An `A → B → A → B` alternation can revisit the same two targets with different
+arguments. Exact repeats still accumulate in the sliding window. The cycle
+layer requires a repeating error step. A cycle step is keyed by a semantic
 signature rather than the call hash: the tool names, the normalized target
 (file path, command, or URL), and — for a result that failed — the error
 signature. Two consecutive occurrences of the same signature mean the run
 re-entered a state it already left, which is what the cycle check counts.
+
+For a step made up entirely of `read_file` calls, the target includes each
+path and its normalized line and column range. After repeated reads of line 1
+and failed edits, a first look at line 2 can break the cycle. Reordering
+parallel reads or spelling out the default first column keeps the same target.
 
 ## Jitter stagnation
 
