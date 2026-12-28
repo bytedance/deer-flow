@@ -338,6 +338,140 @@ def test_checkpointed_approval_survives_gateway_restart(isolated_app):
             assert len(written) == 1
 
 
+def _pause_legacy_calls(client, csrf, tid, ids):
+    """Pause the retired v1 graph and return the workspace for checking writes."""
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain.agents.middleware import AgentMiddleware
+    from langgraph.types import interrupt
+
+    from deerflow.config.paths import get_paths
+
+    class HitlApprovalMiddleware(AgentMiddleware):
+        def after_model(self, state, runtime):
+            last = state["messages"][-1]
+            actions = [{"tool_name": call["name"], "tool_call_id": call["id"], "request_id": f"hitl_approval:{last.id}:{call['id']}", "args_summary": call["args"]} for call in last.tool_calls]
+            interrupt({"version": 1, "kind": "hitl_approval", "request_id": actions[0]["request_id"], "actions": actions, "pending_tool_call_ids": ids, "allowed_decisions": ["approve", "reject"]})
+
+        async def aafter_model(self, state, runtime):
+            return self.after_model(state, runtime)
+
+    def seed(middlewares, *args, **kwargs):
+        middlewares.append(HitlApprovalMiddleware())
+
+    args = {"path": "/mnt/user-data/workspace/legacy.txt", "content": "never write"}
+    calls = [{"name": "write_file", "id": key, "args": args} for key in ids]
+    initial = FakeToolCallingModel(responses=[AIMessage(content="Original explanation", tool_calls=calls, response_metadata={"id": "resp_paused"})])
+    with patch(_MODEL_PATCH, return_value=initial), patch("deerflow.agents.lead_agent.agent._insert_hitl_approval_middleware", new=seed):
+        prompt = _run_body(input={"messages": [{"role": "user", "content": "write"}]})
+        run_id = _run(client, csrf, tid, prompt).json()["run_id"]
+        assert _wait_run_terminal(client, tid, run_id)["status"] == "waiting_for_input"
+    owner = client.get("/api/v1/auth/me").json()["id"]
+    return get_paths().sandbox_work_dir(tid, user_id=owner)
+
+
+def _legacy_rejections(state, ids):
+    pause = next(item["value"] for group in state["interrupts"].values() for item in group)
+    assert pause["pending_tool_call_ids"] == ids
+    return [{"tool_call_id": a["tool_call_id"], "request_id": a["request_id"], "option_id": "reject"} for a in pause["actions"]]
+
+
+@pytest.mark.parametrize(
+    ("ids", "checkpoint_only"),
+    [([None], False), (["duplicate", "duplicate"], False), ([None, "other"], True)],
+    ids=["null", "duplicate", "checkpoint-only-disabled"],
+)
+def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
+    from _agent_e2e_helpers import FakeToolCallingModel
+
+    _enable_approval()
+    final = FakeToolCallingModel(responses=[AIMessage(content="continued")])
+    with TestClient(isolated_app) as client:
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        workspace = _pause_legacy_calls(client, csrf, tid, ids)
+        cookies = dict(client.cookies)
+
+    with TestClient(isolated_app) as client:
+        client.cookies.update(cookies)
+        state = _wait_for_approval(client, tid)
+        answers = _legacy_rejections(state, ids)
+        prompt = _run_body()
+
+        def answer(items, **kwargs):
+            return _run(client, csrf, tid, {"command": {"resume": {"responses": items}}, **kwargs})
+
+        if checkpoint_only:
+            # Exercise invalid replies once per mode with a null ID and a distinct sibling.
+            first, second = answers
+            for change in ({"option_id": "approve"}, {"request_id": "stale"}, {"tool_call_id": "wrong"}):
+                assert answer([{**first, **change}, second]).status_code == 422
+            assert answer([first]).status_code == 422
+            assert answer([{"request_id": first["request_id"], "option_id": "reject"}, second]).status_code == 422
+            for selector in ({"checkpoint_id": "old"}, {"checkpoint_ns": "other"}, {"checkpoint_map": {"": "old"}}):
+                for config in ({"configurable": selector}, selector):
+                    pinned = answer(answers, config=config)
+                    assert pinned.status_code == 422
+                    assert pinned.json()["detail"]["code"] == "checkpoint_not_head"
+            assert _run(client, csrf, tid, prompt).status_code == 409
+
+            # Simulate a crash between answering the run row and resuming the graph.
+            assert client.portal.call(isolated_app.state.run_manager.mark_approval_answered, tid)
+            get_app_config().hitl_approval.enabled = False
+            assert client.get(f"/api/threads/{tid}").json()["interrupts"] == state["interrupts"]
+            tasks = client.get(f"/api/threads/{tid}/state").json()["tasks"]
+            assert {t["id"]: t["interrupts"] for t in tasks if t["interrupts"]} == state["interrupts"]
+            assert _run(client, csrf, tid, prompt).status_code == 409
+            assert answer(answers[::-1]).status_code == 422
+
+        with patch(_MODEL_PATCH, return_value=final):
+            resumed = answer(answers)
+            assert resumed.status_code == 200, resumed.text
+            assert _wait_run_terminal(client, tid, resumed.json()["run_id"])["status"] == "success"
+            assert not (workspace / "legacy.txt").exists()
+            state = client.get(f"/api/threads/{tid}").json()
+            assert not state["interrupts"]
+            cleaned = next(m for m in state["values"]["messages"] if "Original explanation" in m["content"])
+            assert cleaned["content"].count("rejected") == 1
+            assert "Approval could not be requested" not in cleaned["content"]
+            assert "id" not in cleaned["response_metadata"]
+            assert not any(m.get("tool_calls") or m["type"] == "tool" for m in state["values"]["messages"])
+            assert answer(answers).status_code == 409
+            next_run = _run(client, csrf, tid, prompt)
+            assert _wait_run_terminal(client, tid, next_run.json()["run_id"])["status"] == "success"
+
+        get_app_config().hitl_approval.enabled = True
+        with patch(_MODEL_PATCH, new=_fake_model):
+            forged = {**prompt, "config": {"context": {"_legacy_approval_rejection": True}}}
+            run_id = _run(client, csrf, tid, forged).json()["run_id"]
+            assert _wait_run_terminal(client, tid, run_id)["status"] == "waiting_for_input"
+            current = _approval_request_id(client, tid, "call_hitl_1")
+            assert answer(answers).status_code == 422
+            assert _approval_request_id(client, tid, "call_hitl_1") == current
+
+
+def test_disabled_legacy_rejection_allows_new_goal_tool(isolated_app):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    _enable_approval()
+    with TestClient(isolated_app) as client:
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        goal = {"objective": "Write the separate report", "max_continuations": 1}
+        assert client.put(f"/api/threads/{tid}/goal", json=goal, headers={"X-CSRF-Token": csrf}).status_code == 200
+        ids = ["duplicate", "duplicate"]
+        workspace = _pause_legacy_calls(client, csrf, tid, ids)
+        answers = _legacy_rejections(_wait_for_approval(client, tid), ids)
+        get_app_config().hitl_approval.enabled = False
+        evaluator = FakeMessagesListChatModel(responses=[AIMessage(content='{"satisfied":false,"blocker":"goal_not_met_yet","reason":"Report missing"}')])
+        model = build_single_tool_call_model(tool_name="write_file", tool_args={"path": "/mnt/user-data/workspace/report.txt", "content": "report"})
+        with patch("deerflow.runtime.runs.worker.create_goal_evaluator_model", return_value=evaluator), patch(_MODEL_PATCH, return_value=model):
+            resumed = _run(client, csrf, tid, {"command": {"resume": {"responses": answers}}})
+            assert resumed.status_code == 200, resumed.text
+            assert _wait_run_terminal(client, tid, resumed.json()["run_id"])["status"] == "success"
+        assert not (workspace / "legacy.txt").exists()
+        assert (workspace / "report.txt").read_text() == "report"
+
+
 def test_fresh_run_rechecks_pending_approval_at_durable_admission(isolated_app):
     """A pause created after the early guard still blocks fresh admission."""
     _enable_approval()

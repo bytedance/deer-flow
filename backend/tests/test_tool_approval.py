@@ -18,7 +18,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, Interrupt
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from support.str_replace import TEST_PATH, edit_agent, read_then_replace
 from support.str_replace import batch_file as batch_file
@@ -41,6 +41,7 @@ from test_hitl_approval_api import (  # noqa: F401
 from deerflow.agents.lead_agent.agent import _insert_hitl_approval_middleware
 from deerflow.approvals.middleware import ToolApprovalMiddleware
 from deerflow.approvals.policy import action_fingerprint, effective_outcome, resolve_mode, tool_descriptor
+from deerflow.approvals.protocol import legacy_rejection
 from deerflow.approvals.reviewer import review_operation
 from deerflow.approvals.runtime import ApprovalRuntime
 from deerflow.approvals.store import ApprovalConflict, ApprovalStore
@@ -107,7 +108,7 @@ async def test_unusable_call_ids_are_removed_before_review_or_execution(asynchro
                 {"type": "function_call", "name": call["name"], "args": call["args"]},
             ]
         )
-    initial = AIMessage(content=content, tool_calls=calls, additional_kwargs={"tool_calls": raw, "function_call": raw[0]["function"]}, response_metadata={"finish_reason": "tool_calls"})
+    initial = AIMessage(content=content, tool_calls=calls, additional_kwargs={"tool_calls": raw, "function_call": raw[0]["function"]}, response_metadata={"finish_reason": "tool_calls", "id": "resp_original"})
     reviewer = AsyncMock(return_value={"outcome": "allow", "risk": "low", "authorization": "explicit", "reason": "authorized"})
     policy = HitlApprovalConfig(enabled=True, tools=["external_write"], allow_tools=["ordinary_read"], default_mode=mode, allowed_modes=["ask", "auto", "full"])
     app = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy)
@@ -136,6 +137,7 @@ async def test_unusable_call_ids_are_removed_before_review_or_execution(asynchro
     assert "tool_calls" not in answer.additional_kwargs
     assert "function_call" not in answer.additional_kwargs
     assert answer.response_metadata["finish_reason"] == "stop"
+    assert "id" not in answer.response_metadata
     assert all(block["type"] == "text" for block in answer.content)
     visible_text = "\n".join(block["text"] for block in answer.content)
     assert "Original explanation" in visible_text
@@ -327,7 +329,22 @@ async def test_current_loop_poll_skips_checkpoint_history(monkeypatch):
     history = AsyncMock(side_effect=AssertionError("ordinary polling must not scan history"))
     monkeypatch.setattr(hitl_approval, "_pending_interrupts_from_checkpoint_history", history)
     snapshot = SimpleNamespace(tasks=(), metadata={"source": "loop"}, config={"configurable": {"checkpoint_id": "head"}})
-    assert await hitl_approval.find_pending_interrupts(SimpleNamespace(), "thread", snapshot=snapshot, accessor=SimpleNamespace(checkpointer=object()), read_config={"configurable": {"thread_id": "thread"}}) == {}
+
+    async def poll(writes=None):
+        return await hitl_approval.find_pending_interrupts(
+            SimpleNamespace(),
+            "thread",
+            state_read=SimpleNamespace(snapshot=snapshot, pending_writes_known=True, task_statuses={}, pending_writes=tuple(writes or ())),
+            accessor=SimpleNamespace(checkpointer=object()),
+            read_config={"configurable": {"thread_id": "thread"}},
+        )
+
+    assert await poll() == {}
+    action = {"request_id": "request", "tool_name": "write_file", "tool_call_id": None}
+    pause = Interrupt(value={"kind": "hitl_approval", "version": 1, "request_id": "request", "pending_tool_call_ids": [None], "actions": [action]})
+    writes = [("task", "__interrupt__", [pause])]
+    assert await poll(writes) == {"task": [pause]}
+    assert await poll([*writes, ("task", "__resume__", True)]) == {}
     history.assert_not_called()
 
 
@@ -363,6 +380,30 @@ async def test_changed_async_implementation_requires_fresh_grant():
     result = await graph(new).ainvoke({"messages": [("user", "write original")]}, config, context=context)
     assert result.get("__interrupt__") and calls == ["old"]
     await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_rejection_is_bound_to_the_exact_waiting_pause():
+    action = {"request_id": "request", "tool_name": "write_file", "tool_call_id": None, "args_summary": {"path": "original"}}
+    payload = {"kind": "hitl_approval", "version": 1, "request_id": "request", "pending_tool_call_ids": [None], "actions": [action]}
+    original = legacy_rejection(payload)
+    assert original is not None
+    for version in (True, 1.0, 2, None):
+        assert legacy_rejection({**payload, "version": version}) is None
+    assert legacy_rejection({**payload, "actions": []}) is None
+    assert legacy_rejection({**payload, "actions": [{**action, "tool_call_id": "different"}]}) is None
+
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    changed = {**payload, "actions": [{**action, "args_summary": {"path": "different"}}]}
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": changed})
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input)
+    assert await manager.mark_approval_answered("thread", expected_request_ids=original) is None
+    assert (await store.get(paused.run_id))["metadata"]["hitl_approval"] == changed
+    current = legacy_rejection(changed)
+    assert current is not None
+    assert await manager.mark_approval_answered("thread", expected_request_ids=current)
+    assert await manager.mark_approval_answered("thread", expected_request_ids=current) is None
 
 
 @pytest.mark.anyio

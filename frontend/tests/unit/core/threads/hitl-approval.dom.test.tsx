@@ -148,6 +148,67 @@ afterEach(() => {
   rs.unstubAllGlobals();
 });
 
+test("legacy resume sends the original ordered IDs and rejects any mixed batch", async () => {
+  const ids = [null, "shared", "shared"];
+  mocks.interrupt = {
+    value: {
+      ...request,
+      pending_tool_call_ids: ids,
+      actions: ids.map((id) => ({
+        ...request.actions[0],
+        tool_call_id: id,
+        request_id: `req:${id}`,
+      })),
+    },
+  };
+  const { useThreadStream } = await import("@/core/threads/hooks");
+  const rendered = renderHook(
+    () =>
+      useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId: "thread-1",
+      }),
+    { wrapper },
+  );
+  await act(async () => undefined);
+  const legacy = rendered.result.current.approvalRequests[0]!;
+  const batch = createHitlApprovalResponses(
+    legacy,
+    Object.fromEntries(
+      legacy.actions.map((action) => [action.tool_call_id, "reject"]),
+    ),
+  )!;
+  await act(async () => {
+    expect(
+      await rendered.result.current.submitHitlApproval("thread-1", legacy, [
+        { ...batch[0]!, option_id: "approve" },
+        ...batch.slice(1),
+      ]),
+    ).toBe(false);
+    expect(mocks.submit).not.toHaveBeenCalled();
+    expect(
+      await rendered.result.current.submitHitlApproval(
+        "thread-1",
+        legacy,
+        batch,
+      ),
+    ).toBe(true);
+  });
+  expect(mocks.submit.mock.calls[0]?.[1]).toMatchObject({
+    checkpoint: null,
+    command: {
+      resume: {
+        responses: ids.map((id) => ({
+          tool_call_id: id,
+          request_id: `req:${id}`,
+          option_id: "reject",
+        })),
+      },
+    },
+  });
+  expect(rendered.result.current.hasPendingApproval).toBe(false);
+});
+
 test("resume keeps paused send context, clears stale pending state, and never submits while streaming", async () => {
   const { useThreadStream } = await import("@/core/threads/hooks");
   const rendered = renderHook(

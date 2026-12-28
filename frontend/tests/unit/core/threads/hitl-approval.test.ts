@@ -70,6 +70,52 @@ describe("parseHitlApprovalRequest", () => {
 });
 
 describe("HITL approval interrupt state", () => {
+  it("preserves original legacy identities from polling through SDK resume", () => {
+    const value = {
+      ...request,
+      actions: request.actions.map((action) => ({
+        ...action,
+        tool_call_id: null,
+        request_id: "same",
+      })),
+      pending_tool_call_ids: [null, null],
+    };
+    const state = deriveHitlApprovalState({
+      liveInterrupt: { value },
+      restInterrupts: { task: [{ value }] },
+      historyLoading: false,
+      next: [],
+      answeredRequestIds: new Set(),
+    });
+    expect(state.requests).toHaveLength(1);
+    const legacy = state.requests[0]!;
+    const decisions = (option: "approve" | "reject") =>
+      Object.fromEntries(legacy.actions.map((a) => [a.tool_call_id, option]));
+    expect(
+      createHitlApprovalResponses(legacy, decisions("approve")),
+    ).toBeNull();
+    const responses = createHitlApprovalResponses(legacy, decisions("reject"))!;
+    const options = buildHitlApprovalSubmitOptions({
+      threadId: "thread",
+      settings: DEFAULT_LOCAL_SETTINGS.context,
+      responses,
+    });
+    expect(options.checkpoint).toBeNull();
+    expect(options.command.resume.responses.map((r) => r.tool_call_id)).toEqual(
+      [null, null],
+    );
+    expect(parseHitlApprovalRequest({ ...value, version: 2 })).toBeNull();
+    expect(
+      parseHitlApprovalRequest({ ...value, transport: "live", run_id: "live" }),
+    ).toBeNull();
+    expect(
+      parseHitlApprovalRequest({
+        ...value,
+        pending_tool_call_ids: [null, "other"],
+      }),
+    ).toBeNull();
+  });
+
   it("filters static breakpoints and locks the reload window by default", () => {
     expect(extractHitlApprovalRequests({ when: "breakpoint" })).toEqual([]);
     const loading = deriveHitlApprovalState({
