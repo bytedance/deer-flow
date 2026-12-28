@@ -50,13 +50,16 @@ _EGRESS_BLOCK_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 # Best-effort scrub before run content leaves for a third-party IM platform.
 # Patterns mirror the high-confidence secret detectors in skillscan.
+# Token and header boundaries use ASCII lookarounds (excluding "-") rather than
+# Unicode \b, matching pii_redaction_middleware.py so secrets glued to CJK text
+# or hyphenated suffixes still redact without matching ASCII-embedded words.
 _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{20,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_])"),
     re.compile(r"(?im)\b(token|password|passwd|api[_-]?key|secret|credential|signature)s?\b\s*[:=]\s*[\"']?([^\"'\s#]+)"),
 )
 # The patterns above only reach a value that follows a secret-like key. Two
@@ -69,15 +72,15 @@ _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 _URL_USERINFO_RE = re.compile(r"([a-zA-Z][\w+.-]*://)([^/?#\s@]+)@")
 # The value may be quoted with the scheme outside the quotes, so both
 # ``Authorization: Bearer x`` and ``Authorization: "Bearer x"`` are covered.
-_AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization\b\s*[:=]\s*)(?:[\"']?(?:(bearer|basic|token|digest)\s+)?[\"']?)([^\s\"';]+)[\"']?")
+_AUTH_HEADER_RE = re.compile(r"(?i)((?<![A-Za-z0-9_])authorization(?![A-Za-z0-9_])\s*[:=]\s*)(?:[\"']?(?:(bearer|basic|token|digest)\s+)?[\"']?)([^\s\"';]+)[\"']?")
 # ``Digest`` carries the credential as a list of ``name=value`` fields
 # (``username="…", nonce="…", response="…"``). Only the first field follows the
 # scheme, so the token rule would leave the rest visible; the whole header value
 # goes instead, the same way the cookie rule handles its pair list.
-_DIGEST_HEADER_RE = re.compile(r"(?i)(\bauthorization\b\s*[:=]\s*)(?:[\"']?digest\s+)([^\n]+)")
+_DIGEST_HEADER_RE = re.compile(r"(?i)((?<![A-Za-z0-9_])authorization(?![A-Za-z0-9_])\s*[:=]\s*)(?:[\"']?digest\s+)([^\n]+)")
 # A cookie header carries one ``name=value`` pair per ``;``-separated segment,
 # and only the first pair follows the header name, so the whole value goes.
-_COOKIE_HEADER_RE = re.compile(r"(?i)(\bcookie\b\s*[:=]\s*)([^\n]+)")
+_COOKIE_HEADER_RE = re.compile(r"(?i)((?<![A-Za-z0-9_])cookie(?![A-Za-z0-9_])\s*[:=]\s*)([^\n]+)")
 
 
 def _redact_url_userinfo(match: re.Match[str]) -> str:
