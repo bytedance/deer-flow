@@ -46,7 +46,7 @@ from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
-from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
+from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, TOOL_RESULTS_DIRNAME
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
@@ -68,6 +68,7 @@ from deerflow.runtime.context_keys import (
     CHECKPOINT_AGENT_NAME_METADATA_KEY,
     CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY,
     DEFAULT_AGENT_NAME_METADATA_VALUE,
+    LEAD_TURN_BUDGET_CONTEXT_KEY,
     MCP_BROWSER_USER_CONTEXT_KEY,
     PROJECT_CONTEXT_KEY,
     checkpoint_agent_binding_metadata,
@@ -699,6 +700,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             MCP_BROWSER_USER_CONTEXT_KEY,
             "__run_input_control",
             "__tool_approval_runtime",
+            LEAD_TURN_BUDGET_CONTEXT_KEY,
             "_hitl_disabled_resume_escape",
             THREAD_INCARNATION_CONTEXT_KEY,
             THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -1777,12 +1779,30 @@ async def run_agent(
             # (issue #5172).
             agent_result = await run_assembly(agent_factory, **agent_factory_kwargs)
             agent = _agent_graph(agent_result)
+        # The marker is only for the assembly's precedence decision; pop it
+        # before the runnable config reaches LangGraph or any continuation copy.
+        config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
+        initial_runnable_config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
+        lead_max_turns = None
         if isinstance(agent_result, LeadAgentAssembly):
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
+            # The assembly resolved precedence before building its descriptor;
+            # apply the same effective budget to the configs the graph runs with
+            # so run evidence and the runnable config agree.
+            if agent_result.recursion_limit is not None:
+                config["recursion_limit"] = agent_result.recursion_limit
+                initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
+            lead_max_turns = agent_result.max_turns
+            if lead_max_turns is not None:
+                # One turn budget per run. Each Goal continuation is a new graph
+                # invocation on the same run, so the count lives in the run's
+                # context rather than in graph state; a new run starts from zero.
+                runtime_ctx[LEAD_TURN_BUDGET_CONTEXT_KEY] = {"used": 0}
+                _install_runtime_context(config, runtime_ctx)
 
         # Assembly resolves request, agent, and authorization fallbacks. Trace the
         # model that will run, rather than the model name originally requested.
@@ -1839,6 +1859,40 @@ async def run_agent(
                     if isinstance(graph_input, dict) and incoming and all(isinstance(message, HumanMessage) for message in incoming):
                         if updates := _pending_tool_updates(rollback_point, agent):
                             graph_input = {**updates, **graph_input, "messages": [*updates["messages"], *incoming]}
+
+                # Full-mode replay selects an older checkpoint directly in the
+                # graph config instead of rewriting through the delta path, so
+                # the head snapshot above is not the state those runs start
+                # from. Use the selected checkpoint's messages as the current-
+                # run boundary; otherwise a replayed user message that reuses
+                # its client-provided ID would look pre-existing and be skipped
+                # by current-run consumers such as dynamic-context injection.
+                if mode == "full":
+                    selected_configurable = config.get("configurable")
+                    selected_checkpoint_id = selected_configurable.get("checkpoint_id") if isinstance(selected_configurable, dict) else None
+                    if isinstance(selected_checkpoint_id, str) and selected_checkpoint_id and not selected_configurable.get("checkpoint_ns") and selected_checkpoint_id != pre_run_checkpoint_id:
+                        try:
+                            selected_snapshot = await accessor.aget(
+                                {
+                                    "configurable": {
+                                        "thread_id": thread_id,
+                                        "checkpoint_ns": "",
+                                        "checkpoint_id": selected_checkpoint_id,
+                                    }
+                                }
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Could not materialize selected checkpoint %s for run %s",
+                                selected_checkpoint_id,
+                                run_id,
+                                exc_info=True,
+                            )
+                        else:
+                            selected_values = getattr(selected_snapshot, "values", None) or {}
+                            selected_messages = selected_values.get("messages") if isinstance(selected_values, dict) else None
+                            if isinstance(selected_messages, list):
+                                pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": selected_messages})
 
                 # Resuming from an older checkpoint is a fork, and a delta fork
                 # materializes the abandoned sibling's writes back into state
@@ -2213,6 +2267,7 @@ async def run_agent(
                 task_store=task_store,
                 extensions=extensions,
                 run_stop_reason=runtime.context.get("stop_reason") if isinstance(runtime.context, dict) else None,
+                turn_budget_exhausted=lead_max_turns is not None and runtime_ctx[LEAD_TURN_BUDGET_CONTEXT_KEY]["used"] >= lead_max_turns,
                 interaction_policy=resolve_run_interaction_policy(config),
                 expected_goal=scheduled_goal,
                 verdict_callback=capture_goal_verdict,
@@ -3395,6 +3450,7 @@ async def _prepare_goal_continuation_input(
     task_store: Any | None = None,
     extensions: Any | None = None,
     run_stop_reason: str | None = None,
+    turn_budget_exhausted: bool = False,
     interaction_policy: RunInteractionPolicy | None = None,
     expected_goal: GoalState | None = None,
     verdict_callback: Callable[[GoalState, GoalEvaluation, str | None], None] | None = None,
@@ -3625,6 +3681,11 @@ async def _prepare_goal_continuation_input(
     if stand_down_reason is not None or not should_continue_goal(goal, evaluation, no_progress_count=no_progress_count):
         await _persist(goal, evaluation, no_progress_count, stand_down_reason=stand_down_reason)
         return None
+
+    # A final answer can still satisfy the goal on the last turn. Only stop
+    # when another turn is needed, before charging it to the thread.
+    if turn_budget_exhausted:
+        raise GraphRecursionError("Lead Agent reached its turn budget before a goal continuation")
 
     # Built before the continuation is counted: the message is redacted under the run's
     # pii_redaction, and a redaction error fails the check as an evaluator redaction error

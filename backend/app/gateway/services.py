@@ -63,6 +63,8 @@ from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUT
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
+from deerflow.config.lead_agent_config import positive_recursion_limit
+from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
 from deerflow.coordination_runtime import COORDINATION_WORKER_CONTEXT_KEY
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.mcp_scope import (
@@ -1731,18 +1733,6 @@ def _resolve_scheduler_recursion_limit() -> int:
         return _DEFAULT_RECURSION_LIMIT
 
 
-def _clamp_recursion_limit(value: Any, max_limit: int, default_limit: int) -> int:
-    """Clamp a client-supplied ``recursion_limit`` into a safe server range.
-
-    Non-integer values (including ``bool``, an ``int`` subclass) and non-positive
-    values fall back to the configured default; valid positive integers are
-    capped at ``max_limit`` (from ``AppConfig.max_recursion_limit``).
-    """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        return default_limit
-    return min(value, max_limit)
-
-
 # Error details echo caller-supplied agent names; bound them so an oversized
 # value cannot bloat the response or any log line that records the detail.
 _MAX_ECHOED_AGENT_NAME_CHARS = 200
@@ -1799,8 +1789,20 @@ def build_run_config(
     # subagent inside ONE lead tools-node step, and subagents enforce their own
     # limit via `subagents.max_turns`. Do not conflate this budget with the
     # general-purpose subagent's max_turns.
+    #
+    # Precedence for the Lead Agent run budget:
+    #   1. a valid positive ``recursion_limit`` in the request is a raw
+    #      super-step override and is only clamped by ``max_recursion_limit``;
+    #   2. otherwise the run worker replaces this fallback with the super-step
+    #      budget resolved from ``lead_agent.max_turns`` against the assembled
+    #      middleware chain (when that turn budget is enabled);
+    #   3. otherwise this raw ``recursion_limit`` fallback applies as before.
+    # ``RECURSION_LIMIT_EXPLICIT_CONFIG_KEY`` records which case the request
+    # selected; it is overwritten below so a caller-supplied copy cannot
+    # influence the worker.
     default_recursion_limit, max_recursion_limit = _resolve_gateway_recursion_limits(app_config)
     config: dict[str, Any] = {"recursion_limit": default_recursion_limit}
+    explicit_recursion_limit: int | None = None
     if request_config:
         caller_configurable = request_config.get("configurable")
         if caller_configurable is not None and not isinstance(caller_configurable, Mapping):
@@ -1852,11 +1854,13 @@ def build_run_config(
         # super-steps (runaway LLM cost / DoS). Applied after the passthrough so
         # it overrides whatever the client sent.
         if "recursion_limit" in request_config:
-            clamped = _clamp_recursion_limit(request_config["recursion_limit"], max_recursion_limit, default_recursion_limit)
-            if clamped != request_config["recursion_limit"]:
+            requested_limit = request_config["recursion_limit"]
+            explicit_recursion_limit = positive_recursion_limit(requested_limit)
+            clamped = min(explicit_recursion_limit, max_recursion_limit) if explicit_recursion_limit is not None else default_recursion_limit
+            if clamped != requested_limit:
                 logger.warning(
                     "build_run_config: clamped client recursion_limit %r -> %d (max %d). thread_id=%s",
-                    request_config["recursion_limit"],
+                    requested_limit,
                     clamped,
                     max_recursion_limit,
                     thread_id,
@@ -1864,6 +1868,11 @@ def build_run_config(
             config["recursion_limit"] = clamped
     else:
         config["configurable"] = {"thread_id": thread_id}
+
+    # Record whether the request supplied a valid explicit recursion_limit.
+    # Written after the request passthrough so a caller-supplied copy of this
+    # internal key cannot survive admission.
+    config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] = explicit_recursion_limit is not None
 
     # Inject custom agent name when the caller specified a non-default assistant.
     # Honour an explicit agent_name in either runtime options container.

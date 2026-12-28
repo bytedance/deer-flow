@@ -37,6 +37,7 @@ class SubagentBatchRow(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "submission_key", name="uq_subagent_batches_user_submission"),
         Index("ix_subagent_batches_thread_created", "thread_id", "created_at"),
+        Index("ix_subagent_batches_claim_order", "created_at", "id"),
     )
 
 
