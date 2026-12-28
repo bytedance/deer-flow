@@ -269,3 +269,36 @@ def test_link_free_article_with_link_bearing_chrome_does_not_fall_back(monkeypat
     assert "Long enough prose" in md
     assert "[Home](https://example.com/home)" not in md
     assert "[About](https://example.com/about)" not in md
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        (
+            '<img src="images/chart.png" srcset="images/small.png 480w, images/large.png 800w" alt="Chart">',
+            '<img src="https://example.com/docs/images/chart.png" srcset="https://example.com/docs/images/small.png 480w, https://example.com/docs/images/large.png 800w" alt="Chart">',
+        ),
+        (
+            '<picture><source srcset="images/wide.webp 1200w"><img src="images/fallback.png" alt="Chart"></picture>',
+            '<picture><source srcset="https://example.com/docs/images/wide.webp 1200w"><img src="https://example.com/docs/images/fallback.png" alt="Chart"></picture>',
+        ),
+        (
+            '<img srcset="data:image/png;base64,iVBORw0KGgo= 1x, images/retina.png 2x" alt="Chart">',
+            '<img srcset="data:image/png;base64,iVBORw0KGgo= 1x, https://example.com/docs/images/retina.png 2x" alt="Chart">',
+        ),
+        # Already-absolute candidates keep their original spelling and spacing.
+        (
+            '<img srcset="https://cdn.example.com/a.png 1x,  https://cdn.example.com/b.png 2x" alt="Chart">',
+            '<img srcset="https://cdn.example.com/a.png 1x,  https://cdn.example.com/b.png 2x" alt="Chart">',
+        ),
+        # Browsers use the first duplicate attribute; later ones stay untouched.
+        (
+            '<img srcset="images/first.png 1x" srcset="images/ignored.png 2x" alt="Chart">',
+            '<img srcset="https://example.com/docs/images/first.png 1x" srcset="images/ignored.png 2x" alt="Chart">',
+        ),
+    ],
+)
+def test_rewriter_resolves_srcset_candidates(html, expected):
+    from deerflow.utils.readability import _resolve_html_urls
+
+    assert _resolve_html_urls(html, PAGE_URL) == expected
