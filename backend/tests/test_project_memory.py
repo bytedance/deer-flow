@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.persistence.base import Base
 from deerflow.persistence.postgres_schema import dsn_with_search_path
 from deerflow.persistence.projects.model import ProjectRow
@@ -309,13 +310,13 @@ def test_retirement_source_seq_beyond_sql_range_is_rejected(memory_app):
         "operation": "retire",
         "effective_on": "2024-03-01",
         "source_thread_id": "t1",
-        "source_message_seq": 2**31 - 1,
+        "source_message_seq": MAX_EVENT_SEQ,
         "source_quote": "Reports exclude tax",
     }
     path = "/api/projects/p1/memory/fact-1/lifecycle"
     with TestClient(memory_app) as client:
         at_limit = client.put(path, headers={"x-test-user": "u1"}, json=decision)
-        beyond = client.put(path, headers={"x-test-user": "u1"}, json={**decision, "source_message_seq": 2**31})
+        beyond = client.put(path, headers={"x-test-user": "u1"}, json={**decision, "source_message_seq": MAX_EVENT_SEQ + 1})
 
     assert at_limit.status_code != 422
     assert beyond.status_code == 422
