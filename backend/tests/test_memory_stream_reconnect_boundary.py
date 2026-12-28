@@ -41,6 +41,30 @@ async def test_reconnect_replays_all_successors_of_last_evicted_event(capacity):
 
 
 @pytest.mark.asyncio
+async def test_reconnect_after_multiple_wraps_preserves_order_and_gap_bounds():
+    bridge = MemoryStreamBridge(queue_maxsize=3)
+    run_id = "wrapped"
+    try:
+        await bridge.publish(run_id, "messages", 0)
+        live = bridge.subscribe(run_id)
+        observed = [await anext(live)]
+        for index in range(1, 11):
+            await bridge.publish(run_id, "messages", index)
+            observed.append(await anext(live))
+        await bridge.publish_end(run_id)
+        assert [event.data for event in observed] == list(range(11))
+        assert await anext(live) is END_SENTINEL
+
+        gap = [entry async for entry in bridge.subscribe(run_id, last_event_id=observed[6].id)]
+        assert gap == [StreamGap(observed[6].id, observed[8].id, observed[10].id)]
+        for cursor in range(7, 11):
+            replay = [entry async for entry in bridge.subscribe(run_id, last_event_id=observed[cursor].id)]
+            assert replay == [*observed[cursor + 1 :], END_SENTINEL]
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_reconnect_reports_gap_when_a_successor_was_evicted():
     bridge = MemoryStreamBridge(queue_maxsize=2)
     run_id = "incomplete-reconnect"
@@ -158,7 +182,8 @@ async def test_gateway_sse_reconnect_preserves_complete_retained_output():
             ("messages", payloads[2]),
             ("end", None),
         ]
-        assert [frame.id for frame in frames[:-1]] == [entry.id for entry in bridge._streams[record.run_id].events]
+        retained = [entry async for entry in bridge.subscribe(record.run_id)]
+        assert [frame.id for frame in frames[:-1]] == [entry.id for entry in retained[:-1]]
     finally:
         await manager.shutdown()
         await bridge.close()
