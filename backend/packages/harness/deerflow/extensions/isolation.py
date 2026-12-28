@@ -53,16 +53,13 @@ _WRAP_HOOK_PAIRS = (
     ("wrap_model_call", "awrap_model_call"),
     ("wrap_tool_call", "awrap_tool_call"),
 )
-_LIFECYCLE_HOOKS = (
-    "before_agent",
-    "abefore_agent",
-    "before_model",
-    "abefore_model",
-    "after_model",
-    "aafter_model",
-    "after_agent",
-    "aafter_agent",
+_LIFECYCLE_HOOK_PAIRS = (
+    ("before_agent", "abefore_agent"),
+    ("before_model", "abefore_model"),
+    ("after_model", "aafter_model"),
+    ("after_agent", "aafter_agent"),
 )
+_LIFECYCLE_HOOKS = tuple(hook for pair in _LIFECYCLE_HOOK_PAIRS for hook in pair)
 _JUMP_DECLARATION_ATTR = "__can_jump_to__"
 
 
@@ -126,28 +123,42 @@ def _delegate_for(hook: str):
     return _make_async_lifecycle_delegate(hook) if hook in _ASYNC_HOOKS else _make_sync_lifecycle_delegate(hook)
 
 
+def _extract_can_jump_to(inner_type: type[AgentMiddleware], hook: str) -> tuple[Any, ...] | None:
+    """Read and normalize ``__can_jump_to__`` off one lifecycle hook method."""
+    method = getattr(inner_type, hook, None)
+    raw = getattr(method, _JUMP_DECLARATION_ATTR, None)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return (raw,)
+    if isinstance(raw, (set, frozenset)):
+        return tuple(sorted(raw))
+    if isinstance(raw, Iterable):
+        return tuple(raw)
+    return None
+
+
 def _hook_can_jump_to(inner: AgentMiddleware, hooks: frozenset[str]) -> tuple[tuple[str, tuple[Any, ...]], ...]:
     """Read LangChain ``__can_jump_to__`` declarations off ``inner``'s overridden
     lifecycle hooks so conditional jump edges (e.g. ``jump_to: "end"``) survive
-    wrapping."""
+    wrapping.
+
+    LangChain's ``_get_can_jump_to()`` returns the sync hook's declaration first
+    when both sync and async variants are decorated. Combine targets across each
+    sync/async pair so async-only destinations are never dropped from the graph.
+    """
     inner_type = type(inner)
     declarations: list[tuple[str, tuple[Any, ...]]] = []
-    for hook in sorted(hooks):
-        if hook not in _LIFECYCLE_HOOKS:
+    for sync_hook, async_hook in _LIFECYCLE_HOOK_PAIRS:
+        sync_targets = _extract_can_jump_to(inner_type, sync_hook) if sync_hook in hooks else None
+        async_targets = _extract_can_jump_to(inner_type, async_hook) if async_hook in hooks else None
+        if sync_targets is None and async_targets is None:
             continue
-        method = getattr(inner_type, hook, None)
-        raw = getattr(method, _JUMP_DECLARATION_ATTR, None)
-        if raw is None:
-            continue
-        if isinstance(raw, str):
-            targets: tuple[Any, ...] = (raw,)
-        elif isinstance(raw, (set, frozenset)):
-            targets = tuple(sorted(raw))
-        elif isinstance(raw, Iterable):
-            targets = tuple(raw)
-        else:
-            continue
-        declarations.append((hook, targets))
+        combined = tuple(dict.fromkeys((*(sync_targets or ()), *(async_targets or ()))))
+        if sync_targets is not None:
+            declarations.append((sync_hook, combined))
+        if async_targets is not None:
+            declarations.append((async_hook, combined))
     return tuple(declarations)
 
 

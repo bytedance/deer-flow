@@ -937,3 +937,78 @@ def test_create_agent_failing_jumping_hook_fails_open_without_jumping():
     assert all("before_model" in err.message for err in errors)
     assert any(getattr(m, "content", "") == "pong:ok" for m in result["messages"])
     assert result["messages"][-1].content == "done"
+
+
+def test_create_agent_ainvoke_combines_differing_sync_and_async_can_jump_to_targets():
+    """Regression: LangChain's _get_can_jump_to() reads the sync hook first when
+    both sync and async variants are decorated. Combining destinations across
+    the pair ensures async-only targets (e.g. 'end' when sync declares 'tools')
+    are wired into the graph even when an after_agent node serves as exit."""
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain.agents import create_agent
+    from langchain.agents.factory import _get_can_jump_to
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.tools import tool
+
+    @tool
+    def ext_noop(text: str) -> str:
+        """No-op tool so the graph includes a tools node."""
+        return text
+
+    class _AfterAgentObserver(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.after_agent_calls = 0
+
+        async def aafter_agent(self, state, runtime):
+            self.after_agent_calls += 1
+            return None
+
+    class _DivergentJump(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.async_called = 0
+
+        @hook_config(can_jump_to=["tools"])
+        def before_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            self.async_called += 1
+            return {
+                "messages": [AIMessage(content="stopped-async-divergent")],
+                "jump_to": "end",
+            }
+
+    class _EmptySyncAsyncJump(AgentMiddleware):
+        @hook_config(can_jump_to=[])
+        def before_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return None
+
+    divergent = _DivergentJump()
+    wrapped = IsolatedMiddleware(divergent, "guard:install", lambda d: None)
+    assert getattr(type(wrapped).before_model, "__can_jump_to__", None) == ["tools", "end"]
+    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["tools", "end"]
+    assert _get_can_jump_to(wrapped, "before_model") == ["tools", "end"]
+
+    wrapped_empty_sync = IsolatedMiddleware(_EmptySyncAsyncJump(), "guard:install", lambda d: None)
+    assert _get_can_jump_to(wrapped_empty_sync, "before_model") == ["end"]
+
+    after_agent_observer = _AfterAgentObserver()
+    model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    agent = create_agent(
+        model=model,
+        tools=[ext_noop],
+        middleware=[after_agent_observer, wrapped],
+    )
+    result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
+
+    assert divergent.async_called == 1
+    assert after_agent_observer.after_agent_calls == 1
+    assert [m.content for m in result["messages"]] == ["hello", "stopped-async-divergent"]
