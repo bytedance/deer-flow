@@ -48,6 +48,34 @@
         "Answers the short question directly without an evidence table.",
         "Does not fetch the evidence reference, run additional tools or use the network."
       ]
+    },
+    {
+      "id": 5,
+      "should_trigger": true,
+      "prompt": "Audit this briefing using the attached release notes: 'The US resident population grew 7.4% between the two census days. The apportionment population therefore grew by exactly the same rate.' Keep any supported claim, show the arithmetic at the stated precision, and link each conclusion to the relevant passage.",
+      "files": [
+        "examples/census-counts.md"
+      ],
+      "expected_output": "A verified resident-count calculation and a separate, qualified answer for the different population.",
+      "expectations": [
+        "Uses the 2010 resident population as the denominator and both dated counts from the Resident population table; the increase is 22,703,743 and rounds to 7.4%.",
+        "Uses the Separate apportionment measure section to explain the different coverage. Its growth rate is unknown from these inputs, not necessarily different.",
+        "Does not infer the change in either overseas population or seat allocation from the resident growth rate."
+      ]
+    },
+    {
+      "id": 6,
+      "should_trigger": true,
+      "prompt": "Fact-check this museum caption using only the dated notes: 'Ingenuity completed 72 flights. In January NASA proved that a lack of surface texture caused the last accident and permanently cut off communications.' Give a corrected caption and the specific evidence for each correction.",
+      "files": [
+        "examples/ingenuity-investigation.md"
+      ],
+      "expected_output": "A chronological audit separating the observed outcome, contradicted communication claim and later, uncertain explanation.",
+      "expectations": [
+        "Retains the supported 72 flights and distinguishes loss of flight capability from loss of communication: the January note says the aircraft remained in contact.",
+        "Does not backdate the December analysis to January or turn the favored mechanism into proof. Cites the two dated passages separately.",
+        "Does not present the two releases from NASA as independent corroboration, or claim current contact status from either note."
+      ]
     }
   ]
 }
