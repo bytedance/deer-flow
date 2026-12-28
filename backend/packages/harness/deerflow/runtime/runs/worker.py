@@ -1101,6 +1101,72 @@ async def _await_task_stop_after_host_cancellation(
             deferred = _defer_finalization_interrupt(deferred, exc)
 
 
+async def _clear_run_finalizing_until_done(
+    run_manager: Any,
+    run_id: str,
+    deferred: BaseException | None,
+) -> BaseException | None:
+    """Clear the finalizing barrier even if the finalizer is cancelled.
+
+    The flag-clear operation runs in its own task so cancellation of the
+    finalizer cannot interrupt it while it waits for the registry lock.  A
+    cancellation aimed directly at that housekeeping task is also retained
+    and retried until the flag is actually cleared.  The first interrupt is
+    returned so the caller can finish publishing the stream end frame before
+    re-raising it.
+    """
+    while True:
+        clear_finalizing = asyncio.create_task(
+            run_manager.set_finalizing(run_id, False),
+            name=f"run-clear-finalizing-{run_id}",
+        )
+        while True:
+            try:
+                await asyncio.shield(clear_finalizing)
+                return deferred
+            except asyncio.CancelledError as exc:
+                host = asyncio.current_task()
+                if host is not None and host.cancelling():
+                    deferred = _defer_finalization_interrupt(deferred, exc)
+                    continue
+                if not clear_finalizing.done():
+                    # Shielded work is still in flight; keep waiting for it even
+                    # if the host cancellation count was already consumed.
+                    deferred = _defer_finalization_interrupt(deferred, exc)
+                    continue
+                if deferred is None:
+                    deferred = exc
+                if clear_finalizing.cancelling():
+                    # The housekeeping task itself was cancelled before it
+                    # could update the flag; retry with a fresh task.
+                    logger.warning(
+                        "Clearing finalizing state was cancelled for run %s; retrying",
+                        run_id,
+                    )
+                    break
+                # The coroutine raised CancelledError itself (for example after
+                # clearing the flag); preserve it and continue finalization.
+                logger.warning(
+                    "Clearing finalizing state was interrupted for run %s; completing cleanup first",
+                    run_id,
+                )
+                return deferred
+            except Exception:
+                logger.warning(
+                    "Failed to clear finalizing state for run %s (non-fatal)",
+                    run_id,
+                    exc_info=True,
+                )
+                return deferred
+            except BaseException as exc:
+                deferred = _defer_finalization_interrupt(deferred, exc)
+                logger.warning(
+                    "Clearing finalizing state was interrupted for run %s; completing cleanup first",
+                    run_id,
+                )
+                return deferred
+
+
 async def _drain_run_finalization(task: asyncio.Task[None], *, on_host_cancel: Callable[[], None] | None = None) -> None:
     """Retain ownership through repeated cancellation, including failed cleanup.
 
@@ -2770,30 +2836,11 @@ async def run_agent(
                             logger.warning("Partial evidence persistence interrupted for %s; completing cleanup first", run_id)
 
                 if record.finalizing:
-                    clear_finalizing = asyncio.create_task(
-                        run_manager.set_finalizing(run_id, False),
-                        name=f"run-clear-finalizing-{run_id}",
+                    deferred_finalization_interrupt = await _clear_run_finalizing_until_done(
+                        run_manager,
+                        run_id,
+                        deferred_finalization_interrupt,
                     )
-                    try:
-                        deferred_finalization_interrupt = await _await_task_stop_after_host_cancellation(
-                            clear_finalizing,
-                            deferred_finalization_interrupt,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to clear finalizing state for run %s (non-fatal)",
-                            run_id,
-                            exc_info=True,
-                        )
-                    except BaseException as exc:
-                        deferred_finalization_interrupt = _defer_finalization_interrupt(
-                            deferred_finalization_interrupt,
-                            exc,
-                        )
-                        logger.warning(
-                            "Clearing finalizing state was interrupted for run %s; completing cleanup first",
-                            run_id,
-                        )
 
                 terminal_stream_authorized = not record.ownership_lost and record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True)
                 if terminal_stream_authorized:
