@@ -315,6 +315,49 @@ def test_wait_policy_preserves_the_legacy_soft_cap(monkeypatch: pytest.MonkeyPat
         provider.shutdown()
 
 
+@pytest.mark.parametrize(("elapsed", "expected_evictions"), [(59, 1), (60, 0)])
+def test_wait_policy_counts_failed_eviction_until_remote_expiry(monkeypatch: pytest.MonkeyPatch, elapsed: int, expected_evictions: int) -> None:
+    now = 100.0
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now))
+    provider, sdk = _install(monkeypatch, config={"replicas": 2, "overflow_policy": "wait", "sandbox_timeout": 60})
+    try:
+        provider.release(provider.acquire("first"))
+        provider.acquire("busy")
+        sdk.remotes[0].destroy_error = RuntimeError("synthetic deletion timeout")
+        replacement = provider.acquire("replacement")
+        assert sdk.remotes[0].destroy_calls == 1
+
+        # Leave one warm remote beside the unconfirmed deletion. Only after
+        # expiry can another thread start without evicting the warm remote.
+        provider.delete_thread_storage("busy", user_id=None)
+        provider.release(replacement)
+        now += elapsed
+        provider.acquire("next")
+        assert sdk.remotes[2].destroy_calls == expected_evictions
+    finally:
+        provider.shutdown()
+
+
+def test_wait_policy_keeps_a_failed_eviction_when_the_same_thread_is_evicted_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[str] = []
+    manager = types.SimpleNamespace(kill_sandbox=killed.append, close=lambda: None)
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._import_manager", lambda: (types.SimpleNamespace(create=lambda config: manager), object))
+    provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "wait", "sandbox_timeout": 0})
+    try:
+        provider.release(provider.acquire("first"))
+        sdk.remotes[0].destroy_error = RuntimeError("synthetic deletion timeout")
+        provider.release(provider.acquire("other"))
+        provider.release(provider.acquire("first"))
+        provider.acquire("last")
+
+        assert [remote.destroy_calls for remote in sdk.remotes] == [1, 1, 1, 0]
+        # Deleting the new remote for "first" cannot settle the original timeout.
+        assert provider._replica_count() == (1, 2)
+    finally:
+        provider.shutdown()
+    assert killed == [sdk.remotes[0].id]
+
+
 def test_reject_policy_enforces_capacity_and_transfers_warm_slots(monkeypatch: pytest.MonkeyPatch) -> None:
     provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject"})
     try:
@@ -472,20 +515,26 @@ def test_reject_policy_counts_an_idle_sandbox_until_its_deletion_finishes(monkey
 
 
 def test_reject_policy_refuses_a_replacement_when_eviction_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject"})
+    provider, sdk = _install(monkeypatch, config={"replicas": 2, "overflow_policy": "reject"})
     try:
+        provider.acquire("busy")
         provider.release(provider.acquire("thread-1"))
-
-        def failing_destroy() -> None:
-            raise RuntimeError("synthetic deletion timeout")
-
-        sdk.remotes[0].destroy = failing_destroy
+        sdk.remotes[1].destroy_error = RuntimeError("synthetic deletion timeout")
         for thread_id in ("thread-2", "thread-3"):
             with pytest.raises(SandboxCapacityExceededError) as caught:
                 provider.acquire(thread_id)
             assert caught.value.details["transitioning"] == 1
-        assert len(sdk.create_calls) == 1
+        assert len(sdk.create_calls) == 2
         assert provider._reserved_creates == set()
+
+        # A free slot permits another remote for thread-1, but its successful
+        # eviction must not release the slot held by the original remote.
+        provider.delete_thread_storage("busy", user_id=None)
+        provider.release(provider.acquire("thread-1"))
+        provider.acquire("thread-2")
+        with pytest.raises(SandboxCapacityExceededError) as caught:
+            provider.acquire("thread-3")
+        assert caught.value.details["transitioning"] == 1
     finally:
         provider.shutdown()
 

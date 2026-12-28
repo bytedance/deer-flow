@@ -398,31 +398,33 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         super()._start_idle_checker()
 
     def _active_count_locked(self) -> int:
-        return len(self._sandboxes)
+        # A remote still consumes a slot until deletion is confirmed or its lifetime ends.
+        return len(self._sandboxes) + self._retiring_count_locked()
+
+    def _pop_warm_for_retirement_locked(self, sandbox_id: str) -> tuple[str, OpenSandboxSandbox]:
+        # A thread can acquire another remote while the previous one is still retiring.
+        _, entry = super()._pop_warm_for_retirement_locked(sandbox_id)
+        return self._mark_retiring_locked(entry), entry
 
     def _destroy_warm_entry(self, sandbox_id: str, entry: OpenSandboxSandbox, *, reason: str) -> None:
         self._retire(sandbox_id, entry, reason=reason)
 
-    def _warm_entries_retiring_locked(self, sandbox_ids: list[str]) -> None:
-        for sandbox_id in sandbox_ids:
-            self._retiring[sandbox_id] = None
-
-    def _retire(self, sandbox_id: str, sandbox: OpenSandboxSandbox, *, reason: str) -> bool:
+    def _retire(self, retiring_key: str, sandbox: OpenSandboxSandbox, *, reason: str) -> bool:
         """Destroy a remote that left the warm pool; it stays counted until deletion is confirmed."""
         try:
             sandbox.destroy()
         except Exception as exc:
             lifetime = self._config["sandbox_timeout"]
             with self._lock:
-                if sandbox_id in self._retiring:
-                    self._retiring[sandbox_id] = None if lifetime is None else time.monotonic() + lifetime
-            if lifetime is None:
-                logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until the Gateway restarts", sandbox.id, reason, exc)
-            else:
-                logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until its server-side lifetime ends", sandbox.id, reason, exc)
+                if retiring_key in self._retiring:
+                    self._retiring[retiring_key] = None if lifetime is None else time.monotonic() + lifetime
+                    # The SDK client is closed even on failure. Retry by remote ID on thread deletion or shutdown.
+                    self._pending_deletions.setdefault(sandbox.id, {})[retiring_key] = sandbox.remote_id
+            fallback = "the Gateway restarts" if lifetime is None else "its server-side lifetime ends"
+            logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until deletion is confirmed or %s", sandbox.id, reason, exc, fallback)
             return False
         with self._lock:
-            self._retiring.pop(sandbox_id, None)
+            self._retiring.pop(retiring_key, None)
         return True
 
     def _mark_retiring_locked(self, sandbox: OpenSandboxSandbox) -> str:
@@ -629,10 +631,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 if total >= replicas:
                     if not self._warm_pool:
                         raise self._capacity_error_locked(replicas, retiring)
-                    warm_id, (warm, _) = min(self._warm_pool.items(), key=lambda item: item[1][1])
-                    self._warm_pool.pop(warm_id)
-                    self._retiring[warm_id] = None
-                    evicted = (warm_id, warm)
+                    warm_id = min(self._warm_pool, key=lambda key: self._warm_pool[key][1])
+                    evicted = self._pop_warm_for_retirement_locked(warm_id)
                 self._reserved_creates.add(sandbox_id)
             if evicted is not None and not self._retire(evicted[0], evicted[1], reason="replica_enforcement"):
                 # The evicted remote may still hold its slot: never create a replacement beside it.
@@ -968,11 +968,10 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         sandbox = warm_entry[0]
         if not sandbox.ping():
             with self._lock:
-                removed = self._warm_pool.pop(sandbox_id, None)
-                if removed is not None:
-                    self._retiring[sandbox_id] = None
-            if removed is not None:
-                self._destroy_warm_entry(sandbox_id, removed[0], reason="health_check_failed")
+                if self._warm_pool.get(sandbox_id) is not warm_entry:
+                    return None
+                retiring_key, removed = self._pop_warm_for_retirement_locked(sandbox_id)
+            self._destroy_warm_entry(retiring_key, removed, reason="health_check_failed")
             return None
         with self._lock:
             removed = self._warm_pool.pop(sandbox_id, None)
