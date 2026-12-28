@@ -50,9 +50,16 @@ def resolve_ownership_config(config: SandboxOwnershipConfig | None, *, stream_br
         return config
 
     if stream_bridge is not None and stream_bridge.type == "redis":
-        redis_url = stream_bridge.redis_url or os.getenv(_ENV_OWNERSHIP_REDIS_URL) or os.getenv(_ENV_STREAM_BRIDGE_REDIS_URL)
         logger.info("Sandbox ownership: redis inferred from stream_bridge.type (multi-instance deployment)")
-        return SandboxOwnershipConfig(type="redis", redis_url=redis_url)
+        # Do not send a dedicated ownership endpoint's credentials to bridge seeds.
+        if not stream_bridge.redis_url and (ownership_url := os.getenv(_ENV_OWNERSHIP_REDIS_URL)):
+            return SandboxOwnershipConfig(type="redis", redis_url=ownership_url)
+        return SandboxOwnershipConfig(
+            type="redis",
+            redis_url=stream_bridge.redis_url or os.getenv(_ENV_STREAM_BRIDGE_REDIS_URL),
+            redis_mode=stream_bridge.redis_mode,
+            redis_cluster_nodes=stream_bridge.redis_cluster_nodes,
+        )
 
     redis_url = os.getenv(_ENV_OWNERSHIP_REDIS_URL) or os.getenv(_ENV_STREAM_BRIDGE_REDIS_URL)
     if redis_url:

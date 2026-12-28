@@ -1050,7 +1050,7 @@ Notes:
 - Set `multi_instance: true` (or export `DEER_FLOW_MULTI_INSTANCE=1`, which lets deploy tooling such as a Helm chart set it from its replica count) on every instance that shares one database. Startup then enforces the same prerequisites as `GATEWAY_WORKERS > 1`: `database.backend: postgres`, `run_events.backend: db`, `run_ownership.heartbeat_enabled: true`, and a Redis stream bridge (`stream_bridge.type: redis` or `DEER_FLOW_STREAM_BRIDGE_REDIS_URL`). It refuses an explicit `sandbox.ownership.type: memory`, process-local browser tools, and `scheduler.enabled: true` without `scheduler.multi_instance: true`.
 - With PostgreSQL run heartbeats, use the unified `database` settings for checkpoints. A legacy `checkpointer` override must use the same PostgreSQL URL and schema. The Gateway checks this before it opens the database.
 - `DEER_FLOW_MULTI_INSTANCE` treats blank, `0`, `false`, `no` and `off` as "not declared"; any other value declares a multi-instance deployment, so a typo fails closed.
-- `GET /health/ready` pings the Redis stream bridge on every probe and answers 503 (`stream_bridge: unreachable`) while Redis is down, so the orchestrator drains that instance instead of routing it runs it cannot publish or stream; the memory bridge reports `not_configured`. When `sandbox.provisioner_url` is set, the body also carries the provisioner's `/health` verdict (`provisioner: ok|unreachable`), which never changes the status code because every instance shares one provisioner. That probe follows the sandbox clients' proxy policy: loopback, private, link-local and cluster-local provisioner addresses bypass `HTTP_PROXY`, external hosts keep the environment's proxy settings.
+- `GET /health/ready` checks the Redis stream bridge on every probe and answers 503 (`stream_bridge: unreachable`) while Redis is down, so the orchestrator drains that instance instead of routing it runs it cannot publish or stream; the memory bridge reports `not_configured`. When `sandbox.provisioner_url` is set, the body also carries the provisioner's `/health` verdict (`provisioner: ok|unreachable`), which never changes the status code because every instance shares one provisioner. That probe follows the sandbox clients' proxy policy: loopback, private, link-local and cluster-local provisioner addresses bypass `HTTP_PROXY`, external hosts keep the environment's proxy settings.
 - `stream_bridge.legacy_end_scan_enabled` defaults to `true` for Redis: when the tail is not END, END publication scans all retained entries, including a normal run's first END. Cost grows with the retained entry count and total payload bytes inside atomic Lua, blocking other Redis clients; `queue_maxsize` bounds entries, not bytes. Stop every old writer and expire or remove every legacy replay buffer before setting this to `false` on all Gateways and restarting them. With `stream_ttl_seconds: 0`, remove those buffers explicitly. Disabled mode detects END only at the tail, so both data and END checks have constant cost relative to retained history; it cannot deduplicate an old mid-stream END. No performance ceiling is implied by the default entry cap.
 - `stream_bridge.producer_lease_recovery_enabled` is a restart-required activation gate for recovering a terminal Redis stream whose producer died before publishing END. Keep it `false` during the binary rollout: upgraded writers already publish producer markers, while old writers do not. After every old Gateway has stopped and its runs have drained, set it to `true` on every instance and restart them together. Enabling it while an old worker may still finalize a run can make a new consumer mistake that untracked legacy producer for completed history.
 - The declaration also drives the `agent_storage.backend: file` divergence warning, the inbound webhook dedupe warning, the `auth.local.throttle_storage: memory` warning, and the WeChat QR-login guard, which otherwise only look at the worker count.
@@ -1060,6 +1060,26 @@ Notes:
 - A declared multi-instance deployment that enables a feature storing credentials (`channel_connections.enabled: true`, or an enabled MCP server whose `oauth.grant_type` is `refresh_token`) also needs one shared `DEER_FLOW_CREDENTIALS_KEY`; see [Credentials encryption key](#credentials-encryption-key-deer_flow_credentials_key).
 - IM channels: the gate refuses `channels.leader_lease.enabled: false` while a provider other than GitHub is enabled (under `channels.*`, or connectable from the web UI through `channel_connections.<provider>.enabled`), because every instance would otherwise open the platform connection with the same bot credentials. With `auto` (the default) or `true` the instances share each provider's connection through the `channel_leases` table; see [IM channel leader lease](#im-channel-leader-lease-channelsleader_lease).
 - Restart-required: the gate runs once at startup. Restart all Gateway instances together after changing it.
+
+#### Redis Cluster for the stream bridge
+
+Use this configuration on every Gateway when the Redis endpoint is a native
+cluster. A standalone Redis server or a proxy that routes keys itself needs
+no change.
+
+```yaml
+stream_bridge:
+  type: redis
+  redis_mode: cluster
+  redis_url: rediss://redis-a:6379/0
+  redis_cluster_nodes: ["redis-b:6379", "redis-c:6379"]  # optional additional seeds
+```
+
+- Supply a `redis://` or `rediss://` seed URL in YAML, `DEER_FLOW_STREAM_BRIDGE_REDIS_URL`, or `REDIS_URL` (in that order). Cluster mode supports database 0 only. Additional seeds use `host:port` or `[IPv6]:port` and share the seed URL's credentials and TLS settings. Every Gateway must be able to reach the addresses advertised by the cluster. `max_connections` applies per node.
+- Grant `CLUSTER INFO` on every primary. The Gateway checks all primaries concurrently within the two-second readiness probe deadline. An unreachable primary or a failed cluster state makes `GET /health/ready` return 503. Discovery uses short seed timeouts so a stalled seed can be skipped. Blocking stream reads keep their configured heartbeat interval.
+- The bridge follows `ASK` and `MOVED` redirects. Allow `ASKING` on importing nodes during slot migration. Redis can temporarily reject a multi-key operation during resharding until the keys are on the same primary. If a connection fails after an append, the event may already be stored. The cluster client surfaces the error without automatically replaying the write.
+- When sandbox ownership is inferred from the bridge endpoint, it inherits the cluster topology. Configure `sandbox.ownership` explicitly to use a different backend.
+- **Switching modes:** drain active runs and allow old replay windows to expire before restarting all Gateways together. Standalone mode (the default) keeps `deerflow:stream_bridge:<run_id>`. Cluster mode uses `deerflow:stream_bridge:{<run_id>}` so the stream and both producer keys share one hash slot. Modes cannot replay or clean up each other's keys. If TTL is disabled, clean up old buffers explicitly.
 
 #### Local two-Gateway harness
 

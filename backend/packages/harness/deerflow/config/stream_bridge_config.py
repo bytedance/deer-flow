@@ -2,9 +2,10 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 
 from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config.redis_config import RedisTopologyConfig
 
 StreamBridgeType = Literal["memory", "redis"]
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -12,7 +13,7 @@ MAX_HEARTBEAT_INTERVAL_SECONDS = 86_400.0
 MAX_RECOVERED_STREAM_CLEANUP_DELAY_SECONDS = 86_400.0
 
 
-class StreamBridgeConfig(BaseModel):
+class StreamBridgeConfig(RedisTopologyConfig):
     """Configuration for the stream bridge that connects agent workers to SSE endpoints."""
 
     type: StreamBridgeType = Field(
@@ -21,7 +22,7 @@ class StreamBridgeConfig(BaseModel):
     )
     redis_url: str | None = Field(
         default=None,
-        description="Redis URL for the redis stream bridge type. If omitted, DEER_FLOW_STREAM_BRIDGE_REDIS_URL, REDIS_URL, or redis://localhost:6379/0 is used.",
+        description="Redis endpoint or cluster seed. Falls back to DEER_FLOW_STREAM_BRIDGE_REDIS_URL, then REDIS_URL. Standalone also defaults to redis://localhost:6379/0.",
     )
     queue_maxsize: int = Field(
         default=256,
@@ -38,7 +39,7 @@ class StreamBridgeConfig(BaseModel):
     max_connections: int | None = Field(
         default=None,
         description=(
-            "Max Redis connections in the pool for the redis stream bridge. Each live SSE "
+            "Max Redis connections per pool (per node in cluster mode). Each live SSE "
             "client holds one connection blocked in XREAD ... BLOCK for up to the configured "
             "heartbeat_interval_seconds, so hundreds of concurrent clients open hundreds of "
             "connections. Leave unset for redis-py's default (effectively unbounded), or set a "

@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import uuid
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import anyio
 import httpx
@@ -130,12 +133,18 @@ class _MissingThenTailBridge(_TailAfterExpiredHeartbeatBridge):
 
 @pytest.fixture
 async def cleanup_bridge(request):
-    real = request.param == "redis"
+    cluster = request.param.startswith("cluster")
+    url = os.environ["TEST_REDIS_CLUSTER_URL"] if cluster else REDIS_TEST_URL
+    if request.param.endswith("-resp3"):
+        seed = urlsplit(url)
+        options = dict(parse_qsl(seed.query, keep_blank_values=True))
+        url = seed._replace(query=urlencode({**options, "protocol": 3})).geturl()
     bridge = RedisStreamBridge(
-        redis_url=REDIS_TEST_URL if real else "redis://fake",
-        key_prefix="test-cleanup-gap",
+        redis_url=url,
+        cluster_nodes=[] if cluster else None,
+        key_prefix=f"test-cleanup-gap:{uuid.uuid4().hex}",
         heartbeat_interval=0.01,
-        client=None if real else _FakeRedis(),
+        client=_FakeRedis() if request.param == "fake" else None,
     )
     try:
         yield bridge
@@ -144,7 +153,17 @@ async def cleanup_bridge(request):
         await bridge.close()
 
 
-BACKENDS = ["fake", pytest.param("redis", marks=[pytest.mark.integration, requires_redis])]
+requires_cluster = pytest.mark.skipif(not os.getenv("TEST_REDIS_CLUSTER_URL"), reason="TEST_REDIS_CLUSTER_URL is unset")
+BACKENDS = [
+    "fake",
+    pytest.param("redis", marks=[pytest.mark.integration, requires_redis]),
+    pytest.param("cluster", marks=[pytest.mark.integration, requires_cluster]),
+]
+WAKEUP_BACKENDS = [
+    *BACKENDS,
+    pytest.param("redis-resp3", marks=[pytest.mark.integration, requires_redis]),
+    pytest.param("cluster-resp3", marks=[pytest.mark.integration, requires_cluster]),
+]
 
 
 @pytest.mark.anyio
@@ -178,7 +197,7 @@ async def test_deleted_observed_stream_reports_gap(cleanup_bridge, consumed):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("cleanup_bridge", WAKEUP_BACKENDS, indirect=True)
 async def test_unpublished_stream_still_waits_for_its_producer(cleanup_bridge):
     bridge = cleanup_bridge
     stream = bridge.subscribe("cleanup-gap")
@@ -195,7 +214,7 @@ async def test_unpublished_stream_still_waits_for_its_producer(cleanup_bridge):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("cleanup_bridge", WAKEUP_BACKENDS, indirect=True)
 async def test_deleted_stream_after_initial_wakeup_reports_gap(cleanup_bridge):
     bridge = cleanup_bridge
     delayed = _DelayedBlockingReadRedis(bridge._redis)

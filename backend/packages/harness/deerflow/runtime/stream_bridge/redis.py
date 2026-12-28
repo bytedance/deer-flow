@@ -8,14 +8,18 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator, Mapping
-from contextvars import Context
+from contextlib import AsyncExitStack
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
 try:
     from redis.asyncio import Redis
-    from redis.exceptions import RedisError, ResponseError
+    from redis.asyncio.cluster import ClusterNode, RedisCluster
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
+    from redis.exceptions import RedisClusterException, RedisError, ResponseError
 except ImportError:  # pragma: no cover - only hit when the optional extra is missing
     # ``redis`` is an optional extra (mirrors the ``postgres``/asyncpg path in
     # persistence/engine.py). This module is imported lazily from
@@ -30,6 +34,7 @@ except ImportError:  # pragma: no cover - only hit when the optional extra is mi
         "Or switch to stream_bridge.type: memory in config.yaml for single-process deployment."
     ) from None
 
+from ...config.redis_config import parse_cluster_node, validate_cluster_redis_url
 from ...utils.file_io import await_drained
 from ..keyed_lock import AsyncKeyedLockTable
 from .base import DEFAULT_HEARTBEAT_INTERVAL_SECONDS, END_SENTINEL, HEARTBEAT_SENTINEL, StreamBridge, StreamEvent, StreamGap, StreamItem, StreamProducerLeaseState
@@ -62,6 +67,14 @@ _PRODUCER_LEASE_START_TIMEOUT_SECONDS = 5.0
 _PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS = 5.0
 _PRODUCER_LEASE_RELEASE_RETRY_SECONDS = 0.05
 _PRODUCER_TRACKING_MIN_TTL_SECONDS = _PRODUCER_LEASE_SECONDS * 4
+# Async cluster pipelines cannot reliably transact XREAD across redis-py versions.
+# Keep the bounds and the non-blocking read in one operation on the stream's primary.
+_RETAINED_SNAPSHOT_SCRIPT = """
+local first = redis.call("xrange", KEYS[1], "-", "+", "COUNT", 1)
+local last = redis.call("xrevrange", KEYS[1], "+", "-", "COUNT", 1)
+local rows = redis.call("xread", "COUNT", ARGV[2], "STREAMS", KEYS[1], ARGV[1])
+return {first, last, rows or {}}
+"""
 _COMPARE_DELETE_SCRIPT = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
@@ -177,6 +190,59 @@ class _ProducerLease:
     discard_tracking_requested: bool = False
 
 
+def _parse_lua_entries(entries: list[Any]) -> list[Any]:
+    """EVAL returns flat field/value pairs instead of redis-py's stream mappings."""
+    return [(entry_id, dict(zip(fields[::2], fields[1::2], strict=True))) for entry_id, fields in entries]
+
+
+def _normalise_xread(response: list[Any] | Mapping[Any, list[Any]]) -> list[Any]:
+    """redis-py returns stream/batch pairs for RESP2 and a map of streams to batches for RESP3."""
+    if isinstance(response, Mapping):
+        return [(name, entries) for name, batches in response.items() for entries in batches]
+    return response
+
+
+class _StreamRedisCluster(RedisCluster):
+    """Keep ASKING and its command on one socket during slot migration."""
+
+    # redis-py 5 uses a separate cluster retry loop, independent of Retry.
+    # Do not retry a command that may already have committed an XADD.
+    ERRORS_ALLOW_RETRY = ()
+
+    # redis-py looks up the ASK target by name, then sends ASKING and the
+    # command separately. A shared pool can put them on different sockets.
+    # Scope the importing node to this command, even after a MOVED redirect.
+    _redirects: ContextVar[AsyncExitStack | None] = ContextVar("stream_redis_redirects", default=None)
+
+    def get_node(self, host: str | None = None, port: int | None = None, node_name: str | None = None) -> ClusterNode | None:
+        pool = super().get_node(host=host, port=port, node_name=node_name)
+        redirects = self._redirects.get()
+        if node_name is None or redirects is None:
+            return pool
+
+        host, raw_port = node_name.rsplit(":", 1)
+        target = ClusterNode(host, int(raw_port), **self.get_connection_kwargs())
+        if pool is not None and hasattr(pool, "release"):
+            # Lend the command-local node one socket from the real pool, so
+            # cancellation of XREAD BLOCK cannot strand a connection there.
+            connection = pool.acquire_connection()
+            redirects.callback(pool.release, connection)
+            target.release(connection)
+        else:
+            # The importing node can be new to the slot map. redis-py 5 also
+            # lacks a public release method. Use a short-lived node in either case.
+            redirects.push_async_callback(target.disconnect)
+        return target
+
+    async def _execute_command(self, target_node: ClusterNode, *args: Any, **kwargs: Any) -> Any:
+        async with AsyncExitStack() as redirects:
+            token = self._redirects.set(redirects)
+            try:
+                return await super()._execute_command(target_node, *args, **kwargs)
+            finally:
+                self._redirects.reset(token)
+
+
 class RedisStreamBridge(StreamBridge):
     """Per-run stream bridge backed by Redis Streams.
 
@@ -199,7 +265,8 @@ class RedisStreamBridge(StreamBridge):
         stream_ttl_seconds: int | None = 86400,
         producer_lease_recovery_enabled: bool = False,
         legacy_end_scan_enabled: bool = True,
-        client: Redis | None = None,
+        cluster_nodes: list[str] | None = None,
+        client: Redis | RedisCluster | None = None,
     ) -> None:
         super().__init__(heartbeat_interval=heartbeat_interval)
         self._redis_url = redis_url
@@ -213,7 +280,26 @@ class RedisStreamBridge(StreamBridge):
         # Each live SSE subscriber holds one pooled connection blocked in
         # ``XREAD ... BLOCK`` for up to ``heartbeat_interval``. ``max_connections``
         # caps that pool; ``None`` keeps redis-py's effectively-unbounded default.
-        self._redis = client if client is not None else Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
+        self._cluster = cluster_nodes is not None or isinstance(client, RedisCluster)
+        if client is not None:
+            self._redis = client
+        elif cluster_nodes is not None:
+            validate_cluster_redis_url(redis_url)  # The effective seed may come from the environment.
+            seeds = [ClusterNode(*parse_cluster_node(node)) for node in cluster_nodes]
+            options = {"max_connections": max_connections} if max_connections is not None else {}
+            # A lost EVAL reply may hide a committed XADD *. Transport retries
+            # would duplicate that delta. Explicit Redis redirects remain safe.
+            self._redis = _StreamRedisCluster.from_url(redis_url, startup_nodes=seeds, decode_responses=True, retry=Retry(NoBackoff(), 0), **options)
+            # Discovery tries seeds serially. Reserve time for the healthy
+            # seed and primary probes within the Gateway's two-second budget.
+            # Only seed pools have a short read timeout. Data pools may block
+            # in XREAD for a full heartbeat interval.
+            startup_nodes = self._redis.nodes_manager.startup_nodes.values()
+            seed_timeout = 1.0 / len(startup_nodes)
+            for seed in startup_nodes:
+                seed.connection_kwargs.update(socket_connect_timeout=seed_timeout, socket_timeout=seed_timeout)
+        else:
+            self._redis = Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
         self._owns_client = client is None
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
@@ -225,6 +311,9 @@ class RedisStreamBridge(StreamBridge):
         self._producer_setups_drained.set()
 
     def _stream_key(self, run_id: str) -> str:
+        # MGET and the lease, append and cleanup scripts must stay in one hash slot.
+        if self._cluster:
+            return f"{self._key_prefix}:{{{run_id}}}"
         return f"{self._key_prefix}:{run_id}"
 
     def _producer_tracking_key(self, run_id: str) -> str:
@@ -275,7 +364,7 @@ class RedisStreamBridge(StreamBridge):
                         await self._delete_if_token(key, token)
                     remaining = await self._redis.mget(*keys)
                 return all(value is None or self._decode(value) != token for value in remaining)
-            except RedisError as exc:
+            except (RedisError, RedisClusterException) as exc:
                 last_error = exc
                 await asyncio.sleep(
                     min(
@@ -382,7 +471,7 @@ class RedisStreamBridge(StreamBridge):
                 deadline = loop.time() + _PRODUCER_LEASE_SECONDS
             except asyncio.CancelledError:
                 raise
-            except (RedisError, TimeoutError):
+            except (RedisError, RedisClusterException, TimeoutError):
                 if loop.time() >= deadline:
                     self._cancel_lost_producer(run_id, lease)
                     return
@@ -447,7 +536,7 @@ class RedisStreamBridge(StreamBridge):
                     self._rollback_producer_lease(run_id, token),
                 )
                 raise
-            except (RedisError, TimeoutError) as exc:
+            except (RedisError, RedisClusterException, TimeoutError) as exc:
                 if await self._rollback_producer_lease(run_id, token):
                     logger.warning(
                         "Could not start Redis stream producer lease for run %s; the partial registration was rolled back",
@@ -597,7 +686,7 @@ class RedisStreamBridge(StreamBridge):
                             self._producer_active_key(run_id),
                             lease.token,
                         )
-                except (RedisError, TimeoutError):
+                except (RedisError, RedisClusterException, TimeoutError):
                     # The key still has a short TTL; consumers remain conservative until it expires.
                     logger.warning(
                         "Failed to stop Redis stream producer lease for run %s",
@@ -797,7 +886,7 @@ class RedisStreamBridge(StreamBridge):
         return bool(await self._redis.exists(self._stream_key(run_id)))
 
     async def ping(self) -> bool:
-        """Round-trip ``PING`` to the Redis backend for the readiness probe.
+        """Check the standalone server or every primary for readiness.
 
         The client connects lazily, so until something publishes nothing has
         verified that Redis is reachable; this is the only call that does.
@@ -805,8 +894,15 @@ class RedisStreamBridge(StreamBridge):
         than a stack of client internals. Callers bound the wait themselves.
         """
         try:
+            if self._cluster:
+                await self._redis.initialize()
+                # PING can succeed even when the node rejects all writes.
+                # Drain every probe before releasing the Gateway's probe gate.
+                probes = (self._redis.cluster_info(target_nodes=node) for node in self._redis.get_primaries())
+                states = await asyncio.gather(*probes, return_exceptions=True)
+                return bool(states) and all(isinstance(state, dict) and state.get("cluster_state") == "ok" for state in states)
             return bool(await self._redis.ping())
-        except RedisError:
+        except (RedisError, RedisClusterException):
             logger.warning("Redis stream bridge ping failed", exc_info=True)
             return False
 
@@ -837,15 +933,20 @@ class RedisStreamBridge(StreamBridge):
         A blocking ``XREAD`` cannot participate in a Redis transaction. Live
         subscribers therefore use this non-blocking atomic snapshot for
         correctness, and a separate blocking read only as a wake-up signal.
-        This deliberately adds a three-command pipeline per poll (and a second
-        round trip while idle) so retained-bound checks cannot race with reads.
+        The snapshot uses a transaction on standalone Redis and a single-key
+        script on Redis Cluster so retained-bound checks cannot race with reads.
         """
+        if self._cluster:
+            first, last, rows = await self._redis.eval(_RETAINED_SNAPSHOT_SCRIPT, 1, key, stream_id, _XREAD_COUNT)
+            response = [(name, _parse_lua_entries(entries)) for name, entries in rows]
+            return _parse_lua_entries(first), _parse_lua_entries(last), response
+
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.xrange(key, count=1)
             pipe.xrevrange(key, count=1)
             pipe.xread({key: stream_id}, count=_XREAD_COUNT)
             earliest, latest, response = await pipe.execute()
-        return earliest, latest, response
+        return earliest, latest, _normalise_xread(response)
 
     async def subscribe(
         self,
@@ -896,7 +997,7 @@ class RedisStreamBridge(StreamBridge):
                     exc_info=True,
                 )
                 raise
-            except RedisError:
+            except (RedisError, RedisClusterException):
                 consecutive_errors += 1
                 if consecutive_errors > _MAX_SUBSCRIBE_RETRIES:
                     raise
@@ -993,7 +1094,7 @@ class RedisStreamBridge(StreamBridge):
                         exc_info=True,
                     )
                     raise
-                except RedisError:
+                except (RedisError, RedisClusterException):
                     consecutive_errors += 1
                     if consecutive_errors > _MAX_SUBSCRIBE_RETRIES:
                         raise
@@ -1017,7 +1118,7 @@ class RedisStreamBridge(StreamBridge):
                     # stream. Holding it until the next atomic bounds check
                     # gives no-cursor subscribers the same fell-behind signal
                     # as Memory without changing malformed-cursor live tailing.
-                    pending_initial_response = wake_response
+                    pending_initial_response = _normalise_xread(wake_response)
                 continue
 
             for retained_response in responses_to_process:

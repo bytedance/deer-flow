@@ -43,7 +43,10 @@ def _resolve_config(app_config: AppConfig | None) -> StreamBridgeConfig | None:
 
 
 def _resolve_redis_url(config: StreamBridgeConfig) -> str:
-    return config.redis_url or os.getenv(_ENV_REDIS_URL) or os.getenv("REDIS_URL") or "redis://localhost:6379/0"
+    url = config.redis_url or os.getenv(_ENV_REDIS_URL) or os.getenv("REDIS_URL")
+    if config.redis_mode == "cluster" and not url:
+        raise ValueError("stream_bridge cluster mode requires a seed redis_url or Redis URL environment variable")
+    return url or "redis://localhost:6379/0"
 
 
 @contextlib.asynccontextmanager
@@ -81,6 +84,7 @@ async def make_stream_bridge(app_config: AppConfig | None = None) -> AsyncIterat
         redis_url = _resolve_redis_url(config)
         bridge = RedisStreamBridge(
             redis_url=redis_url,
+            cluster_nodes=config.cluster_nodes,
             queue_maxsize=config.queue_maxsize,
             heartbeat_interval=config.heartbeat_interval_seconds,
             max_connections=config.max_connections,
@@ -93,7 +97,8 @@ async def make_stream_bridge(app_config: AppConfig | None = None) -> AsyncIterat
             ),
         )
         logger.info(
-            "Stream bridge initialised: redis (queue_maxsize=%d, heartbeat_interval_seconds=%.1f, max_connections=%s, stream_ttl_seconds=%d)",
+            "Stream bridge initialised: redis (mode=%s, queue_maxsize=%d, heartbeat_interval_seconds=%.1f, max_connections=%s, stream_ttl_seconds=%d)",
+            config.redis_mode,
             config.queue_maxsize,
             config.heartbeat_interval_seconds,
             config.max_connections,

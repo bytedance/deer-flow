@@ -133,6 +133,9 @@ def build_multi_instance_config(
     _section(config, "run_ownership")["heartbeat_enabled"] = True
 
     bridge = _section(config, "stream_bridge")
+    # The harness runs standalone Redis; never discover the operator's cluster.
+    bridge.pop("redis_mode", None)
+    bridge.pop("redis_cluster_nodes", None)
     bridge["type"] = "redis"
     bridge["redis_url"] = redis_url
 
