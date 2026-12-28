@@ -4,6 +4,16 @@ DeerFlow now includes a first-class scheduled-task MVP in the workspace.
 
 Editing a one-time task's title or prompt preserves its original execution time, including seconds and the selected occurrence during a daylight-saving clock rollback. Changing its date, time, or timezone recalculates the execution time. Switching tasks while editing loads the selected task's own title, prompt, and schedule.
 
+The timezone picker always includes UTC. It keeps a saved name such as
+`US/Eastern` if your browser recognizes it, even when the browser omits that
+alias from its list. You can switch away and select it again.
+
+If your browser does not recognize a saved timezone, you can still edit the
+title, instructions, interval or cron expression. The task keeps its original
+timezone and end time. You can also copy an interval or cron task without an
+end time. To edit or copy a one-time schedule or an end time, use a browser
+that supports the saved timezone.
+
 An unchanged one-time execution time can still be saved within `scheduler.min_once_delay_seconds` of its run. New execution times and reactivated finished tasks must satisfy that minimum delay.
 
 For one-time tasks, the Gateway returns `schedule_spec.run_at` in calendar

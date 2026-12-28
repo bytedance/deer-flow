@@ -148,19 +148,30 @@ class NotificationDeliveryWorker:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size)
         else:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size, exclude_providers=excluded)
-        for row in rows:
-            try:
-                await self._deliver(row)
-            except Exception:
-                # One poisoned row must not abort the loop and strand the
-                # rest of the claimed batch in "sending". Best-effort
-                # mark_failed; if even that raises, the stale reset above
-                # reclaims the row on a later poll.
-                logger.exception("Notification delivery %s crashed; isolating from the rest of the batch", row.get("id"))
+        remaining = iter(rows)
+        try:
+            for row in remaining:
+                await self._deliver_isolated(row)
+        except asyncio.CancelledError:
+            # The interrupted send may already have reached the provider. Only return untouched claims.
+            unstarted = [(row["id"], row["claim_token"]) for row in remaining if row.get("claim_token")]
+            if unstarted:
                 try:
-                    await self._delivery_repo.mark_failed(row["id"], claim_token=row.get("claim_token"), error="delivery crashed before completion")
+                    async with asyncio.timeout(1):
+                        await self._delivery_repo.release_unstarted_deliveries(unstarted)
                 except Exception:
-                    logger.warning("Could not mark crashed delivery %s as failed; stale reset will recover it", row.get("id"), exc_info=True)
+                    logger.warning("Could not release unstarted deliveries; stale reset will recover them", exc_info=True)
+            raise
+
+    async def _deliver_isolated(self, row: dict[str, Any]) -> None:
+        try:
+            await self._deliver(row)
+        except Exception:
+            logger.exception("Notification delivery %s crashed; isolating from the rest of the batch", row.get("id"))
+            try:
+                await self._delivery_repo.mark_failed(row["id"], claim_token=row.get("claim_token"), error="delivery crashed before completion")
+            except Exception:
+                logger.warning("Could not mark crashed delivery %s as failed; stale reset will recover it", row.get("id"), exc_info=True)
 
     def _current_exclusions(self) -> frozenset[str] | None:
         """Providers to leave to the instance holding their transport (read fresh every poll)."""
