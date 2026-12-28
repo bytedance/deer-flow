@@ -87,6 +87,9 @@ export interface Translations {
     save: string;
     saving: string;
     saveFailed: string;
+    profileChanged: string;
+    reloadProfile: string;
+    versionMissing: string;
     sleepFirst: string;
     avatar: string;
     upload: string;

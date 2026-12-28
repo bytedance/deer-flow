@@ -183,6 +183,8 @@ If a turn blocks the queue, wait for the host to confirm that the Bot has stoppe
 
 Open **Bot settings** in a conversation. Save after the Bot finishes its queue and sleeps; changes apply on its next wake. The desk shows the last 50 turns. **Delete Bot** requires confirmation, stops the Bot and starts permanent cleanup. A deleting Bot cannot chat or be edited. If cleanup is blocked, check the host and retry deletion from the Bot list. If any request is not confirmed, check **All Bots** before submitting again.
 
+Each settings page edits the version it opened, including the model, skills, tool permissions and avatar. If another tab or the host operator saves first, or the Bot is deleted and registered again under the same name, your draft cannot be saved, even if the settings have since returned to the same values. This keeps an old page from restoring a tool permission that someone revoked. The draft stays on screen so that you can copy text from it. Choose **Discard draft and load current settings** to continue. The notice can also appear after a save whose confirmation was lost; loading the current settings shows whether it took effect. Update Bot Host, its desk and the workspace together: the workspace does not save settings through a desk that reports no version, and Bot Host refuses a desk update without one. Commands of the host operator do not need a version.
+
 ## Customize the sidebar menu
 
 Open the **More** entry in the sidebar and choose **Customize menu**. Drag the

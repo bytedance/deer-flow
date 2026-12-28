@@ -116,6 +116,11 @@ export const enUS: Translations = {
     saving: "Saving…",
     saveFailed:
       "Could not confirm changes. Check the Bot status and settings before retrying.",
+    profileChanged:
+      "These settings changed after you opened them, so your draft cannot be saved. Copy any text you want to keep, then load the current settings.",
+    reloadProfile: "Discard draft and load current settings",
+    versionMissing:
+      "This Bot Host cannot detect changes made elsewhere, so settings cannot be saved. Update and restart Bot Host and its desk.",
     sleepFirst:
       "Settings can be saved once the Bot finishes its queue and goes to sleep.",
     avatar: "Avatar",

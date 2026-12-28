@@ -61,6 +61,7 @@ const profile = registration.extend({
   editable_blocked: z.boolean().default(false),
   retry_token: z.string().optional(),
   policy: policy.nullable().default(null),
+  config_version: z.string().min(1).optional(),
   deleting: z.boolean().default(false),
   held: z.boolean().default(false),
 });
@@ -174,16 +175,27 @@ export async function retryBot(url: string, { bot, route, retry_token }: Bot) {
     );
 }
 
+export function isStaleProfile(error: unknown): boolean {
+  return error instanceof BotDeskError && error.status === 412;
+}
+
 export async function saveBot(
   url: string,
   displayName: string,
   instructions: string,
   settings: Policy,
-  current?: Bot,
+  opened?: Bot,
 ) {
-  const identity = current ? { bot: current.bot, route: current.route } : {};
+  if (opened && !opened.config_version) throw new BotDeskError(409);
+  const identity = opened
+    ? {
+        bot: opened.bot,
+        route: opened.route,
+        config_version: opened.config_version,
+      }
+    : {};
   return registration.parse(
-    await post(url + (current ? "/update" : "/create"), {
+    await post(url + (opened ? "/update" : "/create"), {
       ...identity,
       display_name: displayName,
       instructions,

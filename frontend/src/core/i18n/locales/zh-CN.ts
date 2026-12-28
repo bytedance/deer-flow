@@ -106,6 +106,11 @@ export const zhCN: Translations = {
     save: "保存修改",
     saving: "保存中…",
     saveFailed: "未能确认修改结果，请先检查 Bot 状态和设置。",
+    profileChanged:
+      "打开此页面后，设置已被更改，当前草稿无法保存。请先复制需要保留的文字，再加载最新设置。",
+    reloadProfile: "放弃草稿并加载最新设置",
+    versionMissing:
+      "当前 Bot Host 无法检测其他位置的更改，因此不能保存设置。请更新并重启 Bot Host 及其 desk。",
     sleepFirst: "请等 Bot 处理完消息并进入休眠后保存设置。",
     avatar: "头像",
     upload: "上传图片",

@@ -35,6 +35,7 @@ const bot = {
   display_name: "Reader",
   instructions: "Summarize",
   phase: "stopped",
+  config_version: "opened",
 };
 const original = globalThis.fetch;
 const catalog = {
@@ -579,10 +580,142 @@ test("editing uses the registration route and preserves unmodified settings", as
   expect(JSON.parse(changes[0]!)).toEqual({
     bot: bot.bot,
     route: bot.route,
+    config_version: "opened",
     display_name: "Writer",
     instructions: bot.instructions,
     policy: { ...policy, avatar: "cat", tools: [] },
   });
+});
+
+const revoked = {
+  ...bot,
+  policy: { ...policy, tools: [] },
+  config_version: "revoked",
+};
+
+function editableDesk(desk: string) {
+  const state = {
+    row: { ...bot, policy } as Record<string, unknown>,
+    updates: [] as Record<string, unknown>[],
+    answer: undefined as number | undefined,
+    online: true,
+  };
+  globalThis.fetch = async (input, options) => {
+    if (input === desk + "/options") return Response.json(catalog);
+    if (input === desk + "/update") {
+      const body = JSON.parse(String(options?.body)) as Record<string, unknown>;
+      state.updates.push(body);
+      const matches = body.config_version === state.row.config_version;
+      const status = state.answer ?? (matches ? 200 : 412);
+      return status === 200
+        ? Response.json(bot)
+        : new Response(null, { status });
+    }
+    return state.online
+      ? Response.json([state.row])
+      : new Response(null, { status: 503 });
+  };
+  return state;
+}
+
+const saveButton = () =>
+  screen.getByRole<HTMLButtonElement>("button", { name: enUS.bots.save });
+const grant = () =>
+  screen.getByLabelText<HTMLInputElement>(enUS.bots.memory_search);
+const nameField = () => screen.getByLabelText<HTMLInputElement>(enUS.bots.name);
+
+test.each([url, ownerDesk])(
+  "polling keeps the draft and its version until an explicit reload: %s",
+  async (desk) => {
+    const state = editableDesk(desk);
+    const client = workspace("bot=bot-1&edit=1", desk);
+    fireEvent.change(await screen.findByLabelText(enUS.bots.name), {
+      target: { value: "Draft" },
+    });
+    expect(screen.queryByText(enUS.bots.profileChanged)).toBeNull();
+    state.row = revoked;
+    await act(() => client.invalidateQueries({ queryKey: ["bots", desk] }));
+    await screen.findByText(enUS.bots.profileChanged);
+    expect(nameField().value).toBe("Draft");
+    expect(grant().checked).toBe(true);
+    expect(saveButton().disabled).toBe(true);
+    fireEvent.submit(saveButton().closest("form")!);
+    expect(state.updates).toHaveLength(0);
+
+    state.online = false;
+    fireEvent.click(screen.getByText(enUS.bots.reloadProfile));
+    await screen.findByText(enUS.bots.offline);
+    expect(nameField().value).toBe("Draft");
+    expect(saveButton().disabled).toBe(true);
+
+    state.online = true;
+    fireEvent.click(screen.getByText(enUS.bots.reloadProfile));
+    await waitFor(() => expect(nameField().value).toBe(bot.display_name));
+    expect(grant().checked).toBe(false);
+    await waitFor(() => expect(saveButton().disabled).toBe(false));
+    expect(screen.queryByText(enUS.bots.profileChanged)).toBeNull();
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalled());
+    expect(state.updates).toMatchObject([
+      { config_version: "revoked", policy: { tools: [] } },
+    ]);
+  },
+);
+
+test("a save that the desk calls stale sends the opened version once and offers a reload", async () => {
+  const state = editableDesk(url);
+  workspace("bot=bot-1&edit=1");
+  await screen.findByLabelText(enUS.bots.name);
+  state.row = revoked;
+  fireEvent.click(saveButton());
+  await screen.findByText(enUS.bots.profileChanged);
+  expect(screen.queryByText(enUS.bots.saveFailed)).toBeNull();
+  await waitFor(() => expect(saveButton().disabled).toBe(true));
+  expect(grant().checked).toBe(true);
+  expect(state.updates).toMatchObject([
+    { config_version: "opened", policy: { tools: ["memory_search"] } },
+  ]);
+  expect(navigation.replace).not.toHaveBeenCalled();
+  await waitFor(() =>
+    expect(
+      screen.getByText<HTMLButtonElement>(enUS.bots.reloadProfile).disabled,
+    ).toBe(false),
+  );
+  fireEvent.click(screen.getByText(enUS.bots.reloadProfile));
+  await waitFor(() => expect(grant().checked).toBe(false));
+  expect(state.updates).toHaveLength(1);
+});
+
+test.each([409, 200])(
+  "a save answering %i is not reported as a conflict",
+  async (status) => {
+    const state = editableDesk(url);
+    state.answer = status;
+    workspace("bot=bot-1&edit=1");
+    await screen.findByLabelText(enUS.bots.name);
+    if (status === 200) state.row = revoked;
+    fireEvent.click(saveButton());
+    if (status === 200)
+      await waitFor(() => expect(navigation.replace).toHaveBeenCalled());
+    else await screen.findByText(enUS.bots.saveFailed);
+    expect(state.updates).toHaveLength(1);
+    expect(screen.queryByText(enUS.bots.profileChanged)).toBeNull();
+  },
+);
+
+test("a desk without versions shows the settings but never saves them", async () => {
+  const state = editableDesk(url);
+  state.row = { ...bot, policy, config_version: undefined };
+  const client = workspace("bot=bot-1&edit=1");
+  await screen.findByText(enUS.bots.versionMissing);
+  expect(saveButton().disabled).toBe(true);
+  fireEvent.submit(saveButton().closest("form")!);
+  state.row = revoked;
+  await act(() => client.invalidateQueries({ queryKey: ["bots", url] }));
+  await screen.findByText(enUS.bots.profileChanged);
+  expect(screen.queryByText(enUS.bots.versionMissing)).toBeNull();
+  expect(saveButton().disabled).toBe(true);
+  expect(state.updates).toHaveLength(0);
 });
 
 test("DeerFlow catalogs filter independently and submit only selected IDs", async () => {

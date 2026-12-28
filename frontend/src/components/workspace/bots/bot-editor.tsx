@@ -13,6 +13,7 @@ import {
   getOptions,
   hideIfDenied,
   isDenied,
+  isStaleProfile,
   type Options,
   type Policy,
   saveBot,
@@ -135,31 +136,40 @@ function Choices<Item extends string>({
 function Profile({
   url,
   bot,
+  opened,
   options,
   stale,
-}: { options: Options; stale: boolean } & Props) {
+  onReload,
+}: {
+  opened?: Bot;
+  options: Options;
+  stale: boolean;
+  onReload: (current: Bot) => void;
+} & Props) {
   const {
     t: { bots },
   } = useI18n();
   const router = useRouter();
   const client = useQueryClient();
-  const [name, setName] = useState(bot ? bot.display_name || bot.bot : "");
-  const [instructions, setInstructions] = useState(bot?.instructions ?? "");
+  const [name, setName] = useState(
+    opened ? opened.display_name || opened.bot : "",
+  );
+  const [instructions, setInstructions] = useState(opened?.instructions ?? "");
   const [busy, setBusy] = useState(false);
   const [policy, setPolicy] = useState<Policy>(
     () =>
-      bot?.policy ?? {
+      opened?.policy ?? {
         avatar: "bot",
         model: "default",
         skills: [],
         tools: options.tools.filter(
-          (tool) => !!bot || !(tool === "bash" || tool === "external_write"),
+          (tool) => !!opened || !(tool === "bash" || tool === "external_write"),
         ),
       },
   );
   const save = useMutation({
     mutationFn: () =>
-      saveBot(url, name.trim(), instructions.trim(), policy, bot),
+      saveBot(url, name.trim(), instructions.trim(), policy, opened),
     retry: false,
     onError: (error) => hideIfDenied(client, url, error),
     onSettled: (_result, error) => {
@@ -167,6 +177,26 @@ function Profile({
       return client.invalidateQueries({ queryKey: catalogKey(url) });
     },
   });
+  const reload = useMutation({
+    mutationFn: async () => {
+      const queryKey = catalogKey(url);
+      await client.refetchQueries({ queryKey }, { throwOnError: true });
+      return client
+        .getQueryData<Bot[] | null>(queryKey)
+        ?.find((item) => item.bot === opened?.bot && !item.deleting);
+    },
+    retry: false,
+    onSuccess: (current) => {
+      if (current) onReload(current);
+    },
+  });
+  const rejected = isStaleProfile(save.error);
+  const conflict =
+    rejected ||
+    (!save.isPending &&
+      !save.isSuccess &&
+      bot?.config_version !== opened?.config_version);
+  const unversioned = !!opened && !opened.config_version && !conflict;
   const blocked = bot?.phase === "blocked";
   const locked =
     !!bot && bot.phase !== "stopped" && !(blocked && bot.editable_blocked);
@@ -175,6 +205,9 @@ function Profile({
   const removed = [...missing.skills, ...missing.tools, ...missing.mcp];
   const disabled =
     stale ||
+    conflict ||
+    unversioned ||
+    reload.isPending ||
     tooMany ||
     locked ||
     busy ||
@@ -313,10 +346,29 @@ function Profile({
             </p>
           )
         )}
-        {save.isError && (
+        {save.isError && !rejected && (
           <p role="alert" className="text-destructive text-sm">
             {bot ? bots.saveFailed : bots.failed}
           </p>
+        )}
+        {unversioned && (
+          <p role="alert" className="text-destructive text-sm">
+            {bots.versionMissing}
+          </p>
+        )}
+        {conflict && (
+          <div role="alert" className="text-destructive space-y-2 text-sm">
+            <p>{bots.profileChanged}</p>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={reload.isPending}
+              onClick={() => reload.mutate()}
+            >
+              {bots.reloadProfile}
+            </Button>
+            {reload.isError && <p>{bots.offline}</p>}
+          </div>
         )}
         <Button
           className="min-h-11 justify-self-end sm:min-h-9"
@@ -341,6 +393,7 @@ export function BotEditor({ url, bot }: Props) {
     t: { bots },
   } = useI18n();
   const client = useQueryClient();
+  const [draft, setDraft] = useState({ opened: bot, reloads: 0 });
   const options = useQuery({
     queryKey: ["bot-options", url],
     queryFn: async ({ signal }) => {
@@ -392,10 +445,15 @@ export function BotEditor({ url, bot }: Props) {
       )}
       {options.data && (
         <Profile
+          key={draft.reloads}
           options={options.data}
           url={url}
           bot={bot}
+          opened={draft.opened}
           stale={options.isError}
+          onReload={(opened) =>
+            setDraft(({ reloads }) => ({ opened, reloads: reloads + 1 }))
+          }
         />
       )}
       {bot && <RemoveBot url={url} bot={bot} />}
