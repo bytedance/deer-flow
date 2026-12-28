@@ -37,16 +37,14 @@ def _analyze_checkpoint_interrupt_writes(
     settle a checkpoint's interrupts: a parallel sibling task can remain paused,
     or the same task can pause on a later ``interrupt()`` call while retaining
     its earlier ``__resume__`` entry. A task's interrupt on a checkpoint is
-    settled by a non-control output write (channel write or ``__no_writes__``),
-    by ``__error__`` only when that task also has a ``__resume__`` write (so an
-    error left over from an earlier attempt before a retried fresh pause does
-    not mask the interrupt), or by a matching resume recorded on a newer
-    checkpoint.
+    settled only by a non-control output write (channel write or
+    ``__no_writes__``) on that checkpoint, or by a matching task ``__resume__``
+    write on a newer checkpoint. Control writes (``__resume__``, ``__error__``)
+    alone do not settle it.
     """
     writes = pending_writes if isinstance(pending_writes, (list, tuple)) else ()
     interrupted_task_ids: set[object] = set()
     resumed_task_ids: set[object] = set()
-    errored_task_ids: set[object] = set()
     output_task_ids: set[object] = set()
     global_resume = False
 
@@ -62,13 +60,10 @@ def _analyze_checkpoint_interrupt_writes(
             interrupted_task_ids.add(task_id)
         elif channel == RESUME:
             resumed_task_ids.add(task_id)
-        elif channel == ERROR:
-            errored_task_ids.add(task_id)
         elif channel not in _CONTROL_CHANNELS:
             output_task_ids.add(task_id)
 
-    settled_task_ids = output_task_ids | (errored_task_ids & resumed_task_ids)
-    unresolved = interrupted_task_ids - settled_task_ids - resumed_in_newer_checkpoints
+    unresolved = interrupted_task_ids - output_task_ids - resumed_in_newer_checkpoints
     if unresolved:
         return True, True, set()
     if interrupted_task_ids or global_resume:
@@ -235,7 +230,9 @@ async def compact_thread_context(
     # snapshot.next/tasks even while that write is genuinely resumable. Walk
     # recent history because a head-moving state write can hide the pause. The
     # newest checkpoint carrying either marker wins, so an answered pause is
-    # not revived by its older interrupt write.
+    # not revived by its older interrupt write. Scanning stops after checking a
+    # fresh ``source="input"`` checkpoint so a completed new turn does not
+    # revive a superseded interrupt from an earlier turn.
     history_checked = False
     history_pending = False
     resumed_in_newer_checkpoints: set[object] = set()
@@ -248,7 +245,8 @@ async def compact_thread_context(
         if has_pending:
             history_pending = True
             break
-        if stop_history:
+        metadata = getattr(historical_tuple, "metadata", None)
+        if stop_history or (isinstance(metadata, Mapping) and metadata.get("source") == "input"):
             break
         resumed_in_newer_checkpoints.update(new_resumed)
     if not history_checked:

@@ -841,11 +841,13 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
         "cross_checkpoint_partial_resume",
         "prior_error_before_fresh_interrupt",
         "error_before_consuming_resume",
+        "errored_resume",
+        "unresolved_interrupt_on_input_checkpoint",
     ],
 )
 @pytest.mark.asyncio
 async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_writes(monkeypatch, scenario):
-    """Any ``__resume__`` or pre-resume ``__error__`` write must not hide an unsettled task interrupt."""
+    """Control writes (``__resume__``, ``__error__``) must not settle an interrupt without a non-control output write."""
     messages = [HumanMessage(content="question"), AIMessage(content="answer")]
     qa = SimpleNamespace(value={"branch": "a"})
     qb = SimpleNamespace(value={"branch": "b"})
@@ -898,6 +900,26 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
                     ),
                 ),
             )
+        elif scenario == "errored_resume":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        (NULL_TASK_ID, "__resume__", "yes"),
+                        ("task-1", "__resume__", ["yes"]),
+                        ("task-1", "__interrupt__", qa),
+                        ("task-1", "__error__", "boom"),
+                    ),
+                ),
+            )
+        elif scenario == "unresolved_interrupt_on_input_checkpoint":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "input", "step": 1},
+                    pending_writes=(("task-1", "__interrupt__", qa),),
+                ),
+            )
         else:
             tuples = (
                 SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=(("task-1", "__resume__", "a"),)),
@@ -927,10 +949,10 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
     assert accessor.update_args is None
 
 
-@pytest.mark.parametrize("scenario", ["no_writes_completion", "errored_resume"])
+@pytest.mark.parametrize("scenario", ["no_writes_completion", "superseded_by_fresh_input"])
 @pytest.mark.asyncio
 async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatch, scenario):
-    """Tasks settled by ``__no_writes__``, or by ``__error__`` after consuming a task ``__resume__``, are no longer pending interrupts."""
+    """Tasks settled by ``__no_writes__`` or superseded by a fresh ``source="input"`` turn are no longer pending interrupts."""
     messages = [HumanMessage(content="question"), AIMessage(content="answer")]
     q1 = SimpleNamespace(value={"question": "continue?"})
     if scenario == "no_writes_completion":
@@ -950,11 +972,21 @@ async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatc
         tuples = (
             SimpleNamespace(
                 checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 2},
+                pending_writes=(),
+            ),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "input", "step": 1},
+                pending_writes=(("input-task", "messages", []),),
+            ),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 0},
                 pending_writes=(
-                    (NULL_TASK_ID, "__resume__", "yes"),
-                    ("task-1", "__resume__", ["yes"]),
+                    (NULL_TASK_ID, "__resume__", "one"),
+                    ("task-1", "__resume__", ["one"]),
                     ("task-1", "__interrupt__", q1),
-                    ("task-1", "__error__", "boom"),
                 ),
             ),
         )

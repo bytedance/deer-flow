@@ -504,3 +504,102 @@ async def test_compact_rejects_fresh_interrupt_after_prior_attempt_error(mode: s
             response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
             assert response.status_code == 200, response.text
             assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_rejects_second_interrupt_after_prior_attempt_error(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
+    """A leftover ``__error__`` plus an earlier ``__resume__`` must not hide a second sequential ``interrupt()``."""
+    attempts = 0
+
+    def two_step_pause(state):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient error before first interrupt")
+        first = interrupt({"step": 1})
+        second = interrupt({"step": 2})
+        return {"messages": [AIMessage(content=f"done:{first}+{second}", id="done")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("two_step_pause", two_step_pause)
+    builder.add_edge(START, "two_step_pause")
+    builder.add_edge("two_step_pause", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+
+        with pytest.raises(RuntimeError, match="transient error before first interrupt"):
+            await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+
+        await graph.ainvoke(None, config)
+        await graph.ainvoke(Command(resume="one"), config)
+        paused = await graph.aget_state(config)
+        assert list(paused.next) == ["two_step_pause"]
+        assert len(paused.interrupts) == 1
+        paused_checkpoint_id = paused.config["configurable"]["checkpoint_id"]
+
+        raw_tuple = await checkpointer.aget_tuple(config)
+        assert raw_tuple is not None
+        writes = list(raw_tuple.pending_writes or ())
+        error_task_ids = {write[0] for write in writes if write[1] == "__error__"}
+        resume_task_ids = {write[0] for write in writes if write[1] == "__resume__"}
+        interrupt_task_ids = {write[0] for write in writes if write[1] == "__interrupt__"}
+        shared_task_ids = error_task_ids & resume_task_ids & interrupt_task_ids
+        assert shared_task_ids
+        assert not any(write[0] in shared_task_ids and write[1] not in {"__error__", "__error_source_node__", "__interrupt__", "__resume__"} for write in writes)
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+            assert (await graph.aget_state(config)).config["configurable"]["checkpoint_id"] == paused_checkpoint_id
+
+            await graph.ainvoke(Command(resume="two"), config)
+            final_state = await graph.aget_state(config)
+            assert not final_state.next
+            assert any(isinstance(message, AIMessage) and message.content == "done:one+two" for message in final_state.values["messages"])
+
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_allows_completed_fresh_turn_after_partial_resume(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
+    """A completed fresh input turn supersedes an older partially resumed interrupt."""
+
+    def two_step_or_fresh(state):
+        if any(getattr(message, "content", None) == "fresh turn" for message in state["messages"]):
+            return {"messages": [AIMessage(content="fresh-turn-done", id="fresh-done")]}
+        first = interrupt({"step": 1})
+        second = interrupt({"step": 2})
+        return {"messages": [AIMessage(content=f"done:{first}+{second}", id="done")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("two_step_or_fresh", two_step_or_fresh)
+    builder.add_edge(START, "two_step_or_fresh")
+    builder.add_edge("two_step_or_fresh", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+
+        await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+        await graph.ainvoke(Command(resume="one"), config)
+        assert len((await graph.aget_state(config)).interrupts) == 1
+
+        await graph.ainvoke({"messages": [HumanMessage(content="fresh turn", id="h2")]}, config)
+        completed = await graph.aget_state(config)
+        assert not completed.next
+        assert not completed.interrupts
+        assert any(isinstance(message, AIMessage) and message.content == "fresh-turn-done" for message in completed.values["messages"])
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
