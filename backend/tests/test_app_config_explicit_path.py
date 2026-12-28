@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -88,7 +89,13 @@ def _model_names(config: AppConfig) -> list[str]:
 @pytest.fixture
 def isolated_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Point ambient resolution at an empty tmp project root (no config.yaml)."""
-    monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
+    for env_name in (
+        "DEER_FLOW_CONFIG_PATH",
+        "DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL",
+        "DEER_FLOW_STREAM_BRIDGE_REDIS_URL",
+        "REDIS_URL",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(tmp_path))
     # Avoid legacy monorepo candidates finding the checkout's config.yaml.
     monkeypatch.setattr(
@@ -740,8 +747,34 @@ def test_client_post_commit_merge_error_keeps_committed_binding_paired_with_app_
     assert get_active_sandbox_binding().provider_id == "local"
 
 
+@contextmanager
+def _override_app_config(cfg: AppConfig):
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+
+    push_current_app_config(cfg)
+    try:
+        yield
+    finally:
+        pop_current_app_config()
+
+
+def _stub_aio_backend(monkeypatch: pytest.MonkeyPatch, *, create_backend=None):
+    import importlib
+    from unittest.mock import MagicMock
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
+    monkeypatch.setattr(
+        aio_mod.AioSandboxProvider,
+        "_create_backend",
+        create_backend if create_backend is not None else (lambda _self: MagicMock(list_running=lambda: [])),
+    )
+    return aio_mod
+
+
 def test_client_fallback_rollback_preserves_binding_adopted_by_second_client(
     isolated_project: Path,
+    isolated_subagent_capacity,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -749,110 +782,69 @@ def test_client_fallback_rollback_preserves_binding_adopted_by_second_client(
     import asyncio
 
     import deerflow.client as client_module
-    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
     from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
-    from deerflow.subagents import capacity as capacity_module
 
     config_aio_first = isolated_project / "aio-first.yaml"
     config_local = isolated_project / "local.yaml"
-    _write_config(
-        config_aio_first,
-        model_name="model-aio-1",
-        sandbox={"use": "aio"},
-        subagent_runtime={"max_running": 5},
-    )
-    _write_config(
-        config_local,
-        model_name="model-local",
-        sandbox={"use": "local"},
-        subagent_runtime={"max_running": 3},
-    )
+    _write_config(config_aio_first, model_name="model-aio-1", sandbox={"use": "aio"}, subagent_runtime={"max_running": 5})
+    _write_config(config_local, model_name="model-local", sandbox={"use": "local"}, subagent_runtime={"max_running": 3})
 
     # Pre-populate the cache without binding sandbox so Client 1 enters the cache-hit fallback path.
     reload_app_config(str(config_aio_first))
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
-    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
-    with capacity_module._state_lock:
-        capacity_module._config = capacity_module.SubagentRuntimeConfig(max_running=3)
-        capacity_module._controller = None
-        capacity_module._controller_loop = None
-
     original_configure = client_module.configure_subagent_execution_capacity
     client1_reached_capacity = threading.Event()
     release_client1 = threading.Event()
-    client1_errors: list[BaseException] = []
-    client1_thread_id: list[int] = []
 
     def gated_configure(runtime_config) -> None:
-        if client1_thread_id and threading.get_ident() == client1_thread_id[0]:
+        if runtime_config.max_running == 5:
             client1_reached_capacity.set()
             assert release_client1.wait(5.0)
         original_configure(runtime_config)
 
     monkeypatch.setattr(client_module, "configure_subagent_execution_capacity", gated_configure)
 
-    def run_client1() -> None:
-        client1_thread_id.append(threading.get_ident())
-        try:
-            DeerFlowClient()
-        except BaseException as exc:  # noqa: BLE001
-            client1_errors.append(exc)
-
     async def scenario() -> None:
-        peer = threading.Thread(target=run_client1)
-        peer.start()
-        try:
-            assert await asyncio.to_thread(client1_reached_capacity.wait, 5.0)
-            installed_binding = sandbox_provider_module.get_active_sandbox_binding()
-            assert installed_binding is not None
-            assert installed_binding.provider_id == "aio"
-
-            # Client 2 adopts the same AIO binding with max_running=3, succeeds, and holds an active slot.
-            aio_second_override = AppConfig(
-                sandbox={"use": "aio"},
-                subagent_runtime={"max_running": 3},
-                models=[{"name": "model-aio-2", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
-            )
-            push_current_app_config(aio_second_override)
+        with ThreadPoolExecutor(max_workers=1) as pool:
             try:
-                client2 = DeerFlowClient()
+                creator_future = pool.submit(DeerFlowClient)
+                assert await asyncio.to_thread(client1_reached_capacity.wait, 5.0)
+                installed_binding = sandbox_provider_module.get_active_sandbox_binding()
+                assert installed_binding is not None
+                assert installed_binding.provider_id == "aio"
+
+                # Client 2 adopts the same AIO binding with max_running=3, succeeds, and holds an active slot.
+                aio_second_override = AppConfig(
+                    sandbox={"use": "aio"},
+                    subagent_runtime={"max_running": 3},
+                    models=[{"name": "model-aio-2", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+                )
+                with _override_app_config(aio_second_override):
+                    client2 = DeerFlowClient()
+                assert client2._subagent_execution_capacity == 3
+                assert sandbox_provider_module.get_active_sandbox_binding() is installed_binding
+
+                async with isolated_subagent_capacity.get_subagent_execution_capacity().slot():
+                    release_client1.set()
+                    with pytest.raises(RuntimeError, match="Cannot reconfigure subagent capacity"):
+                        await asyncio.to_thread(creator_future.result, 5.0)
             finally:
-                pop_current_app_config()
-            assert client2._subagent_execution_capacity == 3
-            assert sandbox_provider_module.get_active_sandbox_binding() is installed_binding
-
-            async with capacity_module.get_subagent_execution_capacity().slot():
                 release_client1.set()
-                await asyncio.to_thread(peer.join, 5.0)
-                assert not peer.is_alive()
-        finally:
-            release_client1.set()
-            await asyncio.to_thread(peer.join, 5.0)
 
-    try:
-        with caplog.at_level("WARNING", logger="deerflow.sandbox.sandbox_provider"):
-            asyncio.run(scenario())
+    with caplog.at_level("WARNING", logger="deerflow.sandbox.sandbox_provider"):
+        asyncio.run(scenario())
 
-        # Client 1 failed to reconfigure capacity while Client 2 held a slot,
-        # yet Client 2's adopted AIO binding must remain active.
-        assert len(client1_errors) == 1
-        assert isinstance(client1_errors[0], RuntimeError)
-        assert "Cannot reconfigure subagent capacity" in str(client1_errors[0])
-        assert "another caller has already adopted the binding" in caplog.text
+    assert "another caller has already adopted the binding" in caplog.text
+    active = sandbox_provider_module.get_active_sandbox_binding()
+    assert active is not None
+    assert active.provider_id == "aio"
 
-        active = sandbox_provider_module.get_active_sandbox_binding()
-        assert active is not None
-        assert active.provider_id == "aio"
-
-        # A third client attempting to bind local must be rejected, and the active binding stays AIO.
-        with pytest.raises(SandboxConfigBindingError, match="Sandbox configuration conflict"):
-            DeerFlowClient(config_path=str(config_local))
-        assert sandbox_provider_module.get_active_sandbox_binding() is active
-    finally:
-        with capacity_module._state_lock:
-            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state
+    # A third client attempting to bind local must be rejected, and the active binding stays AIO.
+    with pytest.raises(SandboxConfigBindingError, match="Sandbox configuration conflict"):
+        DeerFlowClient(config_path=str(config_local))
+    assert sandbox_provider_module.get_active_sandbox_binding() is active
 
 
 @pytest.mark.parametrize("fail_order", ["adopter_fails_first", "creator_fails_first"])
@@ -936,7 +928,6 @@ def test_client_provisional_adoption_releases_binding_when_both_clients_fail(
 
 def test_client_explicit_config_path_uses_reloaded_config_despite_runtime_override(isolated_project: Path) -> None:
     """Explicit ``config_path`` must bind and store the reloaded file config, not an active runtime override."""
-    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
     from deerflow.sandbox.local import LocalSandboxProvider
 
@@ -948,8 +939,7 @@ def test_client_explicit_config_path_uses_reloaded_config_despite_runtime_overri
         models=[{"name": "aio-override-model", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
     )
 
-    push_current_app_config(aio_override)
-    try:
+    with _override_app_config(aio_override):
         client = DeerFlowClient(config_path=str(local_cfg))
         assert client._app_config.sandbox.use == "local"
         assert _model_names(client._app_config) == ["local-model"]
@@ -957,20 +947,15 @@ def test_client_explicit_config_path_uses_reloaded_config_despite_runtime_overri
         assert binding is not None
         assert binding.provider_id == "local"
         assert isinstance(sandbox_provider_module.get_sandbox_provider(), LocalSandboxProvider)
-    finally:
-        pop_current_app_config()
 
     # Ambient path (config_path=None) still honors push_current_app_config() and binds it consistently.
     sandbox_provider_module.reset_sandbox_provider()
-    push_current_app_config(aio_override)
-    try:
+    with _override_app_config(aio_override):
         ambient_client = DeerFlowClient()
         assert ambient_client._app_config is aio_override
         ambient_binding = sandbox_provider_module.get_active_sandbox_binding()
         assert ambient_binding is not None
         assert ambient_binding.provider_id == "aio"
-    finally:
-        pop_current_app_config()
 
 
 def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and_disk_reload(
@@ -978,23 +963,13 @@ def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Lazy provider construction must read the bound startup settings, not an active override or hot-reloaded file."""
-    import importlib
-    from unittest.mock import MagicMock
-
-    from deerflow.config.app_config import peek_current_app_config, pop_current_app_config, push_current_app_config
+    from deerflow.config.app_config import peek_current_app_config
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
 
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_create_backend", lambda _self: MagicMock(list_running=lambda: []))
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
+    aio_mod = _stub_aio_backend(monkeypatch)
 
     startup_cfg = isolated_project / "aio-startup.yaml"
-    _write_config(
-        startup_cfg,
-        model_name="startup-model",
-        sandbox={"use": "aio", "image": "startup:v1", "idle_timeout": 0},
-    )
-
+    _write_config(startup_cfg, model_name="startup-model", sandbox={"use": "aio", "image": "startup:v1", "idle_timeout": 0})
     aio_override = AppConfig(
         sandbox={"use": "aio", "image": "ambient:v2", "idle_timeout": 0},
         models=[{"name": "override-model", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
@@ -1002,17 +977,13 @@ def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and
 
     # 1. With an AIO runtime override selecting ambient:v2, bind startup:v1 via explicit config_path
     # and lazily construct the provider BEFORE popping the override.
-    push_current_app_config(aio_override)
-    try:
+    with _override_app_config(aio_override):
         client1 = DeerFlowClient(config_path=str(startup_cfg))
         assert client1._app_config.sandbox.image == "startup:v1"
         provider = sandbox_provider_module.get_sandbox_provider()
         assert isinstance(provider, aio_mod.AioSandboxProvider)
         assert provider._config["image"] == "startup:v1"
-        # Caller's runtime override must remain restored after construction.
         assert peek_current_app_config() is aio_override
-    finally:
-        pop_current_app_config()
 
     try:
         # A second client using the original file reuses the exact same startup:v1 provider.
@@ -1025,11 +996,7 @@ def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and
 
     # 2. Disk hot-reload before lazy construction must likewise stay pinned to the bound startup image.
     DeerFlowClient(config_path=str(startup_cfg))
-    _write_config(
-        startup_cfg,
-        model_name="reloaded-model",
-        sandbox={"use": "aio", "image": "reloaded:v2", "idle_timeout": 0},
-    )
+    _write_config(startup_cfg, model_name="reloaded-model", sandbox={"use": "aio", "image": "reloaded:v2", "idle_timeout": 0})
     assert get_app_config().sandbox.image == "reloaded:v2"
     try:
         reloaded_provider = sandbox_provider_module.get_sandbox_provider()
@@ -1049,9 +1016,7 @@ def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and
         subagent_runtime={"max_running": 50},
     )
     reset_app_config()
-    sandbox_provider_module.bind_sandbox_config(
-        {"use": "aio", "image": "direct-bound:v1", "idle_timeout": 0},
-    )
+    sandbox_provider_module.bind_sandbox_config({"use": "aio", "image": "direct-bound:v1", "idle_timeout": 0})
     assert app_config_module._app_config is None
     try:
         direct_provider = sandbox_provider_module.get_sandbox_provider()
@@ -1068,15 +1033,11 @@ def test_lazy_aio_provider_uses_bound_startup_image_despite_runtime_override_and
     disk_cfg.write_text("subagent_runtime:\n  max_running: not-an-int\n", encoding="utf-8")
     reset_app_config()
     with pytest.raises(Exception):
-        sandbox_provider_module.bind_sandbox_config(
-            {"use": "aio", "image": "direct-bound:v1", "idle_timeout": 0},
-        )
+        sandbox_provider_module.bind_sandbox_config({"use": "aio", "image": "direct-bound:v1", "idle_timeout": 0})
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
     disk_cfg.unlink()
-    sandbox_provider_module.bind_sandbox_config(
-        {"use": "aio", "image": "no-file:v1", "idle_timeout": 0},
-    )
+    sandbox_provider_module.bind_sandbox_config({"use": "aio", "image": "no-file:v1", "idle_timeout": 0})
     try:
         no_file_provider = sandbox_provider_module.get_sandbox_provider()
         assert isinstance(no_file_provider, aio_mod.AioSandboxProvider)
@@ -1093,16 +1054,12 @@ def test_direct_bind_sandbox_config_captures_snapshot_for_dict_and_namespace(
     input_kind: str,
 ) -> None:
     """Every accepted input form (mapping and namespace) must capture a construction snapshot."""
-    import importlib
     from types import SimpleNamespace
-    from unittest.mock import MagicMock
 
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
     from deerflow.sandbox.config_validation import SandboxConfigValidationError
 
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_create_backend", lambda _self: MagicMock(list_running=lambda: []))
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
+    aio_mod = _stub_aio_backend(monkeypatch)
 
     disk_cfg = isolated_project / "config.yaml"
     _write_config(
@@ -1132,32 +1089,18 @@ def test_direct_bind_sandbox_config_captures_snapshot_for_dict_and_namespace(
 
 def test_unbound_aio_cold_start_discards_stale_provider_when_higher_capacity_binding_arrives(
     isolated_project: Path,
+    isolated_subagent_capacity,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unbound AIO cold start paused before installation must discard its stale candidate and rebuild from the winning binding's snapshot."""
-    import importlib
     from unittest.mock import MagicMock
 
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
-    from deerflow.subagents import capacity as capacity_module
-
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
 
     low_cap_cfg = isolated_project / "config.yaml"
     high_cap_cfg = isolated_project / "high-cap.yaml"
-    _write_config(
-        low_cap_cfg,
-        model_name="low-cap-model",
-        sandbox={"use": "aio", "idle_timeout": 0},
-        subagent_runtime={"max_running": 3},
-    )
-    _write_config(
-        high_cap_cfg,
-        model_name="high-cap-model",
-        sandbox={"use": "aio", "idle_timeout": 0},
-        subagent_runtime={"max_running": 50},
-    )
+    _write_config(low_cap_cfg, model_name="low-cap-model", sandbox={"use": "aio", "idle_timeout": 0}, subagent_runtime={"max_running": 3})
+    _write_config(high_cap_cfg, model_name="high-cap-model", sandbox={"use": "aio", "idle_timeout": 0}, subagent_runtime={"max_running": 50})
     reset_app_config()
 
     entered_first_backend = threading.Event()
@@ -1172,22 +1115,16 @@ def test_unbound_aio_cold_start_discards_stale_provider_when_higher_capacity_bin
             assert release_first_backend.wait(5.0)
         return MagicMock(list_running=lambda: [])
 
+    aio_mod = _stub_aio_backend(monkeypatch, create_backend=gated_create_backend)
     original_shutdown = aio_mod.AioSandboxProvider.shutdown
 
     def tracked_shutdown(self):
         shutdown_instances.append(self)
         return original_shutdown(self)
 
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_create_backend", gated_create_backend)
     monkeypatch.setattr(aio_mod.AioSandboxProvider, "shutdown", tracked_shutdown)
 
-    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
     try:
-        with capacity_module._state_lock:
-            capacity_module._config = capacity_module.SubagentRuntimeConfig()
-            capacity_module._controller = None
-            capacity_module._controller_loop = None
-
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
                 cold_start_future = pool.submit(sandbox_provider_module.get_sandbox_provider)
@@ -1218,17 +1155,17 @@ def test_unbound_aio_cold_start_discards_stale_provider_when_higher_capacity_bin
     finally:
         release_first_backend.set()
         sandbox_provider_module.shutdown_sandbox_provider()
-        with capacity_module._state_lock:
-            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
 
-def test_aio_binding_reuse_rejects_max_running_exceeding_pinned_shell_budget(isolated_project: Path) -> None:
+def test_aio_binding_reuse_rejects_max_running_exceeding_pinned_shell_budget(
+    isolated_project: Path,
+    isolated_subagent_capacity,
+) -> None:
     """Reusing a lazy AIO binding must reject a higher ``subagent_runtime.max_running`` that exceeds the pinned shell budget."""
     from deerflow.config.title_config import get_title_config
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
     from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
-    from deerflow.subagents import capacity as capacity_module
 
     cfg1 = isolated_project / "aio-1.yaml"
     cfg2 = isolated_project / "aio-2.yaml"
@@ -1247,46 +1184,126 @@ def test_aio_binding_reuse_rejects_max_running_exceeding_pinned_shell_budget(iso
         title={"enabled": True},
     )
 
-    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
-    saved_title = get_title_config()
+    DeerFlowClient(config_path=str(cfg1))
+    first_binding = sandbox_provider_module.get_active_sandbox_binding()
+    assert first_binding is not None
+    assert first_binding.provider_id == "aio"
+    assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+    assert isolated_subagent_capacity.configured_subagent_max_running() == 3
+    assert get_title_config().enabled is False
+
+    with pytest.raises(SandboxConfigBindingError, match="shell budget"):
+        DeerFlowClient(config_path=str(cfg2))
+
+    assert sandbox_provider_module.get_active_sandbox_binding() is first_binding
+    assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+    assert app_config_module._app_config is not None
+    assert app_config_module._app_config.subagent_runtime.max_running == 3
+    assert get_title_config().enabled is False
+    assert isolated_subagent_capacity.configured_subagent_max_running() == 3
+
+    # Direct bind_sandbox_config() against a disk config with max_running=50 also rejects at bind time.
+    sandbox_provider_module.reset_sandbox_provider()
+    disk_cfg = isolated_project / "config.yaml"
+    _write_config(disk_cfg, model_name="disk-model", sandbox={"use": "aio"}, subagent_runtime={"max_running": 50})
+    reset_app_config()
+    with pytest.raises(sandbox_provider_module.SandboxConfigValidationError, match="MAX_SHELL_SESSIONS"):
+        sandbox_provider_module.bind_sandbox_config({"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}})
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+
+def test_aio_binding_reuse_rejects_max_running_above_pinned_minimum_without_shell_override(
+    isolated_project: Path,
+    isolated_subagent_capacity,
+) -> None:
+    """With no explicit ``MAX_SHELL_SESSIONS``, reusing an AIO binding must reject raising ``max_running`` above the pinned runtime minimum."""
+    from deerflow.config.title_config import get_title_config
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
+
+    cfg_3 = isolated_project / "aio-3.yaml"
+    cfg_8 = isolated_project / "aio-8.yaml"
+    _write_config(cfg_3, model_name="model-3", sandbox={"use": "aio", "idle_timeout": 0}, subagent_runtime={"max_running": 3}, title={"enabled": False})
+    _write_config(cfg_8, model_name="model-8", sandbox={"use": "aio", "idle_timeout": 0}, subagent_runtime={"max_running": 8}, title={"enabled": True})
+
+    DeerFlowClient(config_path=str(cfg_3))
+    first_binding = sandbox_provider_module.get_active_sandbox_binding()
+    assert first_binding is not None
+    assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+    assert isolated_subagent_capacity.configured_subagent_max_running() == 3
+
+    # Without MAX_SHELL_SESSIONS, the pinned AIO backend only enforces required_shell_sessions=4
+    # during Docker/provisioner discovery, so raising admission to 8 (requiring 9) must be rejected.
+    with pytest.raises(SandboxConfigBindingError, match="enforced shell budget"):
+        DeerFlowClient(config_path=str(cfg_8))
+
+    assert sandbox_provider_module.get_active_sandbox_binding() is first_binding
+    assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+    assert app_config_module._app_config is not None
+    assert app_config_module._app_config.subagent_runtime.max_running == 3
+    assert get_title_config().enabled is False
+    assert isolated_subagent_capacity.configured_subagent_max_running() == 3
+
+    # When MAX_SHELL_SESSIONS=10 is explicitly set, both backends enforce 10, so 3 -> 8 is accepted.
+    sandbox_provider_module.reset_sandbox_provider()
+    cfg_explicit_3 = isolated_project / "aio-explicit-3.yaml"
+    cfg_explicit_8 = isolated_project / "aio-explicit-8.yaml"
+    _write_config(cfg_explicit_3, model_name="m3", sandbox={"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}}, subagent_runtime={"max_running": 3})
+    _write_config(cfg_explicit_8, model_name="m8", sandbox={"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}}, subagent_runtime={"max_running": 8})
+    DeerFlowClient(config_path=str(cfg_explicit_3))
+    client_8 = DeerFlowClient(config_path=str(cfg_explicit_8))
+    assert client_8._subagent_execution_capacity == 8
+
+
+def test_aio_binding_reuse_rejects_mismatched_skills_container_path(
+    isolated_project: Path,
+    isolated_subagent_capacity,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reusing a binding whose provider pins ``skills.container_path`` must reject a different skills root before publishing."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
+
+    aio_mod = _stub_aio_backend(monkeypatch)
+    cfg_one = isolated_project / "aio-one.yaml"
+    cfg_one_slash = isolated_project / "aio-one-slash.yaml"
+    cfg_two = isolated_project / "aio-two.yaml"
+    _write_config(cfg_one, model_name="model-one", sandbox={"use": "aio", "idle_timeout": 0}, skills={"container_path": "/mnt/one"})
+    _write_config(cfg_one_slash, model_name="model-one-slash", sandbox={"use": "aio", "idle_timeout": 0}, skills={"container_path": "/mnt/one/"})
+    _write_config(cfg_two, model_name="model-two", sandbox={"use": "aio", "idle_timeout": 0}, skills={"container_path": "/mnt/two"})
+
+    client1 = DeerFlowClient(config_path=str(cfg_one))
+    first_binding = sandbox_provider_module.get_active_sandbox_binding()
+    assert first_binding is not None
+    assert client1._app_config.skills.container_path == "/mnt/one"
+
+    # Equivalent spelling (trailing slash) normalizes to the same root and reuses cleanly.
+    client_equiv = DeerFlowClient(config_path=str(cfg_one_slash))
+    assert client_equiv._app_config.skills.container_path == "/mnt/one"
+    assert sandbox_provider_module.get_active_sandbox_binding() is first_binding
+
+    # A different skills root must be rejected before publishing _app_config.
+    with pytest.raises(SandboxConfigBindingError, match="skills.container_path"):
+        DeerFlowClient(config_path=str(cfg_two))
+
+    assert sandbox_provider_module.get_active_sandbox_binding() is first_binding
+    assert app_config_module._app_config is not None
+    assert app_config_module._app_config.skills.container_path == "/mnt/one"
+
     try:
-        with capacity_module._state_lock:
-            capacity_module._config = capacity_module.SubagentRuntimeConfig()
-            capacity_module._controller = None
-            capacity_module._controller_loop = None
-
-        DeerFlowClient(config_path=str(cfg1))
-        first_binding = sandbox_provider_module.get_active_sandbox_binding()
-        assert first_binding is not None
-        assert first_binding.provider_id == "aio"
-        assert sandbox_provider_module.get_initialized_sandbox_provider() is None
-        assert capacity_module.configured_subagent_max_running() == 3
-        assert get_title_config().enabled is False
-
-        with pytest.raises(SandboxConfigBindingError, match="shell budget"):
-            DeerFlowClient(config_path=str(cfg2))
-
-        assert sandbox_provider_module.get_active_sandbox_binding() is first_binding
-        assert sandbox_provider_module.get_initialized_sandbox_provider() is None
-        assert app_config_module._app_config is not None
-        assert app_config_module._app_config.subagent_runtime.max_running == 3
-        assert get_title_config().enabled is False
-        assert capacity_module.configured_subagent_max_running() == 3
-
-        # Direct bind_sandbox_config() against a disk config with max_running=50 also rejects at bind time.
-        sandbox_provider_module.reset_sandbox_provider()
-        disk_cfg = isolated_project / "config.yaml"
-        _write_config(
-            disk_cfg,
-            model_name="disk-model",
-            sandbox={"use": "aio"},
-            subagent_runtime={"max_running": 50},
-        )
-        reset_app_config()
-        with pytest.raises(sandbox_provider_module.SandboxConfigValidationError, match="MAX_SHELL_SESSIONS"):
-            sandbox_provider_module.bind_sandbox_config({"use": "aio", "environment": {"MAX_SHELL_SESSIONS": "10"}})
-        assert sandbox_provider_module.get_active_sandbox_binding() is None
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert provider._config["skills_container_path"] == "/mnt/one"
     finally:
-        load_title_config_from_dict(saved_title.model_dump())
-        with capacity_module._state_lock:
-            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # Local provider likewise pins skills.container_path and rejects mismatches on reuse.
+    local_one = isolated_project / "local-one.yaml"
+    local_two = isolated_project / "local-two.yaml"
+    _write_config(local_one, model_name="local-one", sandbox={"use": "local"}, skills={"container_path": "/mnt/one"})
+    _write_config(local_two, model_name="local-two", sandbox={"use": "local"}, skills={"container_path": "/mnt/two"})
+    DeerFlowClient(config_path=str(local_one))
+    with pytest.raises(SandboxConfigBindingError, match="skills.container_path"):
+        DeerFlowClient(config_path=str(local_two))
+    assert app_config_module._app_config is not None
+    assert app_config_module._app_config.skills.container_path == "/mnt/one"

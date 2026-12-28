@@ -160,6 +160,23 @@ def provisioner_kubernetes(monkeypatch, provisioner_module):
 
 
 @pytest.fixture
+def isolated_subagent_capacity():
+    """Save, reset, and restore process-wide subagent execution capacity state."""
+    from deerflow.subagents import capacity as capacity_module
+
+    with capacity_module._state_lock:
+        saved = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
+        capacity_module._config = capacity_module.SubagentRuntimeConfig()
+        capacity_module._controller = None
+        capacity_module._controller_loop = None
+    try:
+        yield capacity_module
+    finally:
+        with capacity_module._state_lock:
+            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved
+
+
+@pytest.fixture
 def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Keep each test's extensions file and last-known-good cache together."""
     from deerflow.config.extensions_config import reset_extensions_config

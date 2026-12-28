@@ -14,7 +14,6 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from unittest.mock import Mock
 
 import pytest
@@ -437,22 +436,18 @@ def test_bind_sandbox_config_reuses_equivalent_specs_and_rejects_conflicts_witho
     assert sandbox_provider.get_initialized_sandbox_provider() is None
 
     # Canonical class path and legacy alias reuse the active binding lazily.
-    reused_canonical = bind_sandbox_config(
-        SandboxConfig(
-            use="deerflow.community.aio_sandbox:AioSandboxProvider",
-            provisioner_api_key=secret_key,
-            environment={"TOKEN": secret_env},
+    for equivalent_use in (
+        "deerflow.community.aio_sandbox:AioSandboxProvider",
+        "deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider",
+    ):
+        reused = bind_sandbox_config(
+            SandboxConfig(
+                use=equivalent_use,
+                provisioner_api_key=secret_key,
+                environment={"TOKEN": secret_env},
+            )
         )
-    )
-    reused_alias = bind_sandbox_config(
-        SandboxConfig(
-            use="deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider",
-            provisioner_api_key=secret_key,
-            environment={"TOKEN": secret_env},
-        )
-    )
-    assert reused_canonical is bound
-    assert reused_alias is bound
+        assert reused is bound
     assert sandbox_provider.get_initialized_sandbox_provider() is None
 
     # Incompatible provider or differing effective config fails without secrets or mutation.
@@ -541,24 +536,6 @@ def test_set_sandbox_provider_clears_binding_and_fast_path_wins_until_reset():
     assert sandbox_provider.get_initialized_sandbox_provider() is None
 
 
-@dataclass
-class _PausedColdStart:
-    created: list[object]
-    outcome: dict[str, object]
-    _release: threading.Event
-    _worker: threading.Thread
-    _cleanup_attr: str
-
-    def finish(self, *, expected_cleanup_calls: int | None = 1) -> dict[str, object]:
-        self._release.set()
-        self._worker.join(timeout=5.0)
-        assert not self._worker.is_alive()
-        if expected_cleanup_calls is not None:
-            assert len(self.created) == 1
-            assert getattr(self.created[0], self._cleanup_attr) == expected_cleanup_calls
-        return self.outcome
-
-
 @contextmanager
 def _paused_cold_start(
     monkeypatch: pytest.MonkeyPatch,
@@ -566,54 +543,25 @@ def _paused_cold_start(
     shutdown_error: Exception | None = None,
     reset_only: bool = False,
     subsequent_factory: Callable[[], SandboxProvider] | None = None,
-) -> Iterator[_PausedColdStart]:
+) -> Iterator[Callable[[], dict[str, object]]]:
     """Pause one ``get_sandbox_provider()`` worker inside its provider constructor."""
     entered = threading.Event()
     release = threading.Event()
-    created: list[object] = []
+    created: list[SandboxProvider] = []
+    cleanup = Mock(side_effect=shutdown_error)
 
-    if reset_only:
-        from deerflow.sandbox.lease import get_sandbox_lease_manager
+    class _ParkedProvider(SlowSandboxProvider):
+        def __init__(self) -> None:
+            created.append(self)
+            if reset_only:
+                from deerflow.sandbox.lease import get_sandbox_lease_manager
 
-        class _ParkedResetOnlyProvider(SandboxProvider):
-            def __init__(self) -> None:
-                self.reset_calls = 0
-                created.append(self)
                 get_sandbox_lease_manager(self)
-                entered.set()
-                assert release.wait(5.0)
+            entered.set()
+            assert release.wait(5.0)
 
-            def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-                return "id"
-
-            def get(self, sandbox_id: str):
-                return None
-
-            def release(self, sandbox_id: str) -> None:
-                pass
-
-            def reset(self) -> None:
-                self.reset_calls += 1
-
-        parked_cls: type[SandboxProvider] = _ParkedResetOnlyProvider
-        cleanup_attr = "reset_calls"
-    else:
-
-        class _ParkedShutdownProvider(ShutdownSandboxProvider):
-            def __init__(self) -> None:
-                self.shutdown_calls = 0
-                self.reset_calls = 0
-                created.append(self)
-                entered.set()
-                assert release.wait(5.0)
-
-            def shutdown(self) -> None:
-                self.shutdown_calls += 1
-                if shutdown_error is not None:
-                    raise shutdown_error
-
-        parked_cls = _ParkedShutdownProvider
-        cleanup_attr = "shutdown_calls"
+    # Give the double exactly one cleanup method so reset-only genuinely lacks ``shutdown``.
+    setattr(_ParkedProvider, "reset" if reset_only else "shutdown", lambda _self: cleanup())
 
     if subsequent_factory is not None:
         calls = 0
@@ -621,11 +569,11 @@ def _paused_cold_start(
         def _resolve_sequence(*_args):
             nonlocal calls
             calls += 1
-            return parked_cls if calls == 1 else subsequent_factory
+            return _ParkedProvider if calls == 1 else subsequent_factory
 
         monkeypatch.setattr(sandbox_provider, "resolve_class", _resolve_sequence)
     else:
-        monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: parked_cls)
+        monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _ParkedProvider)
 
     outcome: dict[str, object] = {}
 
@@ -635,17 +583,19 @@ def _paused_cold_start(
         except BaseException as exc:  # noqa: BLE001
             outcome["error"] = exc
 
+    def _finish() -> dict[str, object]:
+        release.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert len(created) == 1
+        assert cleanup.call_count == 1
+        return outcome
+
     worker = threading.Thread(target=_cold_starter)
     worker.start()
     try:
         assert entered.wait(5.0)
-        yield _PausedColdStart(
-            created=created,
-            outcome=outcome,
-            _release=release,
-            _worker=worker,
-            _cleanup_attr=cleanup_attr,
-        )
+        yield _finish
     finally:
         release.set()
         worker.join(timeout=5.0)
@@ -660,10 +610,10 @@ def test_cold_start_racing_reset_and_incompatible_rebind(monkeypatch, caplog, ra
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
     shutdown_error = RuntimeError("orphan cleanup boom") if race_mode == "reset_and_rebind_orphan_shutdown_fails" else None
 
-    with _paused_cold_start(monkeypatch, shutdown_error=shutdown_error) as pending:
+    with _paused_cold_start(monkeypatch, shutdown_error=shutdown_error) as finish:
         sandbox_provider.reset_sandbox_provider()
         spec_b = sandbox_provider.bind_sandbox_config(SandboxConfig(use="local")) if race_mode != "reset_only" else None
-        outcome = pending.finish()
+        outcome = finish()
 
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
         assert sandbox_provider.get_initialized_sandbox_provider() is None
@@ -744,11 +694,11 @@ def test_shutdown_prevents_inflight_cold_start_from_resurrecting_binding_and_res
     sandbox_provider.reset_sandbox_provider()
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
 
-    with _paused_cold_start(monkeypatch) as pending:
+    with _paused_cold_start(monkeypatch) as finish:
         # Binding-only shutdown while cold start is in flight must prevent resurrecting the binding.
         sandbox_provider.shutdown_sandbox_provider()
         assert sandbox_provider.get_active_sandbox_binding() is None
-        outcome = pending.finish()
+        outcome = finish()
 
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
         assert sandbox_provider.get_active_sandbox_binding() is None
@@ -774,10 +724,10 @@ def test_losing_cold_start_racer_falls_back_to_reset_when_provider_has_no_shutdo
     sandbox_provider.reset_sandbox_provider()
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"))
 
-    with _paused_cold_start(monkeypatch, reset_only=True) as pending:
+    with _paused_cold_start(monkeypatch, reset_only=True) as finish:
         sandbox_provider.reset_sandbox_provider()
         sandbox_provider.bind_sandbox_config(SandboxConfig(use="local"))
-        outcome = pending.finish()
+        outcome = finish()
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
 
 
@@ -790,7 +740,7 @@ def test_unbound_inflight_cold_start_cannot_resurrect_after_shutdown_or_rollback
     assert sandbox_provider.get_active_sandbox_binding() is None
     monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: _AppConfig())
 
-    with _paused_cold_start(monkeypatch) as pending:
+    with _paused_cold_start(monkeypatch) as finish:
         if barrier_action == "shutdown":
             sandbox_provider.shutdown_sandbox_provider()
         elif barrier_action == "reset":
@@ -800,7 +750,7 @@ def test_unbound_inflight_cold_start_cannot_resurrect_after_shutdown_or_rollback
             assert sandbox_provider._rollback_sandbox_binding(spec) is True
         assert sandbox_provider.get_active_sandbox_binding() is None
 
-        outcome = pending.finish()
+        outcome = finish()
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
         assert sandbox_provider.get_active_sandbox_binding() is None
         assert sandbox_provider.get_initialized_sandbox_provider() is None
@@ -850,11 +800,11 @@ def test_cold_start_racing_reset_and_same_config_rebind_returns_winning_provider
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
     winner = ShutdownSandboxProvider()
 
-    with _paused_cold_start(monkeypatch, subsequent_factory=lambda: winner) as pending:
+    with _paused_cold_start(monkeypatch, subsequent_factory=lambda: winner) as finish:
         sandbox_provider.reset_sandbox_provider()
         sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
         assert sandbox_provider.get_sandbox_provider() is winner
-        outcome = pending.finish()
+        outcome = finish()
 
         assert "error" not in outcome
         assert outcome["provider"] is winner
@@ -904,3 +854,44 @@ def test_shutdown_unadopted_binding_restores_state_when_reset_only_provider_rais
         assert sandbox_provider.get_initialized_sandbox_provider() is None
     finally:
         sandbox_provider.reset_sandbox_provider()
+
+
+@pytest.mark.parametrize(
+    ("url_a", "url_b", "same"),
+    [
+        ("REDIS://User:Pass@REDIS.Example:06379/0/?b=2&a=1", "redis://User:Pass@redis.example/0?a=1&b=2", True),
+        ("redis://[::1]:6379", "redis://[::1]/0", True),
+        ("redis://user:Pass@redis.example:6380/0", "redis://user:pass@redis.example:6380/0", False),
+        ("redis://redis.example:6380/0", "redis://redis.example:6379/0", False),
+    ],
+)
+def test_ownership_normalization_handles_equivalent_redis_urls_and_cluster_nodes(url_a, url_b, same):
+    from deerflow.config.app_config import AppConfig
+
+    norm_a = sandbox_provider._normalize_redis_url_for_comparison(url_a)
+    norm_b = sandbox_provider._normalize_redis_url_for_comparison(url_b)
+    assert (norm_a == norm_b) is same
+
+    cfg_a = AppConfig(
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "redis://seed.example:6379/0",
+                "redis_cluster_nodes": ["NodeB.Example:6379", "[0:0:0:0:0:0:0:1]:6380"],
+            },
+        }
+    )
+    cfg_b = AppConfig(
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "REDIS://SEED.EXAMPLE:06379",
+                "redis_cluster_nodes": ["[::1]:6380", "nodeb.example:6379"],
+            },
+        }
+    )
+    assert sandbox_provider._extract_effective_ownership_key(cfg_a.sandbox, cfg_a) == sandbox_provider._extract_effective_ownership_key(cfg_b.sandbox, cfg_b)

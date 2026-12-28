@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import signal
 import threading
 from abc import ABC, abstractmethod
@@ -313,6 +314,9 @@ class _BindingToken:
         "provider_borrowed",
         "app_config_snapshot",
         "sandbox_config_snapshot",
+        "aio_enforced_shell_sessions",
+        "effective_ownership",
+        "skills_container_path",
     )
 
     def __init__(
@@ -320,6 +324,9 @@ class _BindingToken:
         *,
         app_config_snapshot: Any | None = None,
         sandbox_config_snapshot: Any | None = None,
+        aio_enforced_shell_sessions: int | None = None,
+        effective_ownership: tuple[Any, ...] | None = None,
+        skills_container_path: str | None = None,
     ) -> None:
         self.rolled_back = False
         self.pending_adopters = 0
@@ -328,6 +335,9 @@ class _BindingToken:
         self.provider_borrowed = False
         self.app_config_snapshot = app_config_snapshot
         self.sandbox_config_snapshot = sandbox_config_snapshot
+        self.aio_enforced_shell_sessions = aio_enforced_shell_sessions
+        self.effective_ownership = effective_ownership
+        self.skills_container_path = skills_container_path
 
 
 _default_sandbox_provider: SandboxProvider | None = None
@@ -444,8 +454,11 @@ def get_active_sandbox_binding() -> EffectiveSandboxBindingSpec | None:
         return _active_sandbox_binding
 
 
-_AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
 _AIO_SHELL_SESSION_HEADROOM = 1
+_OWNERSHIP_PINNING_PROVIDERS = frozenset({"aio", "e2b", "vefaas"})
+_SKILLS_PATH_PINNING_PROVIDERS = frozenset({"aio", "local", "e2b", "boxd", "opensandbox", "vefaas"})
+_ENV_OWNERSHIP_REDIS_URL = "DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL"
+_ENV_STREAM_BRIDGE_REDIS_URL = "DEER_FLOW_STREAM_BRIDGE_REDIS_URL"
 
 
 def _extract_sandbox_environment_mapping(sandbox_config: Any) -> Mapping[str, Any]:
@@ -468,6 +481,111 @@ def _extract_max_running_subagents(app_config: Any | None) -> int | None:
     return None
 
 
+def _extract_normalized_skills_container_path(app_config: Any | None) -> str | None:
+    if app_config is None or _is_mock_object(app_config):
+        return None
+    skills = getattr(app_config, "skills", None)
+    if skills is None or _is_mock_object(skills):
+        return None
+    raw_path = getattr(skills, "container_path", None)
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    return raw_path.rstrip("/") or None
+
+
+def _extract_effective_ownership_key(
+    sandbox_config: Any,
+    app_config: Any | None,
+    *,
+    require_context: bool = False,
+) -> tuple[Any, ...] | None:
+    """Compute a comparable key for effective ownership (including stream_bridge inference)."""
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxOwnershipConfig, parse_cluster_node
+    from deerflow.config.stream_bridge_config import StreamBridgeConfig
+    from deerflow.sandbox.ownership.factory import resolve_ownership_config
+
+    ownership_raw = sandbox_config.get("ownership") if isinstance(sandbox_config, Mapping) else getattr(sandbox_config, "ownership", None)
+    if sandbox_config is None and isinstance(app_config, AppConfig) and not _is_mock_object(app_config):
+        ownership_raw = getattr(app_config.sandbox, "ownership", None)
+
+    has_app_context = isinstance(app_config, AppConfig) and not _is_mock_object(app_config)
+    if require_context and not has_app_context and ownership_raw is None:
+        return None
+
+    ownership_cfg: SandboxOwnershipConfig | None = None
+    if isinstance(ownership_raw, SandboxOwnershipConfig) and not _is_mock_object(ownership_raw):
+        ownership_cfg = ownership_raw
+    elif isinstance(ownership_raw, Mapping):
+        try:
+            ownership_cfg = SandboxOwnershipConfig.model_validate(dict(ownership_raw))
+        except Exception as exc:
+            raise SandboxConfigValidationError("sandbox.ownership configuration is invalid.") from exc
+
+    stream_bridge_cfg: StreamBridgeConfig | None = None
+    if has_app_context:
+        raw_bridge = getattr(app_config, "stream_bridge", None)
+        if isinstance(raw_bridge, StreamBridgeConfig) and not _is_mock_object(raw_bridge):
+            stream_bridge_cfg = raw_bridge
+        elif isinstance(raw_bridge, Mapping):
+            try:
+                stream_bridge_cfg = StreamBridgeConfig.model_validate(dict(raw_bridge))
+            except Exception as exc:
+                raise SandboxConfigValidationError("stream_bridge configuration is invalid.") from exc
+
+    resolved = resolve_ownership_config(ownership_cfg, stream_bridge=stream_bridge_cfg)
+    effective_redis_url: str | None = None
+    if resolved.type == "redis":
+        raw_url = resolved.redis_url or os.getenv(_ENV_OWNERSHIP_REDIS_URL) or os.getenv(_ENV_STREAM_BRIDGE_REDIS_URL) or os.getenv("REDIS_URL") or (None if resolved.redis_mode == "cluster" else "redis://localhost:6379/0")
+        effective_redis_url = _normalize_redis_url_for_comparison(raw_url)
+
+    normalized_cluster_nodes: list[tuple[str, int] | str] = []
+    for node in resolved.redis_cluster_nodes:
+        try:
+            host, port = parse_cluster_node(node)
+            normalized_cluster_nodes.append((host.lower(), port))
+        except ValueError:
+            normalized_cluster_nodes.append(node.lower())
+
+    return (
+        resolved.type,
+        effective_redis_url,
+        resolved.redis_mode,
+        tuple(sorted(normalized_cluster_nodes, key=str)),
+        resolved.renewal_interval_seconds,
+        resolved.ttl_multiplier,
+        resolved.key_prefix,
+    )
+
+
+def _normalize_redis_url_for_comparison(raw_url: str | None) -> str | None:
+    """Canonicalize semantically equivalent Redis URLs (scheme/host case, port, ``/0``, query order)."""
+    if raw_url is None:
+        return None
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return raw_url
+    scheme = parts.scheme.lower()
+    if scheme not in {"redis", "rediss"} or not parts.hostname:
+        return raw_url
+    # Preserve credentials verbatim while normalizing host case and numeric/default port 6379.
+    userinfo, sep, hostport = parts.netloc.rpartition("@")
+    host, colon, raw_port = hostport.rpartition(":") if ":" in hostport and not hostport.endswith("]") else (hostport, "", "")
+    if raw_port.isdigit():
+        port_num = int(raw_port)
+        normalized_port = "" if port_num == 6379 else f":{port_num}"
+    else:
+        normalized_port = f"{colon}{raw_port}"
+    netloc = f"{userinfo}{sep}{host.lower()}{normalized_port}"
+    stripped_path = parts.path.rstrip("/")
+    path = "/0" if stripped_path in {"", "/0"} else parts.path
+    query = urlencode(sorted(parse_qsl(parts.query, keep_blank_values=True))) if parts.query else ""
+    return urlunsplit((scheme, netloc, path, query, parts.fragment))
+
+
 def _parse_aio_max_shell_sessions(raw: Any) -> int:
     try:
         value = int(raw)
@@ -478,6 +596,51 @@ def _parse_aio_max_shell_sessions(raw: Any) -> int:
     return value
 
 
+def _compute_aio_enforced_shell_sessions(
+    sandbox_config: Any,
+    app_config: Any | None,
+) -> int | None:
+    """Compute the minimum shell-session capacity enforced by an AIO backend at discovery/reuse."""
+    if app_config is None and sandbox_config is None:
+        return None
+    pinned_max_running = _extract_max_running_subagents(app_config)
+    if pinned_max_running is None:
+        pinned_max_running = 3
+    enforced = pinned_max_running + _AIO_SHELL_SESSION_HEADROOM
+    env = _extract_sandbox_environment_mapping(sandbox_config)
+    raw_limit = env.get("MAX_SHELL_SESSIONS")
+    if raw_limit is not None:
+        enforced = max(enforced, _parse_aio_max_shell_sessions(raw_limit))
+    return enforced
+
+
+def _make_binding_token(
+    candidate: EffectiveSandboxBindingSpec,
+    *,
+    app_config_snapshot: Any | None,
+    sandbox_config_snapshot: Any | None,
+) -> _BindingToken:
+    """Build a ``_BindingToken`` with precomputed compatibility metadata outside ``_provider_lock``."""
+    aio_enforced: int | None = None
+    effective_ownership: tuple[Any, ...] | None = None
+    skills_path: str | None = None
+    if app_config_snapshot is not None or sandbox_config_snapshot is not None:
+        effective_sandbox = sandbox_config_snapshot or getattr(app_config_snapshot, "sandbox", None)
+        if candidate.provider_id == "aio":
+            aio_enforced = _compute_aio_enforced_shell_sessions(effective_sandbox, app_config_snapshot)
+        if candidate.provider_id in _OWNERSHIP_PINNING_PROVIDERS:
+            effective_ownership = _extract_effective_ownership_key(effective_sandbox, app_config_snapshot)
+        if candidate.provider_id in _SKILLS_PATH_PINNING_PROVIDERS:
+            skills_path = _extract_normalized_skills_container_path(app_config_snapshot)
+    return _BindingToken(
+        app_config_snapshot=app_config_snapshot,
+        sandbox_config_snapshot=sandbox_config_snapshot,
+        aio_enforced_shell_sessions=aio_enforced,
+        effective_ownership=effective_ownership,
+        skills_container_path=skills_path,
+    )
+
+
 def _validate_aio_shell_capacity(
     candidate: EffectiveSandboxBindingSpec,
     *,
@@ -485,7 +648,7 @@ def _validate_aio_shell_capacity(
     incoming_env: Mapping[str, Any],
     pinned_token: _BindingToken | None = None,
 ) -> None:
-    """Validate incoming ``subagent_runtime.max_running`` against AIO's shell session budget."""
+    """Validate incoming ``subagent_runtime.max_running`` against AIO's enforced shell capacity."""
     if candidate.provider_id != "aio":
         return
 
@@ -500,25 +663,50 @@ def _validate_aio_shell_capacity(
                 raise SandboxConfigValidationError(f"sandbox.environment.MAX_SHELL_SESSIONS must be at least subagent_runtime.max_running + {_AIO_SHELL_SESSION_HEADROOM} ({required} for the current configuration)")
         return
 
-    if incoming_max_running is None:
+    if incoming_max_running is None or pinned_token.aio_enforced_shell_sessions is None:
         return
     required = incoming_max_running + _AIO_SHELL_SESSION_HEADROOM
-    pinned_sandbox = pinned_token.sandbox_config_snapshot or getattr(pinned_token.app_config_snapshot, "sandbox", None)
-    pinned_env = _extract_sandbox_environment_mapping(pinned_sandbox) if pinned_sandbox is not None else incoming_env
-    raw_pinned_limit = pinned_env.get("MAX_SHELL_SESSIONS")
-    if raw_pinned_limit is not None:
-        pinned_budget = _parse_aio_max_shell_sessions(raw_pinned_limit)
-    else:
-        pinned_max_running = _extract_max_running_subagents(pinned_token.app_config_snapshot)
-        if pinned_max_running is None:
-            pinned_max_running = 3
-        pinned_budget = max(_AIO_DEFAULT_MAX_SHELL_SESSIONS, pinned_max_running + _AIO_SHELL_SESSION_HEADROOM)
-
-    if required > pinned_budget:
+    pinned_enforced = pinned_token.aio_enforced_shell_sessions
+    if required > pinned_enforced:
         raise SandboxConfigBindingError(
             f"Sandbox configuration conflict: subagent_runtime.max_running={incoming_max_running} requires "
             f"{required} AIO shell sessions (max_running + {_AIO_SHELL_SESSION_HEADROOM}), which exceeds the "
-            f"pinned AIO provider shell budget ({pinned_budget}). Restart the process to change AIO shell capacity."
+            f"pinned AIO provider enforced shell budget ({pinned_enforced}). Restart the process to change AIO shell capacity."
+        )
+
+
+def _validate_binding_reuse_compatibility(
+    candidate: EffectiveSandboxBindingSpec,
+    *,
+    incoming_max_running: int | None,
+    incoming_env: Mapping[str, Any],
+    incoming_ownership: tuple[Any, ...] | None,
+    incoming_skills_path: str | None,
+    pinned_token: _BindingToken | None,
+) -> None:
+    """Pure locked comparison of non-sandbox startup settings pinned by the active binding."""
+    if pinned_token is None:
+        return
+    _validate_aio_shell_capacity(
+        candidate,
+        incoming_max_running=incoming_max_running,
+        incoming_env=incoming_env,
+        pinned_token=pinned_token,
+    )
+    if candidate.provider_id in _OWNERSHIP_PINNING_PROVIDERS and incoming_ownership is not None and pinned_token.effective_ownership is not None and incoming_ownership != pinned_token.effective_ownership:
+        pinned_type = pinned_token.effective_ownership[0]
+        incoming_type = incoming_ownership[0]
+        detail = f"both resolve to type={pinned_type!r} with different endpoint or lease settings" if pinned_type == incoming_type else f"active type={pinned_type!r}, incoming type={incoming_type!r}"
+        raise SandboxConfigBindingError(
+            f"Sandbox configuration conflict: effective sandbox ownership for provider '{candidate.provider_id}' "
+            f"differs from the active binding ({detail}). "
+            "Restart the process or call reset_sandbox_provider() before changing sandbox ownership or stream_bridge settings."
+        )
+    if candidate.provider_id in _SKILLS_PATH_PINNING_PROVIDERS and incoming_skills_path is not None and pinned_token.skills_container_path is not None and incoming_skills_path != pinned_token.skills_container_path:
+        raise SandboxConfigBindingError(
+            f"Sandbox configuration conflict: skills.container_path={incoming_skills_path!r} differs from the "
+            f"active binding's pinned skills root ({pinned_token.skills_container_path!r}) for provider "
+            f"'{candidate.provider_id}'. Restart the process or call reset_sandbox_provider() before changing skills.container_path."
         )
 
 
@@ -634,14 +822,18 @@ def _bind_sandbox_config_with_ownership(
     candidate = resolve_and_validate_sandbox_config(sandbox_config, descriptor=descriptor)
     incoming_max_running = _extract_max_running_subagents(app_config) if candidate.provider_id == "aio" else None
     incoming_env = dict(_extract_sandbox_environment_mapping(sandbox_config)) if candidate.provider_id == "aio" else {}
+    incoming_ownership = _extract_effective_ownership_key(sandbox_config, app_config, require_context=True) if candidate.provider_id in _OWNERSHIP_PINNING_PROVIDERS else None
+    incoming_skills_path = _extract_normalized_skills_container_path(app_config) if candidate.provider_id in _SKILLS_PATH_PINNING_PROVIDERS else None
     conflicting_active: EffectiveSandboxBindingSpec | None = None
     with _provider_lock:
         if _active_sandbox_binding is not None:
             if _active_sandbox_binding == candidate:
-                _validate_aio_shell_capacity(
+                _validate_binding_reuse_compatibility(
                     candidate,
                     incoming_max_running=incoming_max_running,
                     incoming_env=incoming_env,
+                    incoming_ownership=incoming_ownership,
+                    incoming_skills_path=incoming_skills_path,
                     pinned_token=_active_binding_token,
                 )
                 if _active_binding_token is not None:
@@ -664,20 +856,24 @@ def _bind_sandbox_config_with_ownership(
         incoming_env=incoming_env,
         pinned_token=None,
     )
+    new_token = _make_binding_token(
+        candidate,
+        app_config_snapshot=app_snapshot,
+        sandbox_config_snapshot=sandbox_snapshot,
+    )
     with _provider_lock:
         if _active_sandbox_binding is None:
             _active_sandbox_binding = candidate
-            _active_binding_token = _BindingToken(
-                app_config_snapshot=app_snapshot,
-                sandbox_config_snapshot=sandbox_snapshot,
-            )
+            _active_binding_token = new_token
             _state_generation += 1
             return candidate, True
         if _active_sandbox_binding == candidate:
-            _validate_aio_shell_capacity(
+            _validate_binding_reuse_compatibility(
                 candidate,
                 incoming_max_running=incoming_max_running,
                 incoming_env=incoming_env,
+                incoming_ownership=incoming_ownership,
+                incoming_skills_path=incoming_skills_path,
                 pinned_token=_active_binding_token,
             )
             if _active_binding_token is not None:
@@ -883,12 +1079,27 @@ def check_sandbox_config_compatible(
     sandbox_config: "SandboxConfig | Any",
     *,
     descriptor: SandboxProviderDescriptor | None = None,
+    app_config: Any | None = None,
 ) -> EffectiveSandboxBindingSpec:
     """Validate *sandbox_config* and verify compatibility with any active binding without mutating state."""
     candidate = resolve_and_validate_sandbox_config(sandbox_config, descriptor=descriptor)
+    incoming_max_running = _extract_max_running_subagents(app_config) if candidate.provider_id == "aio" else None
+    incoming_env = dict(_extract_sandbox_environment_mapping(sandbox_config)) if candidate.provider_id == "aio" else {}
+    incoming_ownership = _extract_effective_ownership_key(sandbox_config, app_config, require_context=True) if candidate.provider_id in _OWNERSHIP_PINNING_PROVIDERS else None
+    incoming_skills_path = _extract_normalized_skills_container_path(app_config) if candidate.provider_id in _SKILLS_PATH_PINNING_PROVIDERS else None
     conflicting_active: EffectiveSandboxBindingSpec | None = None
     with _provider_lock:
-        if _active_sandbox_binding is None or _active_sandbox_binding == candidate:
+        if _active_sandbox_binding is None:
+            return candidate
+        if _active_sandbox_binding == candidate:
+            _validate_binding_reuse_compatibility(
+                candidate,
+                incoming_max_running=incoming_max_running,
+                incoming_env=incoming_env,
+                incoming_ownership=incoming_ownership,
+                incoming_skills_path=incoming_skills_path,
+                pinned_token=_active_binding_token,
+            )
             return candidate
         conflicting_active = _active_sandbox_binding
     raise _build_binding_conflict_error(conflicting_active, candidate)
@@ -915,8 +1126,7 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
     # higher subagent_runtime.max_running capacity), discard the stale unbound
     # candidate and retry once from the winning binding's snapshot.
     for _attempt in range(2):
-        unbound_app_snapshot: Any | None = None
-        unbound_sandbox_snapshot: Any | None = None
+        unbound_token: _BindingToken | None = None
         if bound is not None:
             target_spec = bound
             construction_app_config = _build_bound_construction_app_config(bound_token)
@@ -924,6 +1134,11 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
             config = get_app_config()
             target_spec = resolve_and_validate_sandbox_config(config.sandbox)
             unbound_app_snapshot, unbound_sandbox_snapshot = _snapshot_bound_configs(config.sandbox, config)
+            unbound_token = _make_binding_token(
+                target_spec,
+                app_config_snapshot=unbound_app_snapshot,
+                sandbox_config_snapshot=unbound_sandbox_snapshot,
+            )
             construction_app_config = unbound_app_snapshot
         factory_path = target_spec.factory_path
         cls = resolve_class(factory_path, SandboxProvider)
@@ -981,10 +1196,7 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
             else:
                 if _active_sandbox_binding is None:
                     _active_sandbox_binding = target_spec
-                    _active_binding_token = _BindingToken(
-                        app_config_snapshot=unbound_app_snapshot,
-                        sandbox_config_snapshot=unbound_sandbox_snapshot,
-                    )
+                    _active_binding_token = unbound_token if unbound_token is not None else _BindingToken()
                 _default_sandbox_provider = provider
                 _default_sandbox_factory_path = factory_path
                 _default_sandbox_provider_binding = _active_sandbox_binding
