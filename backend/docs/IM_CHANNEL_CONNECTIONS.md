@@ -224,6 +224,8 @@ For the special GitHub case (`fire_and_forget=True` channel policy), the manager
 
 ## Attachment delivery feedback
 
+If `present_files` rejects a batch, the channel skips the entire batch for both uploads and the file list it appends to the reply. A successful retry can still deliver any of those files. If the stream breaks, the channel keeps files with a successful tool result and skips pending or ambiguous presentations.
+
 The shared channel outbound path sends text before uploading attachments. Channels inheriting the default, unsupported `send_file` implementation explain the limitation in that first reply instead of attempting uploads. Supported channels continue trying the other attachments after an individual failure, then send one combined notice listing only unsent files. Successful uploads need no additional confirmation.
 
 The notice stays in the original conversation, preserves connection/owner routing, and carries no attachments or clarification-card payload. Built-in IM outbounds do not currently populate `metadata.locale`, so their notices choose Chinese or English from the first non-empty response line. This path does not read user language preferences; an explicitly supplied locale still overrides the heuristic. Files stay in the original DeerFlow conversation for download. If the platform no longer accepts the notice, the upload failures and notice failure remain in the logs; no proactive notification, regeneration, or new upload retry is started.
