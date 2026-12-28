@@ -169,7 +169,9 @@ data: {"code":"stream_replay_gap","run_id":"...","requested_event_id":"...","ear
 
 内存桥收到格式有效的重连游标时，如果对应的流已经清理，也会返回两端 ID 均为 `null` 的 `gap`，不为这次重连创建空流。对于流已清理或过期的已结束运行，Gateway 的 `GET /stream` 和 `GET /join` 在使用内存桥或 Redis 桥时都会对有效游标返回这样的 `gap`。不带游标或游标格式无效的普通观察请求仍收到 `end`。若清理恰好发生在 Gateway 检查流存在之后、订阅首次读到数据之前，Gateway 会在订阅的空闲心跳时复查，按同一规则返回 `gap` 或 `end`；生产者租约仍有效时继续等待。
 
-Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。这个检查有明确的性能代价：每轮订阅需要一个包含 `XRANGE`、`XREVRANGE`、非阻塞 `XREAD` 的事务快照；空闲时还需要单独的阻塞 `XREAD` 来唤醒。
+Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。
+
+每轮订阅在同一事务中用 `EVAL` 读取保留范围，用非阻塞 `XREAD` 取回事件。脚本在 Redis 内执行 `XRANGE` 和 `XREVRANGE`，只返回首尾 ID 和末条是否为 `end`，避免每批都把首尾事件的正文传给 Gateway。订阅连接也需要 `EVAL` 权限。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
 
 “有效但已淘汰”和 malformed cursor 是不同策略：本契约只要求前者产生 `gap`。Redis 的 malformed ID 仍从 live tail 等待；Memory 对 malformed ID 及序号不低于水位线的未知 ID 仍采用既有的最早保留事件策略。对于序号已经低于水位线的数字格式 foreign ID，Memory 无法再校验已淘汰的 timestamp，因此保守返回 `gap`，优先保证客户端不会把不完整重放误认为完整。
 

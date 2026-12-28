@@ -23,7 +23,7 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # RedisStreamBridge is no longer re-exported from deerflow.runtime (redis is an
 # optional extra; see the NOTE in runtime/stream_bridge/__init__.py). Import it
 # directly from the submodule.
-from deerflow.runtime.stream_bridge.redis import _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
+from deerflow.runtime.stream_bridge.redis import _READ_RETAINED_BOUNDS_SCRIPT, _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
 
 _INVALID_NUMERIC_REDIS_CURSORS = [
     pytest.param("9" * 5000 + "-0", id="oversized-milliseconds"),
@@ -297,12 +297,9 @@ class _FakeRedisPipeline:
         self.ops.append(("expire", name, seconds))
         return self
 
-    def xrange(self, name, min="-", max="+", count=None):
-        self.ops.append(("xrange", name, min, max, count))
-        return self
-
-    def xrevrange(self, name, max="+", min="-", count=None):
-        self.ops.append(("xrevrange", name, max, min, count))
+    def eval(self, script, numkeys, name):
+        assert script == _READ_RETAINED_BOUNDS_SCRIPT and numkeys == 1
+        self.ops.append(("bounds", name))
         return self
 
     def xread(self, streams, count=None, block=None):
@@ -318,12 +315,11 @@ class _FakeRedisPipeline:
             elif op[0] == "expire":
                 _, name, seconds = op
                 results.append(await self.redis.expire(name, seconds))
-            elif op[0] == "xrange":
-                _, name, min_id, max_id, count = op
-                results.append(await self.redis.xrange(name, min=min_id, max=max_id, count=count))
-            elif op[0] == "xrevrange":
-                _, name, max_id, min_id, count = op
-                results.append(await self.redis.xrevrange(name, max=max_id, min=min_id, count=count))
+            elif op[0] == "bounds":
+                _, name = op
+                first = await self.redis.xrange(name, count=1)
+                last = await self.redis.xrevrange(name, count=1)
+                results.append([first[0][0], last[0][0], int(self.redis._tail_is_end(name))] if first else [])
             elif op[0] == "xread":
                 _, streams, count, block = op
                 results.append(await self.redis.xread(streams, count=count, block=block))
@@ -2852,6 +2848,42 @@ async def test_redis_integration_owned_end_recreates_missing_buffer_with_live_le
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
+async def test_redis_integration_replay_transfers_only_requested_payloads(real_redis_bridge, monkeypatch):
+    """A retained boundary must not send an extra copy of its data to the subscriber."""
+    bridge = real_redis_bridge
+    run_id = "integ-replay-bounds"
+    await bridge.publish(run_id, "values", {"text": "already-seen"})
+    await bridge.publish(run_id, "messages", {"text": "next-token"})
+    key = bridge._stream_key(run_id)
+    first, last = await bridge._redis.xrange(key)
+
+    # Inspect real Redis replies before redis-py or the bridge can discard fields.
+    connection = bridge._redis.connection_pool.connection_class
+    read_response = connection.read_response
+    replies = []
+
+    async def capture(*args, **kwargs):
+        reply = await read_response(*args, **kwargs)
+        replies.append(reply)
+        return reply
+
+    monkeypatch.setattr(connection, "read_response", capture)
+    stream = bridge.subscribe(run_id, last_event_id=first[0])
+    try:
+        with anyio.fail_after(2):
+            event = await anext(stream)
+        assert event.id == last[0]
+        assert event.data == {"text": "next-token"}
+        wire_data = repr(replies)
+        assert "already-seen" not in wire_data
+        assert wire_data.count("next-token") == 1
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
 async def test_redis_integration_replays_after_last_event_id(real_redis_bridge):
     run_id = "integ-replay"
     await real_redis_bridge.publish(run_id, "metadata", {"run_id": run_id})
@@ -2872,6 +2904,13 @@ async def test_redis_integration_replays_after_last_event_id(real_redis_bridge):
 
     assert [e.event for e in received[:-1]] == ["values"]
     assert received[-1] is END_SENTINEL
+
+    # At the END cursor XREAD is empty. The snapshot must still signal completion.
+    key = real_redis_bridge._stream_key(run_id)
+    end_id = (await real_redis_bridge._redis.xrevrange(key, count=1))[0][0]
+    with anyio.fail_after(2):
+        terminal = [item async for item in real_redis_bridge.subscribe(run_id, last_event_id=end_id)]
+    assert terminal == [END_SENTINEL]
 
 
 @pytest.mark.integration

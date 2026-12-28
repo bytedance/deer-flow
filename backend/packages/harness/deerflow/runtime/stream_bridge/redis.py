@@ -75,7 +75,7 @@ redis.call("expire", KEYS[1], ARGV[2])
 if tonumber(ARGV[3]) > 0 then redis.call("expire", KEYS[2], ARGV[3]) end
 return 1
 """
-_END_MARKER_CHECK_LUA = """
+_ENTRY_IS_END_LUA = """
 local function entry_is_end(fields)
   for index = 1, #fields, 2 do
     if fields[index] == "kind" and fields[index + 1] == "end" then
@@ -84,6 +84,19 @@ local function entry_is_end(fields)
   end
   return false
 end
+"""
+_READ_RETAINED_BOUNDS_SCRIPT = (
+    _ENTRY_IS_END_LUA
+    + """
+local first = redis.call("xrange", KEYS[1], "-", "+", "COUNT", 1)
+if #first == 0 then return {} end
+local last = redis.call("xrevrange", KEYS[1], "+", "-", "COUNT", 1)
+return {first[1][1], last[1][1], entry_is_end(last[1][2]) and 1 or 0}
+"""
+)
+_END_MARKER_CHECK_LUA = (
+    _ENTRY_IS_END_LUA
+    + """
 
 local function tail_is_end(stream_key)
   local entries = redis.call("xrevrange", stream_key, "+", "-", "COUNT", 1)
@@ -103,6 +116,7 @@ local function has_end_marker(stream_key, legacy_scan_enabled)
   return false
 end
 """
+)
 _COMPARE_XADD_SCRIPT = (
     _END_MARKER_CHECK_LUA
     + """
@@ -718,10 +732,6 @@ class RedisStreamBridge(StreamBridge):
             data=self._decode_data(payload.get("data")),
         )
 
-    @classmethod
-    def _is_end_entry(cls, fields: Mapping[Any, Any]) -> bool:
-        return cls._normalise_fields(fields).get("kind") == _KIND_END
-
     @staticmethod
     def _parse_stream_id(event_id: str) -> tuple[int, int] | None:
         if _REDIS_STREAM_ID_RE.fullmatch(event_id) is None:
@@ -831,21 +841,24 @@ class RedisStreamBridge(StreamBridge):
         self,
         key: str,
         stream_id: str,
-    ) -> tuple[list[Any], list[Any], list[Any]]:
+    ) -> tuple[str | None, str | None, bool, list[Any]]:
         """Atomically read retained bounds and entries after ``stream_id``.
 
         A blocking ``XREAD`` cannot participate in a Redis transaction. Live
         subscribers therefore use this non-blocking atomic snapshot for
         correctness, and a separate blocking read only as a wake-up signal.
-        This deliberately adds a three-command pipeline per poll (and a second
-        round trip while idle) so retained-bound checks cannot race with reads.
+        Project the bounds inside Redis so a large first or last event is not
+        transferred again with every batch. Keep XREAD in the same transaction
+        so trimming cannot race with the bounds check.
         """
         async with self._redis.pipeline(transaction=True) as pipe:
-            pipe.xrange(key, count=1)
-            pipe.xrevrange(key, count=1)
+            pipe.eval(_READ_RETAINED_BOUNDS_SCRIPT, 1, key)
             pipe.xread({key: stream_id}, count=_XREAD_COUNT)
-            earliest, latest, response = await pipe.execute()
-        return earliest, latest, response
+            bounds, response = await pipe.execute()
+        if not bounds:
+            return None, None, False, response
+        earliest, latest, ended = bounds
+        return self._decode(earliest), self._decode(latest), bool(ended), response
 
     async def subscribe(
         self,
@@ -885,7 +898,7 @@ class RedisStreamBridge(StreamBridge):
                     snapshot_stream_id = pending_initial_tail_id
 
             try:
-                earliest_entries, latest_entries, response = await self._read_retained_snapshot(key, snapshot_stream_id)
+                earliest_id, latest_id, tail_is_end, response = await self._read_retained_snapshot(key, snapshot_stream_id)
             except ResponseError:
                 # Last-Event-ID is client-controlled and validated before XREAD.
                 # If Redis still rejects the id, fail instead of resetting to
@@ -919,7 +932,7 @@ class RedisStreamBridge(StreamBridge):
                 if response:
                     consecutive_errors = 0
 
-            if earliest_entries:
+            if earliest_id is not None:
                 stream_observed = True
             elif stream_observed or pending_initial_response is not None:
                 # Cleanup/expiry can remove unread events and END while a slow
@@ -932,10 +945,8 @@ class RedisStreamBridge(StreamBridge):
                 )
                 return
 
-            if earliest_entries and (gap_detection_enabled or pending_initial_tail_id is not None):
-                earliest_id = self._decode(earliest_entries[0][0])
+            if earliest_id is not None and (gap_detection_enabled or pending_initial_tail_id is not None):
                 if self._stream_id_lt(snapshot_stream_id, earliest_id):
-                    latest_id = self._decode(latest_entries[0][0])
                     logger.warning(
                         "subscriber for Redis stream %s fell behind retained history at %s",
                         key,
@@ -951,10 +962,8 @@ class RedisStreamBridge(StreamBridge):
             # A syntactically valid but future Last-Event-ID cannot replay from
             # this retained stream. In particular, an already-ended run would
             # otherwise heartbeat forever because XREAD never sees its end marker.
-            if latest_entries and gap_detection_enabled:
-                latest_id = self._decode(latest_entries[0][0])
+            if latest_id is not None and gap_detection_enabled:
                 if self._stream_id_lt(latest_id, stream_id):
-                    earliest_id = self._decode(earliest_entries[0][0])
                     logger.warning(
                         "subscriber for Redis stream %s requested future cursor %s (latest %s)",
                         key,
@@ -976,7 +985,7 @@ class RedisStreamBridge(StreamBridge):
                 responses_to_process.append(response)
 
             if not responses_to_process:
-                if latest_entries and self._decode(latest_entries[0][0]) == stream_id and self._is_end_entry(latest_entries[0][1]):
+                if latest_id == stream_id and tail_is_end:
                     yield END_SENTINEL
                     return
 
@@ -1012,7 +1021,7 @@ class RedisStreamBridge(StreamBridge):
 
                 if not wake_response:
                     yield HEARTBEAT_SENTINEL
-                elif last_event_id is None and not gap_detection_enabled and not earliest_entries:
+                elif last_event_id is None and not gap_detection_enabled and earliest_id is None:
                     # Do not discard the first wake-up from a proven-empty
                     # stream. Holding it until the next atomic bounds check
                     # gives no-cursor subscribers the same fell-behind signal
