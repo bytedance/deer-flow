@@ -13,6 +13,9 @@ DEFAULT_SKILL_FILE_READ_TOOL_NAMES: tuple[str, ...] = ("read_file", "read", "vie
 #: summarization middleware's fraction-keep degradation fallback so the two
 #: cannot drift apart.
 DEFAULT_KEEP: tuple[ContextSizeType, int] = ("messages", 20)
+#: Stands in for a fraction trigger when the run model declares no context window.
+#: It has to be safe for the small windows that people run without declaring them.
+UNKNOWN_WINDOW_TRIGGER_TOKENS = 32000
 
 
 class ContextSize(BaseModel):
@@ -75,6 +78,12 @@ class SummarizationConfig(BaseModel):
         "{'type': 'tokens', 'value': 4000} triggers at 4000 tokens, "
         "{'type': 'fraction', 'value': 0.8} triggers at 80% of model's max input tokens",
     )
+    max_trigger_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        description="Upper limit in tokens for fraction triggers, so that a model with a very large context window does not resend a very long history with every call. "
+        "None = the fraction alone decides. Triggers in tokens or messages do not use it.",
+    )
     keep: ContextSize = Field(
         default_factory=lambda: ContextSize(type=DEFAULT_KEEP[0], value=DEFAULT_KEEP[1]),
         description="Context retention policy after summarization. Specifies how much history to preserve. "
@@ -88,9 +97,9 @@ class SummarizationConfig(BaseModel):
         description="Raw-text budget per summary step. Generated carry uses at most half, reserving the rest for source; a pass has at most 64 chunks. Pass null for one unbounded step.",
     )
 
-    @field_validator("trim_tokens_to_summarize", mode="before")
+    @field_validator("max_trigger_tokens", "trim_tokens_to_summarize", mode="before")
     @classmethod
-    def _reject_boolean_trim_tokens(cls, value: object, info: ValidationInfo) -> object:
+    def _reject_boolean_token_counts(cls, value: object, info: ValidationInfo) -> object:
         return reject_boolean(value, info, kind="an integer")
 
     summary_prompt: str | None = Field(

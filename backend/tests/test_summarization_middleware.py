@@ -1992,7 +1992,7 @@ def test_factory_fraction_trigger_degrades_against_profileless_run_model_not_pro
 
     assert middleware is not None
     assert middleware.model is run_model
-    assert middleware.trigger is None
+    assert middleware.trigger == [("tokens", 32_000)]  # not 80% of the summary model's window
     assert "run model" in caplog.text
 
     # Manual compaction remains available and still uses the explicit summary model.
@@ -2005,25 +2005,42 @@ def test_factory_fraction_trigger_degrades_against_profileless_run_model_not_pro
     assert result.summary_text == "from-summary-model"
 
 
-def test_factory_fraction_only_trigger_degrades_to_manual_compaction_only(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:
-    """#3103 mechanism (b): a fraction trigger whose anchor exposes no usable profile
-    must not raise out of ``create_summarization_middleware`` (which used to fail the
-    whole agent build). With no absolute clause to keep, the middleware still
-    constructs as never-firing so manual compaction (/compact, force=True, never
-    consults trigger clauses) keeps working; the warning names the config fix."""
-    fake_model = _profileless_anchor_stub()
-    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: fake_model)
-    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8)})
+def _user_turn(tokens: int) -> dict:
+    return {"messages": [*_messages(), HumanMessage(content="x" * 4 * tokens)]}
+
+
+@pytest.mark.parametrize(
+    "window, max_trigger_tokens, fires_at",
+    [
+        (32_768, 160_000, 26_214),  # a small window: the fraction comes first
+        (1_000_000, 160_000, 160_000),  # a very large one: the limit comes first
+        (100_000, None, 80_000),  # no limit: the fraction alone
+        (None, 160_000, 32_000),  # unknown (#3103): a count that suits small windows
+        (None, 20_000, 20_000),  # ... and never above the limit
+    ],
+)
+def test_factory_fraction_trigger_follows_the_window_of_the_run_model(monkeypatch, caplog: pytest.LogCaptureFixture, window: int | None, max_trigger_tokens: int | None, fires_at: int) -> None:
+    model = _StaticChatModel(text="summary", profile={"max_input_tokens": window} if window else None)
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8), "max_trigger_tokens": max_trigger_tokens})
 
     with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.summarization_middleware"):
         middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0", keep=("messages", 2))
 
-    assert middleware is not None  # degraded, not raised — and not disabled either
-    assert "context_window" in caplog.text  # the warning names the fix
-    assert "Manual compaction" in caplog.text  # and says manual /compact still works
-    result = middleware.compact_state({"messages": _messages()}, _runtime(), force=True)
-    assert result is not None  # forced compaction never consults trigger clauses
-    assert result.summary_text == "summary"
+    assert middleware.before_model(_user_turn(fires_at - 200), _runtime()) is None
+    assert middleware.before_model(_user_turn(fires_at + 200), _runtime())["summary_text"] == "summary"
+    assert ("context_window" in caplog.text) == (window is None)  # the warning names the fix
+
+
+def test_factory_max_trigger_tokens_leaves_other_triggers_alone(monkeypatch) -> None:
+    model = _StaticChatModel(profile={"max_input_tokens": 1_000_000})
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": ContextSize(type="tokens", value=5_000), "max_trigger_tokens": 1_000})
+
+    middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0", keep=("messages", 2))
+
+    assert middleware.before_model(_user_turn(4_000), _runtime()) is None
+    assert middleware.before_model(_user_turn(6_000), _runtime()) is not None
 
 
 def test_factory_drops_only_fraction_clauses_and_keeps_absolute_ones(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -2143,7 +2160,7 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
     """Pins the two halves of the fix together without monkeypatching
     ``create_chat_model``: a ``context_window``-declared model gets a profile from
     the real model factory, the fraction clause survives
-    ``_drop_unusable_fraction_clauses``, and the middleware constructs with the
+    ``_resolve_fraction_clauses``, and the middleware constructs with the
     trigger intact. The middleware-side tests stub the factory and the
     factory-side tests stop at captured kwargs — this is the automated pin of the
     shipped contract (the manual E2E in the PR body was the only wiring proof)."""

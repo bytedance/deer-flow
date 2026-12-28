@@ -965,6 +965,22 @@ def test_config_upgrade_preserves_custom_limit_with_probe_line_endings(tmp_path,
 
 
 @pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+@pytest.mark.parametrize(
+    ("trigger", "expected_limit"),
+    [
+        ({"type": "fraction", "value": 0.8}, None),
+        ([{"type": "messages", "value": 50}, {"type": "fraction", "value": 0.8}], None),
+        ([{"type": "tokens", "value": 32000}], 160000),  # has no effect on a trigger in tokens
+    ],
+)
+def test_config_upgrade_puts_no_limit_on_an_existing_fraction_trigger(tmp_path, trigger, expected_limit):
+    _, upgraded = _upgrade_limits_config(tmp_path / "checkout", 72, {"summarization": {"enabled": True, "trigger": trigger}})
+
+    assert upgraded["summarization"]["trigger"] == trigger
+    assert upgraded["summarization"]["max_trigger_tokens"] == expected_limit
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
 @pytest.mark.parametrize("config_version", [70, 71])
 @pytest.mark.parametrize(
     ("limits", "expected_max_turns"),

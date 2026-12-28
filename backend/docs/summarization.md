@@ -142,6 +142,9 @@ summarization:
     # - type: fraction
     #   value: 0.8  # 80% of model's max input tokens
 
+  # Upper limit in tokens for fraction triggers (optional)
+  max_trigger_tokens: null
+
   # Context retention policy
   keep:
     type: messages
@@ -211,8 +214,9 @@ summarization:
    the run model's context budget. Declare `context_window` on the run model's
    entry in `config.yaml`. Third-party OpenAI-compatible models carry no built-in
    capacity profile, so without a declared `context_window` the fraction clause
-   is dropped with a warning at agent build — any remaining absolute clauses
-   (`tokens` / `messages`) keep working. Fraction-based `keep` uses the same run
+   is dropped with a warning at agent build. Any remaining absolute clauses
+   (`tokens` / `messages`) keep working; without one, a trigger of 32000 tokens
+   takes its place. Fraction-based `keep` uses the same run
    model profile and falls back to the documented message-count retention when
    that profile is unavailable.
 
@@ -224,6 +228,11 @@ trigger:
   - type: messages
     value: 50
 ```
+
+#### `max_trigger_tokens`
+- **Type**: Integer or null
+- **Default**: `null` (`config.example.yaml` ships `160000`)
+- **Description**: Upper limit in tokens for fraction triggers. Every model call sends the whole history again, so a model with a window of a million tokens would otherwise resend up to 800,000 of them per call. Triggers in `tokens` or `messages` do not use it.
 
 #### `keep`
 - **Type**: `ContextSize` object
@@ -331,6 +340,12 @@ The middleware intelligently preserves message context:
 
 ### Choosing Trigger Thresholds
 
+The summary and the messages in `keep` count toward a token or fraction trigger. So do
+the system prompt and the tool schemas when the provider reports the token usage of the
+last request, and compaction cannot shrink those two. Keep the trigger well above the sum
+of all four. Otherwise the next request is at the trigger again, and summarization runs
+before nearly every model call.
+
 1. **Token-based triggers**: Recommended for most use cases
    - Set to 60-80% of your model's context window
    - Example: For 8K context, use 4000-6000 tokens
@@ -412,7 +427,9 @@ The middleware intelligently preserves message context:
 **Solutions**:
 1. Use a faster model for summaries (e.g., `gpt-4o-mini`)
 2. Reduce `trim_tokens_to_summarize` to send less context
-3. Increase trigger thresholds to summarize less frequently
+3. Increase trigger thresholds to summarize less frequently. If summaries follow
+   each other after one or two model calls, the trigger is too close to what
+   compaction cannot remove (see [thresholds](#choosing-trigger-thresholds))
 
 ### Token Limit Errors
 

@@ -278,6 +278,27 @@ MIGRATIONS[72] = {
     'data_transform': migrate_lead_agent_turn_budget,
 }
 
+
+def migrate_max_trigger_tokens(data):
+    # v73 adds summarization.max_trigger_tokens (160000 in config.example.yaml).
+    # A fraction trigger that an operator chose before has no upper limit, and
+    # the merge below must not give it one.
+    summarization = data.get('summarization')
+    if not isinstance(summarization, dict) or 'max_trigger_tokens' in summarization:
+        return []
+    trigger = summarization.get('trigger')
+    clauses = trigger if isinstance(trigger, list) else [trigger]
+    if not any(isinstance(clause, dict) and clause.get('type') == 'fraction' for clause in clauses):
+        return []
+    summarization['max_trigger_tokens'] = None
+    return ['summarization.max_trigger_tokens set to null (keeps the existing fraction trigger; set a number of tokens to limit it)']
+
+
+MIGRATIONS[73] = {
+    'description': 'Keep existing fraction triggers without an upper limit',
+    'data_transform': migrate_max_trigger_tokens,
+}
+
 # Apply migrations in order for versions (user_version, example_version]
 migrated = []
 for version in range(user_version + 1, example_version + 1):
