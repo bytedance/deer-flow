@@ -1555,6 +1555,52 @@ test.each(["initial", "join"] as const)(
   },
 );
 
+test.each(["id: 2-0\n", ""])(
+  "keeps a finished reply finished when the connection then drops (%j)",
+  async (endId) => {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const fetchFn = rs.fn(async () => {
+      if (fetchFn.mock.calls.length > 1) throw new TypeError("Failed to fetch");
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            body = controller;
+            controller.enqueue(
+              new TextEncoder().encode(
+                `id: 1-0\nevent: messages\ndata: []\n\n${endId}event: end\ndata: null\n\n`,
+              ),
+            );
+          },
+        }),
+        {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "Content-Location": "/threads/thread-end/runs/run-end",
+          },
+        },
+      );
+    });
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage: makeSessionStorage(),
+    });
+    rs.stubGlobal("fetch", fetchFn);
+
+    const events: string[] = [];
+    for await (const entry of getAPIClient(true).runs.stream(
+      "thread-end",
+      "lead_agent",
+      { streamResumable: true },
+    )) {
+      events.push(entry.event);
+      if (events.length === 2) body.error(new TypeError("network error"));
+    }
+
+    expect(events).toEqual(["messages", "end"]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  },
+);
+
 test("sends the Gateway session with every LangGraph request", async () => {
   // A direct Gateway URL is cross-origin, and the browser drops the session
   // cookie unless the request asks for credentials. The SDK never does, so

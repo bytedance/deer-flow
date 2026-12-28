@@ -439,6 +439,8 @@ async function* recoverStreamReplayGaps({
           reconnectAttempts = 0;
         }
         yield entry;
+        // The reply is complete, even if the connection drops before it closes.
+        if (entry.event === "end") return;
       }
     } catch (error) {
       // A restart can leave the run on disk but lose the unfinished reply.
