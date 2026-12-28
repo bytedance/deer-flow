@@ -11,6 +11,13 @@ they can execute. The stamped ``model_length_termination`` marker tells
 downstream guards (notably ``TodoMiddleware``) to stand down rather than
 re-engage a capped turn.
 
+Interrupted streams (bytedance/deer-flow#8900):
+  A streamed tool-call reply that ended with no finish signal is suppressed the
+  same way, but it is not evidence of an output cap, so it gets its own notice
+  and ``model_stream_interrupted`` stop reason. Its Responses ``resp_`` id is
+  also removed: with ``use_previous_response_id`` the next request would chain
+  to that unfinished response and omit the sanitized history.
+
 Stop-reason surfacing for subagents:
   The lead worker reads ``stop_reason`` from ``runtime.context``. The subagent
   executor cannot, so each detected cap is also recorded per context
@@ -36,16 +43,27 @@ from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.model_length_termination_detectors import (
     ModelLengthTermination,
     ModelLengthTerminationDetector,
+    StreamTruncatedToolCallDetector,
     default_detectors,
 )
 from deerflow.agents.middlewares.model_response import append_visible_text, has_tool_call_intent, has_visible_content
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 
 MODEL_LENGTH_CAPPED_STOP_REASON = "model_length_capped"
+MODEL_STREAM_INTERRUPTED_STOP_REASON = "model_stream_interrupted"
 # Stamped on the AIMessage this guard rewrote; consumers import it, not the literal.
 MODEL_LENGTH_TERMINATION_MARKER = "model_length_termination"
 _MODEL_LENGTH_CAPPED_CONTENT = "The model reached its output limit before producing a complete final response. Please continue the conversation to resume."
+_MODEL_STREAM_INTERRUPTED_CONTENT = "The model's reply was interrupted before it finished, so its tool calls were not run. Please continue the conversation to resume."
 logger = logging.getLogger(__name__)
+
+
+def _without_response_id(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop a Responses ``resp_`` id so the next request cannot chain to it."""
+    response_id = metadata.get("id")
+    if isinstance(response_id, str) and response_id.startswith("resp_"):
+        return {key: value for key, value in metadata.items() if key != "id"}
+    return metadata
 
 
 def _tool_call_summary(message: AIMessage, cleaned_content: Any) -> tuple[int, list[str]]:
@@ -84,14 +102,14 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
 
     def __init__(self, detectors: list[ModelLengthTerminationDetector] | None = None) -> None:
         super().__init__()
-        self._detectors: list[ModelLengthTerminationDetector] = list(detectors) if detectors else default_detectors()
+        self._detectors: list[ModelLengthTerminationDetector] = list(detectors) if detectors else [*default_detectors(), StreamTruncatedToolCallDetector()]
         # Consumed by the subagent executor after the run returns; bounded
         # because the lead chain's shared instance never consumes it.
         self._lock = threading.Lock()
         self._stop_reason: BoundedDict[str | None, str] = BoundedDict(1000)
 
     def consume_stop_reason(self, run_id: str | None) -> str | None:
-        """Pop and return ``"model_length_capped"`` if a cap was detected for this run.
+        """Pop and return the stop reason if this guard fired for this run.
 
         The subagent executor calls this after the run returns, alongside the
         token-budget and loop-detection guards, so a length-capped completion
@@ -107,6 +125,7 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
             "suppress_truncated_tool_calls": True,
             "mark_text_only_length_termination": True,
             "length_notice_hash": canonical_hash(_MODEL_LENGTH_CAPPED_CONTENT),
+            "interrupted_notice_hash": canonical_hash(_MODEL_STREAM_INTERRUPTED_CONTENT),
         }
 
     def _detect(self, message: AIMessage) -> ModelLengthTermination | None:
@@ -130,20 +149,28 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
         if termination is None:
             return None
 
+        interrupted = termination.detector == StreamTruncatedToolCallDetector.name
+        stop_reason = MODEL_STREAM_INTERRUPTED_STOP_REASON if interrupted else MODEL_LENGTH_CAPPED_STOP_REASON
+        notice = _MODEL_STREAM_INTERRUPTED_CONTENT if interrupted else _MODEL_LENGTH_CAPPED_CONTENT
         ctx = getattr(runtime, "context", None)
         thread_id = ctx.get("thread_id") if isinstance(ctx, dict) else None
         run_id = ctx.get("run_id") if isinstance(ctx, dict) else None
         stamped_stop_reason = False
         if isinstance(ctx, dict) and "run_id" in ctx:
             with self._lock:
-                self._stop_reason[run_id] = MODEL_LENGTH_CAPPED_STOP_REASON
+                self._stop_reason[run_id] = stop_reason
         if isinstance(ctx, dict):
             # Preserve any earlier cap reason carried across hidden continuation turns.
             if "stop_reason" not in ctx:
-                ctx["stop_reason"] = MODEL_LENGTH_CAPPED_STOP_REASON
+                # One literal write per reason: TodoMiddleware's source
+                # inventory classifies every stop_reason writer.
+                if interrupted:
+                    ctx["stop_reason"] = MODEL_STREAM_INTERRUPTED_STOP_REASON
+                else:
+                    ctx["stop_reason"] = MODEL_LENGTH_CAPPED_STOP_REASON
                 stamped_stop_reason = True
         logger.info(
-            "Provider model length cap detected",
+            "Model stream interrupted" if interrupted else "Provider model length cap detected",
             extra={
                 "thread_id": thread_id,
                 "run_id": run_id,
@@ -180,12 +207,12 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
             update={
                 # Text-only caps still need the terminal marker for downstream
                 # guards, but preserve their visible response without a notice.
-                "content": append_visible_text(content_source, _MODEL_LENGTH_CAPPED_CONTENT) if contains_tool_call or not contains_visible_content else content_source.content,
+                "content": append_visible_text(content_source, notice) if contains_tool_call or not contains_visible_content else content_source.content,
                 "tool_calls": [],
                 "invalid_tool_calls": [],
                 "additional_kwargs": additional_kwargs,
                 # Keep the provider's termination evidence unchanged.
-                "response_metadata": last.response_metadata,
+                "response_metadata": _without_response_id(last.response_metadata) if interrupted else last.response_metadata,
             }
         )
         return {"messages": [replacement]}

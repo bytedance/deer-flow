@@ -60,12 +60,19 @@ def test_unknown_provider_raises(monkeypatch, tmp_path):
         vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "16:9")
 
 
+# The `utf-8-sig` case covers a prompt file written by Windows PowerShell
+# `Set-Content -Encoding UTF8`, which prefixes the file with a BOM. The exact
+# `posts["json"]` comparison below is what catches a stray U+FEFF.
 @pytest.mark.parametrize(
-    "video_settings",
-    [{}, {"resolution": "1080P", "duration": 6}],
-    ids=["defaults", "overrides"],
+    ("video_settings", "encoding"),
+    [
+        ({}, "utf-8"),
+        ({}, "utf-8-sig"),
+        ({"resolution": "1080P", "duration": 6}, "utf-8"),
+    ],
+    ids=["defaults", "defaults-bom", "overrides"],
 )
-def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
+def test_minimax_full_flow(monkeypatch, tmp_path, video_settings, encoding):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     for field, value in video_settings.items():
         monkeypatch.setenv(f"MINIMAX_VIDEO_{field.upper()}", str(value))
@@ -99,7 +106,7 @@ def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
 
     out = tmp_path / "v.mp4"
     pf = tmp_path / "p.json"
-    pf.write_text("a cat runs", encoding="utf-8")
+    pf.write_text("a cat runs", encoding=encoding)
     msg = vid.generate_video(str(pf), [], str(out), "16:9")
 
     assert out.read_bytes() == b"MP4DATA"

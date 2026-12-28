@@ -140,7 +140,10 @@ const REFERENCE_PICKER_KEY = [
   DEFAULT_THREAD_SEARCH_PARAMS,
 ];
 
-async function pickerThreadIdsAfterRunCreated(hiddenFromThreadLists: boolean) {
+async function pickerThreadsAfterRunCreated(
+  hiddenFromThreadLists: boolean,
+  threadId: string,
+) {
   const queryClient = new QueryClient();
   const existing = {
     thread_id: "main-thread",
@@ -159,7 +162,7 @@ async function pickerThreadIdsAfterRunCreated(hiddenFromThreadLists: boolean) {
   });
 
   (options?.onCreated as (meta: { thread_id: string; run_id: string }) => void)(
-    { thread_id: "run-thread", run_id: "run-1" },
+    { thread_id: threadId, run_id: "run-1" },
   );
 
   const mention = queryClient.getQueryData<{
@@ -169,23 +172,40 @@ async function pickerThreadIdsAfterRunCreated(hiddenFromThreadLists: boolean) {
     queryClient.getQueryData<AgentThread[]>(REFERENCE_PICKER_KEY);
   queryClient.clear();
   return {
-    mention: mention?.pages.flatMap((page) =>
-      page.threads.map((thread) => thread.thread_id),
-    ),
-    reference: reference?.map((thread) => thread.thread_id),
+    mention: mention?.pages.flatMap((page) => page.threads),
+    reference,
   };
 }
 
 test("a run of a chat hidden from thread lists leaves the picker caches alone", async () => {
-  expect(await pickerThreadIdsAfterRunCreated(true)).toEqual({
-    mention: ["main-thread"],
-    reference: ["main-thread"],
+  expect(await pickerThreadsAfterRunCreated(true, "run-thread")).toMatchObject({
+    mention: [{ thread_id: "main-thread" }],
+    reference: [{ thread_id: "main-thread" }],
   });
 });
 
 test("a new chat's run still shows in the picker caches right away", async () => {
-  expect(await pickerThreadIdsAfterRunCreated(false)).toEqual({
-    mention: ["run-thread", "main-thread"],
-    reference: ["run-thread", "main-thread"],
+  const threads = [{ thread_id: "run-thread" }, { thread_id: "main-thread" }];
+  expect(await pickerThreadsAfterRunCreated(false, "run-thread")).toMatchObject(
+    {
+      mention: threads,
+      reference: threads,
+    },
+  );
+});
+
+test("an existing chat keeps its title and gains the missing status in both pickers", async () => {
+  const threads = [
+    {
+      thread_id: "main-thread",
+      values: { title: "Main chat" },
+      status: "busy",
+    },
+  ];
+  expect(
+    await pickerThreadsAfterRunCreated(false, "main-thread"),
+  ).toMatchObject({
+    mention: threads,
+    reference: threads,
   });
 });

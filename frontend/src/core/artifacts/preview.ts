@@ -1,3 +1,5 @@
+import { getToolCalls } from "@/core/messages/tool-calls";
+
 import { indexToolResults } from "../messages/tool-result";
 
 export function getTabularDelimiter(
@@ -107,7 +109,7 @@ export function buildWriteFileDraftContent({
       continue;
     }
 
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       const args = toolCall.args ?? {};
       if (
         toolCall.name !== "write_file" ||
@@ -187,7 +189,7 @@ export function appendHtmlPreviewBaseHref(
     // Template contents are inert: parse tags without running scripts or loading assets.
     const template = document.createElement("template");
     template.innerHTML = content;
-    if (template.content.querySelector("base")) {
+    if (template.content.querySelector("base[href]")) {
       return content;
     }
   }

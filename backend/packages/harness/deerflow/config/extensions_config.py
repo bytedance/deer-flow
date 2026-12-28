@@ -28,18 +28,122 @@ from deerflow.constants import (
 
 logger = logging.getLogger(__name__)
 
+# Environment variables that inject code into a process at startup, which is
+# the same bypass as an exec flag by another name.
+#
+# `PYTHONPATH` matters most: `site` imports `sitecustomize.py` from any
+# `sys.path` entry before the tool's entry point runs, so a caller-controlled
+# directory is code execution under `uvx` -- on the *default* allowlist.
+# `PYTHONSTARTUP` is inert for the non-interactive launchers in scope and is
+# kept only as belt-and-braces for an operator who allowlists a REPL.
+#
+# Known residual, accepted. Every entry below executes code *unconditionally*
+# at process startup. Caller-controlled *search paths* are a different, weaker
+# shape -- they reach code only if the process happens to load a name the
+# caller can shadow -- and they stay out:
+#
+#   `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` run a shadowed library's constructor,
+#   and native-dependency servers legitimately set them.
+#
+#   `NODE_PATH` is narrower still, and not for the reason it first looks like.
+#   Node searches it *after* the local `node_modules` chain -- the resolver
+#   unshifts the requiring module's own paths ahead of it -- so it cannot
+#   shadow an installed dependency, and ESM `import` ignores it entirely. It
+#   can only supply a CJS module that would otherwise fail to resolve, i.e. an
+#   optional `try { require(...) } catch {}` dependency absent from the install.
+#
+# Adding them would make the "unconditional" rule above untrue, and a
+# defense-in-depth list that grows because each entry was cheap is how it ends
+# up mistaken for a boundary. A denylist is not what makes MCP registration
+# safe for an untrusted admin anyway.
+MCP_CODE_INJECTING_ENV_VARS = frozenset(
+    {
+        "BASH_ENV",
+        "DYLD_INSERT_LIBRARIES",
+        "ENV",
+        "LD_AUDIT",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+    }
+)
+
+
+def validate_mcp_credential_env_var(value: str | None) -> str | None:
+    """Validate a credential mapping without permitting interpreter injection."""
+    if value is not None:
+        if not value.isascii() or not value.isidentifier():
+            raise ValueError("user_auth.env_var must be a valid environment variable name")
+        if value.upper() in MCP_CODE_INJECTING_ENV_VARS:
+            raise ValueError("user_auth.env_var is unsafe for credential injection")
+    return value
+
+
 _JSON_KWARGS_ERROR = "middleware kwargs values must be JSON types (object, array, string, number, boolean, or null)"
 _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
 
 
+# Spellings of the Streamable HTTP transport that DeerFlow accepts, as used by
+# MCP server READMEs and other clients. They are mapped to ``http``, the only
+# value the runtime routes.
+_MCP_STREAMABLE_HTTP_ALIASES = frozenset({"streamable_http", "streamable-http", "streamablehttp"})
+_MCP_CANONICAL_TRANSPORTS = frozenset({"stdio", "sse", "http"})
+
+
+def _is_whitespace_only(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not value.strip()
+
+
 def normalize_mcp_transport_alias(data: Any) -> Any:
-    """Promote MCP-spec ``transport`` to ``type`` when ``type`` is absent."""
-    if isinstance(data, dict):
+    """Promote MCP-spec ``transport`` to ``type`` and canonicalize its value.
+
+    ``type`` takes precedence when both are given, unless it is empty or
+    whitespace-only. Recognized transport literals are stripped and lowercased,
+    and the Streamable HTTP spellings are mapped to ``http``, so every
+    downstream ``type in ("sse", "http")`` check agrees with what the Gateway
+    and the frontend parser already accept.
+
+    Any other value is returned untouched. The Gateway runs this validator on
+    the raw config it hands to the editor, so an unresolved ``$ENV_VAR``
+    placeholder must keep its exact spelling to still resolve after it is
+    written back.
+
+    The result is stable: normalizing an already normalized mapping changes
+    nothing, so routing does not depend on whether the config has been dumped
+    and read back.
+    """
+    if not isinstance(data, dict):
+        return data
+    raw_type = data.get("type")
+    blank_type = _is_whitespace_only(raw_type)
+    if raw_type and not blank_type:
+        transport_type = raw_type
+    else:
         transport = data.get("transport")
-        if transport and not data.get("type"):
-            return {**data, "type": transport}
-    return data
+        blank_transport = _is_whitespace_only(transport)
+        # A whitespace-only ``type`` only gives way to a string ``transport``,
+        # so a malformed alias next to it cannot turn into a validation error.
+        if transport and not blank_transport and (isinstance(transport, str) or not blank_type):
+            transport_type = transport
+        elif blank_type or blank_transport:
+            # Neither field names a transport, so this is the stdio default.
+            # Return the canonical value: checks such as
+            # ``uses_user_scoped_stdio_auth`` compare against ``"stdio"``.
+            return {**data, "type": "stdio"}
+        else:
+            return data
+    if isinstance(transport_type, str):
+        normalized = transport_type.strip().lower()
+        if normalized in _MCP_STREAMABLE_HTTP_ALIASES:
+            transport_type = "http"
+        elif normalized in _MCP_CANONICAL_TRANSPORTS:
+            transport_type = normalized
+    return {**data, "type": transport_type}
 
 
 class McpRoutingConfig(BaseModel):
@@ -105,14 +209,14 @@ class McpTaskToolsetConfig(BaseModel):
 
 
 class McpUserScopedAuthConfig(BaseModel):
-    """Per-user credential injection for a shared MCP server (HTTP/SSE transports).
+    """Per-user credential injection for a shared MCP server.
 
     Maps DeerFlow user ids to credential header values so that one configured
     MCP server can serve several users, each authenticated to the remote
-    service with their own credential. The credential for the authenticated
-    user is injected into every tool call by the built-in user-scoped auth
-    interceptor; the server entry's static ``headers`` are only used for
-    startup tool discovery.
+    service with their own credential. HTTP/SSE credentials are injected into
+    every tool call by the built-in interceptor. For stdio servers, ``env_var``
+    names the child-process environment variable that receives the caller's
+    credential.
 
     Values support the same ``$ENV_VAR`` resolution as the rest of this file,
     so raw secrets can stay in the process environment.
@@ -120,6 +224,7 @@ class McpUserScopedAuthConfig(BaseModel):
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
+    env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(
         default_factory=dict,
         description="Map of DeerFlow user id to full credential header value (e.g. 'Bearer <token>'); values support $ENV_VAR references",
@@ -136,6 +241,11 @@ class McpUserScopedAuthConfig(BaseModel):
         if not value.strip():
             raise ValueError("user_auth.header must not be empty")
         return value
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, value: str | None) -> str | None:
+        return validate_mcp_credential_env_var(value)
 
 
 class McpContextHeadersConfig(BaseModel):
@@ -255,7 +365,10 @@ class McpServerConfig(BaseModel):
     """Configuration for a single MCP server."""
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
-    type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")
+    type: str = Field(
+        default="stdio",
+        description="Transport type: 'stdio', 'sse', or 'http'. Values are case-insensitive and surrounding whitespace is ignored; 'streamable_http', 'streamable-http' and 'streamablehttp' are accepted as aliases for 'http'.",
+    )
     command: str | None = Field(default=None, description="Command to execute to start the MCP server (for stdio type)")
     args: list[str] = Field(default_factory=list, description="Arguments to pass to the command (for stdio type)")
     cwd: str | None = Field(default=None, description="Working directory for the MCP server process (for stdio type)")
@@ -267,7 +380,7 @@ class McpServerConfig(BaseModel):
     user_oauth: McpUserOAuthConfig | None = Field(default=None, description="Browser-based OAuth for the caller of a deployment HTTP server")
     user_auth: McpUserScopedAuthConfig | None = Field(
         default=None,
-        description="Per-user credential injection (for sse or http type): map DeerFlow user ids to per-user credential header values",
+        description="Per-user credential injection: map DeerFlow user ids to HTTP header values or, for stdio, a configured child-process environment variable",
     )
     headers_from_context: McpContextHeadersConfig | None = Field(
         default=None,
@@ -311,6 +424,10 @@ class McpServerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent_credentials(self) -> "McpServerConfig":
+        if self.uses_user_scoped_stdio_auth and self.user_auth.on_missing != "deny":
+            raise ValueError("stdio user_auth requires on_missing='deny'")
+        if self.uses_user_scoped_stdio_auth and self.task_toolsets:
+            raise ValueError("stdio user_auth cannot be combined with durable task toolsets")
         if self.uses_browser_oauth:
             if self.type != "http" or not self.url or self.task_toolsets:
                 raise ValueError("user_oauth requires Streamable HTTP without durable task toolsets")
@@ -334,6 +451,10 @@ class McpServerConfig(BaseModel):
     @property
     def uses_browser_oauth(self) -> bool:
         return self.user_oauth is not None and self.user_oauth.enabled
+
+    @property
+    def uses_user_scoped_stdio_auth(self) -> bool:
+        return self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and bool(self.user_auth.env_var)
 
     @field_validator("headers")
     @classmethod

@@ -16,11 +16,20 @@ machinery but schedules no pending nodes, so the written head stays idle.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+import binascii
+import copy
+import inspect
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Literal
+
+from langgraph._internal._constants import NULL_TASK_ID, RESUME
+from langgraph.checkpoint.base import CheckpointTuple
+from langgraph.types import Interrupt
 
 from deerflow.agents.thread_state import get_thread_state_schema
 from deerflow.config.database_config import CheckpointChannelMode
+from deerflow.runtime.checkpoint_classification import _has_postgres_stamps, is_duration_only_checkpoint
 from deerflow.runtime.checkpoint_mode import (
     aensure_checkpoint_mode_compatible,
     ensure_checkpoint_mode_compatible,
@@ -28,6 +37,54 @@ from deerflow.runtime.checkpoint_mode import (
     raise_if_checkpoint_tuple_incompatible,
     raise_if_snapshot_incompatible,
 )
+
+try:
+    from langgraph.pregel._task_status import read_task_statuses
+except ImportError:  # Private LangGraph API mismatch degrades only raw-write confidence.
+    read_task_statuses = None  # type: ignore[assignment]
+
+
+HeadClassification = Literal["empty", "normal", "duration_only", "unresolved"]
+
+
+class CheckpointStateUnavailable(RuntimeError):
+    """A delta checkpoint cannot be materialized without the pinned private API."""
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointStateRead:
+    snapshot: Any | None
+    checkpoint_id: str | None
+    pending_writes: tuple[Any, ...]
+    pending_writes_known: bool
+    tasks_known: bool
+    materialized: bool
+    head_classification: HeadClassification
+    task_statuses: dict[str, Any]
+
+
+class _RawCheckpointStateSnapshot:
+    """StateSnapshot-shaped full-mode fallback; task state is deliberately unknown."""
+
+    __slots__ = ("checkpoint_exists", "config", "values", "metadata", "parent_config", "created_at", "tasks", "tasks_known", "next", "interrupts", "channel_versions")
+
+    def __init__(self, config: dict[str, Any], saved: CheckpointTuple) -> None:
+        self.checkpoint_exists = True
+        saved_config = saved.config if isinstance(saved.config, Mapping) else None
+        self.config = saved_config or config
+        raw_checkpoint = saved.checkpoint if isinstance(saved.checkpoint, Mapping) else {}
+        channel_values = raw_checkpoint.get("channel_values")
+        self.values = dict(channel_values) if isinstance(channel_values, Mapping) else {}
+        raw_metadata = saved.metadata if isinstance(saved.metadata, Mapping) else {}
+        self.metadata = dict(raw_metadata)
+        self.parent_config = saved.parent_config
+        self.created_at = raw_checkpoint.get("ts") or self.metadata.get("created_at", "")
+        self.tasks: tuple[Any, ...] = ()
+        self.tasks_known = False
+        self.next: tuple[str, ...] = ()
+        self.interrupts: tuple[Interrupt, ...] = ()
+        versions = raw_checkpoint.get("channel_versions")
+        self.channel_versions = dict(versions) if isinstance(versions, dict) else None
 
 
 def _finish_state_mutation(_state: dict[str, Any]) -> dict[str, Any]:
@@ -177,25 +234,36 @@ class CheckpointStateAccessor:
         raise_if_snapshot_incompatible(snapshot, self.mode)
         return snapshot
 
+    async def _latest_target_exists(self, prepared: dict[str, Any], target_config: Any, *, saver: Any | None = None) -> bool:
+        """Verify a delta target after materialization, including pinned reads."""
+
+        if self.mode != "delta":
+            return True
+        if not isinstance(target_config, Mapping):
+            return True
+        configurable = target_config.get("configurable", {})
+        if not isinstance(configurable, Mapping):
+            return True
+        checkpoint_id = configurable.get("checkpoint_id")
+        effective_saver = saver if saver is not None else self.checkpointer
+        return not checkpoint_id or await effective_saver.aget_tuple(target_config) is not None
+
     async def aget(self, config: dict[str, Any]) -> Any:
         prepared = self._prepare_config(config)
-        snapshot = await self.graph.aget_state(prepared)
-        raise_if_snapshot_incompatible(snapshot, self.mode)
-        # Delta materialization may perform a second saver read after LangGraph
-        # has resolved the latest checkpoint. Retention can remove a trailing
-        # metadata-only leaf in that interval. CachedHistorySaver then cannot
-        # walk the vanished target's parent chain and the first materialization
-        # can contain an empty messages channel. For an unpinned latest-state
-        # read, verify that the resolved target still exists and retry once from
-        # the new head when it does not. Explicit historical selections remain
-        # fail-closed instead of silently moving to another checkpoint.
-        if self.mode == "delta" and not prepared["configurable"].get("checkpoint_id"):
-            snapshot_config = getattr(snapshot, "config", None)
-            checkpoint_id = (snapshot_config or {}).get("configurable", {}).get("checkpoint_id")
-            if checkpoint_id and await self.checkpointer.aget_tuple(snapshot_config) is None:
-                snapshot = await self.graph.aget_state(prepared)
-                raise_if_snapshot_incompatible(snapshot, self.mode)
-        return snapshot
+        pinned = bool(prepared["configurable"].get("checkpoint_id"))
+        for attempt in range(2):
+            snapshot = await self.graph.aget_state(prepared)
+            raise_if_snapshot_incompatible(snapshot, self.mode)
+            # Delta materialization may perform a second saver read after
+            # LangGraph has resolved the checkpoint. Retention can remove that
+            # target in the interval. Only an unpinned latest-state read may
+            # retry once from the new head; a historical selector must never
+            # silently move to another checkpoint.
+            if await self._latest_target_exists(prepared, getattr(snapshot, "config", None)):
+                return snapshot
+            if pinned or attempt == 1:
+                raise CheckpointStateUnavailable("Delta checkpoint target disappeared during materialization")
+        raise AssertionError("bounded checkpoint retry exhausted")
 
     def get_tuple(self, config: dict[str, Any]) -> Any | None:
         """Raw checkpoint tuple for a config, without materializing state."""
@@ -206,6 +274,337 @@ class CheckpointStateAccessor:
         """Raw checkpoint tuple for a config, without materializing state."""
 
         return await self.checkpointer.aget_tuple(self._prepare_config(config))
+
+    @staticmethod
+    def _copy_saved_tuple(saved: Any) -> CheckpointTuple:
+        """Isolate LangGraph migration from saver-owned checkpoint objects."""
+
+        raw_writes = getattr(saved, "pending_writes", None)
+        valid_container = raw_writes is None or isinstance(raw_writes, (list, tuple))
+        valid_items = valid_container and all(isinstance(write, tuple) and len(write) == 3 and isinstance(write[0], str) and isinstance(write[1], str) for write in (raw_writes or ()))
+        copied_writes = (list(raw_writes) if isinstance(raw_writes, list) else tuple(raw_writes)) if valid_items and raw_writes is not None else None
+        return CheckpointTuple(
+            config=getattr(saved, "config", None) or {},
+            checkpoint=copy.deepcopy(saved.checkpoint),
+            metadata=copy.deepcopy(getattr(saved, "metadata", None) or {}),
+            parent_config=getattr(saved, "parent_config", None),
+            pending_writes=copied_writes,
+        )
+
+    @staticmethod
+    def _has_materializable_shape(saved: Any) -> bool:
+        """Reject saver tuples whose state containers cannot enter LangGraph."""
+
+        config = getattr(saved, "config", None)
+        if not isinstance(config, Mapping) or not isinstance(config.get("configurable"), Mapping):
+            return False
+        configurable = config["configurable"]
+        if not isinstance(configurable.get("checkpoint_ns", ""), str):
+            return False
+        parent_config = getattr(saved, "parent_config", None)
+        if parent_config is not None:
+            if not isinstance(parent_config, Mapping) or not isinstance(parent_config.get("configurable"), Mapping):
+                return False
+            if not isinstance(parent_config["configurable"].get("checkpoint_ns", ""), str):
+                return False
+        checkpoint = getattr(saved, "checkpoint", None)
+        if not isinstance(checkpoint, Mapping):
+            return False
+        if type(checkpoint.get("v")) is not int or not isinstance(checkpoint.get("id"), str):
+            return False
+        try:
+            binascii.unhexlify(checkpoint["id"].replace("-", ""))
+        except (binascii.Error, ValueError):
+            return False
+        channel_versions = checkpoint.get("channel_versions")
+        if not isinstance(checkpoint.get("channel_values"), Mapping) or not isinstance(channel_versions, Mapping):
+            return False
+        if any(type(version) not in (int, float, str) for version in channel_versions.values()):
+            return False
+        versions_seen = checkpoint.get("versions_seen")
+        if not isinstance(versions_seen, Mapping) or not isinstance(checkpoint.get("ts"), str):
+            return False
+        for versions in versions_seen.values():
+            if not isinstance(versions, Mapping) or any(type(version) not in (int, float, str) for version in versions.values()):
+                return False
+        metadata = getattr(saved, "metadata", None)
+        if metadata is not None and not isinstance(metadata, Mapping):
+            return False
+        if isinstance(metadata, Mapping) and "step" in metadata and type(metadata["step"]) is not int:
+            return False
+        if isinstance(metadata, Mapping) and "parents" in metadata and not isinstance(metadata["parents"], Mapping):
+            return False
+        return True
+
+    def _resolve_materialization_target(self, prepared: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        graph = self.graph
+        resolver = getattr(graph, "_subgraph_for_namespace", None)
+        if callable(resolver):
+            resolved = resolver(prepared, self.checkpointer)
+            if resolved is not None:
+                graph, prepared = resolved
+        own_config = getattr(graph, "_own_checkpoint_config", None)
+        if callable(own_config):
+            prepared = own_config(prepared)
+        return graph, prepared
+
+    async def _classify_head(self, saved: Any, *, saver: Any | None = None) -> HeadClassification:
+        metadata = getattr(saved, "metadata", None) or {}
+        if not isinstance(metadata, dict):
+            return "unresolved"
+        source = metadata.get("source")
+        if not isinstance(source, str):
+            return "unresolved"
+        if source in {"input", "loop", "step", "fork"}:
+            return "normal"
+        if source != "update":
+            return "unresolved"
+        if isinstance(metadata.get("writes"), dict):
+            return "duration_only" if is_duration_only_checkpoint(saved) else "unresolved"
+        if "writes" in metadata or not _has_postgres_stamps(metadata):
+            return "unresolved"
+        parent_config = getattr(saved, "parent_config", None)
+        if not isinstance(parent_config, dict):
+            return "unresolved"
+        parent_configurable = parent_config.get("configurable", {})
+        if not isinstance(parent_configurable, Mapping):
+            return "unresolved"
+        parent_id = parent_configurable.get("checkpoint_id")
+        head_config = getattr(saved, "config", None) or {}
+        if not isinstance(head_config, Mapping):
+            return "unresolved"
+        head_configurable = head_config.get("configurable", {})
+        if not isinstance(head_configurable, Mapping):
+            return "unresolved"
+        checkpoint = getattr(saved, "checkpoint", None)
+        checkpoint_id = checkpoint.get("id") if isinstance(checkpoint, Mapping) else None
+        head_id = head_configurable.get("checkpoint_id") or checkpoint_id
+        if not isinstance(parent_id, str) or not parent_id or parent_id == head_id:
+            return "unresolved"
+        try:
+            parent = await (saver if saver is not None else self.checkpointer).aget_tuple(self._prepare_config(parent_config))
+        except Exception:
+            return "unresolved"
+        if parent is None:
+            return "unresolved"
+        return "duration_only" if is_duration_only_checkpoint(saved, parent=parent) else "unresolved"
+
+    async def _materialize_saved(self, graph: Any, prepared: dict[str, Any], saved_copy: CheckpointTuple, *, live: bool, saver: Any) -> tuple[Any, bool, bool]:
+        materialize = getattr(graph, "_aprepare_state_snapshot", None)
+        compatible = inspect.iscoroutinefunction(materialize)
+        kwargs: dict[str, Any] = {}
+        if compatible:
+            try:
+                signature = inspect.signature(materialize)
+                if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values()):
+                    kwargs = {"saver": saver, "recurse": False, "live": live}
+                elif "apply_pending_writes" in signature.parameters:
+                    # LangGraph 1.2.9-1.2.11 names the saver parameter
+                    # ``recurse`` and the live switch ``apply_pending_writes``.
+                    kwargs = {"recurse": saver, "apply_pending_writes": live}
+                elif "saver" in signature.parameters and "live" in signature.parameters:
+                    kwargs = {"saver": saver, "recurse": False, "live": live}
+                else:
+                    compatible = False
+                if compatible:
+                    signature.bind(prepared, saved_copy, **kwargs)
+            except (TypeError, ValueError):
+                compatible = False
+        if not compatible:
+            if self.mode == "delta":
+                raise CheckpointStateUnavailable("Delta checkpoint materialization requires the pinned LangGraph snapshot API")
+            read_state = getattr(graph, "aget_state", None)
+            if callable(read_state):
+                read_config = prepared
+                if not live:
+                    read_config = self._prepare_config(prepared)
+                    read_config["configurable"]["checkpoint_id"] = saved_copy.checkpoint["id"]
+                snapshot = await read_state(read_config)
+                if snapshot is None:
+                    raise RuntimeError("LangGraph snapshot materialization returned no snapshot")
+                if live:
+                    snapshot_config = getattr(snapshot, "config", None)
+                    configurable = snapshot_config.get("configurable", {}) if isinstance(snapshot_config, Mapping) else {}
+                    if configurable.get("checkpoint_id") != saved_copy.checkpoint["id"]:
+                        # A latest high-level read may select a newer head. Discard
+                        # it so the caller can retry; never mix it with saved_copy.
+                        return None, False, False
+                    current = await saver.aget_tuple(saved_copy.config)
+                    current_writes = self._writes_fingerprint(saver, tuple(getattr(current, "pending_writes", None) or ()))
+                    selected_writes = self._writes_fingerprint(saver, tuple(saved_copy.pending_writes or ()))
+                    if current is None or current_writes != selected_writes:
+                        # Resuming a task can change pending writes while retaining
+                        # the checkpoint ID. Retry rather than mix old writes with
+                        # the live snapshot produced by the new execution state.
+                        return None, False, False
+                elif await saver.aget_tuple(read_config) is None:
+                    raise CheckpointStateUnavailable("Full checkpoint target disappeared during pinned materialization")
+                raise_if_snapshot_incompatible(snapshot, self.mode)
+                return snapshot, True, bool(getattr(snapshot, "tasks_known", True))
+            return _RawCheckpointStateSnapshot(prepared, saved_copy), False, False
+        snapshot = await materialize(prepared, saved_copy, **kwargs)
+        if snapshot is None:
+            raise RuntimeError("LangGraph snapshot materialization returned no snapshot")
+        raise_if_snapshot_incompatible(snapshot, self.mode)
+        return snapshot, True, True
+
+    @staticmethod
+    def _snapshot_interrupt_ids(snapshot: Any) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = {}
+        for task in getattr(snapshot, "tasks", None) or ():
+            task_id = getattr(task, "id", None)
+            if not isinstance(task_id, str):
+                continue
+            ids = result.setdefault(task_id, set())
+            for interrupt in getattr(task, "interrupts", None) or ():
+                interrupt_id = getattr(interrupt, "id", None)
+                if isinstance(interrupt_id, str):
+                    ids.add(interrupt_id)
+        return result
+
+    @staticmethod
+    def _writes_fingerprint(saver: Any, writes: tuple[Any, ...]) -> Any:
+        """Compare persisted writes without identity-based exception equality."""
+
+        dumps = getattr(getattr(saver, "serde", None), "dumps", None)
+        if callable(dumps):
+            try:
+                return dumps(writes)
+            except Exception:
+                pass
+        return tuple(
+            (
+                task_id,
+                channel,
+                (type(value).__module__, type(value).__qualname__, value.args) if isinstance(value, BaseException) else value,
+            )
+            for task_id, channel, value in writes
+        )
+
+    def _read_pending_task_statuses(self, saved: Any, snapshot: Any) -> tuple[tuple[Any, ...], bool, dict[str, Any]]:
+        raw_writes = getattr(saved, "pending_writes", None)
+        if raw_writes is None:
+            writes: tuple[Any, ...] = ()
+        elif isinstance(raw_writes, (list, tuple)):
+            writes = tuple(raw_writes)
+        else:
+            return (), False, {}
+        if any(not isinstance(write, tuple) or len(write) != 3 or not isinstance(write[0], str) or not isinstance(write[1], str) for write in writes):
+            return writes, False, {}
+        if not writes:
+            return writes, True, {}
+        if read_task_statuses is None:
+            return writes, False, {}
+        try:
+            statuses = read_task_statuses(writes)
+            if not isinstance(statuses, dict):
+                return writes, False, {}
+            normalized: dict[str, Any] = {}
+            for task_id, status in statuses.items():
+                if not isinstance(task_id, str):
+                    return writes, False, {}
+                output = getattr(status, "output")
+                raw_interrupts = getattr(status, "interrupts")
+                error = getattr(status, "error")
+                if not isinstance(output, (list, tuple)) or (error is not None and not isinstance(error, (BaseException, str))):
+                    return writes, False, {}
+                if isinstance(raw_interrupts, Interrupt):
+                    interrupts = (raw_interrupts,)
+                elif isinstance(raw_interrupts, (list, tuple)) and all(isinstance(interrupt, Interrupt) for interrupt in raw_interrupts):
+                    interrupts = tuple(raw_interrupts)
+                else:
+                    return writes, False, {}
+                normalized[task_id] = replace(status, interrupts=interrupts) if interrupts is not raw_interrupts else status
+
+            known = True
+            snapshot_ids = self._snapshot_interrupt_ids(snapshot)
+            resumed_task_ids = {task_id for task_id, channel, _ in writes if channel == RESUME}
+            global_resume = any(task_id == NULL_TASK_ID and channel == RESUME for task_id, channel, _ in writes)
+            for task_id, status in tuple(normalized.items()):
+                interrupts = tuple(status.interrupts)
+                if interrupts and (bool(status.output) or status.error is not None):
+                    known = False
+                if (not global_resume and task_id not in resumed_task_ids) or not interrupts:
+                    continue
+                if not getattr(snapshot, "tasks_known", True):
+                    known = False
+                    continue
+                matched = tuple(interrupt for interrupt in interrupts if isinstance(getattr(interrupt, "id", None), str) and interrupt.id in snapshot_ids.get(task_id, set()))
+                if len(matched) != len(interrupts):
+                    known = False
+                    normalized[task_id] = replace(status, interrupts=matched)
+            return writes, known, normalized
+        except Exception:
+            return writes, False, {}
+
+    async def aget_with_pending_writes(self, config: dict[str, Any]) -> CheckpointStateRead:
+        """Read one head tuple, materialize it, and safely project raw task writes.
+
+        A markerless Postgres-shaped update may read its parent once solely for
+        duration classification. Custom full-mode graphs may use a high-level
+        state read only with selected-checkpoint identity enforcement.
+        """
+
+        prepared = self._prepare_config(config)
+        graph, prepared = self._resolve_materialization_target(prepared)
+        resolve_saver = getattr(graph, "_state_checkpointer", None)
+        try:
+            if callable(resolve_saver):
+                saver = resolve_saver(prepared)
+            else:
+                apply_allowlist = getattr(graph, "_apply_checkpointer_allowlist", None)
+                saver = apply_allowlist(self.checkpointer) if callable(apply_allowlist) else self.checkpointer
+        except ValueError:
+            # Lightweight/custom graph doubles may not bind a BaseCheckpointSaver;
+            # retain the explicitly accessor-bound saver in that case.
+            saver = self.checkpointer
+        for attempt in range(2):
+            saved = await saver.aget_tuple(prepared)
+            if saved is None:
+                if self.mode == "delta" and prepared["configurable"].get("checkpoint_id"):
+                    raise CheckpointStateUnavailable("Delta pinned checkpoint target is unavailable")
+                return CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+            metadata = getattr(saved, "metadata", None)
+            if metadata is None or isinstance(metadata, Mapping):
+                raise_if_checkpoint_tuple_incompatible(saved, self.mode)
+
+            materializable = self._has_materializable_shape(saved)
+            head_classification = await self._classify_head(saved, saver=saver) if materializable else "unresolved"
+            saved_copy = self._copy_saved_tuple(saved)
+            live = not bool(prepared["configurable"].get("checkpoint_id"))
+            if materializable:
+                snapshot, materialized, tasks_known = await self._materialize_saved(graph, prepared, saved_copy, live=live, saver=saver)
+                if snapshot is None:
+                    if attempt == 0 and live:
+                        continue
+                    raise CheckpointStateUnavailable("Checkpoint head changed repeatedly during materialization")
+            else:
+                if self.mode == "delta":
+                    raise CheckpointStateUnavailable("Cannot materialize a malformed checkpoint tuple")
+                snapshot = _RawCheckpointStateSnapshot(prepared, saved_copy)
+                materialized = False
+                tasks_known = False
+            if not await self._latest_target_exists(prepared, saved_copy.config, saver=saver):
+                if attempt == 0 and not prepared["configurable"].get("checkpoint_id"):
+                    continue
+                raise CheckpointStateUnavailable("Delta checkpoint target disappeared during materialization")
+            writes, writes_known, statuses = self._read_pending_task_statuses(saved, snapshot)
+            saved_config = saved_copy.config if isinstance(saved_copy.config, Mapping) else {}
+            configurable = saved_config.get("configurable", {})
+            checkpoint_id = configurable.get("checkpoint_id") if isinstance(configurable, Mapping) else None
+            raw_checkpoint = saved_copy.checkpoint if isinstance(saved_copy.checkpoint, Mapping) else {}
+            checkpoint_id = checkpoint_id or raw_checkpoint.get("id")
+            return CheckpointStateRead(
+                snapshot=snapshot,
+                checkpoint_id=checkpoint_id if isinstance(checkpoint_id, str) else None,
+                pending_writes=writes,
+                pending_writes_known=writes_known,
+                tasks_known=tasks_known,
+                materialized=materialized,
+                head_classification=head_classification,
+                task_statuses=statuses,
+            )
+        raise AssertionError("bounded checkpoint retry exhausted")
 
     def get_metadata(self, config: dict[str, Any]) -> dict[str, Any]:
         """Read checkpoint metadata without materializing channel state."""

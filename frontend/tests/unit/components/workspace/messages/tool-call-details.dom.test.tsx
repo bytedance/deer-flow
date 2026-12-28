@@ -12,6 +12,12 @@ import {
 import { MessageGroup } from "@/components/workspace/messages/message-group";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { getMessageGroups } from "@/core/messages/utils";
+import {
+  buildVisibleHistoryMessages,
+  flattenThreadHistoryPages,
+  parseThreadMessagesPageResponse,
+} from "@/core/threads/hooks";
 import type { ArtifactEntry } from "@/core/threads/types";
 
 import { FlipDisplay as StaticFlipDisplay } from "../../../helpers/flip-display";
@@ -350,5 +356,117 @@ it.each([
     expect(within(result).queryByText(enUS.toolCalls.emptyResult)).toBeNull();
     fireEvent.click(within(result).getByRole("button"));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(content));
+  },
+);
+
+describe("tool calls restored from history", () => {
+  it.each(["array", "string", "string args"])(
+    "restores one tool card and its result from %s tool calls",
+    (shape) => {
+      const args = {
+        description: "执行压缩(先备份assets...)",
+        query: "example",
+      };
+      const calls = [
+        {
+          id: "call-1",
+          name: "mcp_lookup",
+          args: shape === "string args" ? JSON.stringify(args) : args,
+        },
+      ];
+      // Exercise the actual REST response parser, history projection and
+      // grouping used on reload, rather than calling the step converter.
+      const page = parseThreadMessagesPageResponse(
+        JSON.parse(
+          JSON.stringify({
+            data: [
+              {
+                run_id: "run-1",
+                seq: 1,
+                content: {
+                  ...call,
+                  content: "Preparing the archive.",
+                  tool_calls:
+                    shape === "string" ? JSON.stringify(calls) : calls,
+                },
+              },
+              { run_id: "run-1", seq: 2, content: tool("archive ready") },
+            ],
+            has_more: false,
+            next_before_seq: null,
+          }),
+        ),
+      );
+      const messages = buildVisibleHistoryMessages(
+        flattenThreadHistoryPages([page]),
+        new Set(),
+      );
+      const groups = getMessageGroups(messages);
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.type).toBe("assistant:processing");
+      render(group(groups[0]!.messages));
+      expect(screen.getByText("Preparing the archive.")).toBeTruthy();
+      expect(screen.getByText(args.description)).toBeTruthy();
+      expect(
+        screen.getAllByRole("button", {
+          name: "Tool details: mcp_lookup (call-1)",
+        }),
+      ).toHaveLength(1);
+      expand();
+      expect(
+        screen.getByRole("region", { name: "Result" }).textContent,
+      ).toContain("archive ready");
+      expect(
+        screen.getByRole("region", { name: "Input" }).textContent,
+      ).toContain("example");
+    },
+  );
+});
+
+it.each(["array", "string", "string args"])(
+  "renders a complete bash description from %s without character steps",
+  (shape) => {
+    const args = {
+      description: "执行压缩(先备份assets...)",
+      command: "echo hello",
+    };
+    const calls = [
+      {
+        id: "bash-1",
+        name: "bash",
+        args: shape === "string args" ? JSON.stringify(args) : args,
+      },
+    ];
+    render(
+      group([
+        {
+          type: "ai",
+          id: "ai-bash",
+          content: "",
+          tool_calls: shape === "string" ? JSON.stringify(calls) : calls,
+        } as unknown as Message,
+      ]),
+    );
+    expect(screen.getByText(args.description)).toBeTruthy();
+    expect(screen.getByText(args.command)).toBeTruthy();
+    expect(screen.queryByText(/more steps?/)).toBeNull();
+  },
+);
+
+it.each([null, {}, 42, "invalid JSON", "null", "{}", '[null,42,"x",{}]'])(
+  "keeps assistant text visible with invalid tool calls %j",
+  (tool_calls) => {
+    render(
+      group([
+        {
+          type: "ai",
+          id: "ai-invalid",
+          content: "The answer survives.",
+          tool_calls,
+        } as unknown as Message,
+      ]),
+    );
+    expect(screen.getByText("The answer survives.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Tool details:/ })).toBeNull();
   },
 );

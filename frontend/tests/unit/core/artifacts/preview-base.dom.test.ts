@@ -57,6 +57,14 @@ test("preserves a real base element and the original HTML", () => {
   );
 });
 
+test("adds the artifact href when the existing base only sets a target", () => {
+  const html =
+    '<html><head><base target="_blank"></head><body><img src="chart.png"></body></html>';
+  expect(appendHtmlPreviewBaseHref(html, ARTIFACT_URL, CURRENT_HREF)).toBe(
+    html.replace("<head>", `<head>${BASE_ELEMENT}`),
+  );
+});
+
 test("leaves HTML unchanged without an artifact URL", () => {
   const html = '<!-- <base href="/"> --><img src="chart.png">';
 

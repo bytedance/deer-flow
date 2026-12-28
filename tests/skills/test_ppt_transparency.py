@@ -108,10 +108,12 @@ def assert_cli_failure(
         assert not output.exists()
 
 
-def test_cli_success_exits_zero_and_writes_the_presentation(tmp_path):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_cli_success_exits_zero_and_writes_the_presentation(tmp_path, encoding):
     plan = tmp_path / "plan.json"
-    write_plan(
-        plan, {"aspect_ratio": "16:9", "slides": [{"title": "Quarterly report"}]}
+    plan.write_text(
+        json.dumps({"slides": [{"title": "Résumé"}]}, ensure_ascii=False),
+        encoding=encoding,
     )
     image = tmp_path / "slide.png"
     write_image(image)
@@ -129,7 +131,8 @@ def test_cli_success_exits_zero_and_writes_the_presentation(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "Successfully generated presentation" in result.stdout
     assert result.stderr == ""
-    assert output.read_bytes().startswith(b"PK")
+    slide = Presentation(output).slides[0]
+    assert "Title: Résumé" in slide.notes_slide.notes_text_frame.text
 
 
 def test_cli_missing_slide_image_keeps_an_existing_output(tmp_path):

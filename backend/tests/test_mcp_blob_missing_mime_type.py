@@ -76,10 +76,18 @@ def test_empty_embedded_resource_keeps_successful_result(mime_type, with_text):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "with_text, with_resource, structured",
-    [(True, True, None), (False, True, {"rows": 0, "report_status": "ready"}), (False, False, {"rows": 0, "report_status": "ready"}), (True, True, {"rows": 0, "report_status": "ready"}), (False, True, {})],
+    "with_text, with_resource, structured, blank_text",
+    [
+        (True, True, None, None),
+        (False, True, {"rows": 0, "report_status": "ready"}, None),
+        (False, False, {"rows": 0, "report_status": "ready"}, None),
+        (True, True, {"rows": 0, "report_status": "ready"}, None),
+        (False, True, {}, None),
+        (False, False, {"rows": 0, "report_status": "ready"}, ""),
+        (False, False, {}, " \n\t"),
+    ],
 )
-async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatch, with_text, with_resource, structured):
+async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatch, with_text, with_resource, structured, blank_text):
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.paths import Paths
@@ -111,6 +119,8 @@ asyncio.run(main())
         newline="\n",
     )
     content = [TextContent(type="text", text="Read completed")] if with_text else []
+    if blank_text is not None:
+        content.append(TextContent(type="text", text=blank_text))
     if with_resource:
         content.append(EmbeddedResource(type="resource", resource=BlobResourceContents(uri="file:///empty.txt", blob="", mimeType="text/plain")))
     response = CallToolResult(content=content, structuredContent=structured)

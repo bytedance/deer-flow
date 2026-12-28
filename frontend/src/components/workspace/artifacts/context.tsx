@@ -82,9 +82,13 @@ function readPersistedState(pathname: string): PersistedArtifactsState | null {
 
 interface ArtifactsProviderProps {
   children: ReactNode;
+  isolatedPath?: string;
 }
 
-export function ArtifactsProvider({ children }: ArtifactsProviderProps) {
+export function ArtifactsProvider({
+  children,
+  isolatedPath,
+}: ArtifactsProviderProps) {
   const [artifacts, setArtifacts] = useState<string[]>([]);
   const [selectedArtifact, setSelectedArtifact] = useState<string | null>(null);
   const [autoSelect, setAutoSelect] = useState(true);
@@ -94,10 +98,11 @@ export function ArtifactsProvider({ children }: ArtifactsProviderProps) {
   const [autoOpen, setAutoOpen] = useState(true);
   const [editingPath, setEditingPath] = useState<string | null>(null);
   const { setOpen: setSidebarOpen } = useSidebar();
-  const pathname = usePathname();
+  const currentPath = usePathname();
+  const pathname = isolatedPath ? null : currentPath;
   const { user } = useAuth();
   const { drafts, setDrafts } = useArtifactDrafts(
-    pathname ?? "",
+    isolatedPath ?? pathname ?? "",
     user?.id ?? null,
   );
   const hydratedPathRef = useRef<string | null>(null);
@@ -134,14 +139,14 @@ export function ArtifactsProvider({ children }: ArtifactsProviderProps) {
   const select = useCallback(
     (artifact: string, autoSelect = false) => {
       setSelectedArtifact(artifact);
-      if (env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true") {
+      if (!isolatedPath && env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true") {
         setSidebarOpen(false);
       }
       if (!autoSelect) {
         setAutoSelect(false);
       }
     },
-    [setSidebarOpen, setSelectedArtifact, setAutoSelect],
+    [isolatedPath, setSidebarOpen, setSelectedArtifact, setAutoSelect],
   );
 
   const deselect = useCallback(() => {

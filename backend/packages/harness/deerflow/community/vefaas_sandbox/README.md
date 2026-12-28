@@ -21,6 +21,9 @@ blocking is enforced by the `write_file`/`str_replace` tool guard.
 ```yaml
 sandbox:
   use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+  # Optional image/port overrides (sandbox.port is required whenever image or vefaas.command is set)
+  # image: enterprise-public-ap-southeast-1.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0
+  # port: 8080
   vefaas:
     region: ap-southeast-1
     endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
@@ -31,6 +34,8 @@ sandbox:
     cpu_milli: 1000
     memory_mb: 2048
     timeout_minutes: 60
+    # Optional container startup command override for image-based creation (requires sandbox.port; ignored when restoring from a snapshot)
+    # command: 'sh -c "mkdir -p /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs /mnt/skills && chown -R 1000:1000 /mnt/user-data /mnt/skills && exec /opt/gem/run.sh"'
     # Optional fast-resume, snapshot & image precache settings (all disabled by default)
     # snapshot_id: snap-base-123
     # pause_on_idle: false
@@ -51,6 +56,12 @@ sandbox:
   ownership:
     type: redis   # required for multi-worker gateways
 ```
+
+### Non-Root `all-in-one-sandbox` Images (`command`)
+
+Newer `all-in-one-sandbox` images (such as `1.11.0`) run `/v1/shell/exec` as non-root `uid=1000` (`gem`). Set `sandbox.vefaas.command` together with `sandbox.port` (for example `8080`, since veFaaS `CreateSandbox` requires `InstanceImageInfo.Port` whenever `InstanceImageInfo` is supplied) to prepare and `chown` `/mnt/user-data` and `/mnt/skills` before `exec /opt/gem/run.sh` so bootstrap, uploads, and skill sync succeed.
+
+This startup command override applies only to **image-based** sandbox creation. Whenever `CreateSandbox` restores from a `SnapshotId` (via `snapshot_id` or `snapshot_on_idle`), veFaaS inherits the startup command from the snapshot and ignores the request's `InstanceImageInfo.Command`; operators using snapshots must capture a snapshot from a sandbox booted with the corrected startup command.
 
 ## Snapshot Retention & Cleanup
 

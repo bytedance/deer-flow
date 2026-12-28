@@ -12,7 +12,7 @@ Deploy any project to Vercel instantly. No authentication required.
 
 ## How It Works
 
-1. Packages your project into a tarball (excludes `node_modules` and `.git`)
+1. Packages a copy of your project into a tarball (excludes `node_modules`, `.git`, and environment files named `.env` or `.env.*` at any depth, because the deployment is public)
 2. Auto-detects framework from `package.json`
 3. Uploads to deployment service
 4. Returns **Preview URL** (live site) and **Claim URL** (transfer to your Vercel account)
@@ -24,7 +24,7 @@ bash /mnt/skills/public/vercel-deploy/scripts/deploy.sh [path]
 ```
 
 **Arguments:**
-- `path` - Directory to deploy, or a `.tgz` file (defaults to current directory)
+- `path` - Directory to deploy, or a `.tgz` file (defaults to current directory). A `.tgz` is uploaded as-is, so the script refuses one that contains `.env` or `.env.*` entries
 
 **Examples:**
 
@@ -80,7 +80,7 @@ For static HTML projects (no `package.json`), framework is set to `null`.
 ## Static HTML Projects
 
 For projects without a `package.json`:
-- If there's a single `.html` file not named `index.html`, it gets renamed automatically
+- If there's a single `.html` file not named `index.html`, it is renamed in the deployment copy; your project files stay unchanged
 - This ensures the page is served at the root URL (`/`)
 
 ## Present Results to User
@@ -96,6 +96,8 @@ Always show both URLs:
 View your site at the Preview URL.
 To transfer this deployment to your Vercel account, visit the Claim URL.
 ```
+
+If the script listed environment files it left out, name them too: the deployment does not have their values, which the user can set as Vercel environment variables after claiming it.
 
 ## Troubleshooting
 

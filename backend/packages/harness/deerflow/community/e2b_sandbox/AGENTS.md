@@ -40,6 +40,17 @@ make test-blocking-io
   remote inventory, and a partial or failed inventory proves no absence.
 - **Release owns the final idle-timeout write, and cleanup finishes before a new
   lease is published.** Do not hold the VM lock during output sync.
+- **An unconfirmed destruction keeps its slot but not the turn.** Eviction
+  attempts rotate by last attempt, and a newly warmed entry joins at the back, so
+  one unkillable tombstone cannot starve the warm pool and a steady supply of
+  replacements cannot starve the tombstone's retry.
+- **Reuse runs on its own pool.** A cold caller parked in the capacity wait
+  keeps its acquire worker until a slot frees, so `acquire_async` probes the
+  live and warm caches on a reuse pool instead. Both paths take the same
+  per-thread serializer, so a thread still creates at most one VM. The probe
+  never waits for that serializer: a busy key reports no reuse and falls back
+  to the acquire path, because a cold acquire holds the key through its whole
+  capacity wait and would otherwise fill the reuse pool.
 
 ## Shutdown
 

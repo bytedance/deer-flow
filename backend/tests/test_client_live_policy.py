@@ -115,6 +115,8 @@ def _assert_collection_skipped(result: subprocess.CompletedProcess[str], reason:
 def _dry_run_make_target(target: str, *extra: str) -> str:
     result = subprocess.run(
         ["make", "-n", target, *extra],
+        # Check the defaults even when this test runs inside a file shard.
+        env={key: value for key, value in os.environ.items() if key not in {"TEST_SPLIT", "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"}},
         cwd=BACKEND_ROOT,
         capture_output=True,
         text=True,
@@ -248,16 +250,16 @@ def test_ci_unit_test_workflow_runs_duration_aware_shards() -> None:
 
     workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "backend-unit-tests.yml").read_text(encoding="utf-8"))
     job = workflow["jobs"]["backend-unit-tests"]
-    assert job["strategy"]["matrix"] == {"shard": [1, 2, 3, 4, 5, 6]}
+    assert job["strategy"]["matrix"] == {"shard": list(range(1, 9))}
     command = "make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}"
     assert any(step.get("run") == command for step in job["steps"])
 
     # The sharded command must select the offline suite and balance the shards by
     # real wall-clock cost (duration-aware), not fall back to an even split.
-    command = _dry_run_make_target("test-shard", "SPLITS=6", "GROUP=6")
+    command = _dry_run_make_target("test-shard", "SPLITS=8", "GROUP=8")
 
-    assert "--splits 6" in command
-    assert "--group 6" in command
+    assert "--splits 8" in command
+    assert "--group 8" in command
     assert 'pytest -m "not live and not bundled_extension and not benchmark"' in command
     assert "--ignore=tests/blocking_io" in command
     assert "--splitting-algorithm least_duration" in command

@@ -37,6 +37,13 @@ Install the optional SDK before selecting this provider:
 pip install "deerflow-harness[tenki]"
 ```
 
+Instead of `pip install`, you can add `tenki` to `UV_EXTRAS`, in `.env` for
+`make dev`, `make docker-start` and `make up` or as a build arg for your own
+image; the next `uv sync` then keeps the SDK, at the version in
+`backend/uv.lock`.
+A non-empty `UV_EXTRAS` replaces the extras detected from `config.yaml`, so
+list every extra you need, e.g. `UV_EXTRAS=postgres,tenki`.
+
 The `tenki>=1.4.0` package (which provides the `tenki_sandbox` module) is an optional
 DeerFlow harness extra, not part of the default install. Get an API key from
 <https://tenki.cloud/docs/sandbox/sdk>.

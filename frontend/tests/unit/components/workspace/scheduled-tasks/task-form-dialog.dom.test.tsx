@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, rs, test } from "@rstest/core";
+import { afterAll, afterEach, describe, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
@@ -18,7 +18,14 @@ import {
 } from "@/components/workspace/scheduled-tasks/task-form-dialog";
 import type { ChannelConnection } from "@/core/channels/types";
 import { I18nProvider } from "@/core/i18n/context";
+import * as timezones from "@/core/scheduled-tasks/timezones";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
+
+// Keep real time conversions without mounting hundreds of options per form.
+const menu = rs
+  .spyOn(timezones, "timezoneOptions")
+  .mockImplementation((zone) => [zone]);
+afterAll(() => menu.mockRestore());
 
 function group(overrides: Partial<ChannelConnection> = {}): ChannelConnection {
   return {
@@ -138,6 +145,66 @@ function renderForm(
   const view = render(tree());
   return { ...view, rerenderForm: () => view.rerender(tree()) };
 }
+
+describe("TaskFormDialog with an unsupported timezone", () => {
+  const timezone = "Not/AZone";
+  const once = task({
+    timezone,
+    schedule_type: "once",
+    schedule_spec: { run_at: "2099-01-01T09:00:30.123456" },
+  });
+  const interval = task({
+    timezone,
+    schedule_type: "interval",
+    schedule_spec: { every_seconds: 1800 },
+  });
+  const cron = task({ timezone });
+
+  test.each([
+    ["Title", "Renamed", once, { title: "Renamed" }],
+    [
+      "Every",
+      "45",
+      interval,
+      { schedule_spec: { every_seconds: 2700 }, timezone },
+    ],
+    [
+      "Time",
+      "10:30",
+      cron,
+      { schedule_spec: { cron: "30 10 * * *" }, timezone },
+    ],
+  ] as const)(
+    "allows editing %s without converting the saved times",
+    async (label, value, source, patch) => {
+      updateTask.mockResolvedValue(source);
+      renderForm({ mode: "edit", task: source });
+      expect(screen.getByText(/this browser.*Not\/AZone/i)).toBeTruthy();
+      expect(screen.queryByTestId("schedule-timezone")).toBeNull();
+      expect(screen.getByLabelText(/end by/)).toHaveProperty("disabled", true);
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() =>
+        expect(updateTask).toHaveBeenCalledWith(source.id, patch),
+      );
+    },
+  );
+
+  test.each([
+    [{ ...once, end_at: null }, true],
+    [cron, true],
+    [{ ...interval, end_at: null }, false],
+  ] as const)(
+    "blocks only copies that require time conversion (%#)",
+    (source, blocked) => {
+      renderForm({ mode: "duplicate", task: source });
+      expect(screen.getByRole("button", { name: "Create" })).toHaveProperty(
+        "disabled",
+        blocked,
+      );
+    },
+  );
+});
 
 describe("TaskFormDialog", () => {
   test("a pending capability preserves the saved group through a title edit and then shows the enabled selector", async () => {
@@ -672,14 +739,15 @@ describe("TaskFormDialog", () => {
     ).toBeNull();
   });
 
-  test("clearing the run limit and stop condition sends null, and nothing else", async () => {
+  test("clearing both limits and the stop condition sends only explicit nulls", async () => {
     updateTask.mockResolvedValue(
-      task({ max_runs: null, stop_condition: null }),
+      task({ max_runs: null, end_at: null, stop_condition: null }),
     );
     renderForm({ mode: "edit", task: task() });
     fireEvent.click(
       screen.getByRole("button", { name: "Clear Safety cap: number of runs" }),
     );
+    fireEvent.click(screen.getByRole("button", { name: /Clear .*end by/ }));
     fireEvent.change(
       screen.getByRole("textbox", { name: "Stops when (optional)" }),
       { target: { value: "   " } },
@@ -688,6 +756,7 @@ describe("TaskFormDialog", () => {
     await waitFor(() => expect(updateTask).toHaveBeenCalledTimes(1));
     expect(updateTask).toHaveBeenCalledWith("task-1", {
       max_runs: null,
+      end_at: null,
       stop_condition: null,
     });
   });

@@ -10,6 +10,8 @@ from typing import TypedDict
 from deerflow.utils.time import coerce_iso
 
 RULE_VERSIONS = "rule_versions"
+RULE_PROPOSALS = "rule_proposals"
+DISMISSED_RULE_PROPOSALS = "dismissed_rule_proposals"
 MATCHED_RULE_IDS = "matched_project_rule_ids"
 _AS_OF = re.compile(
     r"(?:\bas of\s+|截至\s*)(\d{4}-\d{2}-\d{2})(?![\d-])"

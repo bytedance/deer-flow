@@ -6,6 +6,7 @@ import {
   getSessionComposerDraftStorage,
   readComposerDraft,
   resolveComposerDraft,
+  retireSentComposerDraft,
   writeComposerDraft,
   type ComposerDraftStorage,
 } from "@/core/threads/composer-draft";
@@ -69,6 +70,46 @@ describe("composer draft storage", () => {
     writeComposerDraft(storage, key, draft);
 
     expect(readComposerDraft(storage, key)).toEqual(draft);
+  });
+
+  it("restores saved placeholder provenance only when it matches the draft", () => {
+    const storage = new MemoryStorage();
+    const key = "draft-key";
+    const draft = { text: "Research [topic]", skillName: null };
+    const suggestionPlaceholder = { start: 9, end: 16, text: "[topic]" };
+
+    writeComposerDraft(storage, key, { ...draft, suggestionPlaceholder });
+    expect(readComposerDraft(storage, key)).toEqual({
+      ...draft,
+      suggestionPlaceholder,
+    });
+
+    writeComposerDraft(storage, key, {
+      ...draft,
+      suggestionPlaceholder: { ...suggestionPlaceholder, start: 0 },
+    });
+    expect(readComposerDraft(storage, key)).toEqual(draft);
+    writeComposerDraft(storage, key, draft);
+    expect(readComposerDraft(storage, key)).toEqual(draft);
+  });
+
+  it("preserves an unfinished template when a previous send used identical text", () => {
+    const storage = new MemoryStorage();
+    const key = "draft-key";
+    const text = "Research [topic]";
+    const draft = { text, skillName: null };
+    const template = {
+      ...draft,
+      suggestionPlaceholder: { start: 9, end: 16, text: "[topic]" },
+    };
+
+    writeComposerDraft(storage, key, template);
+    retireSentComposerDraft(storage, key, [text]);
+    expect(readComposerDraft(storage, key)).toEqual(template);
+
+    writeComposerDraft(storage, key, draft);
+    retireSentComposerDraft(storage, key, [text]);
+    expect(readComposerDraft(storage, key)).toBeNull();
   });
 
   it("removes empty drafts and explicitly cleared drafts", () => {

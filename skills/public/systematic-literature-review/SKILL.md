@@ -56,7 +56,7 @@ python /mnt/skills/public/systematic-literature-review/scripts/arxiv_search.py \
   [--end-date YYYY-MM-DD]
 ```
 
-Preserve the user's research question, including population, application, comparison and time constraints. The script quotes multi-word queries as phrases; choose a useful concept phrase and apply supported category/date filters. If one phrase cannot express the scope, use a bounded set of complementary searches and screen against the original question. Do not silently drop meaningful qualifiers.
+Each invocation caps `--max-results` at 50. Preserve the user's research question, including population, application, comparison and time constraints. The script quotes multi-word queries as phrases. Choose a useful concept phrase and apply supported category/date filters. If one phrase cannot express the scope or the review needs more than 50 papers, use a bounded set of complementary searches and screen against the original question. Do not silently drop meaningful qualifiers.
 
 The script prints a JSON array to stdout. Each paper has: `id`, `title`, `authors`, `abstract`, `published`, `updated`, `categories`, `pdf_url`, `abs_url`.
 

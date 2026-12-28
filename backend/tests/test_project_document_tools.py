@@ -174,6 +174,50 @@ class TestReadProjectDocument:
         second = json.loads(await _read_project_document_impl(runtime, document_id=row["id"], offset=0, limit=100))
         assert second["content"] == "# converted markdown"
 
+    async def test_extension_suffix_converts_when_enabled_and_keeps_the_text_fallback(self, env, monkeypatch, load_document_converter):
+        """.rtf was text-served before an extension claimed it; it must stay readable."""
+        outcome = {"fail": False}
+
+        def convert(path):
+            if outcome["fail"]:
+                raise RuntimeError("damaged document")
+            return "# converted by the extension"
+
+        load_document_converter(convert, suffixes=(".rtf", ".hwp"))
+        runtime = _runtime(project_id=env.project["id"])
+
+        async def read(row):
+            return json.loads(await _read_project_document_impl(runtime, document_id=row["id"], offset=0, limit=100))
+
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
+        text_row = await _shelve(env, name="letter.rtf", data=b"{\\rtf1 Hello}")
+        assert (await read(text_row))["content"] == "{\\rtf1 Hello}"
+        binary_row = await _shelve(env, name="report.hwp", data=b"\x00\x01binary")
+        declined = await read(binary_row)
+        assert "conversion" in declined["error"]
+
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
+        outcome["fail"] = True
+        assert (await read(text_row))["content"] == "{\\rtf1 Hello}"
+        failed = await read(binary_row)
+        assert "error" in failed and "conversion" not in failed["error"]
+
+        outcome["fail"] = False
+        assert (await read(text_row))["content"] == "# converted by the extension"
+        assert (await read(binary_row))["content"] == "# converted by the extension"
+
+    async def test_built_in_suffix_with_text_like_head_is_not_text_served_when_conversion_fails(self, env, monkeypatch, load_document_converter):
+        load_document_converter(lambda path: "# unused")
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
+
+        async def failed_convert(file_path, output_path=None):
+            return None
+
+        monkeypatch.setattr("deerflow.projects.documents.convert_file_to_markdown", failed_convert)
+        row = await _shelve(env, name="report.pdf", data=b"%PDF-1.7 text-like head")
+        result = json.loads(await _read_project_document_impl(_runtime(project_id=env.project["id"]), document_id=row["id"], offset=0, limit=100))
+        assert "error" in result
+
     async def test_convertible_document_is_declined_when_conversion_is_off(self, env, monkeypatch):
         monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
         row = await _shelve(env, name="report.docx", data=b"\x00docx-bytes")

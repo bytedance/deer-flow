@@ -11,7 +11,7 @@ This tutorial guides you through deploying DeerFlow to a production environment 
 
 ## Prerequisites
 
-- Docker and Docker Compose installed
+- Docker, Docker Compose v2.24 or newer, and Make
 - A server or VM (Linux recommended)
 - LLM API key
 
@@ -48,26 +48,35 @@ EOF
 ### Start the services
 
 ```bash
-docker compose -f docker/docker-compose-dev.yaml up -d
+make up
 ```
+
+### Configure public HTTPS access
+
+Production Compose serves HTTP on `127.0.0.1:2026` by default. Point the DNS record for the domain in `BETTER_AUTH_URL` at the server.
+
+On the server, configure a reverse proxy to serve that domain on port `443` with a valid TLS certificate. Require authentication at the proxy before forwarding requests to `http://127.0.0.1:2026`. Keep port `2026` bound to loopback.
+
+Strip client-supplied forwarding headers at the proxy, preserve the public `Host`, and set `X-Forwarded-Proto: https`. Allow WebSocket upgrades and forward streaming responses without buffering.
 
 ### Verify the deployment
 
-```bash
-# Check all services are healthy
-curl http://localhost:2026/api/models
+Run these commands on the server to check local readiness and follow the production logs.
 
-# Follow logs
-docker compose -f docker/docker-compose-dev.yaml logs -f
+```bash
+# Check Gateway readiness through nginx
+curl -fsS http://localhost:2026/health/ready
+
+# Follow production logs
+make prod-logs
 ```
 
-Open `http://your-server:2026` in your browser.
+From another machine, open `https://your-domain.com/workspace` using the domain configured in `BETTER_AUTH_URL`. Sign in through the proxy to verify public access.
 
 </Steps>
 
 ## Production checklist
 
-- Configure HTTPS/TLS for nginx
 - Set `BETTER_AUTH_SECRET` to a strong random string (minimum 32 characters)
 - Configure firewall rules to allow only necessary ports
 - Back up `backend/.deer-flow/` directory regularly

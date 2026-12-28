@@ -1,93 +1,80 @@
-import type { ChannelConnection, ChannelProviderId } from "./types";
+import { getChannelConnectStatus } from "./api";
+import type { ChannelProviderId } from "./types";
 
 export const CONNECT_POLL_INTERVAL_MS = 2000;
-// Fallback bind window used when the backend response omits or garbles
-// `expires_in`, so a non-finite value can never produce an unbounded poll loop.
 const DEFAULT_CONNECT_EXPIRES_S = 600;
 
-export interface ConnectPollHandle {
-  cancel: () => void;
-}
-
-export interface ConnectPollOptions {
-  provider: ChannelProviderId;
-  expiresInSeconds: number;
-  /** Fetch the latest connections — the single source of truth for "connected". */
-  fetchConnections: () => Promise<ChannelConnection[]>;
-  /** Invoked once when the provider's connection resolves to "connected". */
-  onConnected: () => void;
-  intervalMs?: number;
-  now?: () => number;
-}
-
-/**
- * Poll the connections endpoint until the given provider reports `connected`
- * or the bind window elapses. Returns a handle whose `cancel()` stops the loop
- * (used to dedup repeated connects and to clean up on unmount).
- *
- * Only the connections endpoint is polled; `onConnected` lets the caller refresh
- * derived provider state exactly once when the bind lands, instead of fetching
- * both endpoints on every tick.
- */
-export function startConnectionPoll(
-  options: ConnectPollOptions,
-): ConnectPollHandle {
-  const {
-    provider,
-    expiresInSeconds,
-    fetchConnections,
-    onConnected,
-    intervalMs = CONNECT_POLL_INTERVAL_MS,
-    now = Date.now,
-  } = options;
-
-  const expires =
+export function connectExpiresAt(expiresInSeconds: number): number {
+  const lifetime =
     Number.isFinite(expiresInSeconds) && expiresInSeconds > 0
       ? expiresInSeconds
       : DEFAULT_CONNECT_EXPIRES_S;
-  const deadline = now() + expires * 1000;
+  return Date.now() + lifetime * 1000;
+}
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let cancelled = false;
-
-  const cancel = () => {
-    cancelled = true;
-    if (timer !== undefined) {
+/** Watch the receipt issued with this code, up to its original deadline. */
+export function startConnectionPoll({
+  provider,
+  attemptId,
+  expiresAt,
+  signal,
+  onConnected,
+  onExpired,
+  onFinish,
+}: {
+  provider: ChannelProviderId;
+  attemptId?: string;
+  expiresAt: number;
+  signal: AbortSignal;
+  onConnected?: () => void;
+  onExpired?: () => void;
+  onFinish?: () => void;
+}) {
+  if (signal.aborted) return;
+  const controller = new AbortController();
+  const pollSignal = controller.signal;
+  const abortFromCaller = () => controller.abort(signal.reason);
+  signal.addEventListener("abort", abortFromCaller, { once: true });
+  let timer: ReturnType<typeof setTimeout>;
+  const expiry = setTimeout(
+    () => {
+      controller.abort();
+      onExpired?.();
+    },
+    Math.max(0, expiresAt - Date.now()),
+  );
+  pollSignal.addEventListener(
+    "abort",
+    () => {
+      signal.removeEventListener("abort", abortFromCaller);
       clearTimeout(timer);
-      timer = undefined;
+      clearTimeout(expiry);
+      onFinish?.();
+    },
+    { once: true },
+  );
+
+  // An older Gateway can issue a usable code without a receipt.
+  if (!attemptId) return;
+  const poll = async () => {
+    let connected = false;
+    try {
+      const status = await getChannelConnectStatus(
+        provider,
+        attemptId,
+        pollSignal,
+      );
+      connected = !!status.connection_id;
+    } catch {
+      // A failed read can be retried while the code is valid.
     }
+    if (pollSignal.aborted) return;
+    if (connected) {
+      controller.abort();
+      onConnected?.();
+      return;
+    }
+    timer = setTimeout(() => void poll(), CONNECT_POLL_INTERVAL_MS);
   };
-
-  const schedule = () => {
-    timer = setTimeout(() => {
-      timer = undefined;
-      if (cancelled) {
-        return;
-      }
-      void fetchConnections()
-        .then((connections) => {
-          if (cancelled) {
-            return;
-          }
-          const connected = connections.some(
-            (item) => item.provider === provider && item.status === "connected",
-          );
-          if (connected) {
-            onConnected();
-            return;
-          }
-          if (now() < deadline) {
-            schedule();
-          }
-        })
-        .catch(() => {
-          if (!cancelled && now() < deadline) {
-            schedule();
-          }
-        });
-    }, intervalMs);
-  };
-
-  schedule();
-  return { cancel };
+  timer = setTimeout(() => void poll(), CONNECT_POLL_INTERVAL_MS);
 }

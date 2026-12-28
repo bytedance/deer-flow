@@ -440,7 +440,7 @@ class TestRenderDelegationLedger:
         assert "do NOT delegate these tasks again" not in out
         assert "failed attempt" in out
         assert "cancelled attempt" in out
-        assert "may retry with a changed plan" in out
+        assert "cancelled attempt; may retry with a changed plan" in out
 
     def test_render_escapes_untrusted_entry_fields(self):
         entries = [

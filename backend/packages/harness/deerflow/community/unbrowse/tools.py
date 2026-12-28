@@ -12,6 +12,7 @@ https://unbrowse.ai/app.
 import json
 import logging
 import os
+from typing import Self
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -31,6 +32,34 @@ _UNBROWSE_FINAL_URL_MAX_CHARS = 500
 _DEFAULT_RENDER = "auto"
 _RENDER_MODES = ("auto", "never", "always")
 _api_key_warned: set[str] = set()
+
+
+class UnbrowseHTTPFailure(str):
+    """Keep the client error string contract while carrying the Unbrowse HTTP status."""
+
+    status_code: int
+
+    def __new__(cls, message: str, status_code: int) -> Self:
+        failure = super().__new__(cls, message)
+        failure.status_code = status_code
+        return failure
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.status_code
+
+
+def _valid_http_status(status: object) -> int | None:
+    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+        return status
+    return None
+
+
+def _provider_failure_artifact(error: str) -> dict | None:
+    if isinstance(error, UnbrowseHTTPFailure):
+        status = _valid_http_status(error.status_code)
+        if status is not None and 400 <= status <= 599:
+            return {"deerflow_http_response": {"status_code": status}}
+    return None
 
 
 def _get_api_key(tool_name: str) -> str | None:
@@ -91,7 +120,7 @@ def _call_unbrowse_tool(name: str, api_key: str, arguments: dict) -> tuple[dict 
         data = response.json()
     except httpx.HTTPStatusError as e:
         logger.error("Unbrowse API returned HTTP %s: %s", e.response.status_code, (e.response.text or "")[:500])
-        return None, f"Unbrowse API error: HTTP {e.response.status_code}"
+        return None, UnbrowseHTTPFailure(f"Unbrowse API error: HTTP {e.response.status_code}", e.response.status_code)
     except Exception as e:
         logger.error("Unbrowse request failed: %s: %s", type(e).__name__, str(e)[:500])
         return None, str(e)[:500]
@@ -153,8 +182,8 @@ def _strip_url_userinfo(url: str) -> str:
     return urlunsplit(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]))
 
 
-@tool("web_fetch", parse_docstring=True)
-def web_fetch_tool(url: str) -> str:
+@tool("web_fetch", parse_docstring=True, response_format="content_and_artifact")
+def web_fetch_tool(url: str) -> tuple[str, dict | None]:
     """Fetch the contents of a web page at a given URL.
     Only fetch EXACT URLs that have been provided directly by the user or have been returned in results from the web_search and web_fetch tools.
     This tool can NOT access content that requires authentication, such as private Google Docs or pages behind login walls.
@@ -166,11 +195,11 @@ def web_fetch_tool(url: str) -> str:
     """
     url_error = validate_hosted_fetch_url(url)
     if url_error:
-        return url_error
+        return url_error, None
 
     api_key = _get_api_key("web_fetch")
     if not api_key:
-        return f"Error: {_missing_key_message('web_fetch')}"
+        return f"Error: {_missing_key_message('web_fetch')}", None
 
     config = get_app_config().get_tool_config("web_fetch")
     config_extra = (config.model_extra or {}) if config is not None else {}
@@ -179,21 +208,22 @@ def web_fetch_tool(url: str) -> str:
     arguments = {"url": url, "formats": ["markdown"], "render": render}
     data, error = _call_unbrowse_tool(_UNBROWSE_SCRAPE_TOOL, api_key, arguments)
     if error is not None:
-        return f"Error: {error}"
+        return f"Error: {error}", _provider_failure_artifact(error)
 
     metadata = data.get("metadata")
-    status = metadata.get("statusCode") if isinstance(metadata, dict) else None
+    valid_status = _valid_http_status(metadata.get("statusCode") if isinstance(metadata, dict) else None)
+    artifact = {"deerflow_http_response": {"status_code": valid_status}} if valid_status is not None else None
     failure = ""
-    if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
-        failure = f"target page responded with HTTP {status}"
+    if valid_status is not None and 400 <= valid_status <= 599:
+        failure = f"target page responded with HTTP {valid_status}"
         final_url = data.get("finalUrl")
         if isinstance(final_url, str) and (safe_final_url := _strip_url_userinfo(final_url.strip())):
             failure += f" (final URL: {_clip(safe_final_url, _UNBROWSE_FINAL_URL_MAX_CHARS)})"
 
     content = _clip(data.get("markdown") or "", _UNBROWSE_FETCH_MAX_CHARS)
     if not content:
-        return f"Error: No content found ({failure})" if failure else "Error: No content found"
+        return (f"Error: No content found ({failure})" if failure else "Error: No content found"), artifact
 
     title = (metadata.get("title") if isinstance(metadata, dict) else None) or "Untitled"
     warning = f"Warning: {failure}.\n\n" if failure else ""
-    return f"{warning}# {title}\n\n{content}"
+    return f"{warning}# {title}\n\n{content}", artifact
