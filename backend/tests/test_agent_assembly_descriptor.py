@@ -402,6 +402,18 @@ class TestLeadAgentAssembly:
         assert assembly.max_turns is None
         assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
 
+    @pytest.mark.parametrize("limit", [None, 0, -1, True, "100"])
+    def test_assembly_ignores_invalid_direct_recursion_limit(self, monkeypatch, limit):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-invalid"}, "recursion_limit": limit})
+
+        assert assembly.max_turns == app_config.lead_agent.max_turns
+        assert any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
+        assert assembly.recursion_limit == resolve_recursion_limit(assembly.max_turns, assembly.graph["middleware"])
+
     def test_assembly_uses_turn_budget_over_gateway_default_and_falls_back_when_disabled(self, monkeypatch):
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
         from deerflow.config.lead_agent_config import LeadAgentConfig

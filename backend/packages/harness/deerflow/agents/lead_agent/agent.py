@@ -1117,10 +1117,9 @@ def _complete_assembly(
     return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit, max_turns=max_turns)
 
 
-def _recursion_limit_is_explicit(config: RunnableConfig) -> bool:
-    """Whether *config* carries an explicit raw super-step override."""
-    marker = config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY)
-    return bool(marker) if marker is not None else "recursion_limit" in config
+def _positive_recursion_limit(config: RunnableConfig) -> int | None:
+    limit = config.get("recursion_limit")
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else None
 
 
 def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | None:
@@ -1132,7 +1131,9 @@ def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | 
     whether a turn budget is in force.
     """
     max_turns = getattr(getattr(app_config, "lead_agent", None), "max_turns", None)
-    if not isinstance(max_turns, int) or isinstance(max_turns, bool) or _recursion_limit_is_explicit(config):
+    if config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, True) and _positive_recursion_limit(config) is not None:
+        return None
+    if not isinstance(max_turns, int) or isinstance(max_turns, bool):
         return None
     return max_turns
 
@@ -1167,14 +1168,9 @@ def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any],
 
     ``None`` means neither source supplies a positive budget.
     """
-    fallback = config.get("recursion_limit")
-    fallback_limit = fallback if isinstance(fallback, int) and not isinstance(fallback, bool) and fallback > 0 else None
-    if _recursion_limit_is_explicit(config) and fallback_limit is not None:
-        return fallback_limit
-
-    max_turns = getattr(getattr(app_config, "lead_agent", None), "max_turns", None)
-    if not isinstance(max_turns, int) or isinstance(max_turns, bool):
-        return fallback_limit
+    max_turns = _enforced_max_turns(app_config, config)
+    if max_turns is None:
+        return _positive_recursion_limit(config)
     from deerflow.subagents.turn_budget import resolve_recursion_limit
 
     resolved = resolve_recursion_limit(max_turns, middlewares)

@@ -1687,6 +1687,7 @@ async def run_agent(
         initial_runnable_config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
+        lead_max_turns = None
         if isinstance(agent_result, LeadAgentAssembly):
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
@@ -1697,7 +1698,8 @@ async def run_agent(
             if agent_result.recursion_limit is not None:
                 config["recursion_limit"] = agent_result.recursion_limit
                 initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
-            if agent_result.max_turns is not None:
+            lead_max_turns = agent_result.max_turns
+            if lead_max_turns is not None:
                 # One turn budget per run. Each Goal continuation is a new graph
                 # invocation on the same run, so the count lives in the run's
                 # context rather than in graph state; a new run starts from zero.
@@ -2133,6 +2135,7 @@ async def run_agent(
                 task_store=task_store,
                 extensions=extensions,
                 run_stop_reason=runtime.context.get("stop_reason") if isinstance(runtime.context, dict) else None,
+                turn_budget_exhausted=lead_max_turns is not None and runtime_ctx[LEAD_TURN_BUDGET_CONTEXT_KEY]["used"] >= lead_max_turns,
                 interaction_policy=resolve_run_interaction_policy(config),
                 expected_goal=scheduled_goal,
                 verdict_callback=capture_goal_verdict,
@@ -3310,6 +3313,7 @@ async def _prepare_goal_continuation_input(
     task_store: Any | None = None,
     extensions: Any | None = None,
     run_stop_reason: str | None = None,
+    turn_budget_exhausted: bool = False,
     interaction_policy: RunInteractionPolicy | None = None,
     expected_goal: GoalState | None = None,
     verdict_callback: Callable[[GoalState, GoalEvaluation, str | None], None] | None = None,
@@ -3540,6 +3544,11 @@ async def _prepare_goal_continuation_input(
     if stand_down_reason is not None or not should_continue_goal(goal, evaluation, no_progress_count=no_progress_count):
         await _persist(goal, evaluation, no_progress_count, stand_down_reason=stand_down_reason)
         return None
+
+    # A final answer can still satisfy the goal on the last turn. Only stop
+    # when another turn is needed, before charging it to the thread.
+    if turn_budget_exhausted:
+        raise GraphRecursionError("Lead Agent reached its turn budget before a goal continuation")
 
     # Built before the continuation is counted: the message is redacted under the run's
     # pii_redaction, and a redaction error fails the check as an evaluator redaction error

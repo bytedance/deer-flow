@@ -427,6 +427,31 @@ async def _run_with_turn_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+async def test_exhausted_turn_budget_does_not_spend_a_goal_continuation(tmp_path, checkpoint_mode):
+    saver = InMemorySaver()
+    manager = RunManager(store=MemoryRunStore())
+    model = _FinalAnswerModel(calls=[])
+    token = set_current_user(SimpleNamespace(id="turn-budget-user", role="admin"))
+    try:
+        record = await manager.create("turn-budget-thread", user_id="turn-budget-user")
+        await write_thread_goal(saver, record.thread_id, build_goal_state("Finish the report.", max_continuations=1), create_if_missing=True)
+        unmet = worker.GoalEvaluation(satisfied=False, blocker="goal_not_met_yet", reason="More work remains.", evidence_summary="")
+        with patch.object(worker, "create_goal_evaluator_model", return_value=object()), patch.object(worker, "evaluate_goal_completion", return_value=unmet) as evaluate:
+            values = await _run_with_turn_budget(tmp_path, record, manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=None)
+
+        evaluate.assert_awaited_once()
+        assert len(model.calls) == 1
+        assert record.stop_reason == "recursion_capped"
+        goal = await read_thread_goal(saver, record.thread_id)
+        assert goal["continuation_count"] == 0
+        assert goal["last_evaluation"]["stand_down_reason"] == "recursion_capped"
+        assert all(len(frame["messages"]) <= 2 for frame in values)
+    finally:
+        reset_current_user(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
 async def test_turn_budget_is_shared_by_goal_continuations_and_resets_per_run(tmp_path, checkpoint_mode):
     saver = InMemorySaver()
     manager = RunManager(store=MemoryRunStore())

@@ -8,7 +8,7 @@ from typing import Any, Literal, Self
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.acp_config import ACPAgentConfig
@@ -77,6 +77,8 @@ if not load_selected_env_file():
     load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+_RECURSION_LIMIT_INT = TypeAdapter(int)
 
 
 CONFIG_FILE_DATABASE_DEFAULTS = {
@@ -677,8 +679,8 @@ class AppConfig(BaseModel):
             if value is None:
                 return False
             try:
-                return int(value) != default
-            except (TypeError, ValueError):
+                return _RECURSION_LIMIT_INT.validate_python(value) != default
+            except ValueError:
                 return True
 
         return differs("recursion_limit", 100) or differs("max_recursion_limit", 1000)

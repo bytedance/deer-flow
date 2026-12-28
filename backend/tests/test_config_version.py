@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -953,6 +954,17 @@ def _upgrade_limits_config(checkout: Path, config_version: int, limits: dict, **
 
 
 @pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_config_upgrade_preserves_custom_limit_with_probe_line_endings(tmp_path, newline):
+    # Exercise the Python probe output with either line ending on every host.
+    (tmp_path / "sitecustomize.py").write_text(f"import sys\nsys.stdout.reconfigure(newline={newline!r})\n", encoding="utf-8", newline="\n")
+    _, upgraded = _upgrade_limits_config(tmp_path / "checkout", 71, {"recursion_limit": 23}, PYTHONPATH=str(tmp_path))
+
+    assert upgraded["recursion_limit"] == 23
+    assert upgraded["lead_agent"]["max_turns"] is None
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
 @pytest.mark.parametrize("config_version", [70, 71])
 @pytest.mark.parametrize(
     ("limits", "expected_max_turns"),
@@ -984,6 +996,7 @@ def test_config_upgrade_adds_the_turn_budget_only_to_default_limits(tmp_path, co
     [
         # A default written as a quoted string is still the default.
         ({"recursion_limit": "100", "max_recursion_limit": "1000"}, {}, 50),
+        ({"recursion_limit": "100.0", "max_recursion_limit": "1000.00"}, {}, 50),
         # So is one behind an environment reference.
         ({"recursion_limit": "$UPGRADE_RECURSION_LIMIT", "max_recursion_limit": "1000"}, {"UPGRADE_RECURSION_LIMIT": "100"}, 50),
         ({"recursion_limit": "$UPGRADE_RECURSION_LIMIT", "max_recursion_limit": "1000"}, {"UPGRADE_RECURSION_LIMIT": "300"}, None),
@@ -1020,6 +1033,7 @@ def test_config_upgrade_judges_the_limits_as_the_loader_does(tmp_path, monkeypat
         ({"recursion_limit": 100, "max_recursion_limit": 1000}, {}, 100, 50),
         # Quoted and environment-backed defaults are defaults, not customized limits.
         ({"recursion_limit": "100", "max_recursion_limit": "1000"}, {}, 100, 50),
+        ({"recursion_limit": "100.0", "max_recursion_limit": "1000.00"}, {}, 100, 50),
         ({"recursion_limit": "$UNMIGRATED_RECURSION_LIMIT", "max_recursion_limit": 1000}, {"UNMIGRATED_RECURSION_LIMIT": "100"}, 100, 50),
         ({"recursion_limit": "$UNMIGRATED_RECURSION_LIMIT", "max_recursion_limit": 1000}, {"UNMIGRATED_RECURSION_LIMIT": "20"}, 20, None),
         ({"recursion_limit": 20, "max_recursion_limit": 30, "lead_agent": {"max_turns": 5}}, {}, 20, 5),
@@ -1045,4 +1059,4 @@ def test_unmigrated_config_load_preserves_custom_recursion_limits(tmp_path, monk
 
     assert config.lead_agent.max_turns == expected_max_turns
     assert config.recursion_limit == expected_recursion_limit
-    assert config.max_recursion_limit == int(limits["max_recursion_limit"])
+    assert config.max_recursion_limit == Decimal(limits["max_recursion_limit"])

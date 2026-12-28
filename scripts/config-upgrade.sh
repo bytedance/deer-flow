@@ -78,7 +78,8 @@ if config_path:
 DEERFLOW_UPGRADE_PY
 )"
 
-# The probe prints the config path and, when one exists, the recursion-limit verdict.
+# Native Windows Python can end both the config path and the verdict with CRLF.
+CONFIG="${CONFIG//$'\r'/}"
 CUSTOM_RECURSION_LIMITS="$(printf '%s\n' "$CONFIG" | sed -n '2p')"
 CONFIG="$(printf '%s\n' "$CONFIG" | sed -n '1p')"
 
