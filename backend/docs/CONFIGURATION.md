@@ -1130,6 +1130,23 @@ power loss there.
 - Other SQLite files keep their own settings: the DeerMem search index, the task history archive and the sandbox network policy database.
 - Restart the Gateway after a change. Until then, its connections can use different levels.
 
+### SQLite schema migrations
+
+Gateway startup and `alembic upgrade head` can check an up-to-date database
+while another connection holds the write lock. An upgrade or downgrade to the
+current revision also stays read-only when you use its full ID or a unique
+prefix. Alembic takes the write lock before resolving relative steps such as
+`downgrade -1`.
+
+`alembic current` can read the version alongside a writer. `alembic ensure_version`
+only requests the write lock if the version table is missing.
+
+When the schema needs to change, Alembic acquires the write lock and checks
+the version table again so it sees any migration that finished while it waited.
+It commits all revisions in the command together. Other writers must wait until
+it commits or rolls back. `alembic stamp` also takes the write lock, even when
+stamping the current revision.
+
 ### Agent Storage
 
 Custom agent **definitions** (`config.yaml` + `SOUL.md`) are stored per-user on
@@ -1745,6 +1762,10 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 - `write_file` - Write file contents
 - `str_replace` - String replacement in files
 - `bash` - Execute bash commands
+
+In the local sandbox, a UTF-8 encoding error during `str_replace` or a
+`write_file` overwrite leaves the original file intact. Windows writes in
+place, so a disk failure during the write can still leave a partial file.
 
 #### Delegated Fetch Backend Isolation
 

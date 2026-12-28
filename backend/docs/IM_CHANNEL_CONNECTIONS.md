@@ -928,6 +928,12 @@ Once DingTalk responds, a client cleanup error cannot change the result.
 If the robot accepts a message but its acknowledgement is lost, the outbox
 may send the message again when it retries.
 
+When shutdown cancels a notification batch, the worker tries to return
+unstarted notices to the queue for the next poll without using a retry.
+The interrupted notice may already have reached the recipient. It stays
+subject to the normal ten-minute recovery timeout, as do any notices the
+worker could not return before shutdown.
+
 Opting out stops new enqueueing and permanently closes pending/retrying notices
 for that owner/provider, including any selected group. Re-enabling does
 not replay these notices. A platform send already in progress may still arrive.

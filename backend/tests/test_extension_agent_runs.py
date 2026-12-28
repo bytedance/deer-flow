@@ -2540,6 +2540,41 @@ async def test_managed_worker_replays_accepted_inputs_after_grant_expires(worker
 
 
 @pytest.mark.asyncio
+async def test_recovered_worker_chat_receipts_identify_the_successor(worker_gateway, monkeypatch):
+    import asyncio
+
+    client, _, state, _, owner = worker_gateway
+    created = (await client.post("/api/coordination/tasks", json={"request_id": "restart", "objective": "First turn"})).raise_for_status().json()
+    task_id, thread = created["task"]["id"], created["assignment"]["thread_id"]
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    parked = asyncio.Event()
+    release = asyncio.Event()
+    start = state.run_manager.try_start
+
+    async def pause(run_id):
+        parked.set()
+        await release.wait()
+        return await start(run_id)
+
+    monkeypatch.setattr(state.run_manager, "try_start", pause)
+    url = f"/api/threads/{thread}/runs"
+    body = {"input": {"messages": [{"role": "user", "id": "stable-follow-up", "content": "Review the results"}]}}
+    try:
+        original = (await client.post(url, json=body)).raise_for_status().json()
+        await asyncio.wait_for(parked.wait(), 10)
+        await _restart_coordination(state)
+    finally:
+        release.set()
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded", after_execution_id=created["execution"]["id"])
+    successor = finished["execution"]["run_id"]
+    assert successor != original["run_id"]
+    assert (await state.run_store.get(successor, user_id=owner))["status"] == "success"
+    repeated = (await client.post(url, json=body)).raise_for_status().json()
+    (receipt,) = (await client.get(f"/api/coordination/tasks/{task_id}/inputs")).raise_for_status().json()
+    assert (repeated["run_id"], receipt["run_id"]) == (successor, successor)
+
+
+@pytest.mark.asyncio
 async def test_managed_stateless_wait_replays_input_with_consistent_status_before_and_after_eviction(worker_gateway, monkeypatch):
     from app.gateway import coordination_workers
 
@@ -3269,6 +3304,94 @@ async def test_worker_recovers_if_gateway_stops_after_creation(worker_gateway, m
     thread_id = finished["assignment"]["thread_id"]
     admitted = await state.run_manager.list_by_thread(thread_id, user_id=owner)
     assert [run.run_id for run in admitted] == [finished["execution"]["run_id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "queued", "orphan"),
+    [
+        ("pending", True, False),
+        ("pending", False, False),
+        ("running", True, False),
+        ("pending", True, True),
+        ("running", True, True),
+        ("remote-cancel", True, False),
+        ("local-cancel", True, False),
+    ],
+)
+async def test_worker_restart_without_checkpoint(worker_gateway, monkeypatch, phase, queued, orphan):
+    import asyncio
+
+    from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
+    from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, RunManager
+
+    client, _, state, _, owner = worker_gateway
+    objective = "Write the full quarterly report for China"
+    followup = "Use Spanish."
+    parked, release = asyncio.Event(), asyncio.Event()
+    try_start = state.run_manager.try_start
+    requests = []
+
+    async def pause_at_start(run_id):
+        outcome = await try_start(run_id) if phase == "running" else None
+        parked.set()
+        await release.wait()
+        return outcome if outcome is not None else await try_start(run_id)
+
+    async def observe(messages, _runtime):
+        requests.append([message.content for message in messages if message.type == "human"])
+
+    monkeypatch.setattr(state.run_manager, "try_start", pause_at_start)
+    state.observe_model_request = observe
+    try:
+        first = (await client.post("/api/coordination/tasks", json={"objective": objective, "request_id": "restart"})).raise_for_status().json()
+        task_id, run_id = first["task"]["id"], first["execution"]["run_id"]
+        url = f"/api/coordination/tasks/{task_id}"
+        await asyncio.wait_for(parked.wait(), 10)
+        assert (await state.run_store.get(run_id, user_id=owner))["status"] == ("running" if phase == "running" else "pending")
+        if queued:
+            thread_url = f"/api/threads/{first['assignment']['thread_id']}"
+            payload = {"request_id": "language", "mode": "queue", "text": followup}
+            posted = (await client.post(f"{thread_url}/runs/{run_id}/inputs", json=payload)).raise_for_status().json()
+            assert posted["status"] == "pending"
+        await state.coordination_workers.close()
+        if phase == "remote-cancel":
+            assert await state.run_store.request_cancel(run_id, action="interrupt") == "interrupt"
+        elif phase == "local-cancel":
+            assert (await client.post(f"/api/threads/{first['assignment']['thread_id']}/runs/{run_id}/cancel")).status_code == 202
+        if orphan:
+            peer = RunManager(store=state.run_store)
+            recovered = await peer.reconcile_orphaned_inflight_runs(error=STARTUP_ORPHAN_RECOVERY_ERROR, stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+            assert [run.run_id for run in recovered] == [run_id]
+        await state.run_manager.shutdown()
+    finally:
+        release.set()
+
+    stopped = await state.run_store.get(run_id, user_id=owner)
+    assert stopped["stop_reason"] == (ORPHAN_RECOVERY_STOP_REASON if orphan else None if phase == "local-cancel" else WORKER_SHUTDOWN)
+    await _restart_coordination(state)
+    await asyncio.wait_for(asyncio.gather(*state.coordination_workers._drivers.values()), 10)
+    final = (await client.get(url)).raise_for_status().json()
+    if phase == "pending":
+        assert requests == [[objective, followup] if queued else [objective]]
+        assert final["task"]["status"] == "succeeded"
+        assert final["execution"]["covered_seq"] == int(queued)
+        assert final["execution"]["run_id"] != run_id
+    else:
+        assert final["task"]["status"] == "failed"
+        assert final["execution"]["run_id"] == run_id
+        assert requests == []
+        [receipt] = (await client.get(f"{url}/inputs")).raise_for_status().json()
+        assert receipt["status"] == "not_admitted"
+    if queued:
+        inputs = (await client.get(f"{thread_url}/inputs")).raise_for_status().json()
+        assert inputs["active_run_id"] is None
+        [item] = inputs["items"]
+        assert item["message_id"] == posted["message_id"]
+        if phase == "pending":
+            assert item["status"] == "applied" and item["run_id"] == final["execution"]["run_id"]
+        else:
+            assert item["status"] == "not_applied" and "run_id" not in item
 
 
 @pytest.mark.asyncio
@@ -4694,6 +4817,106 @@ async def test_pending_pause_wakeup_rechecks_worker_before_start(worker_gateway,
     await workers.recover_wakeups()
     assert delivered == (["completed"] if action == "resume" else [])
     assert await workers.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["before_reconcile", "before_dispatch", "after_delivery"])
+async def test_pause_wakeup_survives_rejected_resume(worker_gateway, waiting_background_worker, monkeypatch, timing):
+    import asyncio
+    import json
+
+    from app.gateway import services
+
+    client, _, state, _, owner = worker_gateway
+    parent, waiting = waiting_background_worker
+    workers = state.coordination_workers
+    task_id, paused_id = waiting["task"]["id"], waiting["execution"]["id"]
+    url = f"/api/coordination/tasks/{task_id}"
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(parent.task), 5)
+    delivered = []
+
+    async def observe_update(prompt, _runtime):
+        delivered.append(json.loads(prompt.split("\n", 1)[1])["event"])
+
+    state.present_worker_report = observe_update
+    if timing == "after_delivery":
+        await workers.recover_wakeups()
+        update, _ = await state.run_manager.list_by_thread(parent.thread_id, user_id=owner)
+        await asyncio.wait_for(asyncio.shield(update.task), 5)
+        assert delivered == ["waiting_for_input"]
+
+    pending = await workers.repo.wakeup_page("")
+    assert len(pending) == (0 if timing == "after_delivery" else 1)
+    # Keep the attempt selected by the real scan, then dispatch it after the reply is frozen.
+    if timing == "before_dispatch":
+        with monkeypatch.context() as patch:
+            dispatch = AsyncMock()
+            patch.setattr(workers, "_dispatch_wakeup", dispatch)
+            await workers.recover_wakeups()
+            dispatch.assert_awaited_once()
+
+    start_run = services.start_run
+
+    async def rotate_before_admission(body, thread_id, request, **kwargs):
+        if body.command is not None:
+            if timing == "before_dispatch":
+                await workers._dispatch_wakeup(*dispatch.await_args.args)
+            else:
+                await workers.recover_wakeups()
+            (await client.put(f"{url}/authorization")).raise_for_status()
+            workers._recovery_wakeup.clear()
+        return await start_run(body, thread_id, request, **kwargs)
+
+    monkeypatch.setattr(services, "start_run", rotate_before_admission)
+    reply = {"request_id": "answer", "value": "yes", "expected_execution_id": paused_id}
+    response = await client.post(f"{url}/resume", json=reply)
+    assert response.status_code == 409
+    assert "Task run authorization is no longer current" in response.text
+    assert (await workers.repo.view(owner, task_id))["execution"]["id"] == paused_id
+    assert await workers.repo.wakeup_page("") == pending
+    assert workers._recovery_wakeup.is_set()
+    await workers.recover_wakeups()
+    update, _ = await state.run_manager.list_by_thread(parent.thread_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(update.task), 5)
+    await workers.recover_wakeups()
+    assert delivered == ["waiting_for_input"]
+    assert await workers.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["approve", "clarify twice"], indirect=True)
+async def test_pause_wakeup_retires_when_reply_can_no_longer_roll_back(worker_gateway, waiting_background_worker):
+    import asyncio
+
+    _, _, state, _, owner = worker_gateway
+    parent, waiting = waiting_background_worker
+    workers = state.coordination_workers
+    task_id = waiting["task"]["id"]
+    clarification = waiting["execution"]["status"] == "waiting_for_clarification"
+    state.release_worker.set()
+    await asyncio.wait_for(asyncio.shield(parent.task), 5)
+
+    pending = await workers.repo.wakeup_page("")
+    assert len(pending) == 1
+    event_key = f"{waiting['execution']['id']}:waiting_for_input"
+    attempt = await workers.repo.reconcile_wakeup(owner, task_id, event_key)
+    assert attempt == 0
+    turn = await workers.repo.resume(owner, task_id, key="answer", value="yes", clarification=clarification)
+    await workers.recover_wakeups()
+    assert await workers.repo.wakeup_page("") == ([] if clarification else pending)
+    if not clarification:
+        # An older dispatch can also report a permanent failure during admission.
+        await workers.repo.suppress_wakeup(owner, task_id, event_key, attempt)
+        assert await workers.repo.wakeup_page("") == pending
+
+    runs, grant_id = await workers.authority(owner, task_id)
+    run_id = await workers._admit(runs, owner, task_id, turn, grant_id)
+    assert (await workers.repo.view(owner, task_id))["execution"]["run_id"] == run_id
+    await workers.recover_wakeups()
+    assert await workers.repo.wakeup_page("") == []
+    assert [run.run_id for run in await state.run_manager.list_by_thread(parent.thread_id, user_id=owner)] == [parent.run_id]
+    await runs.wait(thread_id=waiting["assignment"]["thread_id"], run_id=run_id, timeout=5)
 
 
 @pytest.mark.asyncio
