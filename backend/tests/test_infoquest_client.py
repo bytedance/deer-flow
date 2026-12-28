@@ -13,6 +13,7 @@ from langchain_core.messages import ToolCall, ToolMessage
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.community.infoquest import infoquest_client, tools
 from deerflow.community.infoquest.infoquest_client import InfoQuestClient
+from deerflow.trace_context import request_trace_context
 
 
 def _mock_async_client(response: httpx.Response) -> MagicMock:
@@ -709,10 +710,14 @@ async def test_infoquest_forbidden_suggests_an_alternative_without_retrying(mock
     outcomes, requests = mock_infoquest_http
     outcomes.append(httpx.Response(403, text="private provider body"))
 
-    with caplog.at_level(logging.DEBUG, logger=infoquest_client.__name__):
+    with request_trace_context() as trace_id, caplog.at_level(logging.DEBUG, logger=infoquest_client.__name__):
         message = await _call_infoquest_tool(tool, args)
 
     assert len(requests) == 1
+    [warning] = [record.getMessage() for record in caplog.records if record.name == infoquest_client.__name__ and record.levelno == logging.WARNING]
+    assert f"trace_id={trace_id}" in warning
+    assert trace_id not in message.content
+    assert all(value not in warning for value in args.values())
     assert "403" in message.content
     assert tool.name in message.content
     assert "config.yaml" in message.content

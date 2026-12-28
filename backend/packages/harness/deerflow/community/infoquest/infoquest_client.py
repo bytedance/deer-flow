@@ -15,6 +15,7 @@ from httpx import HTTPStatusError
 
 from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.url_safety import safe_public_result_url as _safe_public_url
+from deerflow.trace_context import ensure_trace_id
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ class InfoQuestHTTPFailure(str):
     @classmethod
     def forbidden(cls, tool: str, alternative: str) -> Self:
         message = f"InfoQuest denied access (HTTP 403). Check account permissions and regional availability. The operator can switch {tool} to {alternative} in config.yaml."
-        logger.warning("%s", message)
+        logger.warning("%s | trace_id=%s", message, ensure_trace_id())
         return cls(f"Error: {message}", 403)
 
 
