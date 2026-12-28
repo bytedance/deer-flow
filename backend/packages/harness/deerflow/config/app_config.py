@@ -638,14 +638,11 @@ class AppConfig(BaseModel):
 
     @classmethod
     def _apply_legacy_lead_agent_budget_defaults(cls, config_data: dict[str, Any]) -> None:
-        """Preserve raw recursion limits in unmigrated pre-v72 configs.
+        """Preserve custom raw limits when ``lead_agent.max_turns`` is omitted.
 
-        ``lead_agent.max_turns`` (default 50) is new in v72. A legacy config
-        loaded directly (for example Docker Compose without running
-        ``config-upgrade``) that customized ``recursion_limit`` or
-        ``max_recursion_limit`` must keep its old raw-step behavior instead of
-        silently adopting the new turn budget. An explicit ``lead_agent`` or
-        ``lead_agent.max_turns`` value always wins.
+        In any config version, a custom ``recursion_limit`` or
+        ``max_recursion_limit`` disables the default turn budget unless
+        ``lead_agent.max_turns`` is explicitly set.
         """
         lead_agent = config_data.get("lead_agent")
         if isinstance(lead_agent, Mapping):

@@ -486,7 +486,7 @@ facts (`presented`, `paths`, and `by_tool`) and add `produced_paths`,
 `stage` (`presented`, `mismatched`, or `not_started`), and `satisfied`. Receipts
 for runs without changed outputs keep their existing shape.
 
-**Recursion Limit:**
+##### Recursion Limit
 
 LangGraph's `recursion_limit` counts super-steps (graph node executions), not
 model or tool turns: `create_agent` compiles each middleware hook into its own
@@ -2534,7 +2534,6 @@ curl -s -D - -N -X POST http://localhost:2026/api/langgraph/runs/stream \
   -d '{
     "input": {"messages": [{"role": "user", "content": "Hello"}]},
     "config": {
-      "recursion_limit": 100,
       "configurable": {"model_name": "gpt-4"}
     },
     "stream_mode": ["values", "messages-tuple", "custom"]
@@ -2553,7 +2552,7 @@ curl -s -N -X POST http://localhost:2026/api/langgraph/runs/stream \
     "stream_mode": ["values", "messages-tuple", "custom"]
   }'
 
-# Thread-scoped flow — create thread first, then stream
+# Thread-scoped flow — create a thread, then override the budget with 100 raw super-steps
 curl -X POST http://localhost:2026/api/langgraph/threads \
   -H "Content-Type: application/json" \
   -d '{}'
@@ -2571,11 +2570,9 @@ curl -X POST http://localhost:2026/api/langgraph/threads/abc123/runs/stream \
   }'
 ```
 
-> The unified Gateway path defaults `config.recursion_limit` to 100 for
-> plan-mode and subagent-heavy runs. Clients may still set
-> `config.recursion_limit` explicitly — see the [Create Run](#create-run)
-> section for details. Scheduled-task launches use
-> `scheduler.recursion_limit` from `config.yaml` instead of a client body.
+> Omit `config.recursion_limit` to use the Lead Agent's default budget of
+> 50 turns. The last example overrides that budget for one run. See
+> [Recursion Limit](#recursion-limit) for precedence and scheduled-task defaults.
 
 ## Workspace search
 

@@ -3,6 +3,11 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from deerflow.config._boolean_guards import reject_boolean
 
 
+def positive_recursion_limit(value: object) -> int | None:
+    """Accept only positive integer step limits, excluding booleans."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 class LeadAgentConfig(BaseModel):
     """Operator-owned budget for Lead Agent runs."""
 

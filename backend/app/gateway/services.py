@@ -63,6 +63,7 @@ from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUT
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
+from deerflow.config.lead_agent_config import positive_recursion_limit
 from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
 from deerflow.coordination_runtime import COORDINATION_WORKER_CONTEXT_KEY
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
@@ -1732,18 +1733,6 @@ def _resolve_scheduler_recursion_limit() -> int:
         return _DEFAULT_RECURSION_LIMIT
 
 
-def _clamp_recursion_limit(value: Any, max_limit: int, default_limit: int) -> int:
-    """Clamp a client-supplied ``recursion_limit`` into a safe server range.
-
-    Non-integer values (including ``bool``, an ``int`` subclass) and non-positive
-    values fall back to the configured default; valid positive integers are
-    capped at ``max_limit`` (from ``AppConfig.max_recursion_limit``).
-    """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        return default_limit
-    return min(value, max_limit)
-
-
 # Error details echo caller-supplied agent names; bound them so an oversized
 # value cannot bloat the response or any log line that records the detail.
 _MAX_ECHOED_AGENT_NAME_CHARS = 200
@@ -1813,7 +1802,7 @@ def build_run_config(
     # influence the worker.
     default_recursion_limit, max_recursion_limit = _resolve_gateway_recursion_limits(app_config)
     config: dict[str, Any] = {"recursion_limit": default_recursion_limit}
-    explicit_recursion_limit = False
+    explicit_recursion_limit: int | None = None
     if request_config:
         caller_configurable = request_config.get("configurable")
         if caller_configurable is not None and not isinstance(caller_configurable, Mapping):
@@ -1866,8 +1855,8 @@ def build_run_config(
         # it overrides whatever the client sent.
         if "recursion_limit" in request_config:
             requested_limit = request_config["recursion_limit"]
-            explicit_recursion_limit = isinstance(requested_limit, int) and not isinstance(requested_limit, bool) and requested_limit > 0
-            clamped = _clamp_recursion_limit(requested_limit, max_recursion_limit, default_recursion_limit)
+            explicit_recursion_limit = positive_recursion_limit(requested_limit)
+            clamped = min(explicit_recursion_limit, max_recursion_limit) if explicit_recursion_limit is not None else default_recursion_limit
             if clamped != requested_limit:
                 logger.warning(
                     "build_run_config: clamped client recursion_limit %r -> %d (max %d). thread_id=%s",
@@ -1883,7 +1872,7 @@ def build_run_config(
     # Record whether the request supplied a valid explicit recursion_limit.
     # Written after the request passthrough so a caller-supplied copy of this
     # internal key cannot survive admission.
-    config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] = explicit_recursion_limit
+    config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] = explicit_recursion_limit is not None
 
     # Inject custom agent name when the caller specified a non-default assistant.
     # Honour an explicit agent_name in either runtime options container.

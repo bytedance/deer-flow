@@ -63,6 +63,7 @@ from deerflow.authz.tool_filter import apply_tool_authorization
 from deerflow.config.agents_config import load_agent_definition, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.computer_use_config import ComputerUseConfig
+from deerflow.config.lead_agent_config import positive_recursion_limit
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
     effective_subagent_concurrency,
@@ -1117,11 +1118,6 @@ def _complete_assembly(
     return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit, max_turns=max_turns)
 
 
-def _positive_recursion_limit(config: RunnableConfig) -> int | None:
-    limit = config.get("recursion_limit")
-    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else None
-
-
 def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | None:
     """The ``lead_agent.max_turns`` budget the chain enforces at the model boundary.
 
@@ -1131,7 +1127,7 @@ def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | 
     whether a turn budget is in force.
     """
     max_turns = getattr(getattr(app_config, "lead_agent", None), "max_turns", None)
-    if config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, True) and _positive_recursion_limit(config) is not None:
+    if config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, True) and positive_recursion_limit(config.get("recursion_limit")) is not None:
         return None
     if not isinstance(max_turns, int) or isinstance(max_turns, bool):
         return None
@@ -1170,7 +1166,7 @@ def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any],
     """
     max_turns = _enforced_max_turns(app_config, config)
     if max_turns is None:
-        return _positive_recursion_limit(config)
+        return positive_recursion_limit(config.get("recursion_limit"))
     from deerflow.subagents.turn_budget import resolve_recursion_limit
 
     resolved = resolve_recursion_limit(max_turns, middlewares)
