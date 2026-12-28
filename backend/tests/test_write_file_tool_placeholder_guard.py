@@ -31,6 +31,7 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.sandbox import tools as tools_module
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.tools import str_replace_tool, write_file_tool
@@ -352,6 +353,7 @@ def test_str_replace_explains_unmatched_gate_placeholder_old_str() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("use_gate", [False, True], ids=["tool-only", "gate-enabled"])
 @pytest.mark.parametrize(
@@ -359,7 +361,7 @@ def test_str_replace_explains_unmatched_gate_placeholder_old_str() -> None:
     [GATE_PLACEHOLDER.format(chars=512, tool_name="str_replace"), PLACEHOLDER.format(chars=512)],
     ids=["read-before-write", "tool-output-budget"],
 )
-async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, new_str: str, use_gate: bool, asynchronous: bool) -> None:
+async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, new_str: str, use_gate: bool, asynchronous: bool, batch: bool) -> None:
     provider = MagicMock()
     provider.acquire.side_effect = SandboxCapacityExceededError()
     provider.acquire_async = AsyncMock(side_effect=SandboxCapacityExceededError())
@@ -372,7 +374,8 @@ async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, n
     )
     graph = StateGraph(MessagesState).add_node("tools", node).add_edge(START, "tools").compile()
     call_id = "str-replace-placeholder"
-    args = {"path": "/mnt/user-data/workspace/report.md", "old_str": "alpha", "new_str": new_str}
+    path = "/mnt/user-data/workspace/report.md"
+    args = {"path": path, "edits": [{"old_str": "alpha", "new_str": new_str}]} if batch else {"path": path, "old_str": "alpha", "new_str": new_str}
     inputs = {"messages": [AIMessage(content="", tool_calls=[{"name": "str_replace", "args": args, "id": call_id}])]}
     config = {"configurable": {"thread_id": "str-replace-placeholder"}}
 
@@ -382,9 +385,13 @@ async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, n
     provider.acquire_async.assert_not_called()
     message = result["messages"][-1]
     assert (message.name, message.tool_call_id) == ("str_replace", call_id)
-    assert "str_replace new_str" in message.content
+    assert ("str_replace edit 1 new_str" if batch else "str_replace new_str") in message.content
     assert "placeholder" in message.content
-    assert WRITE_BLOCK_KEY not in message.additional_kwargs
+    if use_gate:
+        assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "str_replace"}
+        assert message.additional_kwargs[TOOL_META_KEY]["recoverable_by_model"] is True
+    else:
+        assert WRITE_BLOCK_KEY not in message.additional_kwargs
 
 
 def test_str_replace_still_applies_a_real_edit() -> None:

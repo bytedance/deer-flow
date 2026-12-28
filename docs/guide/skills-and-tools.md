@@ -82,6 +82,12 @@ convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+If the reader skips an unreadable workbook or a failed sheet, `query` and
+`summary` can still use the readable tables. The next run retries the import.
+Because a recovered sheet can change which table a SQL name refers to,
+`inspect` stops before listing tables. If a query fails or a summary cannot
+find its table during a partial import, the error directs you to run
+`inspect` again after fixing the input or with only the readable files.
 
 The data-analysis console displays carriage returns and line feeds as `\r`
 and `\n` in table and column names, sample rows (`inspect`), query results
@@ -753,7 +759,12 @@ Then make sure DeerFlow is running (default at `http://localhost:2026`) and use 
 DEERFLOW_URL=http://localhost:2026            # Unified proxy base URL
 DEERFLOW_GATEWAY_URL=http://localhost:2026    # Gateway API
 DEERFLOW_LANGGRAPH_URL=http://localhost:2026/api/langgraph  # LangGraph API
+DEERFLOW_TOKEN=dfp_...                        # Personal access token, needed when authentication is on
+export DEERFLOW_TOKEN
 ```
+
+Export these variables before starting Claude Code or running the skill's scripts; a plain
+shell assignment is not passed on to them.
 
 See [`skills/public/claude-to-deerflow/SKILL.md`](../../skills/public/claude-to-deerflow/SKILL.md) for the full API reference.
 

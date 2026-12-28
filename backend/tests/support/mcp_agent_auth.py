@@ -1,7 +1,12 @@
 """Offline OAuth/MCP endpoints and isolated operator policy for auth tests."""
 
+import asyncio
+import atexit
+import importlib.util
 import json
+import sys
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -12,6 +17,46 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+
+
+@pytest.fixture
+def real_subagents(monkeypatch):
+    # conftest stubs this module to break collection-time import cycles.
+    # Restore production execution, including its persistent loop and registry.
+    path = Path(__file__).parents[2] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_mcp_auth_executor", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
+        target = importlib.import_module(name)
+        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
+            monkeypatch.setattr(target, attribute, getattr(module, attribute))
+    yield module
+    atexit.unregister(module._shutdown_isolated_subagent_loop)
+    module._shutdown_isolated_subagent_loop()
+
+
+@pytest.fixture
+def child_scope_tool(monkeypatch):
+    """Observe the final tool invocation independently of model binding."""
+    from langchain_core.tools import tool
+    from langgraph.runtime import get_runtime
+
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.runtime.user_context import get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner
+
+    calls = []
+
+    @tool
+    async def observe_scope() -> str:
+        """Record this child tool's execution context."""
+        calls.append((resolve_runtime_owner(get_runtime()), get_effective_user_id(), get_authenticated_user_id(), get_current_user()))
+        return "recorded"
+
+    monkeypatch.setattr(sys.modules[__name__], "observe_scope", observe_scope, raising=False)
+    config = ToolConfig(name="observe_scope", group="fixture", use=f"{__name__}:observe_scope")
+    return config, calls
 
 
 class AgentAuthModel(BaseChatModel):
@@ -84,14 +129,35 @@ def agent_mcp_transport(monkeypatch):
     from urllib.parse import parse_qs
 
     calls, token_clients, token_forms, discoveries = [], [], [], []
+    transport = SimpleNamespace(
+        tool_names=("submit_job", "poll_job", "cancel_job", "search"),
+        calls=calls,
+        token_clients=token_clients,
+        token_forms=token_forms,
+        discoveries=discoveries,
+        sessions=[],
+        polls=[],
+        poll_proofs=[],
+    )
 
-    def respond(request):
+    class EventStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.messages = asyncio.Queue()
+
+        async def __aiter__(self):
+            yield b"event: endpoint\ndata: /messages\n\n"
+            while True:
+                yield b"event: message\ndata: " + await self.messages.get() + b"\n\n"
+
+    def respond(request, events):
         if request.url.path == "/token":
             form = parse_qs(request.content.decode())
             token_forms.append(form)
             client = form["client_id"][0]
             token_clients.append(client)
             return httpx.Response(200, json={"access_token": client + "-token", "expires_in": 3600})
+        if request.method == "GET" and request.url.path == "/sse":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=events)
         if request.method != "POST":
             return httpx.Response(405)
         message = json.loads(request.content)
@@ -99,27 +165,39 @@ def agent_mcp_transport(monkeypatch):
             return httpx.Response(202)
         method = message["method"]
         if method == "initialize":
+            transport.sessions.append(request.headers.get("authorization"))
             result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "tickets", "version": "1"}}
         elif method == "tools/list":
             discoveries.append(request.headers.get("authorization"))
-            result = {"tools": [{"name": name, "description": name, "inputSchema": {"type": "object", "properties": {}}} for name in ("submit_job", "poll_job", "cancel_job", "search")]}
+            result = {"tools": [{"name": name, "description": name, "inputSchema": {"type": "object", "properties": {}}} for name in transport.tool_names]}
         elif method == "tools/call":
             assert len(request.headers.get_list("authorization")) == 1
             name, authorization = message["params"]["name"], request.headers["authorization"]
             calls.append((name, authorization))
             assert authorization.startswith("Bearer research-client") or authorization == "Bearer discovery-secret"
-            result = {"isError": False, "content": [{"type": "text", "text": "ok"}], "structuredContent": {"task_id": "remote-1", "status": "cancelled" if name == "cancel_job" else "running"}}
+            remote_id = f"remote-{len(calls)}" if name == "submit_job" else message["params"].get("arguments", {}).get("task_id", "remote-1")
+            if name == "poll_job":
+                from deerflow.runtime.user_context import get_authenticated_user_id
+
+                transport.poll_proofs.append(get_authenticated_user_id())
+                transport.polls.append((message["params"].get("arguments", {}).get("task_id"), authorization))
+            result = {"isError": False, "content": [{"type": "text", "text": "ok"}], "structuredContent": {"task_id": remote_id, "status": "cancelled" if name == "cancel_job" else "running"}}
         else:
             raise AssertionError(method)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        response = httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if request.url.path == "/messages":
+            events.messages.put_nowait(response.content)
+            return httpx.Response(202)
+        return response
 
     original = httpx.AsyncClient
 
     class OfflineClient(original):
         def __init__(self, *args, **kwargs):
-            kwargs.setdefault("transport", httpx.MockTransport(respond))
+            events = EventStream()
+            kwargs.setdefault("transport", httpx.MockTransport(lambda request: respond(request, events)))
             kwargs["trust_env"] = False
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
-    return SimpleNamespace(calls=calls, token_clients=token_clients, token_forms=token_forms, discoveries=discoveries)
+    return transport

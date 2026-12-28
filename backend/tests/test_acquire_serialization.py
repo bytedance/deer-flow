@@ -219,6 +219,67 @@ async def _wait_for_table_empty(serializer, timeout=2.0):
     raise AssertionError("serializer lock table did not drain")
 
 
+class TestWorkerFreeWait:
+    @pytest.mark.asyncio
+    async def test_sync_unlock_wakes_worker_free_waiter(self):
+        serializer = AcquireSerializer()
+        holder_ready = threading.Event()
+        release_holder = threading.Event()
+        waiting = asyncio.Event()
+
+        def hold_from_thread():
+            with serializer.hold("k"):
+                holder_ready.set()
+                assert release_holder.wait(5)
+
+        async def wait_for_lock():
+            waiting.set()
+            async with serializer.hold_async_without_worker("k"):
+                assert release_holder.is_set()
+
+        holder = asyncio.create_task(asyncio.to_thread(hold_from_thread))
+        waiter = None
+        try:
+            assert await asyncio.to_thread(holder_ready.wait, 5)
+            waiter = asyncio.create_task(wait_for_lock())
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert not waiter.done()
+            release_holder.set()
+            await asyncio.wait_for(waiter, 5)
+            await holder
+            assert not serializer.has_pending("k")
+        finally:
+            release_holder.set()
+            serializer.close()
+            await asyncio.gather(holder, *([waiter] if waiter is not None else []), return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closing", [False, True], ids=["cancelled", "closed"])
+    async def test_waiter_leaves_a_held_lock_on_cancel_or_close(self, closing):
+        serializer = AcquireSerializer()
+        waiting = asyncio.Event()
+
+        async def wait_for_lock():
+            waiting.set()
+            async with serializer.hold_async_without_worker("k"):
+                pytest.fail("waiter acquired a lock that is still held")
+
+        try:
+            with serializer.hold("k"):
+                waiter = asyncio.create_task(wait_for_lock())
+                await asyncio.wait_for(waiting.wait(), 5)
+                if closing:
+                    serializer.close()
+                else:
+                    waiter.cancel()
+                error = AcquireSerializerClosed if closing else asyncio.CancelledError
+                with pytest.raises(error):
+                    await asyncio.wait_for(waiter, 5)
+            assert not serializer.has_pending("k")
+        finally:
+            serializer.close()
+
+
 class TestClose:
     def test_close_rejects_new_holders_and_is_idempotent(self):
         serializer = AcquireSerializer()

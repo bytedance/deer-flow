@@ -10,8 +10,7 @@ The server entry's static ``headers`` are used only for startup tool discovery
 is enabled for that server, except under an explicit ``on_missing:
 "passthrough"`` opt-out.
 
-Fail-closed by default: an unmapped user (including the anonymous
-``DEFAULT_USER_ID`` fallback), or a mapped credential whose ``$ENV_VAR``
+Fail-closed by default: an absent or unmapped user, or a credential whose ``$ENV_VAR``
 reference resolved to an empty string, gets an actionable ``ToolException``
 instead of another user's credential or the discovery credential.
 """
@@ -28,7 +27,7 @@ from typing import Any
 
 from langchain_core.tools import ToolException
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, McpUserScopedAuthConfig
 from deerflow.mcp.client import build_server_params, without_env_var
 from deerflow.mcp.headers import (
     apply_header_overrides,
@@ -36,7 +35,7 @@ from deerflow.mcp.headers import (
     illegal_header_value_reason,
 )
 from deerflow.mcp.session_pool import normalized_connection_fingerprint
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner
 
 logger = logging.getLogger(__name__)
 _CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
@@ -58,8 +57,25 @@ def _credential_generation(server_name: str, user_id: str, env_var: str, credent
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
-def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | None = None) -> str | None:
-    """Return a secret-safe revision for the selected user's stdio catalog."""
+def deployment_catalog_revision(config: ExtensionsConfig, user_id: str | None, selected: frozenset[str] | None) -> str:
+    """Bind a reusable graph to the selected servers, including their runtime names."""
+    from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, normalize_mcp_server_config
+
+    entries = []
+    for name, server in config.get_enabled_mcp_servers().items():
+        if selected is not None and name not in selected:
+            continue
+        snapshot = normalize_mcp_server_config(server)
+        if server.user_auth:
+            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")} if user_id else {}
+        entries.append((name, snapshot))
+    interceptors = normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors")) if entries else []
+    material = json.dumps([entries, interceptors], sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+
+
+def user_scoped_stdio_catalog_revision(user_id: str | None, mcp_plugins: list[str] | None = None) -> str | None:
+    """Track selected stdio credentials and HTTP/SSE mappings captured by the graph."""
     if mcp_plugins == []:
         return None
     try:
@@ -72,10 +88,10 @@ def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | No
             servers = {name: server for name, server in servers.items() if name in selected}
         entries = []
         for name, server in servers.items():
-            if not server.uses_user_scoped_stdio_auth:
+            if not server.uses_user_scoped_stdio_auth and get_http_user_auth(server) is None:
                 continue
             snapshot = server.model_dump(mode="json")
-            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
+            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")} if user_id else {}
             entries.append((name, snapshot))
     except Exception:
         return None
@@ -125,7 +141,7 @@ def _current_runtime() -> Any | None:
     """Best-effort access to the LangGraph runtime for the current tool call.
 
     ``get_runtime()`` raises outside a runtime context (embedded clients, unit
-    tests, discovery paths); ``resolve_runtime_user_id`` accepts ``None`` and
+    tests, discovery paths); ``resolve_runtime_owner`` accepts ``None`` and
     falls back to LangGraph auth config and the request-scoped user
     ContextVar, so failures here reduce accuracy but never crash the call.
     """
@@ -135,6 +151,13 @@ def _current_runtime() -> Any | None:
         return get_runtime()
     except Exception:
         return None
+
+
+def get_http_user_auth(server: McpServerConfig) -> McpUserScopedAuthConfig | None:
+    """Return the user mapping shared by HTTP/SSE calls and durable task admission."""
+    if server.type in ("http", "sse") and server.user_auth is not None and server.user_auth.enabled:
+        return server.user_auth
+    return None
 
 
 def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | None:
@@ -150,38 +173,34 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
     # adapter's case-sensitive connection merge (see ``mcp/headers.py``).
     spellings_by_server: dict[str, dict[str, str]] = {}
     for server_name, server_config in extensions_config.get_enabled_mcp_servers().items():
-        if server_config.user_auth is None or not server_config.user_auth.enabled:
+        user_auth = get_http_user_auth(server_config)
+        if user_auth is None:
             continue
-        if server_config.type not in ("sse", "http"):
-            # Stdio credentials are injected by the pooled-session wrapper,
-            # rather than through HTTP request metadata.
-            continue
-        user_auth_by_server[server_name] = server_config.user_auth
+        user_auth_by_server[server_name] = user_auth
         spellings_by_server[server_name] = header_spellings(server_config.headers)
 
     if not user_auth_by_server:
         return None
 
-    async def user_scoped_auth_interceptor(request: Any, handler: Any) -> Any:
+    async def user_scoped_auth_interceptor(request: Any, handler: Any, *, task_owner: str | None = None) -> Any:
         user_auth = user_auth_by_server.get(request.server_name)
         if user_auth is None:
             return await handler(request)
 
-        # Prefer the runtime attached to the request (set by the adapter when
-        # the call originates inside a graph); fall back to the ambient
-        # LangGraph runtime, then to resolve_runtime_user_id's own chain
-        # (LangGraph auth config → request-scoped user ContextVar → default).
-        runtime = getattr(request, "runtime", None)
-        if runtime is None:
-            runtime = _current_runtime()
-        user_id = resolve_runtime_user_id(runtime)
-        # Empty string covers a `$ENV_VAR` reference whose variable was unset:
-        # ExtensionsConfig.resolve_env_variables stores "" for those, and an
-        # empty credential must fail closed rather than send an empty header.
-        credential = user_auth.users.get(user_id, "")
+        # Durable calls supply the owner captured at submission. Only
+        # ordinary tool calls need to resolve it from the runtime here.
+        user_id = task_owner
+        if user_id is None:
+            runtime = getattr(request, "runtime", None)
+            user_id = resolve_runtime_owner(runtime if runtime is not None else _current_runtime())
+        # An absent owner has no mapping, even if "default" has one. Apply
+        # the same missing-credential policy as for an empty $ENV_VAR.
+        credential = user_auth.users.get(user_id, "") if user_id else ""
         if not credential:
             if user_auth.on_missing == "passthrough":
                 return await handler(request)
+            if not user_id:
+                raise ToolException("An execution user is required for this user-scoped MCP server")
             logger.warning(
                 "Denied MCP tool call to server '%s': no user-scoped credential for user '%s'",
                 request.server_name,

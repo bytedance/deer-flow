@@ -47,6 +47,7 @@ import {
 import { getMessageRunId, parseRunStartTime } from "../messages/run-duration";
 import { isErrorToolMessage } from "../messages/tool-error";
 import { indexToolResults } from "../messages/tool-result";
+import { normalizeTokenUsage } from "../messages/usage";
 import {
   extractContentFromMessage,
   hasToolCalls,
@@ -188,7 +189,6 @@ export type SendMessageOptions = {
   onSent?: () => void;
 };
 
-export const THREAD_RUN_RECURSION_LIMIT = 1000;
 export const HITL_APPROVAL_ACCEPTANCE_TIMEOUT_MS = 10_000;
 
 type PausedRunContext = {
@@ -257,7 +257,6 @@ export function buildHitlApprovalSubmitOptions({
     command: { resume: { responses } },
     streamMode: ["values" as const],
     streamResumable: true,
-    config: { recursion_limit: THREAD_RUN_RECURSION_LIMIT },
     context: buildRunContext({
       settings,
       threadId,
@@ -3590,9 +3589,6 @@ export function useThreadStream({
             // custom events, while subgraph frames would leak a delegated
             // subagent's values/messages into the thread view (#4399).
             streamResumable: true,
-            config: {
-              recursion_limit: THREAD_RUN_RECURSION_LIMIT,
-            },
             context: buildRunContext({
               settings: { ...context, ...options?.resolvedSelection },
               threadId,
@@ -3891,9 +3887,6 @@ export function useThreadStream({
           metadata: prepared.metadata,
           // No streamSubgraphs — same contract as the main submit path (#4399).
           streamResumable: true,
-          config: {
-            recursion_limit: THREAD_RUN_RECURSION_LIMIT,
-          },
           // Replaying a turn never carries conversation references: the grant
           // is per send, so a regenerate or edit runs without them unless the
           // user attaches them again.
@@ -4857,11 +4850,11 @@ export function useThreadTokenUsage(
 ) {
   return useQuery<ThreadTokenUsageResponse | null>({
     queryKey: threadTokenUsageQueryKey(threadId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return null;
       }
-      return fetchThreadTokenUsage(threadId);
+      return fetchThreadTokenUsage(threadId, { signal });
     },
     enabled: enabled && Boolean(threadId),
     retry: false,
@@ -4871,6 +4864,63 @@ export function useThreadTokenUsage(
     placeholderData: (previous) =>
       retainThreadTokenUsagePlaceholder(previous, threadId),
   });
+}
+
+export function useActiveThreadTokenUsage(
+  threadId: string | undefined,
+  streaming: boolean,
+) {
+  const queryClient = useQueryClient();
+  const activeId = streaming ? threadId : undefined;
+  const active = useQuery({
+    // Settled invalidations (including batch progress) must not restart a slow poll.
+    queryKey: ["active-thread-token-usage", activeId],
+    enabled: Boolean(activeId),
+    queryFn: async ({ signal }) => {
+      if (!activeId) return null;
+      const usage = await fetchThreadTokenUsage(activeId, {
+        includeActive: true,
+        signal,
+      });
+      // With run tracking off, even a nonzero total can be entirely historical.
+      if (usage?.thread_id !== activeId || usage.active_usage_tracked === false)
+        return null;
+      return (
+        normalizeTokenUsage({
+          input_tokens: usage.total_input_tokens,
+          output_tokens: usage.total_output_tokens,
+          total_tokens: usage.total_tokens,
+        }) ?? null
+      );
+    },
+    retry: false,
+    refetchInterval: 5000,
+    gcTime: 0,
+  });
+
+  // The first invalidation at EOF can precede the Gateway's final write.
+  const previousActiveId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const previous = previousActiveId.current;
+    previousActiveId.current = activeId;
+    if (!threadId || activeId || previous !== threadId) return;
+    const timer = setTimeout(() => {
+      // Even a first read with no cached data may still be in flight.
+      const queryKey = threadTokenUsageQueryKey(threadId);
+      void queryClient.cancelQueries({ queryKey, exact: true });
+      void queryClient.refetchQueries({
+        queryKey,
+        exact: true,
+        type: "active",
+      });
+    }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [activeId, queryClient, threadId]);
+
+  // A cached result (including data retained on error) can belong to an earlier run.
+  return activeId && active.isFetchedAfterMount && active.isSuccess
+    ? active.data
+    : null;
 }
 
 export function useBranchThread() {
