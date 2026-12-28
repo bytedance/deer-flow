@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Decide which test scopes a pull request needs and print them as GitHub outputs.
 
-Prints one ``<scope>=true|false`` line per scope, for ``>> "$GITHUB_OUTPUT"``.
+Prints one ``<scope>=true|false`` line per scope (plus ``docs_only``), for
+``>> "$GITHUB_OUTPUT"``.
 The rules fail open: every scope runs on pushes, when CI configuration changes,
 and when the changed files cannot be determined. Only the PR's own changes are
 compared, as the diff between the checked-out merge commit and its first parent
@@ -17,6 +18,10 @@ compared, as the diff between the checked-out merge commit and its first parent
   scope lists what to include. ``--check-frontend-reads`` fails when a frontend
   file starts reading a path outside it; ``lint-check.yml`` runs it on every PR,
   because the PR that adds such a read may only run the frontend scope.
+- ``docs_only`` is a separate, conservative PR-only optimization for the
+  expensive backend unit shards. The existing read scopes and other workflows
+  stay unchanged; the existing collection job runs documentation contracts
+  instead of collecting every backend test. Unknown changes are ineligible.
 """
 
 from __future__ import annotations
@@ -57,6 +62,39 @@ BACKEND_READS_UNDER_SKIPPED = (
 # The agent guidance tests walk every AGENTS.md and CLAUDE.md in the repository.
 BACKEND_READS_BY_NAME = ("AGENTS.md", "CLAUDE.md")
 
+# These are repository prose or website blog assets, not runtime inputs.
+# Do not infer eligibility from a file extension anywhere else: backend/docs
+# and website guides have tested contracts, skills and examples ship as code,
+# and experiment directories can hold test data.
+ROOT_DOCUMENTS = frozenset(
+    {
+        "README.md",
+        "README_fr.md",
+        "README_ja.md",
+        "README_ko.md",
+        "README_pt.md",
+        "README_ru.md",
+        "README_zh.md",
+        "CHANGELOG.md",
+        "CHANGELOG_zh.md",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+    }
+)
+PROSE_PREFIXES = (
+    "docs/guide/",
+    "docs/plans/",
+    "docs/superpowers/plans/",
+    "docs/superpowers/specs/",
+)
+BLOG_POST_PREFIXES = (
+    "frontend/src/content/en/posts/",
+    "frontend/src/content/zh/posts/",
+)
+BLOG_IMAGE_PREFIX = "frontend/public/images/blog/"
+BLOG_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif")
+GUIDANCE_PREFIXES = ("backend/", "frontend/", "scripts/", "docker/")
+
 
 def _matches(path: str, prefixes: Iterable[str]) -> bool:
     return any(path == prefix or path.startswith(prefix) for prefix in prefixes)
@@ -78,6 +116,75 @@ def scopes_for(changed: list[str]) -> dict[str, bool]:
         "backend": any(_backend_reads(path) for path in changed),
         "frontend": any(_matches(path, FRONTEND_PREFIXES) for path in changed),
     }
+
+
+def _is_document_path(path: str) -> bool:
+    parts = path.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or "\\" in path:
+        return False
+    name = parts[-1]
+    if name == "AGENTS.md":
+        # Guidance inside skill packages or test fixtures is not just prose.
+        # The focused guidance contract checks the actual repository shape.
+        return path in {"AGENTS.md", "skills/AGENTS.md"} or (
+            _matches(path, GUIDANCE_PREFIXES)
+            and not {"fixtures", "examples"}.intersection(parts[:-1])
+        )
+    if name in {"CLAUDE.md", "SKILL.md"}:
+        return False
+    return (
+        path in ROOT_DOCUMENTS
+        or (_matches(path, PROSE_PREFIXES) and name.endswith(".md"))
+        or (
+            _matches(path, BLOG_POST_PREFIXES)
+            and len(parts) == 6
+            and name.endswith(".mdx")
+        )
+        or (
+            path.startswith(BLOG_IMAGE_PREFIX)
+            and name.lower().endswith(BLOG_IMAGE_SUFFIXES)
+        )
+    )
+
+
+def docs_only_for(changed: list[str]) -> bool:
+    """Require every changed path to be in a validated document category."""
+    return bool(changed) and all(_is_document_path(path) for path in changed)
+
+
+def regular_document_changes(changed: list[str]) -> bool:
+    """Reject mode/type changes and incomplete or inconsistent Git evidence.
+
+    The same merge-commit comparison and no-renames rule as changed_files
+    ensure that moving executable code into a document path is not eligible.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--raw", "--no-renames", "-z", "HEAD^1", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        return False
+    fields = result.stdout.split("\0")
+    if not fields or fields.pop() != "" or len(fields) % 2:
+        return False
+    paths = []
+    valid_modes = {
+        "A": ("000000", "100644"),
+        "D": ("100644", "000000"),
+        "M": ("100644", "100644"),
+    }
+    for header, path in zip(fields[::2], fields[1::2], strict=True):
+        if not header.startswith(":"):
+            return False
+        metadata = header[1:].split()
+        if len(metadata) != 5 or tuple(metadata[:2]) != valid_modes.get(metadata[-1]):
+            return False
+        paths.append(path)
+    return sorted(paths) == sorted(changed)
 
 
 def changed_files() -> list[str] | None:
@@ -187,11 +294,13 @@ def main(argv: list[str] | None = None) -> int:
 
     changed = changed_files() if args.event == "pull_request" else None
     scopes = scopes_for(changed or [])
+    docs_only = docs_only_for(changed or []) and regular_document_changes(changed or [])
     for scope in SCOPES:
         print(f"{scope}={'true' if scopes[scope] else 'false'}")
+    print(f"docs_only={'true' if docs_only else 'false'}")
     reason = "pull request diff" if changed else f"{args.event} event or unknown diff"
     print(
-        f"ci_changed_scopes: {scopes} from {reason} ({len(changed or [])} files)",
+        f"ci_changed_scopes: {scopes}, docs_only={docs_only} from {reason} ({len(changed or [])} files)",
         file=sys.stderr,
     )
     return 0

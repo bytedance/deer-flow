@@ -39,17 +39,24 @@ def user_instructions(messages) -> list[str]:
     ]
 
 
-def denial(request, reason: str) -> ToolMessage:
+def denial(request, reason: str, *, execution_uncertain: bool = False, feedback: str = "") -> ToolMessage:
     additional_kwargs: dict[str, Any] = {}
     if request.tool_call["name"] == "task":
-        # A denied delegation never ran. Stamp the subagent status contract so
+        # Stamp the current denial with the subagent status contract so
         # the delegation ledger settles it as cancelled instead of leaving it
         # in_progress; the ledger never infers status from result text.
         from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
-        additional_kwargs = make_subagent_additional_kwargs("cancelled", error=reason)
+        # Keep both instructions in the ledger's visible prefix, even for long feedback.
+        summary = "Earlier execution unknown. Check side effects." if execution_uncertain else "Not executed on this attempt."
+        error = f"{summary} Retry requires fresh approval. {reason}"
+        if feedback:
+            error += f" User feedback: {feedback}"
+        additional_kwargs = make_subagent_additional_kwargs("cancelled", error=error, approval_denied=True)
+    outcome = "The outcome of any earlier execution is unknown. Check for side effects before retrying." if execution_uncertain else "The tool was not executed on this attempt."
+    detail = f" User feedback: {feedback}" if feedback else ""
     return ToolMessage(
-        content=f"The tool was not executed. {reason} Do not retry without new user authorization.",
+        content=f"{reason} {outcome}{detail} Do not retry without new user authorization.",
         name=request.tool_call["name"],
         tool_call_id=request.tool_call["id"],
         status="error",
@@ -241,11 +248,12 @@ class ToolApprovalMiddleware(AgentMiddleware):
             decision, args = self._validate_response(plan, response)
         except Exception:
             return denial(request, "Invalid, stale, or schema-incompatible approval response.")
+        prior_authorization = False
         if bridge is not None:
-            await bridge.record_decision(plan, decision, arguments=args)
+            prior_authorization = await bridge.record_decision(plan, decision, arguments=args)
         if decision == "reject":
             reason = next((item.get("value", "") for item in response["responses"] if item.get("request_id") == plan["request_id"]), "")
-            return denial(request, f"The user rejected the operation. {str(reason)[:2000]}")
+            return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(reason)[:2000])
         # The handler includes mandatory authorization and guardrail middleware;
         # it evaluates the edited arguments as well as the original ones.
         return request.override(tool_call={**request.tool_call, "args": args})
@@ -261,7 +269,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         except GraphBubbleUp:
             raise
         except Exception:
-            return denial(request, "The approval service is unavailable. The operation requires a fresh review.")
+            return denial(request, "The approval could not be processed.", execution_uncertain=True)
         return decision if isinstance(decision, ToolMessage) else await handler(decision)
 
     def wrap_tool_call(self, request, handler):
@@ -275,5 +283,5 @@ class ToolApprovalMiddleware(AgentMiddleware):
         except GraphBubbleUp:
             raise
         except Exception:
-            return denial(request, "The approval service is unavailable. The operation requires a fresh review.")
+            return denial(request, "The approval could not be processed.", execution_uncertain=True)
         return decision if isinstance(decision, ToolMessage) else handler(decision)

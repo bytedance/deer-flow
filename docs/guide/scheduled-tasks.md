@@ -4,6 +4,16 @@ DeerFlow now includes a first-class scheduled-task MVP in the workspace.
 
 Editing a one-time task's title or prompt preserves its original execution time, including seconds and the selected occurrence during a daylight-saving clock rollback. Changing its date, time, or timezone recalculates the execution time. Switching tasks while editing loads the selected task's own title, prompt, and schedule.
 
+The timezone picker always includes UTC. It keeps a saved name such as
+`US/Eastern` if your browser recognizes it, even when the browser omits that
+alias from its list. You can switch away and select it again.
+
+If your browser does not recognize a saved timezone, you can still edit the
+title, instructions, interval or cron expression. The task keeps its original
+timezone and end time. You can also copy an interval or cron task without an
+end time. To edit or copy a one-time schedule or an end time, use a browser
+that supports the saved timezone.
+
 An unchanged one-time execution time can still be saved within `scheduler.min_once_delay_seconds` of its run. New execution times and reactivated finished tasks must satisfy that minimum delay.
 
 For one-time tasks, the Gateway returns `schedule_spec.run_at` in calendar
@@ -33,6 +43,8 @@ Current MVP capabilities:
 - Sending `assistant_id: null` in a scheduled-task PATCH resets the task to `lead_agent`; omitting `assistant_id` preserves the current agent, including when that custom agent has since been deleted
 - Duplicate an existing task into the create form as an editable draft without copying its run history
 - Support `once`, `cron`, and `interval` schedules
+- When time zone rules change, a cron task with a single fixed hour and minute (such as `30 9 * * 1-5`) keeps its pending UTC time. After that run, the scheduler uses the new rules for the next matching local date. A later 09:30 on the same scheduled date does not use another run. Saving the same schedule while paused or raising a run limit preserves the next eligible date. Changing the time or time zone starts a new schedule.
+- For pending runs saved before this upgrade, the scheduler infers the original date from the nearest scheduled time. Large offset changes can make that date ambiguous. Tasks that already reached a limit before the upgrade have no saved date to use on renewal.
 - Editing or duplicating an interval task preserves its saved cadence until the interval is explicitly changed, including sub-minute intervals allowed by the operator's scheduler configuration
 - Run background scheduled executions as non-interactive DeerFlow runs (`ask_clarification` is not exposed there)
 - Persist a due execution as `queued` when its reused thread or the global execution budget is busy, then launch it when capacity is available; queued occurrences survive Gateway restarts and fail after `scheduler.queue_timeout_seconds`
@@ -212,7 +224,7 @@ strict. This policy also applies when conversation schedule tools are disabled;
 it does not authorize sensitive actions or substitute for user authorization.
 
 
-Scheduled runs use `scheduler.recursion_limit` in `config.yaml` (default `1000`, matching the web UI's interactive budget). Values above `max_recursion_limit` are clamped. This field is read at dispatch, so the next scheduled run picks it up without a Gateway restart.
+Scheduled runs use `scheduler.recursion_limit` in `config.yaml` (default `1000`) as a raw super-step cap. It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` are clamped. This field is read at dispatch, so the next scheduled run picks it up without a Gateway restart.
 
 The background scheduler is single-instance by default. For a multi-pod deployment, set `scheduler.multi_instance: true` and use shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`; startup and periodic recovery then preserve live peer runs, atomically return expired launch claims to the queue, take over only expired run leases, and fence stale launch writes. `max_concurrent_runs` is a shared global cap across Pods for `launching`/`running` occurrences; waiting `queued` rows do not consume it. Without those settings, enable the scheduler on exactly one Gateway pod. These scheduler fields are startup-only; restart all Gateway Pods together when changing them.
 
