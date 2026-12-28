@@ -1,13 +1,13 @@
 """Index active batch claim scans by creation cursor.
 
-Revision ID: 0070_batch_claim_order_index
-Revises: 0069_batch_recovery
+Revision ID: 0071_batch_claim_order_index
+Revises: 0070_group_shared_agents
 """
 
 from alembic import op
 
-revision = "0070_batch_claim_order_index"
-down_revision = "0069_batch_recovery"
+revision = "0071_batch_claim_order_index"
+down_revision = "0070_group_shared_agents"
 branch_labels = None
 depends_on = None
 

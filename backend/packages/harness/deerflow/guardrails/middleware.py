@@ -12,6 +12,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from deerflow.agents.middlewares.audit_context import GUARDRAIL_RECORDER_CONTEXT_KEY, resolve_audit_recorder
 from deerflow.authz.outcome import AuthorizationOutcome, put_authorization_outcome
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason, GuardrailRequest
@@ -142,11 +143,11 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
 
         This follows the optional-Journal pattern used by existing middleware:
         audit persistence is best-effort and must never change tool execution
-        behavior. Runtimes without ``__run_journal`` (including embedded and
-        subagent execution) skip persistence.
+        behavior. Runtimes that install neither ``__run_journal`` nor the
+        task-tool guardrail recorder skip persistence.
         """
-        journal = context.get("__run_journal")
-        if journal is None:
+        recorder, _, _ = resolve_audit_recorder(context, recorder_key=GUARDRAIL_RECORDER_CONTEXT_KEY)
+        if recorder is None:
             return
 
         reason_codes = [reason.code for reason in decision.reasons if reason.code]
@@ -156,8 +157,8 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             "tool_name": guardrail_request.tool_name,
             "tool_call_id": guardrail_request.tool_call_id,
             "agent_id": guardrail_request.agent_id,
-            # Native subagents do not currently inherit __run_journal; custom
-            # runtimes may still provide one with subagent attribution.
+            # Taken from the request so a custom runtime that provides its
+            # own journal keeps its subagent attribution.
             "is_subagent": guardrail_request.is_subagent,
             "user_role": guardrail_request.user_role,
             "allow": decision.allow,
@@ -169,7 +170,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         }
 
         try:
-            journal.record_middleware(
+            recorder.record_middleware(
                 tag=MIDDLEWARE_GUARDRAIL_TAG,
                 name=type(self).__name__,
                 hook="wrap_tool_call",

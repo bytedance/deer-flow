@@ -215,6 +215,10 @@ provisioner:
       memory: 512Mi
   # -- AIO-compatible sandbox container image used for sandbox Pods.
   sandboxImage: "enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest"
+  # -- Readiness timing in seconds for the sandbox container in each new Pod.
+  sandboxReadinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 5
   # -- Resource requests and limits for the sandbox container in each new Pod.
   sandboxResources:
     requests:

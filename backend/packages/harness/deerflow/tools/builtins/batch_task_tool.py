@@ -49,7 +49,21 @@ from deerflow.utils.assembly_io import run_assembly
 class BatchTaskItem(BaseModel):
     key: str = Field(min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=100_000)
-    acceptance_criteria: list[str] | None = Field(default=None, description="Optional completion requirements checked separately from execution status, using the same bounded checklist as task.")
+    # The bounds are declared, not enforced: the model sees them in the tool
+    # schema, and ``batch_task`` checks them for a new batch. Parsing does not
+    # enforce them, because a checkpoint replay of a batch an earlier version
+    # accepted carries the original, longer checklist, and rejecting it here
+    # would refuse the replay before the submission could be matched.
+    acceptance_criteria: (
+        Annotated[
+            list[Annotated[str, Field(json_schema_extra={"maxLength": MAX_CRITERION_CHARS})]],
+            Field(json_schema_extra={"maxItems": MAX_ACCEPTANCE_CRITERIA}),
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="Optional completion requirements checked separately from execution status, using the same bounded checklist as task.",
+    )
     depends_on: list[str] = Field(default_factory=list, description="Keys of prerequisite items in this batch. Supply the required result paths in this item's prompt; no result text is copied automatically.")
 
 
@@ -83,6 +97,31 @@ class BatchTaskItemTemplate(BaseModel):
 
 def _item_chars(item: BatchTaskItem) -> int:
     return len(item.key) + len(item.prompt) + sum(len(criterion) for criterion in item.acceptance_criteria or ())
+
+
+def _acceptance_criteria_bounds_error(item: BatchTaskItem) -> str | None:
+    """Return an actionable error when an item's criteria exceed the documented bounds.
+
+    The bounds are the same ones ``report_contract`` applies when it normalizes
+    criteria, and the same ones the item schema declares to the model.
+    Normalizing would truncate a long criterion and drop the ones past the
+    limit without a signal, so an over-long list is rejected instead: the model
+    can shorten the wording or split the delegation and retry.
+
+    The check lives here rather than in the item schema because a checkpoint
+    replay carries the checklist an earlier version accepted. The schema
+    declares the bounds to the model, but parsing does not enforce them, so a
+    replay reaches the submission lookup and is matched to its original batch.
+    """
+    criteria = item.acceptance_criteria
+    if not criteria:
+        return None
+    if len(criteria) > MAX_ACCEPTANCE_CRITERIA:
+        return f"Item {item.key!r} has {len(criteria)} acceptance criteria; at most {MAX_ACCEPTANCE_CRITERIA} are allowed. Shorten the list or split the batch."
+    for criterion in criteria:
+        if len(criterion) > MAX_CRITERION_CHARS:
+            return f"Item {item.key!r} has an acceptance criterion of {len(criterion)} characters; each criterion is limited to {MAX_CRITERION_CHARS} characters. Shorten it or split the batch."
+    return None
 
 
 def expand_item_template(template: BatchTaskItemTemplate) -> list[BatchTaskItem]:
@@ -236,7 +275,14 @@ def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = N
 
 
 async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str, thread_id: str, submission_key: str) -> bool:
-    """Whether this model call already created a batch, so a lowered limit must not reject its replay."""
+    """Whether this model call already created a batch, so a replay must not be rejected.
+
+    A checkpoint replay carries the request an earlier version accepted, so the
+    limits that version did not enforce are enforced for a new batch only. An
+    existing submission is matched by the service instead: it returns the
+    original batch when the work is the same and reports a conflict when it is
+    not.
+    """
     has_submission = getattr(submitter, "has_submission", None)
     if not callable(has_submission):
         return False
@@ -368,6 +414,15 @@ async def batch_task(
             return _result(tool_call_id, content=str(exc), error=True)
     else:
         payloads = [cast(BatchItemInput, item.model_dump(exclude_none=True)) for item in items or ()]
+        # The criteria bounds are enforced for a new batch only. A replay
+        # carries the checklist an earlier version accepted, so it is submitted
+        # and matched by the service: the original batch when the work is the
+        # same, a conflict when it is not.
+        if not await _submission_exists(submitter, user_id=user_id, thread_id=str(thread_id), submission_key=submission_key):
+            for item in items or ():
+                criteria_error = _acceptance_criteria_bounds_error(item)
+                if criteria_error is not None:
+                    return _result(tool_call_id, content=criteria_error, error=True)
     continuation_context = None
     if continuation:
         goal = state.get("goal") if isinstance(state, dict) else None

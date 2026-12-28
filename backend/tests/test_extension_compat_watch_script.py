@@ -13,6 +13,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,6 +61,7 @@ class StubGitHub:
         self.issues = [dict(issue) for issue in issues]
         self.comments = comments if comments is not None else {issue["number"]: [] for issue in self.issues}
         self.calls = []
+        self.created_bodies = {}
 
     def ensure_label(self, name):
         self.calls.append(("ensure_label", name))
@@ -73,6 +75,7 @@ class StubGitHub:
         number = 100 + len(self.calls)
         self.issues.append({"number": number, "title": title})
         self.comments[number] = []
+        self.created_bodies[number] = body
         return number
 
     def last_comment(self, number):
@@ -164,6 +167,7 @@ def test_generated_at_without_timezone_is_rejected():
         {**entry(), "ci_url": ""},
         entry(status="failed", ci_url=None),
         entry(status="setup_failed", ci_url=None),
+        entry(status="not_applicable", ci_url=None),
         entry(status="missing", ci_url=""),
         {key: value for key, value in entry(status="missing").items() if key != "ci_url"},
     ],
@@ -171,6 +175,54 @@ def test_generated_at_without_timezone_is_rejected():
 def test_invalid_entries_are_rejected(raw):
     with pytest.raises(watcher.ReportError):
         validate(report([raw]))
+
+
+@pytest.mark.parametrize("applicable", [True, "false", None])
+def test_not_applicable_rejects_explicit_contradictory_applicability(applicable):
+    with pytest.raises(watcher.ReportError, match="applicable"):
+        validate(report([entry(status="not_applicable", applicable=applicable)]))
+
+
+@pytest.mark.parametrize("applicable", [False, "true", 1, None])
+def test_passed_rejects_explicit_non_true_applicability(applicable):
+    with pytest.raises(watcher.ReportError, match="applicable"):
+        validate(report([entry(status="passed", applicable=applicable)]))
+
+
+def test_passed_accepts_true_or_absent_applicability():
+    _, rows = validate(report([entry(status="passed", applicable=True), entry(status="passed")]))
+    assert [row.status for row in rows] == ["passed", "passed"]
+
+
+def test_contradictory_passed_row_rejected_before_github_writes(monkeypatch):
+    # An already-open regression must not be closed just because both rows
+    # say passed when one explicitly describes an inapplicable host.
+    github = StubGitHub(issues=[{"number": 42, "title": "[compat] deerflow-extension-anysearch @ 2.3.0-dev"}])
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
+    rows = [
+        entry(status="passed", applicable=True, host_version="2.3.0-dev", host_ref="aaa111"),
+        entry(status="passed", applicable=False, host_version="2.3.0-dev", host_ref="bbb222"),
+    ]
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "test/repo")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(watcher, "dt", SimpleNamespace(datetime=FrozenDateTime, timedelta=dt.timedelta, UTC=dt.UTC))
+    monkeypatch.setattr(watcher, "fetch_report", lambda url: report(rows))
+    monkeypatch.setattr(watcher.sys, "argv", ["prog"])
+    monkeypatch.setattr(watcher, "GitHub", lambda repo, token: github)
+    assert watcher.main() == 1
+    assert github.calls == []
+    assert [issue["number"] for issue in github.issues] == [42]
+
+
+def test_not_applicable_accepts_false_or_absent_applicability():
+    _, entries = validate(report([entry(status="not_applicable", applicable=False), entry(status="not_applicable")]))
+    assert [row.status for row in entries] == ["not_applicable", "not_applicable"]
 
 
 def test_entry_without_optional_fields_uses_defaults():
@@ -194,7 +246,7 @@ def test_fetch_failure_is_a_report_error(monkeypatch):
 # ── Classification: regressions vs infrastructure signals ──────────────────
 
 
-def test_only_required_failures_are_regressions():
+def test_only_required_incompatibilities_are_regressions():
     _, entries = validate(
         report(
             [
@@ -203,11 +255,13 @@ def test_only_required_failures_are_regressions():
                 entry(package="p3", status="setup_failed"),  # infrastructure
                 entry(package="p4", status="missing"),  # infrastructure
                 entry(package="p5", status="passed"),
+                entry(package="p6", status="not_applicable", applicable=False),
+                entry(package="p7", status="not_applicable", required=False, applicable=False),
             ]
         )
     )
     regressions, warnings = watcher.classify(entries)
-    assert [e.package for e in regressions] == ["deerflow-extension-anysearch"]
+    assert [e.package for e in regressions] == ["deerflow-extension-anysearch", "p6"]
     assert {e.package for e in warnings} == {"p3", "p4"}
 
 
@@ -223,7 +277,7 @@ def test_issue_title_separates_host_lines():
 def test_issue_body_names_the_declared_host_line_and_run():
     parsed, entries = validate(report([entry(status="failed", version="0.3.0")]))
     regressions, _ = watcher.classify(entries)
-    body = watcher.issue_body(regressions[0], parsed, "extension-compat-regression")
+    body = watcher.issue_body(regressions, parsed, "extension-compat-regression")
     assert "`0.3.0`" in body
     assert "`2.2.0`" in body
     assert "`failed`" in body
@@ -246,7 +300,7 @@ def test_regression_opens_one_labelled_issue_and_repeat_run_updates_it():
 
     # Second run over the same report: the issue exists with the identical
     # comment already posted, so nothing new is written.
-    body = watcher.update_comment(regressions[0], parsed)
+    body = watcher.update_comment(regressions, parsed)
     github2 = StubGitHub(
         issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}],
         comments={7: [body]},
@@ -258,10 +312,90 @@ def test_regression_opens_one_labelled_issue_and_repeat_run_updates_it():
     assert github2.calls == [("list", "extension-compat-regression")]
 
 
+def test_required_api_mismatch_opens_issue_and_only_pass_recovers():
+    github = StubGitHub()
+    title = "[compat] deerflow-extension-anysearch @ 2.2.0"
+    parsed, entries = validate(report([entry(status="not_applicable", applicable=False)]))
+    regressions, warnings = watcher.classify(entries)
+    assert not warnings
+    assert "Extension API" in watcher.issue_body(regressions, parsed, watcher.DEFAULT_LABEL)
+    assert watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)["opened"] == [title]
+
+    parsed, entries = validate(report([entry(status="passed")], run_id=2))
+    regressions, _ = watcher.classify(entries)
+    assert watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)["closed"] == [title]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_host_version_regressions_preserve_every_commit(reverse):
+    title = "[compat] deerflow-extension-anysearch @ 2.3.0-dev"
+    rows = [
+        entry(status="not_applicable", applicable=False, host_version="2.3.0-dev", host_ref="aaa111", ci_url="https://example.invalid/job/1"),
+        entry(status="failed", applicable=True, host_version="2.3.0-dev", host_ref="bbb222", ci_url="https://example.invalid/job/2"),
+    ]
+    if reverse:
+        rows.reverse()
+    github = StubGitHub()
+
+    def run(results, run_id):
+        parsed, entries = validate(report(results, run_id=run_id))
+        regressions, _ = watcher.classify(entries)
+        return watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)
+
+    def check_message(message):
+        for row in rows:
+            assert f"`{row['host_ref']}`" in message
+            assert f"`{row['status']}`" in message
+            assert row["ci_url"] in message
+
+    assert run(rows, 1)["opened"] == [title]
+    number = github.issues[0]["number"]
+    check_message(github.created_bodies[number])
+    assert run(rows, 2)["updated"] == [title]
+    check_message(github.comments[number][-1])
+    assert run(list(reversed(rows)), 2)["unchanged"] == [title]
+    assert github.issues == [{"number": number, "title": title}]
+    assert len(github.comments[number]) == 1
+
+
+@pytest.mark.parametrize("before,after", [("failed", "not_applicable"), ("not_applicable", "failed")])
+def test_status_transition_updates_existing_issue_with_current_explanation(before, after):
+    github = StubGitHub()
+    title = "[compat] deerflow-extension-anysearch @ 2.2.0"
+
+    def run(status, run_id):
+        parsed, entries = validate(report([entry(status=status, applicable=status != "not_applicable")], run_id=run_id))
+        regressions, _ = watcher.classify(entries)
+        return watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)
+
+    assert run(before, 1)["opened"] == [title]
+    number = github.issues[0]["number"]
+    assert run(after, 2)["updated"] == [title]
+    body = github.comments[number][-1]
+    assert "Current result" in body
+    assert f"`{after}`" in body
+    assert ("Integration was not run." in body) == (after == "not_applicable")
+    assert github.issues == [{"number": number, "title": title}]
+
+
+def test_optional_api_mismatch_is_informational_not_an_issue(tmp_path, monkeypatch):
+    parsed, entries = validate(report([entry(status="not_applicable", required=False, applicable=False)]))
+    regressions, warnings = watcher.classify(entries)
+    assert not regressions and not warnings
+    github = StubGitHub()
+    actions = watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)
+    assert actions["opened"] == []
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    summary = watcher.write_summary(parsed, regressions, warnings, actions, not_applicable=entries)
+    assert "Optional host API mismatches" in summary
+    assert "not_applicable" in summary
+    assert "0 infrastructure warning(s)" in summary
+
+
 def test_identical_comment_is_not_reposted_on_manual_rerun():
     parsed, entries = validate(report([entry(status="failed")]))
     regressions, _ = watcher.classify(entries)
-    body = watcher.update_comment(regressions[0], parsed)
+    body = watcher.update_comment(regressions, parsed)
     github = StubGitHub(
         issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}],
         comments={7: [body]},
@@ -277,6 +411,7 @@ def test_identical_comment_is_not_reposted_on_manual_rerun():
         pytest.param([entry(status="setup_failed")], id="setup_failed"),
         pytest.param([entry(status="missing", ci_url=None)], id="missing"),
         pytest.param([entry(status="failed", required=False)], id="non_required_failure"),
+        pytest.param([entry(status="not_applicable", required=False, applicable=False)], id="optional_api_mismatch"),
         pytest.param([entry(status="setup_failed", host_ref="main"), entry(status="passed", host_ref="v2.2.0")], id="same_version_different_refs"),
     ],
 )
@@ -339,6 +474,26 @@ def test_summary_lists_regressions_and_warnings(tmp_path, monkeypatch):
     assert "51279016633" in written
 
 
+def test_empty_report_url_env_falls_back_to_default(monkeypatch):
+    seen_urls = []
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    def fake_fetch(url, timeout=30.0):
+        seen_urls.append(url)
+        return report([entry()])
+
+    monkeypatch.setenv("REPORT_URL", "")
+    monkeypatch.setattr(watcher.dt, "datetime", FrozenDateTime)
+    monkeypatch.setattr(watcher, "fetch_report", fake_fetch)
+    monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
+    assert watcher.main() == 0
+    assert seen_urls == [watcher.DEFAULT_REPORT_URL]
+
+
 def test_dry_run_performs_no_mutation():
     parsed, entries = validate(report([entry(status="failed")]))
     regressions, _ = watcher.classify(entries)
@@ -348,7 +503,13 @@ def test_dry_run_performs_no_mutation():
     assert github.calls == []  # not even the listing happens on a dry run
 
 
-def test_stream_encoding_is_guarded(monkeypatch):
+@pytest.mark.parametrize("result", [entry(), entry(status="not_applicable", required=False, applicable=False)])
+def test_stream_encoding_is_guarded(monkeypatch, result):
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
     class Narrow:
         kwargs = None
 
@@ -359,9 +520,12 @@ def test_stream_encoding_is_guarded(monkeypatch):
             return len(text)
 
     stdout, stderr = Narrow(), Narrow()
+    # Keep the fixed report fresh in main() without changing the process-wide clock.
+    monkeypatch.setattr(watcher, "dt", SimpleNamespace(datetime=FrozenDateTime, timedelta=dt.timedelta, UTC=dt.UTC))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setattr(watcher.sys, "stdout", stdout)
     monkeypatch.setattr(watcher.sys, "stderr", stderr)
-    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([entry()]))
+    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([result]))
     monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
     assert watcher.main() == 0
-    assert stdout.kwargs["encoding"] == "utf-8"
+    assert stdout.kwargs == stderr.kwargs == {"encoding": "utf-8", "errors": "backslashreplace"}

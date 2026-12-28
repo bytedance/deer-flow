@@ -49,7 +49,7 @@ from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_h
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.context_usage_middleware import CONTEXT_USAGE_KEY
-from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
+from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY, DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
@@ -699,13 +699,28 @@ def _normalize_input_messages(
 #: record that clearing a satisfied goal writes; a caller copy would forge one.
 #: ``durable_context_snapshot`` is the durable-context anchor; a caller copy
 #: would forge the prefix the cache key is derived from.
+#: ``dynamic_context_response_fingerprints`` binds each Responses continuation
+#: to its request-only context; a caller copy could suppress the replay that
+#: refreshes it.
 #: Older checkpoints can contain loop detection's record of frequency-capped
 #: tools. Reserve its channel for server-owned state.
 #: ``shared_thread_skill_view`` and its revision are written by
 #: ``SandboxMiddleware``; a caller copy could make a restricted subagent reuse
 #: the lead's thread sandbox, or forge the revision that gates that reuse.
 SERVER_OWNED_STATE_CHANNELS = frozenset(
-    {"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY}
+    {
+        "sandbox",
+        "thread_data",
+        "viewed_images",
+        "goal_outcome",
+        "applied_run_inputs",
+        LOOP_CAP_STATE_KEY,
+        IMPORTED_HISTORY_CHANNEL,
+        "durable_context_snapshot",
+        DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY,
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    }
 )
 
 #: The ``write_todos`` status contract the todo middleware renders.
@@ -1294,6 +1309,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "__run_loop_detection_recorder",
             "__run_tool_promotion_recorder",
             "__run_tool_progress_recorder",
+            "__run_guardrail_recorder",
             "__run_input_control",
             "__tool_approval_runtime",
             "langgraph_auth_user",
@@ -2652,8 +2668,9 @@ class RunStart:
     and it is never cleared.
 
     A managed coordination worker's run is admitted by the task driver, so a
-    request on that thread is never the creator. Its ``reused`` still comes
-    from the record, as the wait route's response shape did before.
+    request on that thread is never the creator. Its ``reused`` reports
+    whether managed chat had already accepted this input (same message ID or
+    resume key), rather than run admission reuse.
     """
 
     record: RunRecord
@@ -2828,8 +2845,8 @@ async def start_run_reporting_reuse(
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
-            record = await direct_worker_run(request, task_id, body, idempotency_key)
-            return RunStart(record, created=False, reused=bool(record.idempotency_reused))
+            record, reused = await direct_worker_run(request, task_id, body, idempotency_key)
+            return RunStart(record, created=False, reused=reused)
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -3962,6 +3979,36 @@ async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str,
         except Exception:
             logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
     return serialize_wait_run_status(record)
+
+
+async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
+    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    if not getattr(record, "store_only", False):
+        return record
+    store = getattr(run_mgr, "_store", None)
+    get = getattr(store, "get", None)
+    if get is None:
+        return record
+    try:
+        row = get(record.run_id)
+        if hasattr(row, "__await__"):
+            row = await row
+    except Exception:
+        logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
+        return record
+    if not isinstance(row, dict):
+        return record
+    raw_status = row.get("status")
+    if raw_status:
+        try:
+            record.status = RunStatus(raw_status)
+        except ValueError:
+            pass
+    if "error" in row:
+        record.error = row.get("error")
+    if "stop_reason" in row:
+        record.stop_reason = row.get("stop_reason")
+    return record
 
 
 RUN_FAILED_FALLBACK_MESSAGE = "Run failed."

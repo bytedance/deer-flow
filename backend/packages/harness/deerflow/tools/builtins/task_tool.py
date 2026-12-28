@@ -17,6 +17,7 @@ from langchain_core.callbacks import BaseCallbackManager
 from langchain_core.messages import ToolMessage
 from langgraph.config import get_stream_writer
 from langgraph.types import Command
+from pydantic import Field
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.receipt_verification import verify_receipt_citations
@@ -47,6 +48,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.status_contract import (
     SubagentStatusValue,
     SubagentStopReasonValue,
@@ -860,6 +862,25 @@ def _get_runtime_app_config(runtime: Any) -> "AppConfig | None":
     return None
 
 
+def _acceptance_criteria_bounds_error(acceptance_criteria: list[str] | None) -> str | None:
+    """Return an actionable error when the criteria exceed the documented bounds.
+
+    The bounds are the same ones ``report_contract`` applies when it normalizes
+    criteria, and the same ones the batch item schema declares. Normalizing
+    would truncate a long criterion and drop the ones past the limit without a
+    signal, so an over-long list is rejected instead: the model can shorten the
+    wording or split the delegation and retry.
+    """
+    if not acceptance_criteria:
+        return None
+    if len(acceptance_criteria) > MAX_ACCEPTANCE_CRITERIA:
+        return f"acceptance_criteria has {len(acceptance_criteria)} criteria; at most {MAX_ACCEPTANCE_CRITERIA} are allowed. Shorten the list or split the delegation."
+    for index, criterion in enumerate(acceptance_criteria):
+        if len(criterion) > MAX_CRITERION_CHARS:
+            return f"acceptance_criteria[{index}] is {len(criterion)} characters; each criterion is limited to {MAX_CRITERION_CHARS} characters. Shorten it or split the delegation."
+    return None
+
+
 def _task_result_command(
     *,
     tool_call_id: str,
@@ -924,7 +945,7 @@ async def task_tool(
     subagent_type: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
     *,
-    acceptance_criteria: list[str] | None = None,
+    acceptance_criteria: Annotated[list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None, Field(max_length=MAX_ACCEPTANCE_CRITERIA)] = None,
     description: str = "",
     context_mode: Literal["isolated", "snapshot"] = "isolated",
     model_name: str | None = None,
@@ -1034,6 +1055,9 @@ async def task_tool(
             ["file:../outputs/report.md non-empty"]. Omit for open-ended
             exploration where no crisp acceptance condition exists.
             JSON example: ["file:../outputs/report.json json-valid"].
+            The checklist is bounded: at most 20 criteria, each at most 500
+            characters. A longer list is rejected instead of truncated, so
+            shorten the wording or split the delegation.
         description: Optional short (3-5 word) description of the task for logging/display.
         context_mode: Defaults to isolated (only the delegated prompt). Choose
             snapshot when relevant requirements or failed approaches are spread
@@ -1065,6 +1089,14 @@ async def _delegate_task(
     model_name: str | None,
 ) -> str | Command:
     from deerflow.runtime.runs.input_control import run_input_control
+
+    # The declared schema bounds the criteria, but a tool call can also reach
+    # this coroutine through a path that skips schema validation. Reject an
+    # over-long list here as well, so the model gets a message it can act on
+    # instead of a silently truncated checklist.
+    criteria_error = _acceptance_criteria_bounds_error(acceptance_criteria)
+    if criteria_error is not None:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error=criteria_error)
 
     event_identity = {"task_id": tool_call_id}
     dispatch_message_id = find_tool_dispatch_message_id(getattr(runtime, "state", None), tool_call_id)
@@ -1297,6 +1329,7 @@ async def _delegate_task(
         executor_kwargs["loop_detection_recorder"] = middleware_recorder
         executor_kwargs["tool_promotion_recorder"] = middleware_recorder
         executor_kwargs["tool_progress_recorder"] = middleware_recorder
+        executor_kwargs["guardrail_recorder"] = middleware_recorder
     if resolved_app_config is not None:
         executor_kwargs["app_config"] = resolved_app_config
     if run_extensions is not None:

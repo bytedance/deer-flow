@@ -133,6 +133,11 @@ labels:
     color: b60205
     description: Released extension fails a declared host line (auto-managed)
 
+  # ── Topic (manual) ────────────────────────────────────────────────────────
+  - name: extension-api
+    color: 616fa7
+    description: Related to the extension-api package and DeerFlow's implementation of the extension API contract
+
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor
     color: c2e0c6
