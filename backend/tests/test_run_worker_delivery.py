@@ -648,6 +648,7 @@ async def test_truncated_snapshots_limit_output_delivery_verification(tmp_path, 
             if terminal_outcome == "error":
                 raise RuntimeError("Agent failed after producing output")
             if terminal_outcome == "cancelled":
+                record.abort_event.set()
                 raise asyncio.CancelledError
             yield {"messages": [AIMessage(content="Created the output.")]}
 
@@ -1334,11 +1335,11 @@ async def test_delivery_event_emitted_when_cancelled_waiting_for_prior_finalizat
     run_manager.update_run_completion = AsyncMock(wraps=run_manager.update_run_completion)
     record = await run_manager.create("thread-1")
     store = MemoryRunEventStore()
-    monkeypatch.setattr(
-        run_manager,
-        "wait_for_prior_finalizing",
-        AsyncMock(side_effect=asyncio.CancelledError()),
-    )
+    async def cancel_waiting(*args, **kwargs):
+        record.abort_event.set()
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(run_manager, "wait_for_prior_finalizing", cancel_waiting)
 
     def unexpected_agent_factory(**kwargs):
         raise AssertionError("agent must not be built after preflight cancellation")
@@ -1359,6 +1360,36 @@ async def test_delivery_event_emitted_when_cancelled_waiting_for_prior_finalizat
     fetched = await run_manager.get(record.run_id)
     assert fetched.status == RunStatus.interrupted
     run_manager.update_run_completion.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_cancelled_child_task_is_a_run_error_not_an_interrupt():
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = _RecordingBridge()
+
+    class Agent:
+        async def astream(self, *args, **kwargs):
+            child = asyncio.create_task(asyncio.sleep(60))
+            child.cancel()
+            await child
+            yield {"messages": []}
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+        agent_factory=lambda *, config: Agent(),
+        graph_input={},
+        config={},
+    )
+
+    events = [name for name, _ in bridge.events]
+    assert record.status == RunStatus.error
+    assert record.error
+    assert events.count("error") == 1
+    assert events[-1] == "end"
 
 
 @pytest.mark.anyio

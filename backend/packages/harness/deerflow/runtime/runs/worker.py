@@ -2238,8 +2238,48 @@ async def run_agent(
                 else:
                     terminal_error_frame = delivery_frame
 
-    except asyncio.CancelledError:
-        await _finish_cancellation(record.abort_action)
+    except asyncio.CancelledError as exc:
+        # A CancelledError escaping the agent is only an intentional
+        # interrupt when a stop was actually requested: the abort flag
+        # (user interrupt / rollback / coordinated shutdown sets it) or
+        # cancellation of this host task itself. A cancelled child task
+        # the agent awaited, or a bare CancelledError raised inside the
+        # agent, leaves both untouched — that is a run failure the user
+        # can retry, not an interrupt nobody asked for.
+        host_task = asyncio.current_task()
+        intentional = (
+            record.abort_event.is_set()
+            or record.coordination_shutdown
+            or (host_task is not None and host_task.cancelling() > 0)
+        )
+        if intentional:
+            await _finish_cancellation(record.abort_action)
+        else:
+            error_msg = "Agent task was cancelled unexpectedly; please retry the run."
+            logger.warning("Run %s failed: %s", run_id, error_msg, exc_info=exc)
+            try:
+                from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
+
+                await cancel_sandbox_execution_lease_async(runtime_ctx)
+            except Exception:
+                logger.warning("Failed to stop commands after run failure", exc_info=True)
+            await _ensure_stream_producer_lease()
+            await _ensure_finalizing_before_edit_failure(run_manager, record)
+            cancel_action = await run_manager.set_status_if_not_cancelled(
+                run_id,
+                RunStatus.error,
+                error=error_msg,
+                **terminal_status_kwargs,
+            )
+            if cancel_action is not None:
+                # A real cancellation raced the terminal write; it wins.
+                await _finish_cancellation(cancel_action)
+            elif not record.ownership_lost:
+                error_frame = _run_error_frame(error_msg, exc)
+                if record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True):
+                    await bridge.publish(run_id, "error", error_frame)
+                else:
+                    terminal_error_frame = error_frame
 
     except Exception as exc:
         from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
