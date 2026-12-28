@@ -910,85 +910,124 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
     # Cold start. Resolve + construct outside the lock: validation, dynamic
     # imports, and provider constructors are plugin code and must not run under
     # a non-reentrant lock. Construction may race another caller; reconcile
-    # under the lock below.
-    unbound_app_snapshot: Any | None = None
-    unbound_sandbox_snapshot: Any | None = None
-    if bound is not None:
-        target_spec = bound
-        construction_app_config = _build_bound_construction_app_config(bound_token)
-    else:
-        config = get_app_config()
-        target_spec = resolve_and_validate_sandbox_config(config.sandbox)
-        unbound_app_snapshot, unbound_sandbox_snapshot = _snapshot_bound_configs(config.sandbox, config)
-        construction_app_config = unbound_app_snapshot
-    factory_path = target_spec.factory_path
-    cls = resolve_class(factory_path, SandboxProvider)
-    if construction_app_config is not None:
-        from deerflow.config.app_config import pop_current_app_config, push_current_app_config
-
-        push_current_app_config(construction_app_config)
-        try:
-            provider = cls(**kwargs)
-        finally:
-            pop_current_app_config()
-    else:
-        provider = cls(**kwargs)
-
-    orphan: SandboxProvider | None = None
-    conflicting_active: EffectiveSandboxBindingSpec | None = None
-    rolled_back_during_build = False
-    winner: SandboxProvider | None = None
-    with _provider_lock:
-        if _active_sandbox_binding is not None and _active_sandbox_binding != target_spec:
-            # Concurrent reset + rebind to incompatible config B happened while
-            # we built A. Never install provider A under binding B, and never
-            # silently hand back B.
-            orphan = provider
-            conflicting_active = _active_sandbox_binding
-        elif _default_sandbox_provider is not None:
-            # Another thread won the provider install race (compatible binding
-            # or explicit set_sandbox_provider).
-            winner = _default_sandbox_provider
-            if mark_borrowed and _active_binding_token is not None and _default_sandbox_provider_binding is _active_sandbox_binding:
-                _active_binding_token.provider_borrowed = True
-            orphan = provider
-        elif bound_token is not None and bound_token.rolled_back:
-            # The binding we read was reset, rolled back, or shut down while
-            # this thread was constructing its provider; never re-install it.
-            orphan = provider
-            rolled_back_during_build = True
-        elif _lifecycle_generation != observed_generation:
-            # A reset, rollback, or shutdown completed while this unbound cold
-            # start was in flight; discard the candidate instead of resurrecting state.
-            orphan = provider
-            rolled_back_during_build = True
+    # under the lock below. If construction started unbound and the first
+    # binding arrives before installation (with its own pinned snapshot, e.g. a
+    # higher subagent_runtime.max_running capacity), discard the stale unbound
+    # candidate and retry once from the winning binding's snapshot.
+    for _attempt in range(2):
+        unbound_app_snapshot: Any | None = None
+        unbound_sandbox_snapshot: Any | None = None
+        if bound is not None:
+            target_spec = bound
+            construction_app_config = _build_bound_construction_app_config(bound_token)
         else:
-            if _active_sandbox_binding is None:
-                _active_sandbox_binding = target_spec
-                _active_binding_token = _BindingToken(
-                    app_config_snapshot=unbound_app_snapshot,
-                    sandbox_config_snapshot=unbound_sandbox_snapshot,
-                )
-            _default_sandbox_provider = provider
-            _default_sandbox_factory_path = factory_path
-            _default_sandbox_provider_binding = _active_sandbox_binding
-            if mark_borrowed and _active_binding_token is not None:
-                _active_binding_token.provider_borrowed = True
-            _state_generation += 1
-            return provider
+            config = get_app_config()
+            target_spec = resolve_and_validate_sandbox_config(config.sandbox)
+            unbound_app_snapshot, unbound_sandbox_snapshot = _snapshot_bound_configs(config.sandbox, config)
+            construction_app_config = unbound_app_snapshot
+        factory_path = target_spec.factory_path
+        cls = resolve_class(factory_path, SandboxProvider)
+        if construction_app_config is not None:
+            from deerflow.config.app_config import pop_current_app_config, push_current_app_config
 
-    # Discard the losing instance outside the lock. For providers with
-    # side-effectful constructors (e.g. AioSandboxProvider starts an idle-checker
-    # thread), this tears down the orphan so it does not leak — issue #3721.
-    if orphan is not None:
-        _cleanup_detached_provider(orphan, reason="losing sandbox provider candidate")
-    if rolled_back_during_build:
-        provider_label = target_spec.provider_id or "custom"
-        raise SandboxConfigBindingError(f"Sandbox binding for provider '{provider_label}' ({target_spec.factory_path}) was reset, rolled back, or shut down before provider initialization completed.")
-    if conflicting_active is not None:
-        raise _build_binding_conflict_error(conflicting_active, target_spec)
-    assert winner is not None
-    return winner
+            push_current_app_config(construction_app_config)
+            try:
+                provider = cls(**kwargs)
+            finally:
+                pop_current_app_config()
+        else:
+            provider = cls(**kwargs)
+
+        orphan: SandboxProvider | None = None
+        conflicting_active: EffectiveSandboxBindingSpec | None = None
+        rolled_back_during_build = False
+        winner: SandboxProvider | None = None
+        retry_from_binding = False
+        with _provider_lock:
+            if _active_sandbox_binding is not None and _active_sandbox_binding != target_spec:
+                # Concurrent reset + rebind to incompatible config B happened while
+                # we built A. Never install provider A under binding B, and never
+                # silently hand back B.
+                orphan = provider
+                conflicting_active = _active_sandbox_binding
+            elif _default_sandbox_provider is not None:
+                # Another thread won the provider install race (compatible binding
+                # or explicit set_sandbox_provider).
+                winner = _default_sandbox_provider
+                if mark_borrowed and _active_binding_token is not None and _default_sandbox_provider_binding is _active_sandbox_binding:
+                    _active_binding_token.provider_borrowed = True
+                orphan = provider
+            elif bound_token is not None and bound_token.rolled_back:
+                # The binding we read was reset, rolled back, or shut down while
+                # this thread was constructing its provider; never re-install it.
+                orphan = provider
+                rolled_back_during_build = True
+            elif _lifecycle_generation != observed_generation:
+                # A reset, rollback, or shutdown completed while this unbound cold
+                # start was in flight; discard the candidate instead of resurrecting state.
+                orphan = provider
+                rolled_back_during_build = True
+            elif bound is None and _active_sandbox_binding is not None:
+                # Construction started unbound, and the first binding arrived
+                # before installation. Even when the sandbox specs match, the
+                # binding may carry a different startup snapshot (such as
+                # subagent_runtime.max_running). Discard the stale unbound
+                # candidate and retry once from the winning binding snapshot.
+                orphan = provider
+                bound = _active_sandbox_binding
+                bound_token = _active_binding_token
+                observed_generation = _lifecycle_generation
+                retry_from_binding = True
+            else:
+                if _active_sandbox_binding is None:
+                    _active_sandbox_binding = target_spec
+                    _active_binding_token = _BindingToken(
+                        app_config_snapshot=unbound_app_snapshot,
+                        sandbox_config_snapshot=unbound_sandbox_snapshot,
+                    )
+                _default_sandbox_provider = provider
+                _default_sandbox_factory_path = factory_path
+                _default_sandbox_provider_binding = _active_sandbox_binding
+                if mark_borrowed and _active_binding_token is not None:
+                    _active_binding_token.provider_borrowed = True
+                _state_generation += 1
+                return provider
+
+        # Discard the losing instance outside the lock. For providers with
+        # side-effectful constructors (e.g. AioSandboxProvider starts an idle-checker
+        # thread), this tears down the orphan so it does not leak — issue #3721.
+        if orphan is not None:
+            _cleanup_detached_provider(orphan, reason="losing sandbox provider candidate")
+        if retry_from_binding:
+            # Re-check under the lock before rebuilding in case another caller
+            # installed a winner or rolled back/replaced the binding while we
+            # cleaned up the stale unbound candidate.
+            retry_conflict: EffectiveSandboxBindingSpec | None = None
+            retry_rolled_back = False
+            with _provider_lock:
+                if _active_sandbox_binding is not None and _active_sandbox_binding != bound:
+                    retry_conflict = _active_sandbox_binding
+                elif _default_sandbox_provider is not None:
+                    if mark_borrowed and _active_binding_token is not None and _default_sandbox_provider_binding is _active_sandbox_binding:
+                        _active_binding_token.provider_borrowed = True
+                    return _default_sandbox_provider
+                elif (bound_token is not None and bound_token.rolled_back) or _lifecycle_generation != observed_generation:
+                    retry_rolled_back = True
+            if retry_conflict is not None:
+                raise _build_binding_conflict_error(retry_conflict, bound)
+            if retry_rolled_back:
+                provider_label = bound.provider_id or "custom"
+                raise SandboxConfigBindingError(f"Sandbox binding for provider '{provider_label}' ({bound.factory_path}) was reset, rolled back, or shut down before provider initialization completed.")
+            continue
+        if rolled_back_during_build:
+            provider_label = target_spec.provider_id or "custom"
+            raise SandboxConfigBindingError(f"Sandbox binding for provider '{provider_label}' ({target_spec.factory_path}) was reset, rolled back, or shut down before provider initialization completed.")
+        if conflicting_active is not None:
+            raise _build_binding_conflict_error(conflicting_active, target_spec)
+        assert winner is not None
+        return winner
+
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _get_sandbox_provider_for_host_warmup(**kwargs) -> SandboxProvider:

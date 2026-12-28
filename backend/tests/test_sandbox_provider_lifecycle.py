@@ -12,6 +12,9 @@ exit, so tests never leak a provider into one another.
 
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from unittest.mock import Mock
 
 import pytest
@@ -538,70 +541,140 @@ def test_set_sandbox_provider_clears_binding_and_fast_path_wins_until_reset():
     assert sandbox_provider.get_initialized_sandbox_provider() is None
 
 
+@dataclass
+class _PausedColdStart:
+    created: list[object]
+    outcome: dict[str, object]
+    _release: threading.Event
+    _worker: threading.Thread
+    _cleanup_attr: str
+
+    def finish(self, *, expected_cleanup_calls: int | None = 1) -> dict[str, object]:
+        self._release.set()
+        self._worker.join(timeout=5.0)
+        assert not self._worker.is_alive()
+        if expected_cleanup_calls is not None:
+            assert len(self.created) == 1
+            assert getattr(self.created[0], self._cleanup_attr) == expected_cleanup_calls
+        return self.outcome
+
+
+@contextmanager
+def _paused_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shutdown_error: Exception | None = None,
+    reset_only: bool = False,
+    subsequent_factory: Callable[[], SandboxProvider] | None = None,
+) -> Iterator[_PausedColdStart]:
+    """Pause one ``get_sandbox_provider()`` worker inside its provider constructor."""
+    entered = threading.Event()
+    release = threading.Event()
+    created: list[object] = []
+
+    if reset_only:
+        from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+        class _ParkedResetOnlyProvider(SandboxProvider):
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                created.append(self)
+                get_sandbox_lease_manager(self)
+                entered.set()
+                assert release.wait(5.0)
+
+            def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+                return "id"
+
+            def get(self, sandbox_id: str):
+                return None
+
+            def release(self, sandbox_id: str) -> None:
+                pass
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+        parked_cls: type[SandboxProvider] = _ParkedResetOnlyProvider
+        cleanup_attr = "reset_calls"
+    else:
+
+        class _ParkedShutdownProvider(ShutdownSandboxProvider):
+            def __init__(self) -> None:
+                self.shutdown_calls = 0
+                self.reset_calls = 0
+                created.append(self)
+                entered.set()
+                assert release.wait(5.0)
+
+            def shutdown(self) -> None:
+                self.shutdown_calls += 1
+                if shutdown_error is not None:
+                    raise shutdown_error
+
+        parked_cls = _ParkedShutdownProvider
+        cleanup_attr = "shutdown_calls"
+
+    if subsequent_factory is not None:
+        calls = 0
+
+        def _resolve_sequence(*_args):
+            nonlocal calls
+            calls += 1
+            return parked_cls if calls == 1 else subsequent_factory
+
+        monkeypatch.setattr(sandbox_provider, "resolve_class", _resolve_sequence)
+    else:
+        monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: parked_cls)
+
+    outcome: dict[str, object] = {}
+
+    def _cold_starter() -> None:
+        try:
+            outcome["provider"] = sandbox_provider.get_sandbox_provider()
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_cold_starter)
+    worker.start()
+    try:
+        assert entered.wait(5.0)
+        yield _PausedColdStart(
+            created=created,
+            outcome=outcome,
+            _release=release,
+            _worker=worker,
+            _cleanup_attr=cleanup_attr,
+        )
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+        sandbox_provider.reset_sandbox_provider()
+
+
 @pytest.mark.parametrize("race_mode", ["reset_only", "reset_and_rebind", "reset_and_rebind_orphan_shutdown_fails"])
 def test_cold_start_racing_reset_and_incompatible_rebind(monkeypatch, caplog, race_mode):
     from deerflow.config.sandbox_config import SandboxConfig
 
     sandbox_provider.reset_sandbox_provider()
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+    shutdown_error = RuntimeError("orphan cleanup boom") if race_mode == "reset_and_rebind_orphan_shutdown_fails" else None
 
-    entered = threading.Event()
-    release = threading.Event()
-    created: list[ShutdownSandboxProvider] = []
-
-    class ParkedProvider(ShutdownSandboxProvider):
-        def __init__(self) -> None:
-            self.shutdown_calls = 0
-            self.reset_calls = 0
-            created.append(self)
-            entered.set()
-            assert release.wait(5.0)
-
-        def shutdown(self) -> None:
-            self.shutdown_calls += 1
-            if race_mode == "reset_and_rebind_orphan_shutdown_fails":
-                raise RuntimeError("orphan cleanup boom")
-
-    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: ParkedProvider)
-
-    outcome: dict[str, object] = {}
-
-    def cold_starter() -> None:
-        try:
-            outcome["provider"] = sandbox_provider.get_sandbox_provider()
-        except BaseException as exc:  # noqa: BLE001
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=cold_starter)
-    worker.start()
-    try:
-        assert entered.wait(5.0)
+    with _paused_cold_start(monkeypatch, shutdown_error=shutdown_error) as pending:
         sandbox_provider.reset_sandbox_provider()
-        spec_b = None
-        if race_mode != "reset_only":
-            spec_b = sandbox_provider.bind_sandbox_config(SandboxConfig(use="local"))
-        release.set()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive()
+        spec_b = sandbox_provider.bind_sandbox_config(SandboxConfig(use="local")) if race_mode != "reset_only" else None
+        outcome = pending.finish()
 
+        assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
+        assert sandbox_provider.get_initialized_sandbox_provider() is None
         if race_mode == "reset_only":
-            assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
-            assert created[0].shutdown_calls == 1
             assert sandbox_provider.get_active_sandbox_binding() is None
-            assert sandbox_provider.get_initialized_sandbox_provider() is None
         else:
-            assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
-            assert created[0].shutdown_calls == 1
             assert sandbox_provider.get_active_sandbox_binding() is spec_b
-            assert sandbox_provider.get_initialized_sandbox_provider() is None
             if race_mode == "reset_and_rebind_orphan_shutdown_fails":
                 assert "Failed to shut down losing sandbox provider candidate" in caplog.text
             # Conflict diagnostic must point at active 'local' vs candidate, not a generic rolled-back message.
             assert "local" in str(outcome["error"])
-    finally:
-        release.set()
-        worker.join(timeout=5.0)
-        sandbox_provider.reset_sandbox_provider()
 
 
 def test_shutdown_sandbox_provider_binding_only_and_failed_shutdown_cas_guard(monkeypatch):
@@ -671,50 +744,15 @@ def test_shutdown_prevents_inflight_cold_start_from_resurrecting_binding_and_res
     sandbox_provider.reset_sandbox_provider()
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
 
-    entered = threading.Event()
-    release = threading.Event()
-    created: list[ShutdownSandboxProvider] = []
-
-    class ParkedProvider(ShutdownSandboxProvider):
-        def __init__(self) -> None:
-            self.shutdown_calls = 0
-            self.reset_calls = 0
-            created.append(self)
-            entered.set()
-            assert release.wait(5.0)
-
-        def shutdown(self) -> None:
-            self.shutdown_calls += 1
-
-    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: ParkedProvider)
-
-    outcome: dict[str, object] = {}
-
-    def cold_starter() -> None:
-        try:
-            outcome["provider"] = sandbox_provider.get_sandbox_provider()
-        except BaseException as exc:  # noqa: BLE001
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=cold_starter)
-    worker.start()
-    try:
-        assert entered.wait(5.0)
+    with _paused_cold_start(monkeypatch) as pending:
         # Binding-only shutdown while cold start is in flight must prevent resurrecting the binding.
         sandbox_provider.shutdown_sandbox_provider()
         assert sandbox_provider.get_active_sandbox_binding() is None
-        release.set()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive()
+        outcome = pending.finish()
 
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
-        assert len(created) == 1 and created[0].shutdown_calls == 1
         assert sandbox_provider.get_active_sandbox_binding() is None
         assert sandbox_provider.get_initialized_sandbox_provider() is None
-    finally:
-        release.set()
-        worker.join(timeout=5.0)
-        sandbox_provider.reset_sandbox_provider()
 
     # Failed shutdown restores the binding token with rolled_back=False so retry and subsequent lookups stay healthy.
     provider = ShutdownSandboxProvider()
@@ -732,61 +770,15 @@ def test_shutdown_prevents_inflight_cold_start_from_resurrecting_binding_and_res
 
 def test_losing_cold_start_racer_falls_back_to_reset_when_provider_has_no_shutdown(monkeypatch):
     from deerflow.config.sandbox_config import SandboxConfig
-    from deerflow.sandbox.lease import get_sandbox_lease_manager
 
     sandbox_provider.reset_sandbox_provider()
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"))
 
-    entered = threading.Event()
-    release = threading.Event()
-    created: list[object] = []
-
-    class ResetOnlyProvider(SandboxProvider):
-        def __init__(self) -> None:
-            self.reset_calls = 0
-            created.append(self)
-            get_sandbox_lease_manager(self)
-            entered.set()
-            assert release.wait(5.0)
-
-        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-            return "id"
-
-        def get(self, sandbox_id: str):
-            return None
-
-        def release(self, sandbox_id: str) -> None:
-            pass
-
-        def reset(self) -> None:
-            self.reset_calls += 1
-
-    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: ResetOnlyProvider)
-    outcome: dict[str, object] = {}
-
-    def cold_starter() -> None:
-        try:
-            outcome["provider"] = sandbox_provider.get_sandbox_provider()
-        except BaseException as exc:  # noqa: BLE001
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=cold_starter)
-    worker.start()
-    try:
-        assert entered.wait(5.0)
+    with _paused_cold_start(monkeypatch, reset_only=True) as pending:
         sandbox_provider.reset_sandbox_provider()
         sandbox_provider.bind_sandbox_config(SandboxConfig(use="local"))
-        release.set()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive()
-
+        outcome = pending.finish()
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
-        assert len(created) == 1
-        assert created[0].reset_calls == 1
-    finally:
-        release.set()
-        worker.join(timeout=5.0)
-        sandbox_provider.reset_sandbox_provider()
 
 
 @pytest.mark.parametrize("barrier_action", ["shutdown", "rollback", "reset"])
@@ -796,37 +788,9 @@ def test_unbound_inflight_cold_start_cannot_resurrect_after_shutdown_or_rollback
 
     sandbox_provider.reset_sandbox_provider()
     assert sandbox_provider.get_active_sandbox_binding() is None
-
-    entered = threading.Event()
-    release = threading.Event()
-    created: list[ShutdownSandboxProvider] = []
-
-    class ParkedProvider(ShutdownSandboxProvider):
-        def __init__(self) -> None:
-            self.shutdown_calls = 0
-            self.reset_calls = 0
-            created.append(self)
-            entered.set()
-            assert release.wait(5.0)
-
-        def shutdown(self) -> None:
-            self.shutdown_calls += 1
-
     monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: _AppConfig())
-    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: ParkedProvider)
 
-    outcome: dict[str, object] = {}
-
-    def cold_starter() -> None:
-        try:
-            outcome["provider"] = sandbox_provider.get_sandbox_provider()
-        except BaseException as exc:  # noqa: BLE001
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=cold_starter)
-    worker.start()
-    try:
-        assert entered.wait(5.0)
+    with _paused_cold_start(monkeypatch) as pending:
         if barrier_action == "shutdown":
             sandbox_provider.shutdown_sandbox_provider()
         elif barrier_action == "reset":
@@ -836,18 +800,10 @@ def test_unbound_inflight_cold_start_cannot_resurrect_after_shutdown_or_rollback
             assert sandbox_provider._rollback_sandbox_binding(spec) is True
         assert sandbox_provider.get_active_sandbox_binding() is None
 
-        release.set()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive()
-
+        outcome = pending.finish()
         assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
-        assert len(created) == 1 and created[0].shutdown_calls == 1
         assert sandbox_provider.get_active_sandbox_binding() is None
         assert sandbox_provider.get_initialized_sandbox_provider() is None
-    finally:
-        release.set()
-        worker.join(timeout=5.0)
-        sandbox_provider.reset_sandbox_provider()
 
 
 def test_failed_shutdown_does_not_restore_provider_after_concurrent_reset():
@@ -892,57 +848,16 @@ def test_cold_start_racing_reset_and_same_config_rebind_returns_winning_provider
 
     sandbox_provider.reset_sandbox_provider()
     sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
-
-    entered = threading.Event()
-    release = threading.Event()
-    loser_instances: list[ShutdownSandboxProvider] = []
     winner = ShutdownSandboxProvider()
 
-    class ParkedLoser(ShutdownSandboxProvider):
-        def __init__(self) -> None:
-            self.shutdown_calls = 0
-            self.reset_calls = 0
-            loser_instances.append(self)
-            entered.set()
-            assert release.wait(5.0)
-
-        def shutdown(self) -> None:
-            self.shutdown_calls += 1
-
-    call_count = 0
-
-    def resolve_sequence(*_args):
-        nonlocal call_count
-        call_count += 1
-        return ParkedLoser if call_count == 1 else (lambda: winner)
-
-    monkeypatch.setattr(sandbox_provider, "resolve_class", resolve_sequence)
-    outcome: dict[str, object] = {}
-
-    def cold_starter() -> None:
-        try:
-            outcome["provider"] = sandbox_provider.get_sandbox_provider()
-        except BaseException as exc:  # noqa: BLE001
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=cold_starter)
-    worker.start()
-    try:
-        assert entered.wait(5.0)
+    with _paused_cold_start(monkeypatch, subsequent_factory=lambda: winner) as pending:
         sandbox_provider.reset_sandbox_provider()
         sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
         assert sandbox_provider.get_sandbox_provider() is winner
-        release.set()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive()
+        outcome = pending.finish()
 
         assert "error" not in outcome
         assert outcome["provider"] is winner
-        assert len(loser_instances) == 1 and loser_instances[0].shutdown_calls == 1
-    finally:
-        release.set()
-        worker.join(timeout=5.0)
-        sandbox_provider.reset_sandbox_provider()
 
 
 def test_shutdown_unadopted_binding_restores_state_when_reset_only_provider_raises(monkeypatch):

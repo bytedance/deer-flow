@@ -526,22 +526,28 @@ def test_client_rolls_back_new_sandbox_binding_when_singleton_apply_fails(isolat
     assert app_config_module._app_config_source is None
 
 
-def test_client_rollback_preserves_live_provider_built_concurrently_before_singleton_failure(isolated_project: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """When a concurrent caller already obtained a live provider, rollback must not tear it down underneath active callers."""
+def _make_recording_sandbox_provider(
+    *,
+    created: list[object] | None = None,
+    entered: threading.Event | None = None,
+    release: threading.Event | None = None,
+    sandbox_id: str = "id",
+):
+    """Build a minimal ``SandboxProvider`` test double with optional construction barrier."""
     from deerflow.sandbox import sandbox_provider as sandbox_provider_module
 
-    config_a = isolated_project / "a.yaml"
-    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
-
-    created: list[object] = []
-
-    class _FakeProvider(sandbox_provider_module.SandboxProvider):
+    class _RecordingSandboxProvider(sandbox_provider_module.SandboxProvider):
         def __init__(self) -> None:
             self.shutdown_calls = 0
-            created.append(self)
+            if created is not None:
+                created.append(self)
+            if entered is not None:
+                entered.set()
+            if release is not None:
+                assert release.wait(5.0)
 
         def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-            return "id"
+            return sandbox_id
 
         def get(self, sandbox_id: str):
             return None
@@ -552,27 +558,25 @@ def test_client_rollback_preserves_live_provider_built_concurrently_before_singl
         def shutdown(self) -> None:
             self.shutdown_calls += 1
 
-    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *args: _FakeProvider)
+    return _RecordingSandboxProvider
+
+
+def test_client_rollback_preserves_live_provider_built_concurrently_before_singleton_failure(isolated_project: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """When a concurrent caller already obtained a live provider, rollback must not tear it down underneath active callers."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    config_a = isolated_project / "a.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+
+    created: list[object] = []
+    fake_provider_cls = _make_recording_sandbox_provider(created=created)
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *args: fake_provider_cls)
 
     def race_provider_then_fail(_cfg: AppConfig) -> None:
         # Simulate another thread obtaining and holding a live provider in the window
         # after the binding was installed and before _apply_singleton_configs failed.
-        provider_ready = threading.Event()
-        errors: list[BaseException] = []
-
-        def build_from_peer() -> None:
-            try:
-                sandbox_provider_module.get_sandbox_provider()
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-            finally:
-                provider_ready.set()
-
-        peer = threading.Thread(target=build_from_peer)
-        peer.start()
-        assert provider_ready.wait(5.0)
-        peer.join(timeout=5.0)
-        assert not errors
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(sandbox_provider_module.get_sandbox_provider).result(timeout=5.0)
         raise RuntimeError("singleton boom after concurrent provider build")
 
     monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: race_provider_then_fail(cfg)))
@@ -595,23 +599,7 @@ def test_client_rollback_preserves_preexisting_injected_sandbox_provider(isolate
     config_a = isolated_project / "a.yaml"
     _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
 
-    class _InjectedProvider(sandbox_provider_module.SandboxProvider):
-        def __init__(self) -> None:
-            self.shutdown_calls = 0
-
-        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-            return "injected"
-
-        def get(self, sandbox_id: str):
-            return None
-
-        def release(self, sandbox_id: str) -> None:
-            pass
-
-        def shutdown(self) -> None:
-            self.shutdown_calls += 1
-
-    injected = _InjectedProvider()
+    injected = _make_recording_sandbox_provider(sandbox_id="injected")()
     sandbox_provider_module.set_sandbox_provider(injected, factory_path="acme.mod:InjectedProvider")
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
@@ -637,72 +625,42 @@ def test_client_rollback_prevents_inflight_cold_start_from_reinstalling_rolled_b
     entered_ctor = threading.Event()
     release_ctor = threading.Event()
     created: list[object] = []
-
-    class _ParkedProvider(sandbox_provider_module.SandboxProvider):
-        def __init__(self) -> None:
-            self.shutdown_calls = 0
-            created.append(self)
-            entered_ctor.set()
-            assert release_ctor.wait(5.0)
-
-        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
-            return "id"
-
-        def get(self, sandbox_id: str):
-            return None
-
-        def release(self, sandbox_id: str) -> None:
-            pass
-
-        def shutdown(self) -> None:
-            self.shutdown_calls += 1
-
-    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *args: _ParkedProvider)
-
-    peer_outcome: dict[str, object] = {}
-
-    def start_peer_and_fail(_cfg: AppConfig) -> None:
-        def build_from_peer() -> None:
-            try:
-                peer_outcome["provider"] = sandbox_provider_module.get_sandbox_provider()
-            except BaseException as exc:  # noqa: BLE001
-                peer_outcome["error"] = exc
-
-        peer = threading.Thread(target=build_from_peer)
-        peer.start()
-        peer_outcome["thread"] = peer
-        # Wait until peer has read the uncommitted binding and parked in __init__ (before reconcile).
-        assert entered_ctor.wait(5.0)
-        raise RuntimeError("singleton boom while peer in-flight")
+    parked_provider_cls = _make_recording_sandbox_provider(created=created, entered=entered_ctor, release=release_ctor)
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *args: parked_provider_cls)
 
     original_apply = AppConfig._apply_singleton_configs
-    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: start_peer_and_fail(cfg)))
-    try:
-        with pytest.raises(RuntimeError, match="singleton boom while peer in-flight"):
-            DeerFlowClient(config_path=str(config_a))
-        # Main thread rolled back binding while peer was still parked in constructor.
-        assert sandbox_provider_module.get_active_sandbox_binding() is None
-        release_ctor.set()
-        peer = peer_outcome["thread"]
-        assert isinstance(peer, threading.Thread)
-        peer.join(timeout=5.0)
-        assert not peer.is_alive()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        peer_future = None
 
-        assert isinstance(peer_outcome.get("error"), sandbox_provider_module.SandboxConfigBindingError)
-        assert len(created) == 1
-        assert created[0].shutdown_calls == 1
-        assert sandbox_provider_module.get_active_sandbox_binding() is None
-        assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+        def start_peer_and_fail(_cfg: AppConfig) -> None:
+            nonlocal peer_future
+            peer_future = pool.submit(sandbox_provider_module.get_sandbox_provider)
+            # Wait until peer has read the uncommitted binding and parked in __init__ (before reconcile).
+            assert entered_ctor.wait(5.0)
+            raise RuntimeError("singleton boom while peer in-flight")
 
-        # A subsequent client with an incompatible config B now succeeds cleanly.
-        monkeypatch.setattr(AppConfig, "_apply_singleton_configs", original_apply)
-        DeerFlowClient(config_path=str(config_b))
-        assert sandbox_provider_module.get_active_sandbox_binding().provider_id == "aio"
-    finally:
-        release_ctor.set()
-        peer = peer_outcome.get("thread")
-        if isinstance(peer, threading.Thread):
-            peer.join(timeout=5.0)
+        monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: start_peer_and_fail(cfg)))
+        try:
+            with pytest.raises(RuntimeError, match="singleton boom while peer in-flight"):
+                DeerFlowClient(config_path=str(config_a))
+            # Main thread rolled back binding while peer was still parked in constructor.
+            assert sandbox_provider_module.get_active_sandbox_binding() is None
+            release_ctor.set()
+            assert peer_future is not None
+            with pytest.raises(sandbox_provider_module.SandboxConfigBindingError):
+                peer_future.result(timeout=5.0)
+
+            assert len(created) == 1
+            assert created[0].shutdown_calls == 1
+            assert sandbox_provider_module.get_active_sandbox_binding() is None
+            assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+
+            # A subsequent client with an incompatible config B now succeeds cleanly.
+            monkeypatch.setattr(AppConfig, "_apply_singleton_configs", original_apply)
+            DeerFlowClient(config_path=str(config_b))
+            assert sandbox_provider_module.get_active_sandbox_binding().provider_id == "aio"
+        finally:
+            release_ctor.set()
 
 
 def test_client_invalid_agent_name_and_cache_hit_init_failure_do_not_leak_sandbox_binding(isolated_project: Path) -> None:
@@ -916,85 +874,56 @@ def test_client_provisional_adoption_releases_binding_when_both_clients_fail(
     reload_app_config(str(config_aio))
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
-    c1_reached = threading.Event()
-    c2_reached = threading.Event()
-    release_c1 = threading.Event()
-    release_c2 = threading.Event()
-    c1_tid: list[int] = []
-    c2_tid: list[int] = []
-    c1_errors: list[BaseException] = []
-    c2_errors: list[BaseException] = []
+    creator_reached, creator_release = threading.Event(), threading.Event()
+    adopter_reached, adopter_release = threading.Event(), threading.Event()
+    stages = iter(
+        [
+            (creator_reached, creator_release, "client1 capacity failure"),
+            (adopter_reached, adopter_release, "client2 capacity failure"),
+        ]
+    )
 
     def failing_configure(_runtime_config) -> None:
-        tid = threading.get_ident()
-        if c1_tid and tid == c1_tid[0]:
-            c1_reached.set()
-            assert release_c1.wait(5.0)
-            raise RuntimeError("client1 capacity failure")
-        if c2_tid and tid == c2_tid[0]:
-            c2_reached.set()
-            assert release_c2.wait(5.0)
-            raise RuntimeError("client2 capacity failure")
-        raise AssertionError("unexpected thread in failing_configure")
+        reached, release, error_msg = next(stages)
+        reached.set()
+        assert release.wait(5.0)
+        raise RuntimeError(error_msg)
 
     original_configure = client_module.configure_subagent_execution_capacity
     monkeypatch.setattr(client_module, "configure_subagent_execution_capacity", failing_configure)
 
-    def run_c1() -> None:
-        c1_tid.append(threading.get_ident())
+    with ThreadPoolExecutor(max_workers=2) as pool:
         try:
-            DeerFlowClient()
-        except BaseException as exc:  # noqa: BLE001
-            c1_errors.append(exc)
+            creator_future = pool.submit(DeerFlowClient)
+            assert creator_reached.wait(5.0)
+            installed = sandbox_provider_module.get_active_sandbox_binding()
+            assert installed is not None
+            assert installed.provider_id == "aio"
 
-    def run_c2() -> None:
-        c2_tid.append(threading.get_ident())
-        try:
-            DeerFlowClient()
-        except BaseException as exc:  # noqa: BLE001
-            c2_errors.append(exc)
-
-    t1 = threading.Thread(target=run_c1)
-    t2 = threading.Thread(target=run_c2)
-    t1.start()
-    try:
-        assert c1_reached.wait(5.0)
-        installed = sandbox_provider_module.get_active_sandbox_binding()
-        assert installed is not None
-        assert installed.provider_id == "aio"
-
-        t2.start()
-        assert c2_reached.wait(5.0)
-        assert sandbox_provider_module.get_active_sandbox_binding() is installed
-
-        if fail_order == "adopter_fails_first":
-            release_c2.set()
-            t2.join(timeout=5.0)
-            assert not t2.is_alive()
-            # Creator is still running, so binding remains active until creator also fails.
+            adopter_future = pool.submit(DeerFlowClient)
+            assert adopter_reached.wait(5.0)
             assert sandbox_provider_module.get_active_sandbox_binding() is installed
-            release_c1.set()
-            t1.join(timeout=5.0)
-            assert not t1.is_alive()
-        else:
-            release_c1.set()
-            t1.join(timeout=5.0)
-            assert not t1.is_alive()
-            # Pending adopter is still in flight, so binding stays alive until adopter also fails.
-            assert sandbox_provider_module.get_active_sandbox_binding() is installed
-            release_c2.set()
-            t2.join(timeout=5.0)
-            assert not t2.is_alive()
-    finally:
-        release_c1.set()
-        release_c2.set()
-        if t1.is_alive():
-            t1.join(timeout=5.0)
-        if t2.is_alive():
-            t2.join(timeout=5.0)
 
-    assert len(c1_errors) == 1 and "client1 capacity failure" in str(c1_errors[0])
-    assert len(c2_errors) == 1 and "client2 capacity failure" in str(c2_errors[0])
+            ordered = (
+                (adopter_release, adopter_future, "client2 capacity failure", creator_release, creator_future, "client1 capacity failure")
+                if fail_order == "adopter_fails_first"
+                else (creator_release, creator_future, "client1 capacity failure", adopter_release, adopter_future, "client2 capacity failure")
+            )
+            first_release, first_future, first_msg, second_release, second_future, second_msg = ordered
+
+            first_release.set()
+            with pytest.raises(RuntimeError, match=first_msg):
+                first_future.result(timeout=5.0)
+            # The other client is still in flight, so the binding survives the first failure.
+            assert sandbox_provider_module.get_active_sandbox_binding() is installed
+
+            second_release.set()
+            with pytest.raises(RuntimeError, match=second_msg):
+                second_future.result(timeout=5.0)
+        finally:
+            creator_release.set()
+            adopter_release.set()
+
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
     # Restore real capacity config and confirm a subsequent local client succeeds cleanly.
@@ -1198,6 +1127,99 @@ def test_direct_bind_sandbox_config_captures_snapshot_for_dict_and_namespace(
     bad_payload = {"use": "aio", "port": "not-an-int"} if input_kind == "dict" else SimpleNamespace(use="aio", port="not-an-int")
     with pytest.raises(SandboxConfigValidationError):
         sandbox_provider_module.bind_sandbox_config(bad_payload)
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+
+def test_unbound_aio_cold_start_discards_stale_provider_when_higher_capacity_binding_arrives(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unbound AIO cold start paused before installation must discard its stale candidate and rebuild from the winning binding's snapshot."""
+    import importlib
+    from unittest.mock import MagicMock
+
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.subagents import capacity as capacity_module
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_reconcile_orphans", lambda _self: None)
+
+    low_cap_cfg = isolated_project / "config.yaml"
+    high_cap_cfg = isolated_project / "high-cap.yaml"
+    _write_config(
+        low_cap_cfg,
+        model_name="low-cap-model",
+        sandbox={"use": "aio", "idle_timeout": 0},
+        subagent_runtime={"max_running": 3},
+    )
+    _write_config(
+        high_cap_cfg,
+        model_name="high-cap-model",
+        sandbox={"use": "aio", "idle_timeout": 0},
+        subagent_runtime={"max_running": 50},
+    )
+    reset_app_config()
+
+    entered_first_backend = threading.Event()
+    release_first_backend = threading.Event()
+    built_providers: list[object] = []
+    shutdown_instances: list[object] = []
+
+    def gated_create_backend(self):
+        built_providers.append(self)
+        if len(built_providers) == 1:
+            entered_first_backend.set()
+            assert release_first_backend.wait(5.0)
+        return MagicMock(list_running=lambda: [])
+
+    original_shutdown = aio_mod.AioSandboxProvider.shutdown
+
+    def tracked_shutdown(self):
+        shutdown_instances.append(self)
+        return original_shutdown(self)
+
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_create_backend", gated_create_backend)
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "shutdown", tracked_shutdown)
+
+    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
+    try:
+        with capacity_module._state_lock:
+            capacity_module._config = capacity_module.SubagentRuntimeConfig()
+            capacity_module._controller = None
+            capacity_module._controller_loop = None
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                cold_start_future = pool.submit(sandbox_provider_module.get_sandbox_provider)
+                assert entered_first_backend.wait(5.0)
+                assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+                # While the unbound max_running=3 cold start is paused, a client installs the first
+                # binding with the same AIO sandbox settings and max_running=50.
+                client = DeerFlowClient(config_path=str(high_cap_cfg))
+                assert client._subagent_execution_capacity == 50
+                winning_binding = sandbox_provider_module.get_active_sandbox_binding()
+                assert winning_binding is not None
+                assert winning_binding.provider_id == "aio"
+
+                release_first_backend.set()
+                provider = cold_start_future.result(timeout=5.0)
+            finally:
+                release_first_backend.set()
+
+        assert len(built_providers) == 2
+        stale_provider, fresh_provider = built_providers
+        assert stale_provider._config["required_shell_sessions"] == 3 + aio_mod._SHELL_SESSION_HEADROOM
+        assert stale_provider in shutdown_instances
+        assert provider is fresh_provider
+        assert sandbox_provider_module.get_initialized_sandbox_provider() is fresh_provider
+        assert sandbox_provider_module.get_active_sandbox_binding() is winning_binding
+        assert fresh_provider._config["required_shell_sessions"] == 50 + aio_mod._SHELL_SESSION_HEADROOM
+    finally:
+        release_first_backend.set()
+        sandbox_provider_module.shutdown_sandbox_provider()
+        with capacity_module._state_lock:
+            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
 
