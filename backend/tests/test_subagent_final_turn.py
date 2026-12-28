@@ -57,6 +57,7 @@ class _ResearchModel(BaseChatModel):
     narration: str = ""
     fail_on_request: int | None = None
     publishes_when_told: bool = False
+    publishes_with_lookup: bool = False
     usage: dict | None = None
     requests: list = []
     tools: list = []
@@ -75,7 +76,10 @@ class _ResearchModel(BaseChatModel):
             raise TimeoutError("request timed out")
         facts = [re.search(r"fact-\d+", message.content).group() for message in messages if isinstance(message, ToolMessage)]
         if self.publishes_when_told and self.was_told()[-1]:
-            message = AIMessage(content="", tool_calls=[{"name": "publish", "args": {"facts": " ".join(facts)}, "id": "publish"}])
+            calls = [{"name": "publish", "args": {"facts": " ".join(facts)}, "id": "publish"}]
+            if self.publishes_with_lookup:
+                calls.append({"name": "lookup", "args": {"item": len(facts) + 1}, "id": "extra"})
+            message = AIMessage(content=self.narration, tool_calls=calls)
         elif len(facts) >= self.items or (self.obeys_notice and self.was_told()[-1]):
             message = AIMessage(content=f"report: {' '.join(facts)}", usage_metadata=self.usage)
         else:
@@ -370,3 +374,67 @@ async def test_a_direct_result_keeps_the_reason_of_a_guard_that_stopped_the_run(
 
     assert result.result == "published: fact-1 fact-2 fact-3"
     assert result.stop_reason == "token_capped"
+
+
+@pytest.mark.parametrize("narration", ["", "Publishing the answer"])
+@pytest.mark.asyncio
+async def test_a_direct_result_on_the_last_turn_is_complete(executor_module, monkeypatch, tmp_path, narration):
+    model = _ResearchModel(items=100, publishes_when_told=True, narration=narration, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, publish])
+
+    assert model.was_told() == [False, False, False, True]
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == "published: fact-1 fact-2 fact-3"
+    assert result.stop_reason is None
+    assert await _claim_dependent(tmp_path, result) == ["summary"]
+
+
+@pytest.mark.asyncio
+async def test_a_single_turn_agent_can_answer_with_a_direct_tool(executor_module, monkeypatch):
+    model = _ResearchModel(items=1, requests=[])
+    direct_lookup = lookup.model_copy(update={"return_direct": True})
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=1, tools=[direct_lookup])
+
+    assert model.was_told() == [False]
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == "fact-1"
+    assert result.stop_reason is None
+
+
+@pytest.mark.asyncio
+async def test_a_direct_tool_that_fails_on_the_last_turn_reports_its_error(executor_module, monkeypatch):
+    @tool("publish", return_direct=True)
+    def broken_publish(facts: str) -> str:
+        """Return the finished answer."""
+        raise RuntimeError("publishing is offline")
+
+    model = _ResearchModel(items=100, publishes_when_told=True, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, broken_publish])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert "publishing is offline" in result.error
+
+
+@pytest.mark.asyncio
+async def test_a_direct_result_on_the_last_turn_keeps_the_reason_of_a_guard(executor_module, monkeypatch):
+    monkeypatch.setattr(TokenBudgetMiddleware, "consume_stop_reason", lambda self, run_id: "token_capped")
+    model = _ResearchModel(items=100, publishes_when_told=True, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, publish])
+
+    assert result.result == "published: fact-1 fact-2 fact-3"
+    assert result.stop_reason == "token_capped"
+
+
+@pytest.mark.asyncio
+async def test_a_direct_result_next_to_an_ordinary_tool_on_the_last_turn_is_still_capped(executor_module, monkeypatch):
+    # The graph would continue after a mixed batch, so its results are not the answer.
+    model = _ResearchModel(items=100, publishes_when_told=True, publishes_with_lookup=True, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, publish])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert result.stop_reason == "turn_capped"

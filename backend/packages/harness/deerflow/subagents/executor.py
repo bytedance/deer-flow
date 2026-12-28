@@ -2023,6 +2023,37 @@ class SubagentExecutor:
                 return None
             return _harvest_tool_receipts(final_state, prefer_citing_turn=prefer_citing_turn)
 
+        def settle_direct_results(direct_results: list[ToolMessage]) -> None:
+            """Publish a finished batch of direct-return tools as the outcome."""
+            final_result = _extract_final_result(
+                final_state,
+                trace_id=self.trace_id,
+                name=self.config.name,
+                return_direct_tools=self._return_direct_tools,
+            )
+            records = collector.snapshot_records() if collector is not None else None
+            if any(message.status == "error" for message in direct_results):
+                result.try_set_terminal(
+                    SubagentStatus.FAILED,
+                    result=final_result,
+                    error=f"Direct-return tool failure:\n{final_result}",
+                    token_usage_records=records,
+                    tool_receipts=terminal_receipts(),
+                )
+                return
+            stop_reason = self._consume_guard_stop_reason()
+            if stop_reason in ("turn_capped", "time_capped"):
+                # The notice asked for an early report, but the tools delivered
+                # the complete answer instead.
+                stop_reason = None
+            result.try_set_terminal(
+                SubagentStatus.COMPLETED,
+                result=final_result,
+                stop_reason=stop_reason,
+                token_usage_records=records,
+                tool_receipts=terminal_receipts(prefer_citing_turn=True),
+            )
+
         bash_summary_cache: dict[tuple[str, str], tuple[str, str]] = {}
 
         def current_bash_executions() -> list[dict[str, Any]] | None:
@@ -2271,22 +2302,15 @@ class SubagentExecutor:
                     tool_receipts=terminal_receipts(),
                 )
             else:
+                direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
+                if direct_results is not None:
+                    settle_direct_results(direct_results)
+                    return result
                 final_result = _extract_final_result(
                     final_state,
                     trace_id=self.trace_id,
                     name=self.config.name,
-                    return_direct_tools=self._return_direct_tools,
                 )
-                direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
-                if direct_results is not None and any(message.status == "error" for message in direct_results):
-                    result.try_set_terminal(
-                        SubagentStatus.FAILED,
-                        result=final_result,
-                        error=f"Direct-return tool failure:\n{final_result}",
-                        token_usage_records=token_usage_records,
-                        tool_receipts=terminal_receipts(),
-                    )
-                    return result
                 # A guard hard-stop (token budget or loop detection) does not raise
                 # — it strips tool_calls so the run completes with a final answer.
                 # ``consume_stop_reason`` on each guard tells us whether that
@@ -2296,10 +2320,6 @@ class SubagentExecutor:
                 # fallback carries no tool_calls, so no guard hard-stop can have
                 # co-occurred on the FAILED branch anyway.
                 stop_reason = self._consume_guard_stop_reason()
-                if direct_results is not None and stop_reason == "time_capped":
-                    # The notice asked for an early report, but a direct-return
-                    # tool delivered the complete answer instead.
-                    stop_reason = None
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,
@@ -2309,6 +2329,14 @@ class SubagentExecutor:
                 )
 
         except GraphRecursionError:
+            direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
+            if direct_results is not None:
+                # Direct-return tools that finish on the last turn end the run,
+                # but only after the last super-step the turn budget pays for.
+                # Nothing was cut off.
+                settle_direct_results(direct_results)
+                return result
+
             # ``recursion_limit`` on run_config is ``self.config.max_turns``
             # scaled into super-steps (set above), so hitting it means the
             # subagent exhausted its turn budget — report the turn count, which
