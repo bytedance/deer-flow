@@ -106,6 +106,15 @@ def _tm(content: str = "ok", name: str = "tool", tool_call_id: str = "tc-1") -> 
     return ToolMessage(content=content, name=name, tool_call_id=tool_call_id)
 
 
+def _fallback_config() -> ToolOutputConfig:
+    return ToolOutputConfig(
+        externalize_min_chars=50,
+        fallback_max_chars=200,
+        fallback_head_chars=80,
+        fallback_tail_chars=40,
+    )
+
+
 def _pytest_like_output(exit_line: str = "Exit Code: 1") -> str:
     """Pytest-shaped bash output in the default 12k–20k budget window."""
     return "============================= test session starts =============================\n" + ("collected 12 items\n" + "." * 12 + "\n") * 500 + f"12 passed in 1.23s\n{exit_line}"
@@ -146,19 +155,6 @@ class TestMessageText:
 
     def test_list_with_image_returns_none(self):
         assert _message_text([{"type": "image", "data": "..."}]) is None
-
-    @pytest.mark.parametrize(
-        "block",
-        [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
-            {"type": "reasoning", "text": "x" * 100},
-            {"type": "unknown_block", "text": "x" * 100},
-        ],
-        ids=["captioned-image", "reasoning", "unknown"],
-    )
-    def test_non_text_blocks_keep_their_text_field_retained(self, block):
-        assert _message_text([{"type": "text", "text": "x" * 100}, block]) is None
-        assert _message_text([block]) is None
 
     @pytest.mark.parametrize("block_type", ["output_text", "text-plain"])
     def test_provider_text_blocks_are_counted_in_message_text(self, block_type):
@@ -301,6 +297,12 @@ class TestStructuredJsonMindIEBudget:
         assert payload in _fix_messages([result])[0].content
 
 
+def _budget_query_rows(content: list, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> ToolMessage:
+    """Run the repeated ``query_rows`` tool-call budget setup."""
+    message = ToolMessage(content=content, name="query_rows", tool_call_id="call_rows")
+    return ToolOutputBudgetMiddleware(config=config or ToolOutputConfig()).wrap_tool_call(_make_request(tool_name="query_rows", tool_call_id="call_rows", outputs_path=outputs_path), lambda _: message)
+
+
 def _provider_request_payload(content: list, model, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> tuple[ToolMessage, dict]:
     """Budget *content* as a tool result, then serialize the model-facing request.
 
@@ -309,8 +311,7 @@ def _provider_request_payload(content: list, model, outputs_path: str | None, *,
     """
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    message = ToolMessage(content=content, name="query_rows", tool_call_id="call_rows")
-    budgeted = ToolOutputBudgetMiddleware(config=config or ToolOutputConfig()).wrap_tool_call(_make_request(tool_name="query_rows", tool_call_id="call_rows", outputs_path=outputs_path), lambda _: message)
+    budgeted = _budget_query_rows(content, outputs_path, config=config)
     history = [HumanMessage(content="Query the rows"), AIMessage(content="", tool_calls=[{"name": "query_rows", "args": {}, "id": "call_rows"}]), budgeted]
     request = ModelRequest(model=model, messages=history, system_message=None, tool_choice=None, tools=[], response_format=None, state={"messages": history}, runtime=SimpleNamespace(), model_settings={})
     seen: list[ModelRequest] = []
@@ -412,8 +413,7 @@ def _codex_function_output(content: list, outputs_path: str | None, *, config: T
         from deerflow.models.openai_codex_provider import CodexChatModel
 
         model = CodexChatModel(model="gpt-5.4", reasoning_effort="medium")
-    message = ToolMessage(content=content, name="query_rows", tool_call_id="call_rows")
-    budgeted = ToolOutputBudgetMiddleware(config=config or ToolOutputConfig()).wrap_tool_call(_make_request(tool_name="query_rows", tool_call_id="call_rows", outputs_path=outputs_path), lambda _: message)
+    budgeted = _budget_query_rows(content, outputs_path, config=config)
     _, items = model._convert_messages([budgeted])
     (output,) = [item["output"] for item in items if item.get("type") == "function_call_output"]
     return budgeted, output
@@ -830,32 +830,6 @@ class TestNeedsBudget:
     def test_multimodal_does_not_need_budget(self):
         config = ToolOutputConfig(externalize_min_chars=10)
         msg = ToolMessage(content=[{"type": "image", "data": "x" * 100}], name="tool", tool_call_id="tc-1")
-        assert _needs_budget(msg, config) is False
-
-    @pytest.mark.parametrize(
-        "block",
-        [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "x" * 100},
-            {"type": "reasoning", "text": "x" * 100},
-            {"type": "unknown_block", "text": "x" * 100},
-        ],
-        ids=["captioned-image", "reasoning", "unknown"],
-    )
-    def test_non_text_blocks_with_text_field_do_not_need_budget(self, block):
-        config = ToolOutputConfig(externalize_min_chars=10)
-        msg = ToolMessage(content=[block], name="tool", tool_call_id="tc-1")
-        assert _needs_budget(msg, config) is False
-
-    def test_mixed_text_and_captioned_image_does_not_need_budget(self):
-        config = ToolOutputConfig(externalize_min_chars=10)
-        msg = ToolMessage(
-            content=[
-                {"type": "text", "text": "x" * 100},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
-            ],
-            name="tool",
-            tool_call_id="tc-1",
-        )
         assert _needs_budget(msg, config) is False
 
     def test_input_text_blocks_need_budget(self):
@@ -1635,12 +1609,7 @@ class TestToolOutputBlobPersistence:
                 raise BlobWriteError("backend detail")
 
         monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: FailingStore())
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         result = ToolOutputBudgetMiddleware(config=config).wrap_tool_call(
             _make_request(outputs_path=str(tmp_path)),
             lambda _: _tm("x" * 500, name="remote_executor"),
@@ -1747,12 +1716,7 @@ class TestToolOutputBlobPersistence:
 
 class TestWrapToolCallFallback:
     def test_fallback_when_no_outputs_path(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         content = "x" * 500
         msg = _tm(content, name="mcp_tool")
@@ -1767,12 +1731,7 @@ class TestWrapToolCallFallback:
         assert len(result.content) < len(content)
 
     def test_fallback_when_disk_write_fails(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         content = "x" * 500
         msg = _tm(content, name="tool")
@@ -1788,12 +1747,7 @@ class TestWrapToolCallFallback:
         # Review feedback on #6208: the MindIE adapter serializes {"type": "json"}
         # blocks to text, so a large structured result must hit the budget here,
         # not sail through to provider normalization at full size.
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         msg = ToolMessage(
             content=[{"type": "json", "json": {"rows": ["x" * 500]}}],
@@ -1810,42 +1764,16 @@ class TestWrapToolCallFallback:
         assert "omitted from query_rows output" in result.content
         assert len(result.content) <= 200
 
-    def test_mixed_text_and_input_text_falls_back_to_truncation(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
-        mw = ToolOutputBudgetMiddleware(config=config)
-        msg = ToolMessage(
-            content=[{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}],
-            name="custom_tool",
-            tool_call_id="tc-1",
-        )
-        req = _make_request(outputs_path=None)
-
-        result = mw.wrap_tool_call(req, lambda _: msg)
-
-        assert isinstance(result, ToolMessage)
-        assert result is not msg
-        assert isinstance(result.content, str)
-        assert "omitted from custom_tool output" in result.content
-        assert len(result.content) <= 200
-
-    def test_standalone_input_text_falls_back_to_truncation(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
-        mw = ToolOutputBudgetMiddleware(config=config)
-        msg = ToolMessage(
-            content=[{"type": "input_text", "text": "x" * 500}],
-            name="custom_tool",
-            tool_call_id="tc-1",
-        )
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param([{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}], id="mixed"),
+            pytest.param([{"type": "input_text", "text": "x" * 500}], id="standalone"),
+        ],
+    )
+    def test_input_text_falls_back_to_truncation(self, content):
+        mw = ToolOutputBudgetMiddleware(config=_fallback_config())
+        msg = ToolMessage(content=content, name="custom_tool", tool_call_id="tc-1")
         req = _make_request(outputs_path=None)
 
         result = mw.wrap_tool_call(req, lambda _: msg)
@@ -1972,12 +1900,7 @@ class TestWrapToolCallCommand:
         assert not (tmp_path / config.storage_subdir).exists()
 
     def test_command_with_text_and_input_text_is_budgeted(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         tool_msg = ToolMessage(
             content=[{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}],
@@ -2143,24 +2066,38 @@ class TestMCPContentAndArtifact:
         assert result is msg
 
     @pytest.mark.parametrize(
-        "block",
+        ("standalone_block", "mixed_block"),
         [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
-            {"type": "reasoning", "text": "x" * 100},
-            {"type": "unknown_block", "text": "x" * 100},
+            pytest.param(
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "x" * 100},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+                id="captioned-image",
+            ),
+            pytest.param(
+                {"type": "reasoning", "text": "x" * 100},
+                {"type": "reasoning", "text": "short"},
+                id="reasoning",
+            ),
+            pytest.param(
+                {"type": "unknown_block", "text": "x" * 100},
+                {"type": "unknown_block", "text": "short"},
+                id="unknown",
+            ),
         ],
-        ids=["captioned-image", "reasoning", "unknown"],
     )
-    def test_mixed_text_and_non_text_block_with_text_field_is_skipped(self, block, tmp_path):
+    def test_non_text_blocks_with_text_field_are_retained_and_skipped(self, standalone_block, mixed_block, tmp_path):
         config = ToolOutputConfig(externalize_min_chars=10)
         mw = ToolOutputBudgetMiddleware(config=config)
-        content = [{"type": "text", "text": "x" * 100}, block]
-        msg = ToolMessage(content=content, name="mcp_tool", tool_call_id="tc-mix-text")
+        standalone = ToolMessage(content=[standalone_block], name="mcp_tool", tool_call_id="tc-standalone")
+        mixed_content = [{"type": "text", "text": "x" * 100}, mixed_block]
+        mixed = ToolMessage(content=mixed_content, name="mcp_tool", tool_call_id="tc-mix-text")
         req = _make_request(tool_name="mcp_tool", outputs_path=str(tmp_path))
 
-        result = mw.wrap_tool_call(req, lambda _: msg)
-
-        assert result is msg
+        assert _message_text([standalone_block]) is None
+        assert _message_text(mixed_content) is None
+        assert _needs_budget(standalone, config) is False
+        assert _needs_budget(mixed, config) is False
+        assert mw.wrap_tool_call(req, lambda _: mixed) is mixed
         assert not (tmp_path / config.storage_subdir).exists()
 
     def test_small_text_blocks_pass_through(self):
