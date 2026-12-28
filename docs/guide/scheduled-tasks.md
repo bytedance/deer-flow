@@ -4,6 +4,16 @@ DeerFlow now includes a first-class scheduled-task MVP in the workspace.
 
 Editing a one-time task's title or prompt preserves its original execution time, including seconds and the selected occurrence during a daylight-saving clock rollback. Changing its date, time, or timezone recalculates the execution time. Switching tasks while editing loads the selected task's own title, prompt, and schedule.
 
+The timezone picker always includes UTC. It keeps a saved name such as
+`US/Eastern` if your browser recognizes it, even when the browser omits that
+alias from its list. You can switch away and select it again.
+
+If your browser does not recognize a saved timezone, you can still edit the
+title, instructions, interval or cron expression. The task keeps its original
+timezone and end time. You can also copy an interval or cron task without an
+end time. To edit or copy a one-time schedule or an end time, use a browser
+that supports the saved timezone.
+
 An unchanged one-time execution time can still be saved within `scheduler.min_once_delay_seconds` of its run. New execution times and reactivated finished tasks must satisfy that minimum delay.
 
 For one-time tasks, the Gateway returns `schedule_spec.run_at` in calendar
@@ -212,7 +222,7 @@ strict. This policy also applies when conversation schedule tools are disabled;
 it does not authorize sensitive actions or substitute for user authorization.
 
 
-Scheduled runs use `scheduler.recursion_limit` in `config.yaml` (default `1000`, matching the web UI's interactive budget). Values above `max_recursion_limit` are clamped. This field is read at dispatch, so the next scheduled run picks it up without a Gateway restart.
+Scheduled runs use `scheduler.recursion_limit` in `config.yaml` (default `1000`) as a raw super-step cap. It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` are clamped. This field is read at dispatch, so the next scheduled run picks it up without a Gateway restart.
 
 The background scheduler is single-instance by default. For a multi-pod deployment, set `scheduler.multi_instance: true` and use shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`; startup and periodic recovery then preserve live peer runs, atomically return expired launch claims to the queue, take over only expired run leases, and fence stale launch writes. `max_concurrent_runs` is a shared global cap across Pods for `launching`/`running` occurrences; waiting `queued` rows do not consume it. Without those settings, enable the scheduler on exactly one Gateway pod. These scheduler fields are startup-only; restart all Gateway Pods together when changing them.
 

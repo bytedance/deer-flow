@@ -202,6 +202,13 @@ async def assemble_worker_references_request(
     pii_redaction_config: PiiRedactionConfig | None = None,
     cache: WorkerReferenceCache | None = None,
 ) -> ModelRequest:
+    """Return *request* with verified worker references assembled for this call.
+
+    No-op paths return the same *request* object and must not mutate the request
+    or its messages in place. Paths that rewrite mentions or insert the data
+    message return ``request.override(messages=updated)`` with copied messages,
+    so callers can detect a no-op by identity and compare values otherwise.
+    """
     runtime = getattr(request, "runtime", None)
     context = getattr(runtime, "context", None) or {}
     if runtime is None or not isinstance(context, Mapping) or context.get("is_subagent") or is_coordination_worker_context(context):
