@@ -14,7 +14,10 @@ are independent of order.
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Thread
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
@@ -26,6 +29,7 @@ from deerflow.agents.memory import (
     get_memory_manager,
     reset_memory_manager,
 )
+from deerflow.agents.memory import manager as manager_module
 from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.noop.noop_manager import NoopMemoryManager
 from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
@@ -251,152 +255,100 @@ _SNAPSHOT = object()
 """Stand-in for the merged ``AppConfig`` a patched read hands back."""
 
 
-def _patch_model_set(monkeypatch, signature: tuple[str, ...] | None) -> None:
-    """Make the refresh see ``signature`` as the merged model set.
-
-    Stubs ``_read_model_set`` -- the *single* read the refresh performs -- rather
-    than the digest, so the snapshot that is digested and the one handed to the
-    build stay the same object. ``None`` means the catalog cannot be read.
-    """
-    from deerflow.agents.memory import manager as manager_module
-
-    read = None if signature is None else (_SNAPSHOT, signature)
-    monkeypatch.setattr(manager_module, "_read_model_set", lambda: read)
-
-
-def test_manager_rearms_host_llm_when_the_model_set_appears(monkeypatch) -> None:
-    """A model configured after startup must reach memory extraction without a
-    restart: the next manager lookup rebuilds the host LLM and injects it."""
-    from deerflow.agents.memory import manager as manager_module
-
+@pytest.fixture
+def recording_backend():
     set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, ())
+    return _HostLlmRecordingBackend
+
+
+class _Catalog:
+    def __init__(self):
+        self.read = MagicMock()
+        self.build = MagicMock(return_value=object())
+        self.select()
+
+    def select(self, *names):
+        signature = _model_signature(*names)
+        self.read.return_value = (_SNAPSHOT, signature)
+        return signature
+
+
+@pytest.fixture
+def catalog(monkeypatch, recording_backend):
+    catalog = _Catalog()
+    monkeypatch.setattr(manager_module, "_read_model_set", catalog.read)
+    monkeypatch.setattr(manager_module, "_build_host_llm", catalog.build)
+    return catalog
+
+
+def test_manager_rearms_host_llm_when_the_model_set_appears(catalog):
     manager = get_memory_manager()
     assert manager._refreshed == []
-
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
-    _patch_model_set(monkeypatch, _model_signature("deepseek-chat"))
-
+    catalog.select("first")
     assert get_memory_manager() is manager
-    assert manager._refreshed == [host_llm]
+    catalog.build.assert_called_once_with(_SNAPSHOT)
+    assert manager._refreshed == [catalog.build.return_value]
 
 
-def test_manager_keeps_host_llm_when_the_model_set_is_unchanged(monkeypatch) -> None:
-    """While the deployment still has no model, repeated lookups must not rebuild
-    (or re-inject) the host LLM: the refresh is signature-gated, not
-    unconditional, so an idle no-model deployment does not spin on the factory."""
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    builds: list[int] = []
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: builds.append(1) or object())
-    _patch_model_set(monkeypatch, ())
+def test_manager_keeps_host_llm_when_the_model_set_is_unchanged(catalog):
     manager = get_memory_manager()
-
     assert get_memory_manager() is manager
     assert get_memory_manager() is manager
+    assert catalog.read.call_count == 2
+    catalog.build.assert_not_called()
     assert manager._refreshed == []
-    assert builds == []
 
 
-def test_manager_does_not_rearm_a_manager_that_started_with_a_model(monkeypatch) -> None:
-    """An armed manager keeps its client: a signature comparison on every call
-    would put a merged-config read on the hot path, and a key rotation stays
-    restart-only (an accepted, documented limit)."""
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
+def test_manager_does_not_rearm_a_manager_that_started_with_a_model(monkeypatch, catalog):
     monkeypatch.setattr(_HostLlmRecordingBackend, "host_model_present", True)
-    builds: list[int] = []
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: builds.append(1) or object())
-    _patch_model_set(monkeypatch, _model_signature("deepseek-chat"))
+    catalog.select("first")
     manager = get_memory_manager()
-    assert manager._refreshed == []
-
-    _patch_model_set(monkeypatch, _model_signature("deepseek-chat", "second"))
-
+    catalog.select("first", "second")
     assert get_memory_manager() is manager
     assert manager._refreshed == []
-    assert builds == []
+    catalog.build.assert_not_called()
 
 
 @pytest.fixture
 def model_clock(monkeypatch):
     from types import SimpleNamespace
 
-    from deerflow.agents.memory import manager as manager_module
-
     clock = MagicMock(return_value=100.0)
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=clock))
     return clock
 
 
-def test_manager_retries_after_a_failed_host_model_build(monkeypatch, model_clock) -> None:
-    """A model entry that cannot build a client must not close the self-heal path.
-
-    The failure is not recorded as the armed signature (that would gate the
-    refresh off for the process lifetime), the retry is rate-limited so a
-    permanently broken entry cannot rebuild on every memory call, and repairing
-    the entry re-arms on a later lookup instead of requiring a restart.
-    """
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, ())
+def test_manager_retries_after_a_failed_host_model_build(catalog, model_clock):
     manager = get_memory_manager()
-
-    signature = _model_signature("deepseek-chat")
-    _patch_model_set(monkeypatch, signature)
-
-    def _broken(app_config=None):
-        raise RuntimeError("provider package is not installed")
-
-    monkeypatch.setattr(manager_module, "_build_host_llm", _broken)
-
+    signature = catalog.select("first")
+    catalog.build.side_effect = RuntimeError("provider package is not installed")
     assert get_memory_manager() is manager
     assert manager._refreshed == []
     assert manager_module._memory_model_armed_signature is None
-    assert manager_module._memory_model_failures[signature] > 0
-
+    assert manager_module._memory_model_failures[signature] == model_clock() + 60
+    catalog.build.side_effect = None
     model_clock.return_value += 59
-    # Still inside the retry window for this same model set: no rebuild, no
-    # second traceback.
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
     assert get_memory_manager() is manager
     assert manager._refreshed == []
-
-    # Once the window elapses the repaired entry is picked up without a restart.
+    assert catalog.build.call_count == 1
     model_clock.return_value += 1
     assert get_memory_manager() is manager
-    assert manager._refreshed == [host_llm]
+    assert catalog.build.call_count == 2
+    assert manager._refreshed == [catalog.build.return_value]
 
 
-def test_manager_survives_an_unreadable_model_set(monkeypatch) -> None:
-    """Signature computation runs on the memory call path: when the merged config
-    cannot be read the refresh must degrade, never raise out of
-    ``get_memory_manager()`` (the invariant the judge signature already holds)."""
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, None)
+def test_manager_survives_an_unreadable_model_set(catalog, model_clock):
+    catalog.read.return_value = None
     manager = get_memory_manager()
-
     assert get_memory_manager() is manager
     assert manager._refreshed == []
-    assert manager_module._memory_model_failures[manager_module._UNREADABLE] > 0
+    assert manager_module._memory_model_failures[manager_module._UNREADABLE] == model_clock() + 60
 
 
-def test_deermem_refresh_llm_reaches_the_update_queue(tmp_path, monkeypatch) -> None:
+def test_deermem_refresh_llm_reaches_the_update_queue(memory_catalog) -> None:
     """The backend holds the LLM in two places: the manager-facing attribute and
     the queued updater that actually calls it. A refresh must reach both, or the
     first extraction after a model change still raises "no LLM is configured"."""
-    import deerflow.config.runtime_paths as runtime_paths
-
-    monkeypatch.setattr(runtime_paths, "runtime_home", lambda: tmp_path)
-    _patch_model_set(monkeypatch, ())
-    set_memory_config(MemoryConfig(manager_class="deermem"))
     manager = get_memory_manager()
     assert manager._llm is None
     assert manager._updater._llm is None
@@ -408,15 +360,10 @@ def test_deermem_refresh_llm_reaches_the_update_queue(tmp_path, monkeypatch) -> 
     assert manager._updater._llm is host_llm
 
 
-def test_deermem_refresh_llm_ignores_none(tmp_path, monkeypatch) -> None:
+def test_deermem_refresh_llm_ignores_none(memory_catalog) -> None:
     """``None`` must never replace a working client: unlike the judge, where it
     legitimately means "both sides off", a missing extraction model would turn a
     failed rebuild into silently disabled memory."""
-    import deerflow.config.runtime_paths as runtime_paths
-
-    monkeypatch.setattr(runtime_paths, "runtime_home", lambda: tmp_path)
-    _patch_model_set(monkeypatch, ())
-    set_memory_config(MemoryConfig(manager_class="deermem"))
     manager = get_memory_manager()
 
     host_llm = object()
@@ -427,16 +374,11 @@ def test_deermem_refresh_llm_ignores_none(tmp_path, monkeypatch) -> None:
     assert manager._updater._llm is host_llm
 
 
-def test_deermem_refresh_llm_keeps_an_explicitly_configured_model(tmp_path, monkeypatch) -> None:
+def test_deermem_refresh_llm_keeps_an_explicitly_configured_model(memory_catalog) -> None:
     """``memory.backend_config.model`` wins over the host default: the operator's
     choice must not be replaced by the zero-config fallback on a reload."""
     from types import SimpleNamespace
 
-    import deerflow.config.runtime_paths as runtime_paths
-
-    monkeypatch.setattr(runtime_paths, "runtime_home", lambda: tmp_path)
-    _patch_model_set(monkeypatch, ())
-    set_memory_config(MemoryConfig(manager_class="deermem"))
     manager = get_memory_manager()
 
     first = object()
@@ -455,7 +397,6 @@ def test_model_set_signature_tracks_names_and_credentials(monkeypatch) -> None:
     change, and stay put otherwise -- it is the only trigger for the refresh."""
     from types import SimpleNamespace
 
-    from deerflow.agents.memory import manager as manager_module
     from deerflow.config.model_config import ModelConfig
 
     def _model(name: str, key: str, *, base_url: str | None = None) -> ModelConfig:
@@ -490,7 +431,6 @@ def test_model_set_signature_tracks_an_endpoint_edit(monkeypatch) -> None:
     or an in-flight build installs the retired endpoint and closes the gate."""
     from types import SimpleNamespace
 
-    from deerflow.agents.memory import manager as manager_module
     from deerflow.config.model_config import ModelConfig
 
     def _signature(base_url: str) -> tuple[str, ...] | None:
@@ -508,7 +448,6 @@ def test_the_model_set_read_is_none_when_the_config_cannot_be_read(monkeypatch) 
     """``get_app_config`` can raise (a managed catalog that cannot be decrypted).
     The read is a best-effort cache key, so it degrades to ``None`` instead of
     taking memory down with it."""
-    from deerflow.agents.memory import manager as manager_module
 
     def _unreadable(**kwargs):
         raise ValueError("cannot decrypt the managed model catalog")
@@ -518,327 +457,169 @@ def test_the_model_set_read_is_none_when_the_config_cannot_be_read(monkeypatch) 
     assert manager_module._read_model_set() is None
 
 
-def test_manager_does_not_arm_on_a_build_that_yields_no_client(monkeypatch) -> None:
-    """A builder that resolves to ``None`` is a failed build: arming on it would
-    record a signature with no client behind it and close the retry path."""
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, ())
+def test_manager_does_not_arm_on_a_build_that_yields_no_client(catalog):
     manager = get_memory_manager()
-
-    _patch_model_set(monkeypatch, _model_signature("deepseek-chat"))
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: None)
-
+    catalog.select("first")
+    catalog.build.return_value = None
     assert get_memory_manager() is manager
     assert manager._refreshed == []
     assert manager_module._memory_model_armed_signature is None
+    catalog.build.assert_called_once()
 
 
-def test_manager_rearms_when_startup_had_a_model_that_could_not_build(monkeypatch) -> None:
-    """A deployment that starts with a model entry that does not build is the
-    other half of the same bug: the config lists a model, the backend still has
-    no client. The gate asks the backend, not the config, so the repair is
-    picked up without a restart."""
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, _model_signature("broken-entry"))
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: None)
-
+def test_manager_rearms_when_startup_had_a_model_that_could_not_build(memory_catalog, model_clock, extraction_requests):
+    model = {"name": "broken", "model": "gpt-4o-mini", "use": "missing_provider:ChatModel", "api_key": "test", "base_url": "https://general.invalid/v1"}
+    memory_catalog(models=[model])
     manager = get_memory_manager()
-    # The model set is non-empty, but nothing is armed: the gate must stay open.
-    assert manager_module._memory_model_armed_signature is None
-    assert manager._refreshed == []
-
-    # The operator fixes the entry (a typo in `use`, a missing package); the next
-    # lookup arms the client.
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
-    _patch_model_set(monkeypatch, _model_signature("repaired-entry"))
-
+    assert isinstance(manager, DeerMem)
+    assert manager._llm is manager._updater._llm is None
+    signature = manager_module._read_model_set()[1]
+    assert manager_module._memory_model_failures[signature] == model_clock() + 60
+    memory_catalog(models=[{**model, "use": "langchain_openai:ChatOpenAI"}])
     assert get_memory_manager() is manager
-    assert manager._refreshed == [host_llm]
+    assert manager._llm is not None
+    assert manager._updater._llm is manager._llm
+    _queue_extraction(manager)
+    assert extraction_requests == [("general.invalid", "gpt-4o-mini")]
 
 
-def test_a_changed_model_set_retries_inside_the_failure_window(monkeypatch, model_clock) -> None:
-    """The retry limit is per model set, not global: a different set is a new
-    failure surface and must be tried at once instead of waiting out the window
-    opened by an earlier, unrelated failure."""
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    first = _model_signature("first-entry")
-    _patch_model_set(monkeypatch, first)
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: None)
-
+def test_a_changed_model_set_retries_inside_the_failure_window(catalog, model_clock):
+    first = catalog.select("first")
+    catalog.build.side_effect = [None, "client"]
     manager = get_memory_manager()
-    # The first lookup after the build is what attempts the re-arm.
+    assert get_memory_manager() is manager
+    assert manager_module._memory_model_failures[first] == model_clock() + 60
     assert get_memory_manager() is manager
     assert manager._refreshed == []
-    assert manager_module._memory_model_failures[first] > 0
-
-    # Same set while the window is open: skipped.
+    assert catalog.build.call_count == 1
+    catalog.select("second")
     assert get_memory_manager() is manager
-    assert manager._refreshed == []
-
-    # A different set does not inherit the window.
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
-    _patch_model_set(monkeypatch, _model_signature("second-entry"))
-
-    assert get_memory_manager() is manager
-    assert manager._refreshed == [host_llm]
+    assert catalog.build.call_count == 2
+    assert manager._refreshed == ["client"]
     assert manager_module._memory_model_failures == {}
 
 
-def test_a_failed_model_set_keeps_its_window_across_a_different_failure(monkeypatch, model_clock) -> None:
-    """The window belongs to the set that failed, not to the most recent failure.
-
-    A single deadline per manager would be overwritten when another set fails:
-    an A -> B -> A catalog rollback would then retry A immediately instead of
-    waiting out the window A had already earned, rebuilding a set known to be
-    broken on the very next memory call.
-    """
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    first = _model_signature("first-entry")
-    second = _model_signature("second-entry")
-    attempts: list[int] = []
-
-    def _broken(app_config=None):
-        attempts.append(1)
-        return None
-
-    monkeypatch.setattr(manager_module, "_build_host_llm", _broken)
-    _patch_model_set(monkeypatch, first)
+def test_a_failed_model_set_keeps_its_window_across_a_different_failure(catalog, model_clock):
+    catalog.build.return_value = None
+    catalog.select("first")
     manager = get_memory_manager()
-    assert get_memory_manager() is manager
-    assert len(attempts) == 1
-
-    # Same set while its window is open: skipped.
-    assert get_memory_manager() is manager
-    assert len(attempts) == 1
-
-    # A different set is a new failure surface and gets its own attempt.
-    _patch_model_set(monkeypatch, second)
-    assert get_memory_manager() is manager
-    assert len(attempts) == 2
-
-    # Back to the first set: the second failure must not have reopened its
-    # window, or a rollback rebuilds a set already known to be broken.
-    _patch_model_set(monkeypatch, first)
-    assert get_memory_manager() is manager
-    assert len(attempts) == 2, "the first set's cooldown must survive a switch to another failing set"
+    for name, count in [("first", 1), ("first", 1), ("second", 2), ("first", 2)]:
+        catalog.select(name)
+        assert get_memory_manager() is manager
+        assert catalog.build.call_count == count
     assert manager._refreshed == []
 
 
-def test_a_stale_build_does_not_land_after_a_config_change(monkeypatch) -> None:
-    """A client built from a model set that has since changed must be dropped, not
-    installed: the operator may have rolled the edit back while it was building."""
-    import threading
+@contextmanager
+def _worker(fn):
+    result = Future()
 
-    from deerflow.agents.memory import manager as manager_module
+    def run():
+        try:
+            result.set_result(fn())
+        except BaseException as exc:
+            result.set_exception(exc)
 
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, _model_signature("first"))
-    manager = get_memory_manager()
-
-    building = threading.Event()
-    release = threading.Event()
-
-    def _slow_build(app_config=None):
-        building.set()
-        assert release.wait(5), "the test never released the builder"
-        return object()
-
-    monkeypatch.setattr(manager_module, "_build_host_llm", _slow_build)
-    results: list = []
-    worker = threading.Thread(target=lambda: results.append(get_memory_manager()))
-    worker.start()
+    thread = Thread(target=run, daemon=True)
+    thread.start()
     try:
-        assert building.wait(5), "the builder never started"
-        # The config moves on while the client is being built.
-        _patch_model_set(monkeypatch, _model_signature("second"))
+        yield result
     finally:
-        release.set()
-        worker.join(10)
+        thread.join(10)
+        assert not thread.is_alive(), "worker did not finish"
+    result.result()
 
-    assert results == [manager]
+
+@contextmanager
+def _paused_lookup(hook="_build_host_llm"):
+    """Pause the first lookup after the hook returns, leaving competing calls free."""
+    original = getattr(manager_module, hook)
+    paused, release = Event(), Event()
+
+    def pause_first(*args, **kwargs):
+        value = original(*args, **kwargs)
+        if not paused.is_set():
+            paused.set()
+            assert release.wait(10), "lookup never released"
+        return value
+
+    with patch.object(manager_module, hook, pause_first), _worker(get_memory_manager) as result:
+        try:
+            assert paused.wait(5), "lookup did not reach hook"
+            yield result
+        finally:
+            release.set()
+
+
+def test_a_stale_build_does_not_land_after_a_config_change(catalog):
+    catalog.select("first")
+    manager = get_memory_manager()
+    with _paused_lookup() as result:
+        catalog.select("second")
+    assert result.result() is manager
     assert manager._refreshed == []
     assert manager_module._memory_model_armed_signature is None
 
 
-def test_a_later_lookup_cannot_reopen_the_one_time_rearm(monkeypatch) -> None:
-    """An A -> B -> A catalog sequence must not let a build started under A
-    replace the client a later lookup already installed under B: the first
-    installed extraction model stays until the manager is reset.
-    """
-    import threading
-
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    signature_a = _model_signature("catalog-a")
-    signature_b = _model_signature("catalog-b")
-    _patch_model_set(monkeypatch, signature_a)
+def test_a_later_lookup_cannot_reopen_the_one_time_rearm(monkeypatch, catalog):
+    catalog.select("a")
     manager = get_memory_manager()
-
-    # Make the recording backend track its own state the way DeerMem does:
-    # once a client is installed it no longer needs the host fallback.
     monkeypatch.setattr(type(manager), "needs_host_model", lambda self: not self._refreshed)
-
-    building = threading.Event()
-    release = threading.Event()
-
-    def _slow_build(app_config=None):
-        building.set()
-        assert release.wait(5), "the test never released the builder"
-        return object()
-
-    monkeypatch.setattr(manager_module, "_build_host_llm", _slow_build)
-    results: list = []
-    worker = threading.Thread(target=lambda: results.append(get_memory_manager()))
-    worker.start()
-    try:
-        assert building.wait(5), "the builder never started"
-        # A later lookup arms the same backend under B while A's build is paused.
-        _patch_model_set(monkeypatch, signature_b)
-        monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: "client-b")
+    catalog.build.side_effect = ["client-a", "client-b"]
+    with _paused_lookup() as result:
+        signature_b = catalog.select("b")
         assert get_memory_manager() is manager
         assert manager._refreshed == ["client-b"]
-        # The catalog rolls back to A before the paused build completes.
-        _patch_model_set(monkeypatch, signature_a)
-    finally:
-        release.set()
-        worker.join(10)
-
-    assert results == [manager]
-    assert manager._refreshed == ["client-b"], "the first installed client must win"
+        catalog.select("a")
+    assert result.result() is manager
+    assert manager._refreshed == ["client-b"]
     assert manager_module._memory_model_armed_signature == signature_b
 
 
-def test_two_threads_arm_the_same_model_set_once(monkeypatch) -> None:
-    """Concurrent first lookups may each build a client, but exactly one install
-    lands: the revalidation under the lock skips the duplicate."""
-    import threading
-
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, _model_signature("shared"))
+def test_two_threads_arm_the_same_model_set_once(catalog):
+    catalog.select("shared")
     manager = get_memory_manager()
-
-    rendezvous = threading.Barrier(2, timeout=5)
-
-    def _build(app_config=None):
-        # Both threads are inside the build before either can install.
-        rendezvous.wait()
-        return object()
-
-    monkeypatch.setattr(manager_module, "_build_host_llm", _build)
-    results: list = []
-    workers = [threading.Thread(target=lambda: results.append(get_memory_manager())) for _ in range(2)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join(10)
-
-    assert results == [manager, manager]
-    assert len(manager._refreshed) == 1
+    catalog.build.side_effect = ["slow", "fast"]
+    with _paused_lookup() as result:
+        assert get_memory_manager() is manager
+    assert result.result() is manager
+    assert catalog.build.call_count == 2
+    assert manager._refreshed == ["fast"]
 
 
-def test_a_backend_that_owns_its_model_never_reads_the_merged_config(monkeypatch) -> None:
-    """The re-arm costs nothing when the backend has its own model (an explicit
-    ``memory.backend_config.model`` included): the gate is decided from the
-    backend's state, so the merged config is never read for it."""
-    from deerflow.agents.memory import manager as manager_module
-
-    reads: list[int] = []
-    monkeypatch.setattr(manager_module, "_read_model_set", lambda: reads.append(1) or None)
+def test_a_backend_that_owns_its_model_never_reads_the_merged_config(monkeypatch, catalog):
     monkeypatch.setattr(_HostLlmRecordingBackend, "host_model_present", True)
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-
     manager = get_memory_manager()
     assert get_memory_manager() is manager
-
-    assert reads == []
+    catalog.read.assert_not_called()
     assert manager_module._memory_model_armed_signature == ()
 
 
-def test_a_build_for_a_retired_manager_is_not_published(monkeypatch, model_clock) -> None:
-    """A build that lost a ``reset_memory_manager()`` race must be dropped: the
-    retired backend no longer serves callers, and arming it would close the gate
-    for the manager that replaced it."""
-    import threading
-
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    signature = _model_signature("first")
-    _patch_model_set(monkeypatch, signature)
+def test_a_build_for_a_retired_manager_is_not_published(catalog, model_clock):
+    catalog.select("first")
     manager = get_memory_manager()
-
-    building = threading.Event()
-    release = threading.Event()
-    builds = {"count": 0}
-
-    def _slow_build(app_config=None):
-        builds["count"] += 1
-        if builds["count"] == 1:
-            building.set()
-            assert release.wait(5), "the test never released the builder"
-            return object()
-        # The replacement's own first build still has no client.
-        return None
-
-    monkeypatch.setattr(manager_module, "_build_host_llm", _slow_build)
-    results: list = []
-    worker = threading.Thread(target=lambda: results.append(get_memory_manager()))
-    worker.start()
-    try:
-        assert building.wait(5), "the builder never started"
+    catalog.build.side_effect = ["retired", None, "live"]
+    with _paused_lookup() as result:
         reset_memory_manager()
         replacement = get_memory_manager()
-    finally:
-        release.set()
-        worker.join(10)
-
-    assert results == [replacement]
-    assert manager._refreshed == [], "a retired backend must not be armed"
-    assert manager_module._memory_model_armed_signature is None, "the replacement keeps its gate open"
-
-    # The replacement still arms once a client can be built for it.
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
+    assert result.result() is replacement
+    assert manager._refreshed == []
+    assert manager_module._memory_model_armed_signature is None
     model_clock.return_value += 60
     assert get_memory_manager() is replacement
-    assert replacement._refreshed == [host_llm]
+    assert replacement._refreshed == ["live"]
+    assert catalog.build.call_count == 3
 
 
-def test_an_unreadable_model_set_is_not_reread_inside_the_retry_window(monkeypatch, model_clock) -> None:
-    """Reading the merged config is what fails, so the ``_UNREADABLE`` deadline
-    must be honored before the read: a broken catalog is retried once per window,
-    not on every memory call (each attempt is a failed decrypt plus a traceback)."""
-    from deerflow.agents.memory import manager as manager_module
-
-    reads: list[int] = []
-
-    def _unreadable():
-        reads.append(1)
-        return None
-
-    monkeypatch.setattr(manager_module, "_read_model_set", _unreadable)
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-
+def test_an_unreadable_model_set_is_not_reread_inside_the_retry_window(catalog, model_clock):
+    catalog.read.return_value = None
     manager = get_memory_manager()
     assert get_memory_manager() is manager
     assert get_memory_manager() is manager
-    assert len(reads) == 1
+    catalog.read.assert_called_once()
 
 
-def test_the_client_is_built_from_the_snapshot_that_was_digested(monkeypatch) -> None:
+def test_the_client_is_built_from_the_snapshot_that_was_digested(monkeypatch, recording_backend) -> None:
     """The digest and the client must describe the same catalog.
 
     Reading the config twice lets an edit land in between: a catalog that goes
@@ -847,12 +628,10 @@ def test_the_client_is_built_from_the_snapshot_that_was_digested(monkeypatch) ->
     """
     from types import SimpleNamespace
 
-    from deerflow.agents.memory import manager as manager_module
     from deerflow.config.model_config import ModelConfig
 
     snapshot = SimpleNamespace(models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
     monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: snapshot)
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
 
     handed: list = []
 
@@ -879,7 +658,6 @@ def test_build_host_llm_forwards_the_snapshot_to_the_factory(monkeypatch) -> Non
     A's digest again.
     """
     import deerflow.models as models_module
-    from deerflow.agents.memory import manager as manager_module
 
     seen: list = []
     monkeypatch.setattr(models_module, "create_chat_model", lambda **kwargs: seen.append(kwargs) or object())
@@ -890,14 +668,13 @@ def test_build_host_llm_forwards_the_snapshot_to_the_factory(monkeypatch) -> Non
     assert seen == [{"name": None, "app_config": snapshot}]
 
 
-def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch) -> None:
+def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch, recording_backend) -> None:
     """A read begun before ``reset_memory_manager()`` can fail only after the
     replacement exists. Recording that deadline would make the replacement skip
     an already readable catalog for a full window, so failures are scoped to the
     manager that produced them -- the same identity check the install path has."""
     from types import SimpleNamespace
 
-    from deerflow.agents.memory import manager as manager_module
     from deerflow.config.model_config import ModelConfig
 
     readable = {"value": False}
@@ -908,7 +685,6 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch) -> Non
         return SimpleNamespace(models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
 
     monkeypatch.setattr("deerflow.config.get_app_config", _config)
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
     stale = get_memory_manager()
 
     reset_memory_manager()
@@ -928,90 +704,24 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch) -> Non
     assert replacement._refreshed == [host_llm]
 
 
-def test_a_reset_during_the_judge_refresh_does_not_break_the_re_arm_lookup(monkeypatch) -> None:
-    """A reset that lands between the judge refresh and the re-arm must not
-    hand the lookup a dead backend.
-
-    ``reset_memory_manager()`` clears the singleton *and* re-opens the re-arm
-    gate, so the lookup that was mid-flight finds the gate open and a singleton
-    that no longer exists. Re-reading the global there passed ``None`` as the
-    manager, and the re-arm died on ``None.needs_host_model()``. The lookup
-    keeps its own reference instead and retries with the replacement."""
-    import threading
-
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, _model_signature("first"))
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
-
+def test_a_reset_during_the_judge_refresh_does_not_break_the_re_arm_lookup(catalog):
+    catalog.select("first")
     manager = get_memory_manager()
-
-    parked = threading.Event()
-    release = threading.Event()
-    original = manager_module._refresh_judge_for_reloaded_config
-
-    def _parking_refresh(manager_arg):
-        original(manager_arg)
-        parked.set()
-        assert release.wait(5), "the test never released the lookup"
-
-    monkeypatch.setattr(manager_module, "_refresh_judge_for_reloaded_config", _parking_refresh)
-
-    results: list = []
-    failures: list = []
-
-    def _lookup() -> None:
-        try:
-            results.append(get_memory_manager())
-        except Exception as exc:  # noqa: BLE001 - the assertion reports it
-            failures.append(exc)
-
-    worker = threading.Thread(target=_lookup)
-    worker.start()
-    try:
-        assert parked.wait(5), "the lookup never reached the judge refresh"
-        # Reset on its own thread with a deadline: a retry that parked while
-        # holding ``_manager_lock`` must fail here, not hang the suite.
-        resetter = threading.Thread(target=reset_memory_manager)
-        resetter.start()
-        resetter.join(5)
-        assert not resetter.is_alive(), "reset_memory_manager() blocked on _manager_lock"
-    finally:
-        release.set()
-        worker.join(10)
-
-    assert not failures, f"the lookup died on the cleared singleton: {failures!r}"
-    assert len(results) == 1
-    replacement = results[0]
-    assert replacement is not manager, "a retired backend must not be handed back"
-    assert manager._refreshed == [], "a retired backend must not receive a client"
-    # The replacement is the live backend, so the next lookup arms it.
-    assert get_memory_manager() is replacement, "the lookup must return the live singleton"
-    assert replacement._refreshed == [host_llm]
+    with _paused_lookup("_refresh_judge_for_reloaded_config") as result:
+        with _worker(reset_memory_manager) as reset:
+            reset.result(timeout=5)
+    replacement = result.result()
+    assert replacement is not manager
+    assert manager._refreshed == []
+    assert get_memory_manager() is replacement
+    assert replacement._refreshed == [catalog.build.return_value]
 
 
-def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
-    """Each retry can lose to another reset, so the retry is bounded.
-
-    An unbounded ``while True`` would re-run the judge rebuild and the client
-    build once per reset, on a thread that holds no lock, for as long as the
-    resets keep landing. The lookup stops after its attempts, says so, and
-    serves the current singleton; the next lookup finishes what it lost. The
-    storm replaces the singleton through the globals instead of calling
-    ``reset_memory_manager()`` so that a lock-order regression fails on the
-    retry count instead of deadlocking the lookup thread, and it stops by
-    itself so an unbounded retry cannot spin the suite."""
+def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog, catalog):
     import logging
-    import threading
 
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
-    _patch_model_set(monkeypatch, _model_signature("first"))
-    host_llm = object()
-    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
+    catalog.select("first")
+    host_llm = catalog.build.return_value
     get_memory_manager()
 
     # Twice the budget: every attempt still loses (an unbounded retry would need
@@ -1033,22 +743,13 @@ def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
 
     monkeypatch.setattr(manager_module, "_refresh_judge_for_reloaded_config", _resetting_refresh)
 
-    results: list = []
-    with caplog.at_level(logging.WARNING, logger="deerflow.agents.memory.manager"):
-        worker = threading.Thread(target=lambda: results.append(get_memory_manager()))
-        worker.start()
-        worker.join(10)
-
-    assert not worker.is_alive(), "the lookup never returned"
-    # Exact budget, not "small enough": widening it must be a deliberate edit
-    # here too, or a retry loop that quietly got cheaper to lose a reset to
-    # passes unnoticed. The storm stops only past ``storm_limit``, so an
-    # unbounded retry still terminates and fails this count, not the suite.
+    with caplog.at_level(logging.WARNING, logger="deerflow.agents.memory.manager"), _worker(get_memory_manager) as result:
+        settled = result.result(timeout=5)
     budget = manager_module._LOOKUP_REFRESH_ATTEMPTS
     assert budget == 3, "raise the retry budget deliberately: this test and its storm_limit track it"
     assert len(refreshes) == budget, f"the lookup retried {len(refreshes)} times against a budget of {budget}"
     assert any("kept being reset" in record.getMessage() for record in caplog.records)
-    settled = results[0]
+
     assert settled is manager_module._memory_manager
     # The exhausted path serves what it has: no client, gate still open.
     assert settled._refreshed == []
@@ -1060,26 +761,22 @@ def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
     assert settled._refreshed == [host_llm]
 
 
-def test_unreadable_revalidation_delays_the_next_build(monkeypatch, model_clock) -> None:
-    from deerflow.agents.memory import manager as manager_module
-
-    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
+def test_unreadable_revalidation_delays_the_next_build(catalog, model_clock):
     manager = get_memory_manager()
-    snapshot = (_SNAPSHOT, _model_signature("shared"))
-    read = MagicMock(side_effect=[snapshot, None, snapshot, snapshot])
-    build = MagicMock(return_value=object())
-    monkeypatch.setattr(manager_module, "_read_model_set", read)
-    monkeypatch.setattr(manager_module, "_build_host_llm", build)
-
+    catalog.select("shared")
+    snapshot = catalog.read.return_value
+    catalog.read.side_effect = [snapshot, None, snapshot, snapshot]
     get_memory_manager()
     assert manager._refreshed == []
     model_clock.return_value += 59
     get_memory_manager()
-    assert read.call_count == 2
-    build.assert_called_once_with(_SNAPSHOT)
+    assert catalog.read.call_count == 2
+    catalog.build.assert_called_once_with(_SNAPSHOT)
     model_clock.return_value += 1
     get_memory_manager()
-    assert manager._refreshed == [build.return_value]
+    assert catalog.read.call_count == 4
+    assert catalog.build.call_count == 2
+    assert manager._refreshed == [catalog.build.return_value]
 
 
 @pytest.fixture
@@ -1270,3 +967,35 @@ def test_initial_build_failure_starts_cooldown(memory_catalog, model_clock) -> N
         assert get_memory_manager() is manager
         assert builds.call_count == 3
         assert manager._llm is not None
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_injected_http_client_preserves_extraction(memory_catalog, extraction_requests, position):
+    import httpx
+
+    from deerflow.config.app_config import AppConfig, set_app_config
+
+    models = [dict(name=name, use="langchain_openai:ChatOpenAI", model="gpt-4o-mini", api_key="test", base_url=f"https://{name}.invalid/v1") for name in ("general", "unused")]
+    with httpx.Client() as client:
+        models[position]["http_client"] = client
+        set_app_config(AppConfig(sandbox={"use": "test"}, models=models))
+        manager = get_memory_manager()
+        _queue_extraction(manager)
+        assert extraction_requests == [("general.invalid", "gpt-4o-mini")]
+        assert "User prefers dark mode" in [item["content"] for item in manager.get_memory()["facts"]]
+
+
+def test_opaque_options_use_identity_without_rendering_contents():
+    from deerflow.config.app_config import AppConfig
+
+    class PrivateOption:
+        def __repr__(self):
+            raise AssertionError("provider option must not be rendered")
+
+    def signature(option):
+        model = dict(name="host", use="langchain_openai:ChatOpenAI", model="m", http_client=option)
+        return manager_module._model_set_signature(AppConfig(sandbox={"use": "test"}, models=[model]))
+
+    client = PrivateOption()
+    assert signature(client) == signature(client)
+    assert signature(client) != signature(PrivateOption())

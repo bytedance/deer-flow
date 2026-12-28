@@ -1164,6 +1164,12 @@ def _effective_connection_signature(cfg: Any) -> dict[str, Any]:
     return signature
 
 
+def _opaque_option_identity(value: Any) -> str:
+    """Identify injected clients within this process without rendering their contents."""
+    cls = type(value)
+    return f"{cls.__module__}.{cls.__qualname__}:{id(value)}"
+
+
 def _model_set_signature(app_config: Any) -> tuple[str, ...]:
     """Digest of each merged model entry in ``app_config``.
 
@@ -1176,8 +1182,8 @@ def _model_set_signature(app_config: Any) -> tuple[str, ...]:
     """
     signature = []
     for model in app_config.models:
-        settings = model.model_dump(mode="json", exclude={"display_name", "description", "aliases"})
-        signature.append(hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode("utf-8")).hexdigest())
+        settings = model.model_dump(mode="json", exclude={"display_name", "description", "aliases"}, fallback=_opaque_option_identity)
+        signature.append(hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest())
     return tuple(signature)
 
 
