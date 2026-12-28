@@ -76,7 +76,7 @@ body:
     id: maintenance
     attributes:
       label: Maintainers and support
-      description: List the consenting maintainers' GitHub logins, license and copyright/attribution, and any help needed with repository setup, CI or publishing. If importing code, specify the source commit and subdirectory for review.
+      description: List the consenting maintainers' GitHub logins, license and copyright/attribution, and any help needed with repository setup, CI or publishing. The automated draft proposes Maintain access for the issue author; other logins and roles must be reviewed manually. If importing code, specify the source commit and subdirectory for review.
     validations:
       required: true
 

@@ -19,7 +19,10 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    `extension:provision-approved`. The `extension` label is only for
    classification and is not provisioning approval. The separate approval
    label triggers a draft provisioning PR; its review and merge remain a
-   maintainer decision. Do not add the approval label during routine triage.
+   maintainer decision. The automatic draft uses the GitHub Issue author as
+   the proposed repository maintainer (Maintain access), not the free-text
+   maintainer field. Review and correct the proposed logins, roles and
+   attribution before merging. Do not add the approval label during routine triage.
 5. For organization hosting, after the provisioning PR is merged, Terraform
    creates the repository and
    the seed workflow opens an initialization/import PR. Accept the repository
