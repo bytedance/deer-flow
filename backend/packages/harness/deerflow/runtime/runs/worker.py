@@ -3628,9 +3628,9 @@ class RollbackPoint:
     """Materialized pre-run state used to restore the thread after cancellation.
 
     Raw checkpoint blobs cannot reconstruct Delta-channel messages (their
-    checkpoints omit the materialized value), so rollback preserves those
-    messages plus delta mode's materialized non-message state in addition to
-    the raw pending writes.
+    checkpoints omit the materialized value). Alongside messages and raw
+    pending writes, full mode captures companion fields of pending tool
+    results and delta mode captures all other materialized state.
     """
 
     config: dict[str, Any]
@@ -3970,8 +3970,8 @@ async def _rollback_to_pre_run_checkpoint(
 ) -> bool:
     """Restore the complete pre-run state and report whether it completed.
 
-    Full mode forks the captured pre-run checkpoint and overwrites messages;
-    all other channels inherit from that parent. Delta mode cannot safely fork
+    Full mode forks the pre-run checkpoint and restores messages and pending
+    tool updates. Other channels inherit from the parent. Delta mode cannot safely fork
     once the cancelled path has attached writes to the same parent, so it
     replaces every captured channel on the current head instead. Both writes
     use a state-only mutation graph whose synthetic ``rollback_restore`` node
@@ -4028,7 +4028,10 @@ async def _rollback_to_pre_run_checkpoint(
             **rollback_point.config,
             "configurable": dict(rollback_point.config.get("configurable", {})),
         }
-        replacement_values = {"messages": Overwrite(list(rollback_point.messages))}
+        # The parent blobs predate pending tool writes. Restore their companion
+        # fields alongside the entire pre-run message history.
+        replacement_values = _pending_tool_updates(rollback_point, mutation_graph)
+        replacement_values["messages"] = Overwrite(list(rollback_point.messages))
 
     restore_config["metadata"] = checkpoint_agent_binding_metadata(rollback_point.metadata)
 
