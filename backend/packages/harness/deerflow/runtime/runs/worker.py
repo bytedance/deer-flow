@@ -2247,11 +2247,7 @@ async def run_agent(
         # agent, leaves both untouched — that is a run failure the user
         # can retry, not an interrupt nobody asked for.
         host_task = asyncio.current_task()
-        intentional = (
-            record.abort_event.is_set()
-            or record.coordination_shutdown
-            or (host_task is not None and host_task.cancelling() > 0)
-        )
+        intentional = record.abort_event.is_set() or record.coordination_shutdown or (host_task is not None and host_task.cancelling() > 0)
         if intentional:
             await _finish_cancellation(record.abort_action)
         else:

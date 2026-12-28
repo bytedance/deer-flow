@@ -1335,6 +1335,7 @@ async def test_delivery_event_emitted_when_cancelled_waiting_for_prior_finalizat
     run_manager.update_run_completion = AsyncMock(wraps=run_manager.update_run_completion)
     record = await run_manager.create("thread-1")
     store = MemoryRunEventStore()
+
     async def cancel_waiting(*args, **kwargs):
         record.abort_event.set()
         raise asyncio.CancelledError
