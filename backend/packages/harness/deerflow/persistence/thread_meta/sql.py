@@ -13,7 +13,16 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from deerflow.persistence.coordination.model import CoordinationAssignmentRow
 from deerflow.persistence.json_compat import json_match
-from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, InvalidMetadataFilterError, ThreadMetaStore, _ProjectFilterUnset
+from deerflow.persistence.thread_meta.base import (
+    BUSY_THREAD_STATUSES,
+    PROJECT_FILTER_UNSET,
+    THREAD_ARCHIVED_METADATA_KEY,
+    THREAD_PINNED_METADATA_KEY,
+    THREAD_PROJECT_METADATA_KEY,
+    InvalidMetadataFilterError,
+    ThreadMetaStore,
+    _ProjectFilterUnset,
+)
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
 from deerflow.utils.time import coerce_iso
@@ -242,7 +251,9 @@ class ThreadMetaRepository(ThreadMetaStore):
         )
         if resolved_user_id is not None:
             stmt = stmt.where(ThreadMetaRow.user_id == resolved_user_id)
-        if status:
+        if status == "busy":
+            stmt = stmt.where(ThreadMetaRow.status.in_(BUSY_THREAD_STATUSES))
+        elif status:
             stmt = stmt.where(ThreadMetaRow.status == status)
         if exclude_managed_workers:
             stmt = stmt.where(~ThreadMetaRow.thread_id.in_(select(CoordinationAssignmentRow.thread_id)))
