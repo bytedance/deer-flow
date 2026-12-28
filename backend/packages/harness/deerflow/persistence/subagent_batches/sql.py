@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import case, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -749,19 +749,29 @@ class SubagentBatchRepository:
                 pending_items.exists() & (live_count < SubagentBatchRow.max_live_items),
                 blocked_items.exists(),
             )
-            batches = list(
-                (
-                    await session.execute(
-                        select(SubagentBatchRow)
-                        .where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), or_(expired_items.exists(), SubagentBatchRow.status.in_(("queued", "running")) & advanceable))
-                        .order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
-                        .with_for_update(skip_locked=True)
-                    )
-                ).scalars()
-            )
-            for batch in batches:
-                if len(claimed) >= limit:
+            eligible = or_(expired_items.exists(), SubagentBatchRow.status.in_(("queued", "running")) & advanceable)
+            candidates = select(SubagentBatchRow).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible).order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
+            batches = None
+            if session.get_bind().dialect.name == "postgresql":
+                candidates = candidates.limit(1).with_for_update(skip_locked=True)
+            else:
+                batches = iter((await session.execute(candidates)).scalars())
+
+            cursor = None
+            while len(claimed) < limit:
+                if batches is None:
+                    # Skip locked parents in PostgreSQL. Advance past each
+                    # visited parent, including full or delayed ones, without
+                    # locking unvisited parents.
+                    stmt = candidates
+                    if cursor is not None:
+                        stmt = stmt.where(tuple_(SubagentBatchRow.created_at, SubagentBatchRow.id) > cursor)
+                    batch = await session.scalar(stmt)
+                else:
+                    batch = next(batches, None)
+                if batch is None:
                     break
+                cursor = (batch.created_at, batch.id)
                 runnable_batch = select(SubagentBatchRow.id).where(SubagentBatchRow.id == batch.id, SubagentBatchRow.status.in_(("queued", "running")))
 
                 expired = list(

@@ -120,12 +120,14 @@ def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
     raw = {
         "messages": [],
         "durable_context_snapshot": {"content": "middleware-internal"},
+        "dynamic_context_response_fingerprints": {"resp_1": "digest"},
         "title": "Test",
     }
     result = serialize_channel_values(raw)
     assert result == {"messages": [], "title": "Test"}
     assert serialize(raw, mode="values") == result
     assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
+    assert raw["dynamic_context_response_fingerprints"] == {"resp_1": "digest"}
 
 
 def test_serialize_channel_values_keeps_the_shared_thread_skill_view_out_of_public_values():

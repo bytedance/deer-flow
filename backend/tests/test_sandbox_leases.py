@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -1328,6 +1329,40 @@ async def test_cancelled_async_release_logs_reconciliation_failure(caplog) -> No
 
 
 @pytest.mark.anyio
+async def test_cancelled_async_cancel_logs_provider_failure(caplog, monkeypatch) -> None:
+    provider = _LeaseProvider()
+    manager = SandboxLeaseManager(provider)
+    manager.retain("owner", "shared", thread_id="t", user_id="u")
+    cancel_started = threading.Event()
+    allow_failure = threading.Event()
+
+    def fail_cancel(_owner_id):
+        cancel_started.set()
+        assert allow_failure.wait(5)
+        raise RuntimeError("provider command cancellation failed")
+
+    monkeypatch.setattr(provider.sandbox, "cancel_command_scope", fail_cancel)
+    task = asyncio.create_task(manager.cancel_async("owner"))
+    try:
+        assert await asyncio.to_thread(cancel_started.wait, 5)
+        with caplog.at_level("WARNING", logger="deerflow.sandbox.lease"):
+            task.cancel("original cancellation")
+            await asyncio.sleep(0)
+            task.cancel("repeated cancellation")
+            await asyncio.sleep(0)
+            assert not task.done()
+            allow_failure.set()
+            with pytest.raises(asyncio.CancelledError, match="original cancellation"):
+                await task
+        assert any(record.levelname == "WARNING" and record.exc_info is not None and str(record.exc_info[1]) == "provider command cancellation failed" for record in caplog.records)
+        assert manager.binding_for("owner") == "shared"
+    finally:
+        allow_failure.set()
+        await asyncio.gather(task, return_exceptions=True)
+        manager.close()
+
+
+@pytest.mark.anyio
 async def test_repeated_cancellation_waits_for_async_release_reconciliation() -> None:
     release_started = threading.Event()
     allow_release = threading.Event()
@@ -1363,6 +1398,107 @@ async def test_repeated_cancellation_waits_for_async_release_reconciliation() ->
     finally:
         allow_release.set()
         manager.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["release_async", "cancel_async"])
+async def test_lease_waiter_leaves_default_executor_available(operation, monkeypatch):
+    """The holder needs the default executor before it can drop the scope lock."""
+    loop = asyncio.get_running_loop()
+    run = loop.run_in_executor
+    manager = SandboxLeaseManager(_LeaseProvider())
+    manager.retain("old", "shared", thread_id="t", user_id="u")
+    waiting = asyncio.Event()
+    checkout = manager._serializer._checkout
+
+    def observe_checkout(key):
+        entry = checkout(key)
+        loop.call_soon_threadsafe(waiting.set)
+        return entry
+
+    waiter = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(loop, "run_in_executor", lambda executor, fn, *args: run(pool if executor is None else executor, fn, *args))
+        try:
+            async with manager._serializer.hold_async(("u", "t")):
+                monkeypatch.setattr(manager._serializer, "_checkout", observe_checkout)
+                waiter = asyncio.create_task(getattr(manager, operation)("old"))
+                await asyncio.wait_for(waiting.wait(), timeout=3)
+                await asyncio.wait_for(asyncio.to_thread(lambda: None), timeout=3)
+                assert not waiter.done()
+        finally:
+            try:
+                if waiter is not None:
+                    await asyncio.wait_for(waiter, timeout=5)
+                if operation == "cancel_async":
+                    assert manager.binding_for("old") == "shared"
+                    manager.release("old")
+                assert manager.binding_for("old") is None
+            finally:
+                manager.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["release_async", "cancel_async"])
+@pytest.mark.parametrize("workers", [1, 4])
+async def test_lease_cleanup_completes_with_write_checks_queued_ahead(operation, workers, monkeypatch):
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    manager = SandboxLeaseManager(_LeaseProvider())
+    manager.retain("old", "shared", thread_id="t", user_id="u")
+    allow_writes = threading.Event()
+    cleanup_submitted = asyncio.Event()
+    default_cleanup = []
+    checked = set()
+
+    def read_content(runtime, path):
+        ref = manager.acquire_ref(runtime.owner, "t", user_id="u")
+        checked.add(runtime.owner)
+        return ref.sandbox.read_file(path)
+
+    middleware = ReadBeforeWriteMiddleware(content_reader=read_content)
+    tasks = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+
+        def observe_cleanup(executor, fn, *args):
+            future = submit(pool if executor is None else executor, fn, *args)
+            if executor is None:
+                default_cleanup.append(future)
+            cleanup_submitted.set()
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", observe_cleanup)
+        try:
+            tasks.extend(submit(pool, allow_writes.wait, 10) for _ in range(workers))
+            for i in range(workers):
+                request = ToolCallRequest(
+                    tool_call={"name": "write_file", "args": {"path": "/mnt/user-data/workspace/file.txt"}, "id": f"write-{i}"},
+                    tool=None,
+                    state={"messages": []},
+                    runtime=SimpleNamespace(context={}, owner=f"writer-{i}"),
+                )
+                tasks.append(submit(pool, middleware._check_write_gate, request))
+            tasks.append(asyncio.create_task(getattr(manager, operation)("old")))
+
+            await asyncio.wait_for(cleanup_submitted.wait(), 5)
+            allow_writes.set()
+            _, pending = await asyncio.wait(tasks, timeout=3)
+            assert not pending, "cleanup and the earlier same-scope write checks must all complete"
+            await asyncio.gather(*tasks)
+            assert checked == {f"writer-{i}" for i in range(workers)}
+            assert manager.binding_for("old") == (None if operation == "release_async" else "shared")
+        finally:
+            allow_writes.set()
+            # The old implementation queues cleanup behind the blocked writes.
+            # Cancel that queued submission after a failed assertion to drop the lock.
+            for future in default_cleanup:
+                future.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            manager.close()
 
 
 def test_new_acquire_waits_until_last_release_transition_finishes() -> None:
