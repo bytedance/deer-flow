@@ -14,10 +14,12 @@ import { isStaticWebsiteOnly } from "@/core/static-mode";
 import type { NavLayout } from "./nav-layout";
 import {
   holdUnknownAuthNavLayout,
+  isUnknownAuthNavLayoutHeld,
   releaseUnknownAuthNavLayout,
   releaseUnknownAuthNavLayoutAfterUnmount,
   resetNavLayoutCookie,
-  takeUnknownAuthNavLayoutEdit,
+  resolveUnknownAuthNavLayoutEdit,
+  takeUnknownAuthNavLayoutEntry,
 } from "./store";
 import { startUserPreferences } from "./user-preferences";
 
@@ -52,7 +54,9 @@ export function UserPreferencesBoundary({
   const authUnknown = authKnown === false;
   const resolvedOwner = authUnknown ? previousOwner.current : owner;
   const wasAuthUnknown = useRef(authUnknown);
-  const pendingUnknownEdit = useRef<NavLayout | undefined>(undefined);
+  const pendingUnknownEdit = useRef<
+    { layout: NavLayout; fresh: boolean } | undefined
+  >(undefined);
   const initialAuthUnknown = useRef(authUnknown).current;
   const [, setHoldReady] = useState(0);
   // Before the sidebar subscribes, hold the server-painted account layout
@@ -75,18 +79,28 @@ export function UserPreferencesBoundary({
     const unknown = authUnknown;
     const wasUnknown = wasAuthUnknown.current;
     wasAuthUnknown.current = unknown;
-    if (wasUnknown && !unknown) {
-      const edited = takeUnknownAuthNavLayoutEdit(resolvedOwner === undefined);
+    if (wasUnknown && !unknown && isUnknownAuthNavLayoutHeld()) {
       if (resolvedOwner === undefined) {
+        const entry = takeUnknownAuthNavLayoutEntry(true);
         // Unknown auth with no known owner resolving to a confirmed logout:
         // keep an edit that cannot reach the account on this device and drop
         // any account layout the server painted from a stale cookie.
         leftOwner.current = true;
-        releaseUnknownAuthNavLayout(edited);
-        resetNavLayoutCookie();
+        releaseUnknownAuthNavLayout(entry?.layout);
+        resetNavLayoutCookie(entry?.owner ?? undefined);
       } else {
-        pendingUnknownEdit.current = edited;
-        releaseUnknownAuthNavLayout();
+        const handoff = resolveUnknownAuthNavLayoutEdit(resolvedOwner);
+        if (handoff.sessionChanged) {
+          leftOwner.current = true;
+          pendingUnknownEdit.current = undefined;
+          releaseUnknownAuthNavLayout(handoff.localEdit);
+        } else {
+          pendingUnknownEdit.current =
+            handoff.accountEdit !== undefined
+              ? { layout: handoff.accountEdit, fresh: handoff.fresh }
+              : undefined;
+          releaseUnknownAuthNavLayout();
+        }
       }
     }
   }, [authUnknown, resolvedOwner]);
@@ -108,6 +122,19 @@ export function UserPreferencesBoundary({
     } else if (firstOwner.current !== resolvedOwner) {
       sawOtherOwner.current = true;
     }
+    let pendingEdit = pendingUnknownEdit.current;
+    pendingUnknownEdit.current = undefined;
+    if (resolvedOwner && !pendingEdit) {
+      const handoff = resolveUnknownAuthNavLayoutEdit(resolvedOwner);
+      if (handoff.sessionChanged) {
+        leftOwner.current = true;
+        if (handoff.localEdit) {
+          releaseUnknownAuthNavLayout(handoff.localEdit);
+        }
+      } else if (handoff.accountEdit !== undefined) {
+        pendingEdit = { layout: handoff.accountEdit, fresh: handoff.fresh };
+      }
+    }
     const seed =
       resolvedOwner &&
       resolvedOwner === firstOwner.current &&
@@ -119,17 +146,17 @@ export function UserPreferencesBoundary({
       ? startUserPreferences(
           resolvedOwner,
           seed,
-          pendingUnknownEdit.current ?? takeUnknownAuthNavLayoutEdit(),
+          pendingEdit?.layout,
+          pendingEdit?.fresh ?? false,
         )
       : undefined;
-    pendingUnknownEdit.current = undefined;
     if (!resolvedOwner && !authUnknown) {
       // A pending edit from an outage in this tab that reloaded into a
       // confirmed logout cannot reach an account, so keep it on the device.
-      const persistedEdit = takeUnknownAuthNavLayoutEdit(true);
-      if (persistedEdit) {
-        releaseUnknownAuthNavLayout(persistedEdit);
-        resetNavLayoutCookie();
+      const entry = takeUnknownAuthNavLayoutEntry(true);
+      if (entry) {
+        releaseUnknownAuthNavLayout(entry.layout);
+        resetNavLayoutCookie(entry.owner ?? undefined);
       }
     }
     setActiveOwner(resolvedOwner);

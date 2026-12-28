@@ -82,6 +82,31 @@ describe("account preference synchronization", () => {
     expect(state.pending()).toEqual({});
   });
 
+  it("passes acknowledged fields to saveConfirmed so unrelated cache fields survive", async () => {
+    const saved: { value: Preferences; sent?: Preferences }[] = [];
+    const sync = new PreferencesSync(
+      {
+        read: async () => ({ notification_enabled: true, mode: "flash" }),
+        patch: async () => undefined,
+        apply: () => undefined,
+        savePending: () => undefined,
+        saveConfirmed: (value, sent) => {
+          saved.push(sent === undefined ? { value } : { value, sent });
+        },
+      },
+      {},
+      { mode: "pro" },
+    );
+    await sync.flush();
+    expect(saved).toEqual([
+      { value: { notification_enabled: true, mode: "flash" } },
+      {
+        value: { notification_enabled: true, mode: "pro" },
+        sent: { mode: "pro" },
+      },
+    ]);
+  });
+
   it("ignores a late read after stopping an account", async () => {
     const read = deferred<Preferences>();
     const state = setup(

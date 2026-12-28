@@ -28,6 +28,7 @@ import {
   subscribe,
   updateLocalSettings,
 } from "@/core/settings/store";
+import { startUserPreferences } from "@/core/settings/user-preferences";
 import { UserPreferencesBoundary } from "@/core/settings/user-preferences-boundary";
 
 const mocks = rs.hoisted(() => ({
@@ -102,6 +103,50 @@ function overrideLocalStorageSetItem(
   });
   return () => {
     Object.defineProperty(window.localStorage, "setItem", {
+      configurable: true,
+      writable: true,
+      value: original,
+    });
+  };
+}
+
+function overrideLocalStorageRemoveItem(
+  write: (original: (key: string) => void, key: string) => void,
+) {
+  const original = window.localStorage.removeItem.bind(window.localStorage);
+  Object.defineProperty(window.localStorage, "removeItem", {
+    configurable: true,
+    writable: true,
+    value(key: string) {
+      write(original, key);
+    },
+  });
+  return () => {
+    Object.defineProperty(window.localStorage, "removeItem", {
+      configurable: true,
+      writable: true,
+      value: original,
+    });
+  };
+}
+
+function overrideSessionStorageSetItem(
+  write: (
+    original: (key: string, value: string) => void,
+    key: string,
+    value: string,
+  ) => void,
+) {
+  const original = window.sessionStorage.setItem.bind(window.sessionStorage);
+  Object.defineProperty(window.sessionStorage, "setItem", {
+    configurable: true,
+    writable: true,
+    value(key: string, value: string) {
+      write(original, key, value);
+    },
+  });
+  return () => {
+    Object.defineProperty(window.sessionStorage, "setItem", {
       configurable: true,
       writable: true,
       value: original,
@@ -1261,6 +1306,193 @@ describe("account sidebar layout", () => {
     unsubscribe();
   });
 
+  it("refreshes the retained account cookie when a sibling tab updates the same account cache after unmount", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    mocks.fetch.mockImplementation(async () =>
+      Response.json({ nav_layout: CUSTOM_LAYOUT }),
+    );
+    const view = render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(CUSTOM_LAYOUT);
+    view.unmount();
+
+    // Tab B (same account) saves layout B and updates the confirmed cache and cookie.
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    // Tab B then changes an unrelated device setting, triggering a shared storage event.
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+
+    // If Tab B later stores a future-version layout and cookie, an unrelated
+    // device write must not replace that unreadable mirror with a stale v1 layout.
+    const futureRaw = encodeURIComponent(
+      JSON.stringify({ version: 2, primary: ["chats"], more: [] }),
+    );
+    const futureCache = JSON.stringify({ mode: "pro" });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", futureCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${futureRaw}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: futureCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "flat",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(rawCookieValue()).toBe(futureRaw);
+  });
+
+  it("refreshes the retained cookie when a mounted tab receives a cache update and unmounts before GET settles", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    let getCount = 0;
+    let releaseSecondGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return Response.json({ nav_layout: CUSTOM_LAYOUT });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseSecondGet = resolve;
+      });
+    });
+    const view = render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(CUSTOM_LAYOUT);
+
+    // Tab B saves layout B and broadcasts the v2 cache update while Tab A is mounted.
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+
+    // Tab A leaves the workspace before its second GET resolves.
+    view.unmount();
+
+    // Tab B then changes an unrelated device setting; Tab A must not restore layout A.
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    releaseSecondGet(Response.json({ nav_layout: EDITED_LAYOUT }));
+  });
+
+  it("refreshes a held cookie after unmounting from unknown auth when the same account updates its cache", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT);
+    view.unmount();
+
+    // Tab B (Alice) saves layout B and broadcasts the v2 cache update.
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    // Tab B then changes an unrelated device setting.
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+  });
+
   it("resumes cookie mirroring when the same account signs back in from another tab", async () => {
     localStorage.setItem(
       LOCAL_SETTINGS_KEY,
@@ -1877,6 +2109,49 @@ describe("account sidebar layout", () => {
     ).toBeNull();
   });
 
+  it("replays a persisted unknown-auth edit once under StrictMode on an initially known load", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(EDITED_LAYOUT),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout.owner",
+      "alice",
+    );
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: null });
+    });
+    render(
+      <StrictMode>
+        <Workspace initialNavLayout={EDITED_LAYOUT} />
+      </StrictMode>,
+    );
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: EDITED_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(getLocalSettings().navLayout).toEqual(OTHER_LAYOUT);
+    expect(
+      localStorage.getItem("deerflow.preferences.alice.pending.nav-layout"),
+    ).toBeNull();
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+  });
+
   it("replays an unknown-auth edit after a hard reload during the outage", async () => {
     localStorage.setItem(
       LOCAL_SETTINGS_KEY,
@@ -2274,17 +2549,391 @@ describe("account sidebar layout", () => {
       LOCAL_SETTINGS_KEY,
       JSON.stringify({ navLayout: OTHER_LAYOUT }),
     );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
     document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
     mocks.authKnown = false;
     mocks.user = null as unknown as { id: string };
     const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
-    // Unknown auth is not a confirmed logout: the painted cookie stays.
+    // Unknown auth is not a confirmed logout: the painted cookie and marker stay.
     expect(rawCookieValue()).toBe(encodeNavLayoutCookie(CUSTOM_LAYOUT));
+    expect(localStorage.getItem("deerflow.settings.account-session")).toBe(
+      "alice",
+    );
     expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT);
     mocks.authKnown = true;
     view.rerender(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
     expect(cookieLayout()).toEqual(OTHER_LAYOUT);
+    expect(
+      localStorage.getItem("deerflow.settings.account-session"),
+    ).toBeNull();
     expect(getBaseSettingsSnapshot().navLayout).toEqual(OTHER_LAYOUT);
+  });
+
+  it("keeps another tab's new session cookie when unknown auth resolves to logout after a session switch", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+
+    // Another tab signs Alice out and signs Bob in during the outage.
+    act(() => {
+      localStorage.setItem("deerflow.settings.account-session", "bob");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: "bob",
+          storageArea: localStorage,
+        }),
+      );
+    });
+
+    mocks.authKnown = true;
+    view.rerender(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    expect(localStorage.getItem("deerflow.settings.account-session")).toBe(
+      "bob",
+    );
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+  });
+
+  it("keeps an outage edit local instead of overwriting another account after a session switch", async () => {
+    const bobLayout = {
+      version: 1 as const,
+      primary: ["chats"],
+      more: ["agents"],
+    };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT);
+
+    // Another tab signs Alice out and signs Bob in.
+    act(() => {
+      localStorage.removeItem("deerflow.settings.account-session");
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: null,
+          storageArea: localStorage,
+        }),
+      );
+      localStorage.setItem("deerflow.settings.account-session", "bob");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(bobLayout)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: "bob",
+          storageArea: localStorage,
+        }),
+      );
+    });
+
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).get("X-Expected-User-Id")).toBe("bob");
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: bobLayout });
+    });
+
+    // This tab recovers as Bob: Bob's GET wins and Alice's edit is kept local.
+    mocks.authKnown = true;
+    mocks.user = { id: "bob" };
+    view.rerender(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout),
+    );
+    expect(patches).toEqual([]);
+    expect(cookieLayout()).toEqual(bobLayout);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+    expect(
+      localStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+  });
+
+  it.each(["session", "durable"] as const)(
+    "keeps a persisted %s outage edit local when a reload recovers under another account",
+    async (copyKind) => {
+      const bobLayout = {
+        version: 1 as const,
+        primary: ["chats"],
+        more: ["agents"],
+      };
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({ navLayout: OTHER_LAYOUT }),
+      );
+      localStorage.setItem("deerflow.settings.account-session", "alice");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+      mocks.authKnown = false;
+      mocks.user = null as unknown as { id: string };
+
+      const first = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+      act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+      first.unmount();
+      if (copyKind === "durable") {
+        sessionStorage.clear();
+      }
+      localStorage.setItem("deerflow.settings.account-session", "bob");
+
+      const patches: unknown[] = [];
+      mocks.fetch.mockImplementation(
+        async (_url: string, init: RequestInit) => {
+          expect(new Headers(init.headers).get("X-Expected-User-Id")).toBe(
+            "bob",
+          );
+          if (init.method === "PATCH") {
+            patches.push(JSON.parse(init.body as string));
+            return new Response(null, { status: 204 });
+          }
+          return Response.json({ nav_layout: bobLayout });
+        },
+      );
+
+      mocks.authKnown = true;
+      mocks.user = { id: "bob" };
+      render(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+      await waitFor(() =>
+        expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout),
+      );
+      expect(patches).toEqual([]);
+      expect(cookieLayout()).toEqual(bobLayout);
+      expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+      expect(
+        sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+      ).toBeNull();
+      expect(
+        localStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+      ).toBeNull();
+    },
+  );
+
+  it("restores signed-out cookie mirroring when another tab signs out during unknown auth", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+
+    // Tab 2 signs Alice out and clears the shared account-session marker.
+    act(() => {
+      localStorage.removeItem("deerflow.settings.account-session");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: null,
+          storageArea: localStorage,
+        }),
+      );
+    });
+
+    // Tab 1 confirms logout: the outage edit is committed locally and mirrored
+    // to the cookie, and subsequent signed-out edits keep mirroring normally.
+    mocks.authKnown = true;
+    view.rerender(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+
+    act(() => updateLocalSettings("navLayout", CUSTOM_LAYOUT));
+    expect(getLocalSettings().navLayout).toEqual(CUSTOM_LAYOUT);
+    expect(cookieLayout()).toEqual(CUSTOM_LAYOUT);
+  });
+
+  it("does not restore another account's outage edit when reloading during unknown auth", async () => {
+    const bobLayout = {
+      version: 1 as const,
+      primary: ["chats"],
+      more: ["agents"],
+    };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const first = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    first.unmount();
+
+    // Another tab switches the browser to Bob while this tab reloads still in unknown auth.
+    localStorage.setItem("deerflow.settings.account-session", "bob");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(bobLayout)}; path=/`;
+
+    const reloaded = render(<Workspace initialNavLayout={bobLayout} />);
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout);
+    expect(cookieLayout()).toEqual(bobLayout);
+
+    // An unrelated shared device settings event must not resurrect Alice's edit into Bob's cookie.
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout);
+    expect(cookieLayout()).toEqual(bobLayout);
+
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: bobLayout });
+    });
+    mocks.authKnown = true;
+    mocks.user = { id: "bob" };
+    reloaded.rerender(<Workspace initialNavLayout={bobLayout} />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout),
+    );
+    expect(patches).toEqual([]);
+    expect(cookieLayout()).toEqual(bobLayout);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+  });
+
+  it("clears the previous account session marker when a reload with a persisted outage edit lands on logout", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const first = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    first.unmount();
+
+    // Simulate a hard reload landing directly on confirmed logout.
+    mocks.authKnown = true;
+    mocks.user = null as unknown as { id: string };
+    render(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(
+      localStorage.getItem("deerflow.settings.account-session"),
+    ).toBeNull();
+  });
+
+  it("does not leave an ownerless durable outage edit when localStorage hits quota mid-write", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    const restoreSetItem = overrideLocalStorageSetItem(
+      (original, key, value) => {
+        if (key === "deerflow.preferences.unknown-auth.nav-layout") {
+          throw new DOMException("quota", "QuotaExceededError");
+        }
+        original(key, value);
+      },
+    );
+    try {
+      act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    } finally {
+      restoreSetItem();
+    }
+    expect(
+      localStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+    expect(
+      localStorage.getItem(
+        "deerflow.preferences.unknown-auth.nav-layout.owner",
+      ),
+    ).toBeNull();
+    view.unmount();
+  });
+
+  it("keeps a legacy ownerless outage edit local when unknown auth resolves under another account", async () => {
+    const bobLayout = {
+      version: 1 as const,
+      primary: ["chats"],
+      more: ["agents"],
+    };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(EDITED_LAYOUT),
+    );
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const view = render(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT);
+
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: bobLayout });
+    });
+
+    // Auth resolves as Bob without a prior storage event: do not push to Bob
+    // and do not drop the legacy edit; keep it in device storage.
+    mocks.authKnown = true;
+    mocks.user = { id: "bob" };
+    view.rerender(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout),
+    );
+    expect(patches).toEqual([]);
+    expect(cookieLayout()).toEqual(bobLayout);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
   });
 
   it("does not reuse a pre-logout server layout for a later owner", async () => {
@@ -2431,6 +3080,96 @@ describe("account sidebar layout", () => {
     expect(
       localStorage.getItem("deerflow.preferences.alice.pending.nav-layout"),
     ).toBeNull();
+  });
+
+  it("preserves a sibling tab's newer durable pending layout across unrelated edits", async () => {
+    const durableKey = "deerflow.preferences.alice.pending.nav-layout";
+    let releaseGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseGet = resolve;
+        }),
+    );
+    const view = render(<Workspace />);
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
+
+    // Tab A saves layout A while its initial GET is still pending.
+    act(() => updateLocalSettings("navLayout", CUSTOM_LAYOUT));
+    expect(JSON.parse(localStorage.getItem(durableKey) ?? "{}")).toEqual({
+      nav_layout: CUSTOM_LAYOUT,
+    });
+
+    // Tab B saves newer layout B into the shared durable slot and closes.
+    localStorage.setItem(
+      durableKey,
+      JSON.stringify({ nav_layout: EDITED_LAYOUT }),
+    );
+
+    // Tab A toggles notifications: rewriting its session outbox must not
+    // overwrite Tab B's newer durable layout with Tab A's older layout A.
+    act(() => updateLocalSettings("notification", { enabled: false }));
+    expect(JSON.parse(localStorage.getItem(durableKey) ?? "{}")).toEqual({
+      nav_layout: EDITED_LAYOUT,
+    });
+    view.unmount();
+
+    // Closing Tab A clears session storage; reopening must replay layout B.
+    sessionStorage.clear();
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: null });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: EDITED_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    expect(localStorage.getItem(durableKey)).toBeNull();
+    releaseGet(Response.json({ nav_layout: null }));
+  });
+
+  it("replays a newer durable pending layout instead of a stale session outbox", async () => {
+    const durableKey = "deerflow.preferences.alice.pending.nav-layout";
+    const patches: unknown[] = [];
+    sessionStorage.setItem(
+      "deerflow.preferences.alice.pending",
+      JSON.stringify({ nav_layout: CUSTOM_LAYOUT }),
+    );
+    localStorage.setItem(
+      durableKey,
+      JSON.stringify({ nav_layout: EDITED_LAYOUT }),
+    );
+    let releaseGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseGet = resolve;
+      });
+    });
+    render(<Workspace />);
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(localStorage.getItem(durableKey) ?? "{}")).toEqual({
+      nav_layout: EDITED_LAYOUT,
+    });
+    releaseGet(Response.json({ nav_layout: null }));
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: EDITED_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(localStorage.getItem(durableKey)).toBeNull();
   });
 
   it.each([
@@ -2761,6 +3500,1095 @@ describe("account sidebar layout", () => {
     });
     expect(getBaseSettingsSnapshot().navLayout).toEqual(accountLayout);
     expect(cookieLayout()).toEqual(accountLayout);
+  });
+
+  it("keeps the new account's readable cookie when an outage edit stays local during a session switch", async () => {
+    const bobLayout = {
+      version: 1 as const,
+      primary: ["chats"],
+      more: ["agents"],
+    };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+
+    // Another tab switches the browser from Alice to Bob and paints Bob's layout.
+    act(() => {
+      localStorage.setItem("deerflow.settings.account-session", "bob");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(bobLayout)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: "bob",
+          storageArea: localStorage,
+        }),
+      );
+    });
+
+    let releaseGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseGet = resolve;
+        }),
+    );
+    mocks.authKnown = true;
+    mocks.user = { id: "bob" };
+    view.rerender(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
+
+    // Before Bob's GET resolves, Alice's local edit must not replace Bob's
+    // readable server-painted cookie.
+    expect(cookieLayout()).toEqual(bobLayout);
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+
+    releaseGet(Response.json({ nav_layout: bobLayout }));
+    await waitFor(() => expect(cookieLayout()).toEqual(bobLayout));
+  });
+
+  it("does not carry a transient unknown-auth recovery edit to a later account", async () => {
+    const bobLayout = {
+      version: 1 as const,
+      primary: ["chats"],
+      more: ["agents"],
+    };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    mocks.fetch.mockImplementation(async () =>
+      Response.json({ nav_layout: CUSTOM_LAYOUT }),
+    );
+    const view = render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+
+    // A transient auth refresh failure keeps the Alice workspace mounted.
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+    view.rerender(<Workspace />);
+
+    // A persisted edit appears during the transient failure, then auth recovers
+    // to the same owner. Recovery must not leave it queued for a later owner.
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(EDITED_LAYOUT),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout.owner",
+      "alice",
+    );
+    mocks.authKnown = true;
+    mocks.user = { id: "alice" };
+    view.rerender(<Workspace />);
+
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).get("X-Expected-User-Id")).toBe("bob");
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: bobLayout });
+    });
+    mocks.user = { id: "bob" };
+    view.rerender(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout),
+    );
+    expect(patches).toEqual([]);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+  });
+
+  it.each(["session", "durable"] as const)(
+    "keeps a legacy ownerless %s outage edit local when a fresh reload signs in as another account",
+    async (copyKind) => {
+      const bobLayout = {
+        version: 1 as const,
+        primary: ["chats"],
+        more: ["agents"],
+      };
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({ navLayout: OTHER_LAYOUT }),
+      );
+      localStorage.setItem("deerflow.settings.account-session", "alice");
+      if (copyKind === "session") {
+        sessionStorage.setItem(
+          "deerflow.preferences.unknown-auth.nav-layout",
+          JSON.stringify(EDITED_LAYOUT),
+        );
+      } else {
+        localStorage.setItem(
+          "deerflow.preferences.unknown-auth.nav-layout",
+          JSON.stringify(EDITED_LAYOUT),
+        );
+      }
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+
+      const patches: unknown[] = [];
+      mocks.fetch.mockImplementation(
+        async (_url: string, init: RequestInit) => {
+          expect(new Headers(init.headers).get("X-Expected-User-Id")).toBe(
+            "bob",
+          );
+          if (init.method === "PATCH") {
+            patches.push(JSON.parse(init.body as string));
+            return new Response(null, { status: 204 });
+          }
+          return Response.json({ nav_layout: bobLayout });
+        },
+      );
+      mocks.authKnown = true;
+      mocks.user = { id: "bob" };
+      render(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+      await waitFor(() =>
+        expect(getBaseSettingsSnapshot().navLayout).toEqual(bobLayout),
+      );
+      expect(patches).toEqual([]);
+      expect(cookieLayout()).toEqual(bobLayout);
+      expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
+    },
+  );
+
+  it("does not adopt a legacy session outage edit whose cookie was replaced", async () => {
+    const bobLayout = {
+      version: 1 as const,
+      primary: ["chats"],
+      more: ["agents"],
+    };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(EDITED_LAYOUT),
+    );
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(bobLayout)}; path=/`;
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: CUSTOM_LAYOUT });
+    });
+    mocks.authKnown = true;
+    mocks.user = { id: "alice" };
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    expect(patches).toEqual([]);
+    expect(getLocalSettings().navLayout).toEqual(OTHER_LAYOUT);
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+  });
+
+  it("adopts a legacy ownerless outage edit on a fresh load into the same account", async () => {
+    const patches: unknown[] = [];
+    let server: Record<string, unknown> = { nav_layout: null };
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(EDITED_LAYOUT),
+    );
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        const patch = JSON.parse(init.body as string) as Record<
+          string,
+          unknown
+        >;
+        patches.push(patch);
+        server = { ...server, ...patch };
+        return new Response(null, { status: 204 });
+      }
+      return Response.json(server);
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: EDITED_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(getLocalSettings().navLayout).toEqual(OTHER_LAYOUT);
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+  });
+
+  it("prefers the account read over a sibling cache broadcast that arrived before it settled", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    let getCount = 0;
+    let releaseSecondGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return Response.json({ nav_layout: CUSTOM_LAYOUT });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseSecondGet = resolve;
+      });
+    });
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+
+    // The account read settles on the same layout as the current base, so the
+    // earlier sibling broadcast must not survive to override the retained
+    // mirror after unmount.
+    releaseSecondGet(Response.json({ nav_layout: CUSTOM_LAYOUT }));
+    await waitFor(() => expect(cookieLayout()).toEqual(CUSTOM_LAYOUT));
+    view.unmount();
+
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(CUSTOM_LAYOUT);
+  });
+
+  it("keeps a pending local layout mirror when a sibling updates the account cache before unmount", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    let releasePatch!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        return new Promise<Response>((resolve) => {
+          releasePatch = resolve;
+        });
+      }
+      return Response.json({ nav_layout: null });
+    });
+    const view = render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(
+        createDefaultNavLayout(),
+      ),
+    );
+    act(() => updateLocalSettings("navLayout", CUSTOM_LAYOUT));
+    await waitFor(() => expect(releasePatch).toBeDefined());
+
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    view.unmount();
+
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(CUSTOM_LAYOUT);
+    releasePatch(new Response(null, { status: 204 }));
+  });
+
+  it("replays a sibling's durable pending layout instead of a persisted unknown-auth edit", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    const durableKey = "deerflow.preferences.alice.pending.nav-layout";
+    const patches: unknown[] = [];
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(CUSTOM_LAYOUT),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout.owner",
+      "alice",
+    );
+    localStorage.setItem(
+      durableKey,
+      JSON.stringify({ nav_layout: EDITED_LAYOUT }),
+    );
+    let releaseGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseGet = resolve;
+      });
+    });
+    render(<Workspace />);
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(localStorage.getItem(durableKey) ?? "{}")).toEqual({
+      nav_layout: EDITED_LAYOUT,
+    });
+    releaseGet(Response.json({ nav_layout: null }));
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: EDITED_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(getLocalSettings().navLayout).toEqual(OTHER_LAYOUT);
+    expect(localStorage.getItem(durableKey)).toBeNull();
+  });
+
+  it("clears a stale sessionStorage unknown-auth pair when its owner write fails", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(CUSTOM_LAYOUT),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout.owner",
+      "alice",
+    );
+
+    const restoreSetItem = overrideSessionStorageSetItem(
+      (original, key, value) => {
+        if (key === "deerflow.preferences.unknown-auth.nav-layout.owner") {
+          throw new DOMException("quota", "QuotaExceededError");
+        }
+        original(key, value);
+      },
+    );
+    try {
+      act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    } finally {
+      restoreSetItem();
+    }
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+    expect(
+      sessionStorage.getItem(
+        "deerflow.preferences.unknown-auth.nav-layout.owner",
+      ),
+    ).toBeNull();
+    view.unmount();
+  });
+
+  it("refreshes a markerless held cookie after unmount when the same account cache updates", () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT);
+    view.unmount();
+
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+  });
+
+  it("lets a fresh outage edit replace a sibling's durable pending layout", async () => {
+    const durableKey = "deerflow.preferences.alice.pending.nav-layout";
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem(
+      durableKey,
+      JSON.stringify({ nav_layout: CUSTOM_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+    let releaseGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        return new Response(null, { status: 204 });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseGet = resolve;
+      });
+    });
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    mocks.authKnown = true;
+    mocks.user = { id: "alice" };
+    view.rerender(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+    await waitFor(() => expect(releaseGet).toBeDefined());
+    // A fresh edit from this hold must replace the older sibling durable slot.
+    expect(JSON.parse(localStorage.getItem(durableKey) ?? "{}")).toEqual({
+      nav_layout: EDITED_LAYOUT,
+    });
+    view.unmount();
+    releaseGet(Response.json({ nav_layout: null }));
+  });
+
+  it("keeps an in-flight sibling layout through an unrelated PATCH acknowledgement", async () => {
+    let getCount = 0;
+    let releasePatch!: (response: Response) => void;
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        const patch = JSON.parse(init.body as string);
+        patches.push(patch);
+        return new Promise<Response>((resolve) => {
+          releasePatch = resolve;
+        });
+      }
+      getCount += 1;
+      if (getCount <= 2) {
+        return Response.json({
+          nav_layout: null,
+          notification_enabled: true,
+        });
+      }
+      return Response.json({
+        nav_layout: EDITED_LAYOUT,
+        notification_enabled: false,
+      });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(
+        createDefaultNavLayout(),
+      ),
+    );
+    act(() => updateLocalSettings("notification", { enabled: false }));
+    await waitFor(() => expect(releasePatch).toBeDefined());
+    const updatedCache = JSON.stringify({
+      nav_layout: EDITED_LAYOUT,
+      notification_enabled: true,
+    });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    releasePatch(new Response(null, { status: 204 }));
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().notification.enabled).toBe(false),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    await waitFor(() => expect(getCount).toBeGreaterThanOrEqual(3));
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    const cached = JSON.parse(
+      localStorage.getItem("deerflow.preferences.v2.alice") ?? "{}",
+    ) as Record<string, unknown>;
+    expect(cached.nav_layout).toEqual(EDITED_LAYOUT);
+    expect(cached.notification_enabled).toBe(false);
+  });
+
+  it("keeps a sibling layout through repeated non-layout edits before the follow-up GET settles", async () => {
+    let getCount = 0;
+    let releasePatch!: (response: Response) => void;
+    let releaseThirdGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        const patch = JSON.parse(init.body as string) as Record<
+          string,
+          unknown
+        >;
+        if (Object.hasOwn(patch, "notification_enabled")) {
+          return new Promise<Response>((resolve) => {
+            releasePatch = resolve;
+          });
+        }
+        return new Response(null, { status: 204 });
+      }
+      getCount += 1;
+      if (getCount <= 2) {
+        return Response.json({
+          nav_layout: null,
+          notification_enabled: true,
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseThirdGet = resolve;
+      });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(
+        createDefaultNavLayout(),
+      ),
+    );
+    act(() => updateLocalSettings("notification", { enabled: false }));
+    await waitFor(() => expect(releasePatch).toBeDefined());
+    const updatedCache = JSON.stringify({
+      nav_layout: EDITED_LAYOUT,
+      notification_enabled: true,
+    });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    releasePatch(new Response(null, { status: 204 }));
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    await waitFor(() => expect(getCount).toBe(3));
+    act(() => updateLocalSettings("context", { mode: "pro" }));
+    expect(getBaseSettingsSnapshot().context.mode).toBe("pro");
+    expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT);
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    releaseThirdGet(
+      Response.json({
+        nav_layout: EDITED_LAYOUT,
+        notification_enabled: false,
+        mode: "pro",
+      }),
+    );
+    await waitFor(() =>
+      expect(sessionStorage.getItem("deerflow.preferences.alice.pending")).toBe(
+        "{}",
+      ),
+    );
+  });
+
+  it("keeps a sibling cache layout through mounted device events and unmount before GET settles", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    let getCount = 0;
+    let releaseSecondGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return Response.json({ nav_layout: CUSTOM_LAYOUT });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseSecondGet = resolve;
+      });
+    });
+    const view = render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+    act(() => {
+      localStorage.setItem(
+        LOCAL_SETTINGS_KEY,
+        JSON.stringify({
+          navLayout: OTHER_LAYOUT,
+          projectsDisplayMode: "grouped",
+        }),
+      );
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: LOCAL_SETTINGS_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    // The pending sibling layout is applied before unmount finishes, so an
+    // externally overwritten cookie is repaired without waiting for GET.
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+    view.unmount();
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    releaseSecondGet(Response.json({ nav_layout: EDITED_LAYOUT }));
+  });
+
+  it("keeps a sibling layout when the same tab saves a device-local setting before GET settles", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    let getCount = 0;
+    let releaseSecondGet!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return Response.json({ nav_layout: CUSTOM_LAYOUT });
+      }
+      return new Promise<Response>((resolve) => {
+        releaseSecondGet = resolve;
+      });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+    act(() => {
+      localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.preferences.v2.alice",
+          newValue: updatedCache,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+    act(() => updateLocalSettings("projectsDisplayMode", "grouped"));
+    expect(getLocalSettings().projectsDisplayMode).toBe("grouped");
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    releaseSecondGet(Response.json({ nav_layout: EDITED_LAYOUT }));
+  });
+
+  it.each([403, 409])(
+    "does not mirror the old account layout after a rejected request with pending sibling state (%i)",
+    async (status) => {
+      let getCount = 0;
+      let releaseSecondGet!: (response: Response) => void;
+      mocks.fetch.mockImplementation(async () => {
+        getCount += 1;
+        if (getCount === 1) {
+          return Response.json({ nav_layout: CUSTOM_LAYOUT });
+        }
+        return new Promise<Response>((resolve) => {
+          releaseSecondGet = resolve;
+        });
+      });
+      render(<Workspace />);
+      await waitFor(() =>
+        expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+      );
+      const updatedCache = JSON.stringify({ nav_layout: EDITED_LAYOUT });
+      act(() => {
+        localStorage.setItem("deerflow.preferences.v2.alice", updatedCache);
+        document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: "deerflow.preferences.v2.alice",
+            newValue: updatedCache,
+            storageArea: localStorage,
+          }),
+        );
+      });
+      await waitFor(() => expect(getCount).toBe(2));
+      // Another tab has already switched the browser to Bob, but its session
+      // storage event has not reached this tab yet.
+      localStorage.setItem("deerflow.settings.account-session", "bob");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      await act(async () => {
+        releaseSecondGet(new Response(null, { status }));
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(cookieLayout()).toEqual(OTHER_LAYOUT);
+    },
+  );
+
+  it("drops a stale durable pending layout when a newer write fails and is later acknowledged", async () => {
+    const durableKey = "deerflow.preferences.alice.pending.nav-layout";
+    let releasePatch!: (response: Response) => void;
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        return new Promise<Response>((resolve) => {
+          releasePatch = resolve;
+        });
+      }
+      return Response.json({ nav_layout: null });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(
+        createDefaultNavLayout(),
+      ),
+    );
+    localStorage.setItem(
+      durableKey,
+      JSON.stringify({ nav_layout: EDITED_LAYOUT }),
+    );
+    const restoreSetItem = overrideLocalStorageSetItem(
+      (original, key, value) => {
+        if (key === durableKey) {
+          throw new DOMException("quota", "QuotaExceededError");
+        }
+        original(key, value);
+      },
+    );
+    const restoreRemoveItem = overrideLocalStorageRemoveItem(
+      (original, key) => {
+        if (key === durableKey) {
+          throw new DOMException("quota", "QuotaExceededError");
+        }
+        original(key);
+      },
+    );
+    try {
+      act(() => updateLocalSettings("navLayout", CUSTOM_LAYOUT));
+    } finally {
+      restoreSetItem();
+      restoreRemoveItem();
+    }
+    await waitFor(() => expect(releasePatch).toBeDefined());
+    expect(JSON.parse(localStorage.getItem(durableKey) ?? "{}")).toEqual({
+      nav_layout: EDITED_LAYOUT,
+    });
+    releasePatch(new Response(null, { status: 204 }));
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    expect(localStorage.getItem(durableKey)).toBeNull();
+  });
+
+  it("removes a superseded durable pending layout when a newer write fails but removal succeeds", async () => {
+    const durableKey = "deerflow.preferences.alice.pending.nav-layout";
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: null });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(
+        createDefaultNavLayout(),
+      ),
+    );
+    localStorage.setItem(
+      durableKey,
+      JSON.stringify({ nav_layout: EDITED_LAYOUT }),
+    );
+    const restoreSetItem = overrideLocalStorageSetItem(
+      (original, key, value) => {
+        if (key === durableKey) {
+          throw new DOMException("quota", "QuotaExceededError");
+        }
+        original(key, value);
+      },
+    );
+    try {
+      act(() => updateLocalSettings("navLayout", CUSTOM_LAYOUT));
+    } finally {
+      restoreSetItem();
+    }
+    expect(localStorage.getItem(durableKey)).toBeNull();
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: CUSTOM_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    expect(localStorage.getItem(durableKey)).toBeNull();
+  });
+
+  it("keeps future-version fields in the confirmed cache through a partial patch acknowledgement", async () => {
+    const futureLayout = { version: 2, primary: ["chats"], more: [] };
+    const patches: unknown[] = [];
+    localStorage.setItem(
+      "deerflow.preferences.v2.alice",
+      JSON.stringify({
+        nav_layout: futureLayout,
+        locale: "ja-JP",
+        future_pref: "keep",
+      }),
+    );
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ notification_enabled: false });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().notification.enabled).toBe(false),
+    );
+    const cachedAfterRead = JSON.parse(
+      localStorage.getItem("deerflow.preferences.v2.alice") ?? "{}",
+    ) as Record<string, unknown>;
+    expect(cachedAfterRead).toMatchObject({
+      nav_layout: futureLayout,
+      locale: "ja-JP",
+      future_pref: "keep",
+      notification_enabled: false,
+    });
+    act(() => updateLocalSettings("notification", { enabled: true }));
+    await waitFor(() =>
+      expect(patches).toEqual([{ notification_enabled: true }]),
+    );
+    await waitFor(() => {
+      const cached = JSON.parse(
+        localStorage.getItem("deerflow.preferences.v2.alice") ?? "{}",
+      ) as Record<string, unknown>;
+      expect(cached).toMatchObject({
+        nav_layout: futureLayout,
+        locale: "ja-JP",
+        future_pref: "keep",
+        notification_enabled: true,
+      });
+    });
+  });
+
+  it("does not overwrite a newer server layout fetched after nav_layout was rejected", async () => {
+    let getCount = 0;
+    const patches: unknown[] = [];
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        const patch = JSON.parse(init.body as string);
+        patches.push(patch);
+        if ("nav_layout" in patch) {
+          return Response.json(
+            {
+              detail: [
+                {
+                  type: "extra_forbidden",
+                  loc: ["body", "nav_layout"],
+                  msg: "Extra inputs are not permitted",
+                },
+              ],
+            },
+            { status: 422 },
+          );
+        }
+        return new Response(null, { status: 204 });
+      }
+      getCount += 1;
+      if (getCount === 1) {
+        return Response.json({
+          nav_layout: CUSTOM_LAYOUT,
+          notification_enabled: true,
+        });
+      }
+      return Response.json({
+        nav_layout: OTHER_LAYOUT,
+        notification_enabled: true,
+      });
+    });
+    render(<Workspace />);
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(CUSTOM_LAYOUT),
+    );
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    await waitFor(() =>
+      expect(patches).toContainEqual({ nav_layout: EDITED_LAYOUT }),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(getCount).toBeGreaterThanOrEqual(2));
+    await waitFor(() => {
+      const cached = JSON.parse(
+        localStorage.getItem("deerflow.preferences.v2.alice") ?? "{}",
+      ) as Record<string, unknown>;
+      expect(cached.nav_layout).toEqual(OTHER_LAYOUT);
+    });
+  });
+
+  it("restores an unknown-auth edit when another tab signs out and back into the same account", async () => {
+    const patches: unknown[] = [];
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(CUSTOM_LAYOUT)}; path=/`;
+    mocks.authKnown = false;
+    mocks.user = null as unknown as { id: string };
+    const view = render(<Workspace initialNavLayout={CUSTOM_LAYOUT} />);
+    act(() => updateLocalSettings("navLayout", EDITED_LAYOUT));
+    act(() => {
+      localStorage.removeItem("deerflow.settings.account-session");
+      document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(OTHER_LAYOUT)}; path=/`;
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: null,
+          storageArea: localStorage,
+        }),
+      );
+      localStorage.setItem("deerflow.settings.account-session", "alice");
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "deerflow.settings.account-session",
+          newValue: "alice",
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    mocks.fetch.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (init.method === "PATCH") {
+        patches.push(JSON.parse(init.body as string));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ nav_layout: null });
+    });
+    mocks.authKnown = true;
+    mocks.user = { id: "alice" };
+    view.rerender(<Workspace initialNavLayout={EDITED_LAYOUT} />);
+    await waitFor(() =>
+      expect(patches).toEqual([{ nav_layout: EDITED_LAYOUT }]),
+    );
+    await waitFor(() =>
+      expect(getBaseSettingsSnapshot().navLayout).toEqual(EDITED_LAYOUT),
+    );
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(getLocalSettings().navLayout).toEqual(OTHER_LAYOUT);
+    expect(
+      sessionStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+    expect(
+      localStorage.getItem("deerflow.preferences.unknown-auth.nav-layout"),
+    ).toBeNull();
+  });
+
+  it("clears the stored session marker on a fresh signed-out load with a persisted outage edit", async () => {
+    localStorage.setItem(
+      LOCAL_SETTINGS_KEY,
+      JSON.stringify({ navLayout: OTHER_LAYOUT }),
+    );
+    localStorage.setItem("deerflow.settings.account-session", "alice");
+    document.cookie = `${NAV_LAYOUT_COOKIE}=${encodeNavLayoutCookie(EDITED_LAYOUT)}; path=/`;
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout",
+      JSON.stringify(EDITED_LAYOUT),
+    );
+    sessionStorage.setItem(
+      "deerflow.preferences.unknown-auth.nav-layout.owner",
+      "alice",
+    );
+
+    rs.resetModules();
+    const freshStore = await import("@/core/settings/store");
+    const entry = freshStore.takeUnknownAuthNavLayoutEntry(true);
+    expect(entry?.layout).toEqual(EDITED_LAYOUT);
+    freshStore.releaseUnknownAuthNavLayout(entry?.layout);
+    freshStore.resetNavLayoutCookie(entry?.owner);
+
+    expect(
+      localStorage.getItem("deerflow.settings.account-session"),
+    ).toBeNull();
+    expect(cookieLayout()).toEqual(EDITED_LAYOUT);
+    expect(getLocalSettings().navLayout).toEqual(EDITED_LAYOUT);
   });
 });
 
@@ -3153,6 +4981,124 @@ describe("authenticated workspace preferences", () => {
       restoreSetItem();
     }
   });
+
+  it.each([
+    ["null", null],
+    ["custom", CUSTOM_LAYOUT],
+  ] as const)(
+    "drains cross-tab storage events when two clients hit old and new Gateway replicas (%s nav_layout)",
+    async (_label, newReplicaNavLayout) => {
+      const versionedKey = "deerflow.preferences.v2.alice";
+      const storageListeners: ((event: StorageEvent) => void)[] = [];
+      const originalAdd = window.addEventListener.bind(window);
+      const originalRemove = window.removeEventListener.bind(window);
+      const addSpy = rs.spyOn(window, "addEventListener").mockImplementation(((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions,
+      ) => {
+        if (type === "storage" && typeof listener === "function") {
+          storageListeners.push(listener as (event: StorageEvent) => void);
+        }
+        originalAdd(type, listener, options);
+      }) as typeof window.addEventListener);
+      const removeSpy = rs
+        .spyOn(window, "removeEventListener")
+        .mockImplementation(((
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: boolean | EventListenerOptions,
+        ) => {
+          if (type === "storage" && typeof listener === "function") {
+            const index = storageListeners.indexOf(
+              listener as (event: StorageEvent) => void,
+            );
+            if (index >= 0) storageListeners.splice(index, 1);
+          }
+          originalRemove(type, listener, options);
+        }) as typeof window.removeEventListener);
+
+      type QueuedEvent = {
+        sender: "old" | "new";
+        key: string;
+        newValue: string;
+      };
+      const queue: QueuedEvent[] = [];
+      let activeClient: "old" | "new" = "old";
+      let reads = 0;
+      let writes = 0;
+      mocks.fetch.mockImplementation(async () => {
+        reads += 1;
+        if (reads > 12) throw new Error("rolling Gateway refresh loop");
+        return Response.json(
+          activeClient === "old"
+            ? { mode: "pro" }
+            : { mode: "pro", nav_layout: newReplicaNavLayout },
+        );
+      });
+      const restoreSetItem = overrideLocalStorageSetItem(
+        (original, key, value) => {
+          original(key, value);
+          if (key === versionedKey) {
+            writes += 1;
+            queue.push({ sender: activeClient, key, newValue: value });
+          }
+        },
+      );
+
+      let stopOld: (() => void) | undefined;
+      let stopNew: (() => void) | undefined;
+      try {
+        const beforeOld = storageListeners.length;
+        activeClient = "old";
+        stopOld = startUserPreferences("alice");
+        const oldListener = storageListeners[beforeOld]!;
+        await waitFor(() => expect(reads).toBe(1));
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        const beforeNew = storageListeners.length;
+        activeClient = "new";
+        stopNew = startUserPreferences("alice");
+        const newListener = storageListeners[beforeNew]!;
+        await waitFor(() => expect(reads).toBe(2));
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        let delivered = 0;
+        while (queue.length > 0 && delivered < 20) {
+          const item = queue.shift()!;
+          delivered += 1;
+          const target = item.sender === "old" ? "new" : "old";
+          activeClient = target;
+          const listener = target === "old" ? oldListener : newListener;
+          listener(
+            new StorageEvent("storage", {
+              key: item.key,
+              newValue: item.newValue,
+              storageArea: localStorage,
+            }),
+          );
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          });
+        }
+
+        expect(queue).toEqual([]);
+        expect(delivered).toBeLessThan(12);
+        expect(reads).toBeLessThanOrEqual(newReplicaNavLayout === null ? 2 : 4);
+        expect(writes).toBeLessThanOrEqual(2);
+      } finally {
+        stopOld?.();
+        stopNew?.();
+        restoreSetItem();
+        addSpy.mockRestore();
+        removeSpy.mockRestore();
+      }
+    },
+  );
 
   it("stops requests when another tab changes the authenticated account", async () => {
     sessionStorage.setItem(

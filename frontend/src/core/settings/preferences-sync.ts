@@ -95,7 +95,7 @@ interface SyncIO {
   patch: (value: Preferences) => Promise<void>;
   apply: (value: Preferences) => void;
   savePending: (value: Preferences) => void;
-  saveConfirmed?: (value: Preferences) => void;
+  saveConfirmed?: (value: Preferences, sent?: Preferences) => void;
 }
 
 /** One instance belongs to one account and one tab, including its outbox. */
@@ -183,7 +183,7 @@ export class PreferencesSync {
       }
       if (this.stopped) return;
       this.confirmed = { ...this.confirmed, ...sent };
-      this.io.saveConfirmed?.(this.confirmed);
+      this.io.saveConfirmed?.(this.confirmed, sent);
       for (const key of Object.keys(sent) as (keyof Preferences)[]) {
         if (this.pending[key] === sent[key]) delete this.pending[key];
       }
