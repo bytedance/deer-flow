@@ -1786,6 +1786,7 @@ async def get_user_scoped_stdio_mcp_tools(
     )
     if discovery_status is not None:
         discovery_status["complete"] = set(groups) == set(expected_names)
+        discovery_status["stdio_bindings"] = tuple(group.binding for group in groups.values() if group.binding is not None)
     return _flatten_server_tool_groups(server_names, groups)
 
 
@@ -1847,8 +1848,11 @@ async def get_mcp_tools(
         groups = await _discover_and_wrap_prepared(adapter_symbols, prepared)
         tools = _flatten_server_tool_groups(enabled, groups)
         # A successful tools/list can be empty. Missing groups are failures.
-        if personal_user_id is not None and discovery_status is not None and groups.keys() == enabled.keys():
-            discovery_status["personal_servers"] = tuple(enabled)
+        if personal_user_id is not None and discovery_status is not None:
+            # Even a partial catalog can expose tools during the current turn.
+            discovery_status["stdio_bindings"] = tuple(group.binding for group in groups.values() if group.binding is not None)
+            if groups.keys() == enabled.keys():
+                discovery_status["personal_servers"] = tuple(enabled)
         return tools
     except (McpTaskConfigurationError, StaleMCPBindingError):
         raise

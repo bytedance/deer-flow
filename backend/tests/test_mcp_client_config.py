@@ -248,7 +248,9 @@ def test_mcp_server_config_blank_type_falls_back_to_transport_consistently(blank
 @pytest.mark.parametrize(
     ("transport_fields", "expected"),
     [
-        # Whitespace-only fields name no transport: canonical stdio default.
+        # Empty or whitespace-only fields name no transport: canonical stdio default.
+        ({"type": ""}, "stdio"),
+        ({"type": "", "transport": ""}, "stdio"),
         ({"type": "   "}, "stdio"),
         ({"transport": "   "}, "stdio"),
         ({"type": "\t", "transport": " "}, "stdio"),
@@ -273,7 +275,7 @@ def test_mcp_server_config_resolves_transport_and_survives_round_trip(transport_
     assert round_tripped.type == expected
 
 
-@pytest.mark.parametrize("transport_fields", [{"type": "   "}, {"transport": "   "}])
+@pytest.mark.parametrize("transport_fields", [{"type": ""}, {"type": "   "}, {"transport": "   "}])
 def test_mcp_server_config_whitespace_default_selects_stdio_user_credential_mode(transport_fields: dict):
     """The whitespace default must behave like an explicit ``stdio`` server.
 

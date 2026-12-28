@@ -177,13 +177,18 @@ and re-adding a selected stdio server through the Gateway or another
 `DeerFlowClient` also refreshes the graph on the next turn, even if the
 connection settings are identical. This includes servers that default
 to stdio because `type` is empty or omitted and `transport` is unset.
+The client also checks the actual stdio bindings before reuse. A local
+session pool reset can retire a shared, per-user or personal connection
+without changing any settings.
 
 If a shared server's configuration or stdio generation changes between
 successful discovery and graph assembly, the client tries once to rediscover
 the affected tools in the same turn. Only servers still selected and eligible
 for shared discovery participate. Readers of the same catalog share that
 attempt even if it fails, and recheck installation IDs after waiting.
-The client never replays a tool call.
+The client checks again after personal and per-user discovery. It can
+still refresh a change first detected at either point if it has not
+already retried this turn. The client never replays a tool call.
 
 Refreshing changed tools takes priority over retrying an earlier discovery
 failure. If discovery fails or another edit interrupts it, the client keeps
@@ -237,9 +242,14 @@ For backward compatibility, an older stdio `user_auth` block without `env_var`
 does not enable per-user authentication and remains ignored by this feature.
 
 Selected servers are discovered with the authenticated user's credential during
-Agent assembly. Each run gets its own catalog. An empty MCP selection launches
-zero user-authenticated discovery processes. A server without a mapped credential
-is skipped while other selected servers remain available.
+agent assembly. A server that defaults to stdio follows the same credential
+rules as an explicit stdio server. If a shared server switches to per-user
+authentication, its tools stay out of the shared cache even during a refresh.
+An invalid deployment `mcpLifecycle` record blocks credentialed stdio discovery
+until the record is repaired. Each run gets its own catalog. An empty MCP
+selection launches zero user-authenticated discovery processes. A server
+without a mapped credential is skipped while other selected servers remain
+available.
 
 Tool calls reload the credential configuration before acquiring a session. They
 replace every case-insensitive spelling of the mapped variable in the static

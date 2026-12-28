@@ -28,7 +28,8 @@ from deerflow.mcp.tools import ServerDiscoveryResult
 
 if TYPE_CHECKING:
     from deerflow.config.extensions_config import ExtensionsConfig
-    from deerflow.mcp.session_pool import MCPSessionPool
+    from deerflow.mcp.session_pool import MCPSessionPool, ServerBinding
+    from deerflow.mcp.user_config import McpDiscoveryStatus
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +132,9 @@ class _PublishedTools(list[BaseTool]):
     def __init__(self, tools: list[BaseTool], config: "ExtensionsConfig", groups: Mapping[str, ServerDiscoveryResult]) -> None:
         super().__init__(tools)
         # A successful empty group still covers its server. Keep only opaque
-        # generations and digests, never connection details, on the returned list.
+        # bindings, generations and digests, never connection details.
         self._generations = catalog_lifecycle_tokens(config)
+        self.bindings = tuple(group.binding for group in groups.values() if group.binding is not None)
         self._servers = {name: self._revision(config, name) for name in groups}
         self._refresh_attempts: set[str] = set()
         # Readers that observed the same failure share one retry per server.
@@ -1414,6 +1416,7 @@ def _retained_tools(config: "ExtensionsConfig") -> list[BaseTool]:
 
 
 def _read_assembly_config() -> "ExtensionsConfig":
+    """Recheck the deployment without exposing resolved values on a failed reload."""
     from deerflow.config.extensions_config import ExtensionsConfig
 
     try:
@@ -1422,43 +1425,84 @@ def _read_assembly_config() -> "ExtensionsConfig":
         raise RuntimeError("Could not verify MCP deployment during assembly") from None
 
 
-def get_deployment_catalog(config: "ExtensionsConfig", *, retry_selection: _RetrySelection | None = None) -> tuple["ExtensionsConfig", list[BaseTool]]:
-    """Finish shared discovery before resolving the final installation IDs."""
-    # Snapshot failures before discovery, so a cold miss isn't retried twice.
-    with _init_condition:
-        failures = _mcp_tools_cache.failures if isinstance(_mcp_tools_cache, _PublishedTools) else {}
-    tools = get_cached_mcp_tools()
-    if not isinstance(tools, _PublishedTools):
+def get_deployment_catalog(
+    config: "ExtensionsConfig",
+    *,
+    retry_selection: _RetrySelection | None = None,
+    discovery_status: "McpDiscoveryStatus | None" = None,
+    previous_tools: list[BaseTool] | None = None,
+) -> tuple["ExtensionsConfig", list[BaseTool]]:
+    """Read or recheck one turn's catalog, with one recovery attempt across all reads."""
+    if previous_tools is None:
+        # Snapshot failures before discovery, so a cold miss isn't retried twice.
+        with _init_condition:
+            failures = _mcp_tools_cache.failures if isinstance(_mcp_tools_cache, _PublishedTools) else {}
+        tools = get_cached_mcp_tools()
+    else:
+        # After per-user discovery only a newly changed server can need a refresh.
+        failures = {}
+        tools = previous_tools
+    # Even a failed discovery may have observed a newer credential policy or
+    # an invalid ledger. Never authorize user tools from the pre-discovery read.
+    config = _read_assembly_config()
+    if not isinstance(tools, _PublishedTools) or retry_selection is None or (discovery_status is not None and discovery_status.get("deployment_retry_attempted")):
         return config, tools
 
-    published = tools
-    config = _read_assembly_config()
-    if retry_selection is not None:
-        # Retrying an old failure can discard the publication on an edit. Check
-        # its successful servers first, then spend at most one recovery attempt.
-        def refresh_selection(current: "ExtensionsConfig") -> frozenset[str]:
-            changed = published.changed_servers(current)
-            if not changed:
-                return changed
-            selected = retry_selection(current)
-            return changed if selected is None else changed & selected
+    try:
+        parse_mcp_lifecycle(config.model_extra)
+    except InvalidMcpLifecycle:
+        # An unverifiable catalog cannot be refreshed. Starting discovery
+        # would retire the pool, including independently verified personal tools.
+        return config, []
 
-        if refresh_selection(config):
-            # Claim only after waiting and rechecking the current selection.
-            tools = _get_cached_mcp_tools(retry_selection=lambda current: published.claim_refresh(refresh_selection(current)))
-            config = _read_assembly_config()
-        elif failures:
-            selected = retry_selection(config)
-            retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and published.failures.get(name) is token}
-            if retry:
-                tools = _get_cached_mcp_tools(retry, retry_selection)
-                config = _read_assembly_config()
+    published = tools
+
+    def refresh_selection(current: "ExtensionsConfig") -> frozenset[str]:
+        changed = published.changed_servers(current)
+        if not changed:
+            return changed
+        selected = retry_selection(current)
+        return changed if selected is None else changed & selected
+
+    # An ordinary failure retry can discard a publication on an edit. Check
+    # successful servers first and claim the refresh only after waiting.
+    if refresh_selection(config):
+        tools = _get_cached_mcp_tools(retry_selection=lambda current: published.claim_refresh(refresh_selection(current)))
+    elif failures:
+        selected = retry_selection(config)
+        retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and published.failures.get(name) is token}
+        if not retry:
+            return config, tools
+        tools = _get_cached_mcp_tools(retry, retry_selection)
+    else:
+        return config, tools
+
+    if discovery_status is not None:
+        discovery_status["deployment_retry_attempted"] = True
+    config = _read_assembly_config()
     if not isinstance(tools, _PublishedTools):
         tools = _retained_tools(config)
     return config, tools
 
 
-def select_deployment_tools(tools: list[BaseTool], config: "ExtensionsConfig", selected: frozenset[str] | None, *, retry_missing: bool) -> tuple[list[BaseTool], bool]:
+def stale_stdio_servers(bindings: tuple["ServerBinding", ...]) -> set[str]:
+    """A local pool reset can retire wrappers without changing the on-disk ledger."""
+    from deerflow.mcp.session_pool import current_session_pool
+
+    if not bindings:
+        return set()
+    pool = current_session_pool()
+    return {binding.server_name for binding in bindings if pool is None or not pool._binding_is_current(binding)}
+
+
+def select_deployment_tools(
+    tools: list[BaseTool],
+    config: "ExtensionsConfig",
+    selected: frozenset[str] | None,
+    *,
+    retry_missing: bool,
+    discovery_status: "McpDiscoveryStatus | None" = None,
+) -> tuple[list[BaseTool], bool]:
     """Match only the requested shared servers against the exact publication."""
     from deerflow.capabilities.runtime import filter_mcp_server_names
 
@@ -1470,6 +1514,8 @@ def select_deployment_tools(tools: list[BaseTool], config: "ExtensionsConfig", s
         return list(tools), bool(tools) or not expected
 
     ready = tools.covered_servers(config, expected)
+    if discovery_status is not None:
+        discovery_status["stdio_bindings"] = discovery_status.get("stdio_bindings", ()) + tuple(binding for binding in tools.bindings if binding.server_name in ready)
     complete = ready == expected
     if retry_missing and expected - ready - tools.failures.keys():
         with _init_condition:

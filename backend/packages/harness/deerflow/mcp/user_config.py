@@ -11,6 +11,7 @@ from typing import Any, TypedDict
 
 from deerflow.config.extensions_config import ExtensionsConfig, read_raw_extensions_config
 from deerflow.config.paths import get_paths
+from deerflow.mcp.session_pool import ServerBinding
 
 PERSONAL_SERVER_PREFIX = "personal_"
 _FileSignature = tuple[int, int, int, int, int] | None
@@ -23,6 +24,8 @@ class McpDiscoveryStatus(TypedDict, total=False):
     personal_servers: tuple[str, ...]
     selected_deployment: frozenset[str]
     deployment_revision: str
+    deployment_retry_attempted: bool
+    stdio_bindings: tuple[ServerBinding, ...]
 
 
 @dataclass(frozen=True)
