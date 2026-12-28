@@ -382,6 +382,24 @@ function rememberReconnectRun(
   }
 }
 
+// A local Gateway can still work when the browser reports it is offline.
+// After a failed reconnect, allow more time offline but always try again.
+async function waitForStreamRetry(attempt: number, signal?: AbortSignal) {
+  const delay = (navigator.onLine ? 500 : 2_000) * 3 ** (attempt - 1);
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(finish, delay);
+    function finish() {
+      clearTimeout(timer);
+      window.removeEventListener("online", finish);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    }
+    window.addEventListener("online", finish);
+    signal?.addEventListener("abort", finish);
+  });
+  signal?.throwIfAborted();
+}
+
 async function* recoverStreamReplayGaps({
   client,
   threadId,
@@ -403,15 +421,54 @@ async function* recoverStreamReplayGaps({
 }): AsyncGenerator<StreamPart> {
   let stream = initialStream;
   let recoveryAttempts = 0;
+  let reconnectAttempts = 0;
+  let disconnectError: Error | undefined;
+  let lastEventId: string | undefined;
 
   while (true) {
     let gap: StreamReplayGapData | undefined;
-    for await (const entry of stream) {
-      if (entry.event === "gap") {
-        gap = parseStreamReplayGap(entry.data);
-        break;
+    try {
+      for await (const entry of stream) {
+        disconnectError = undefined;
+        if (entry.event === "gap") {
+          gap = parseStreamReplayGap(entry.data);
+          break;
+        }
+        if (entry.id && entry.id !== lastEventId) {
+          lastEventId = entry.id;
+          reconnectAttempts = 0;
+        }
+        yield entry;
       }
-      yield entry;
+    } catch (error) {
+      // A restart can leave the run on disk but lose the unfinished reply.
+      if (disconnectError && isInactiveRunStreamError(error)) {
+        throw disconnectError;
+      }
+      // A broken response body throws TypeError. The SDK wraps a failed
+      // fetch as ConnectionError. Both must keep the last delivered cursor.
+      const runId = expectedRunId();
+      const disconnected =
+        error instanceof TypeError ||
+        (error instanceof Error && error.name === "ConnectionError");
+      if (
+        !disconnected ||
+        typeof window === "undefined" ||
+        signal?.aborted ||
+        !threadId ||
+        !runId ||
+        !lastEventId ||
+        reconnectAttempts >= MAX_STREAM_GAP_RECOVERIES
+      ) {
+        throw error;
+      }
+      disconnectError ??= error;
+      if (reconnectAttempts > 0) {
+        await waitForStreamRetry(reconnectAttempts, signal);
+      }
+      reconnectAttempts += 1;
+      stream = resume(runId, lastEventId);
+      continue;
     }
 
     if (!gap) {
@@ -470,7 +527,8 @@ async function* recoverStreamReplayGaps({
     }
 
     rememberReconnectRun(threadId, runId);
-    stream = resume(runId, gap.latest_available_event_id ?? undefined);
+    lastEventId = gap.latest_available_event_id ?? undefined;
+    stream = resume(runId, lastEventId);
   }
 }
 
