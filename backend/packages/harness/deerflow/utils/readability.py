@@ -140,6 +140,43 @@ def _resolve_html_urls(html: str, url: str) -> str:
 _ATTRIBUTE_RE = re.compile(r"""([^\s/>=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]*))?""")
 
 
+def _resolve_srcset(value: str, base_url: str) -> str:
+    """Resolve every candidate URL in a ``srcset`` value against *base_url*.
+
+    Candidates are comma-separated, but a URL itself may contain commas
+    (``data:`` URLs do), so split the way the HTML parser does: a URL runs
+    to the next whitespace, then descriptors run to the next comma. A value
+    whose candidates are already absolute is returned unchanged.
+    """
+    candidates: list[str] = []
+    changed = False
+    pos, end = 0, len(value)
+    while pos < end:
+        while pos < end and value[pos] in " \t\n\r\f,":
+            pos += 1
+        if pos >= end:
+            break
+        start = pos
+        while pos < end and value[pos] not in " \t\n\r\f":
+            pos += 1
+        url = value[start:pos]
+        descriptors = ""
+        if url.endswith(","):
+            url = url.rstrip(",")
+        else:
+            start = pos
+            while pos < end and value[pos] != ",":
+                pos += 1
+            descriptors = value[start:pos].strip()
+            pos += 1  # consume the separator comma, if any
+        if not url:
+            continue
+        resolved = urljoin(base_url, url)
+        changed = changed or resolved != url
+        candidates.append(f"{resolved} {descriptors}" if descriptors else resolved)
+    return ", ".join(candidates) if changed else value
+
+
 class _DestinationRewriter(HTMLParser):
     # Treat link examples inside text-only elements as data, including nested
     # script-looking text; only the matching closing tag resumes tokenization.
@@ -159,31 +196,33 @@ class _DestinationRewriter(HTMLParser):
         if tag in {"textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext"}:
             self.text_element = tag
             return
-        attribute = {"a": "href", "img": "src"}.get(tag)
-        if attribute is None:
+        attributes = {"a": {"href"}, "img": {"src", "srcset"}, "source": {"src", "srcset"}}.get(tag)
+        if attributes is None:
             return
         raw = self.get_starttag_text()
         tag_end = re.match(r"<[^\s/>]+", raw).end()
+        seen: set[str] = set()
         for match in _ATTRIBUTE_RE.finditer(raw, tag_end):
-            if match.group(1).lower() != attribute:
+            attribute = match.group(1).lower()
+            # Browsers use the first duplicate attribute, including a bare one.
+            if attribute not in attributes or attribute in seen:
                 continue
+            seen.add(attribute)
             value = match.group(2)
             if value is not None:
                 original = unescape(value[1:-1] if value.startswith(('"', "'")) else value)
                 try:
-                    resolved = urljoin(self.base_url, original.strip())
+                    resolved = _resolve_srcset(original, self.base_url) if attribute == "srcset" else urljoin(self.base_url, original.strip())
                 except ValueError:
-                    return
+                    continue
                 if resolved != original:
                     line, column = self.getpos()
                     offset = self.line_offsets[line - 1] + column
                     self.replacements.append((offset + match.start(2), offset + match.end(2), '"' + escape(resolved, quote=True) + '"'))
-            else:
+            elif attribute != "srcset":
                 line, column = self.getpos()
                 offset = self.line_offsets[line - 1] + column + match.end(1)
                 self.replacements.append((offset, offset, '="' + escape(self.base_url, quote=True) + '"'))
-            # Browsers use the first duplicate attribute, including a bare one.
-            return
 
     def handle_endtag(self, tag):
         if tag == self.text_element and tag != "plaintext":
