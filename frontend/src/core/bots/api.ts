@@ -118,13 +118,13 @@ export function hideIfDenied(client: QueryClient, url: string, error: unknown) {
   client.setQueryData(queryKey, null);
 }
 
-export async function postToDesk(
+export async function requestDesk(
   url: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Response> {
   const owner = isOwnerDesk(url);
-  const response = await fetch(url, {
+  return fetch(url, {
     method: "POST",
     credentials: owner ? "same-origin" : "omit",
     redirect: "error",
@@ -136,6 +136,14 @@ export async function postToDesk(
     body: JSON.stringify(body),
     signal,
   });
+}
+
+export async function postToDesk(
+  url: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const response = await requestDesk(url, body, signal);
   if (!response.ok) throw new BotDeskError(response.status);
   return response;
 }

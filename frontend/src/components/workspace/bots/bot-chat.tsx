@@ -28,6 +28,7 @@ import { useI18n } from "@/core/i18n/hooks";
 
 import { BotAvatar } from "./bot-avatar";
 import { conversation } from "./bot-editor";
+import { BotItems } from "./bot-items";
 
 function RetryQueue({ url, bot }: { url: string; bot: Bot }) {
   const {
@@ -327,6 +328,7 @@ export function BotChatPage({ url, bot }: { url: string; bot: Bot }) {
           </details>
         )}
       </div>
+      <BotItems url={url} bot={bot} />
       <div
         ref={timeline}
         onScroll={({ currentTarget: panel }) => {

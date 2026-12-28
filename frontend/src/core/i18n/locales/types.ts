@@ -1,5 +1,6 @@
 import type { LucideIcon } from "lucide-react";
 
+import type { ItemMove, ItemState } from "@/core/bots/items";
 import type { ThreadExecutionStatus } from "@/core/threads/types";
 
 export interface Translations {
@@ -45,6 +46,36 @@ export interface Translations {
     previewLimited: string;
   };
   bots: {
+    items: string;
+    itemsWake: string;
+    itemsLoad: string;
+    itemsReload: string;
+    itemsBusy: string;
+    itemsEmpty: string;
+    itemsAsked: string;
+    itemsOpen: string;
+    itemsClosed: string;
+    itemsVersionMissing: string;
+    itemsUnavailable: string;
+    itemsOutdated: string;
+    itemsChanged: string;
+    itemsOwner: string;
+    itemTitle: string;
+    itemCreate: string;
+    itemPrompt: string;
+    itemAsk: string;
+    itemAnswerHint: string;
+    itemFinal: string;
+    itemKeep: string;
+    itemConfirm: string;
+    itemRefused: string;
+    itemReason: string;
+    itemUnknown: string;
+    itemUnsent: string;
+    itemRetry: string;
+    itemDismiss: string;
+    itemStates: Record<ItemState, string>;
+    itemMoves: Record<ItemMove, string>;
     handoffRejected: string;
     blockedEditable: string;
     retryBot: string;

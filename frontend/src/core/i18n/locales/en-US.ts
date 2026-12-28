@@ -62,6 +62,58 @@ export const enUS: Translations = {
       "Preview shows the first 512 KiB. Download for the complete file.",
   },
   bots: {
+    items: "Items",
+    itemsWake:
+      "Items are this Bot's work records. Loading or changing them wakes a sleeping Bot. This page never loads them on its own.",
+    itemsLoad: "Wake Bot and load Items",
+    itemsReload: "Reload Items",
+    itemsBusy: "Waiting for the Bot… This can take up to a minute.",
+    itemsEmpty: "No Items yet. Enter a title to create one.",
+    itemsAsked: "Needs you",
+    itemsOpen: "Open",
+    itemsClosed: "Recently closed",
+    itemsVersionMissing:
+      "This Bot Host does not support Items here. Update and restart Bot Host and its desk.",
+    itemsUnavailable:
+      "Could not load Items. The Bot may be busy or unable to start, or Bot Host may need an update.",
+    itemsOutdated: "Could not reload Items. This list may be out of date.",
+    itemsChanged:
+      "This Bot's settings, registration or authorization changed, so its Items were closed here. Nothing was sent again. A change that was not confirmed may already be saved. Load the Items to check.",
+    itemsOwner:
+      "Bot Host could not verify the owner of this Bot, so its Items are hidden. A change that was not confirmed may already be saved. Ask the operator to check the authorization.",
+    itemTitle: "New Item",
+    itemCreate: "Create Item",
+    itemPrompt: "Question for you",
+    itemAsk: "Save question",
+    itemAnswerHint:
+      "Reply in the chat if the Bot needs your answer, then move this Item. A chat reply does not move it.",
+    itemFinal: "A closed Item cannot be opened again.",
+    itemKeep: "Keep open",
+    itemConfirm: "Confirm",
+    itemRefused:
+      "The Bot refused this change and saved nothing. Check the Items, then decide again.",
+    itemReason: "Reason",
+    itemUnknown:
+      "This change was not confirmed and may already be saved. Retry repeats the same request and cannot apply it twice.",
+    itemUnsent:
+      "The Bot could not take this change now, and nothing was saved. You can retry the same request.",
+    itemRetry: "Retry this change",
+    itemDismiss: "Stop retrying",
+    itemStates: {
+      planned: "Planned",
+      in_progress: "In progress",
+      waiting: "Waiting",
+      needs_you: "Needs you",
+      done: "Done",
+      canceled: "Canceled",
+    },
+    itemMoves: {
+      in_progress: "Start or resume",
+      waiting: "Set to waiting",
+      needs_you: "Needs me…",
+      done: "Mark done…",
+      canceled: "Cancel Item…",
+    },
     handoffRejected:
       "Bot Host rejected this attempt. Check the destination and its conversation before sending again.",
     blockedEditable:

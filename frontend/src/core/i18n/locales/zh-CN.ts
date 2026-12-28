@@ -58,6 +58,57 @@ export const zhCN: Translations = {
     previewLimited: "预览仅显示前 512 KiB，下载可查看完整文件。",
   },
   bots: {
+    items: "事项",
+    itemsWake:
+      "事项是这个 Bot 的工作记录。加载或修改事项会唤醒休眠中的 Bot，此页面不会自动加载。",
+    itemsLoad: "唤醒 Bot 并加载事项",
+    itemsReload: "重新加载事项",
+    itemsBusy: "正在等待 Bot 响应…最长可能需要一分钟。",
+    itemsEmpty: "还没有事项。输入标题即可创建。",
+    itemsAsked: "需要你处理",
+    itemsOpen: "未关闭",
+    itemsClosed: "最近关闭",
+    itemsVersionMissing:
+      "当前 Bot Host 不支持在此使用事项。请更新并重启 Bot Host 及其 desk。",
+    itemsUnavailable:
+      "无法加载事项。Bot 可能正忙或无法启动，也可能需要更新 Bot Host。",
+    itemsOutdated: "无法重新加载事项，当前列表可能不是最新。",
+    itemsChanged:
+      "此 Bot 的设置、注册或授权已变更，事项已在此关闭，也没有重新发送任何请求。未确认的修改可能已经保存，请加载事项进行核对。",
+    itemsOwner:
+      "Bot Host 无法验证此 Bot 的所有者，事项已隐藏。未确认的修改可能已经保存。请联系管理员检查授权。",
+    itemTitle: "新事项",
+    itemCreate: "创建事项",
+    itemPrompt: "需要你回答的问题",
+    itemAsk: "保存问题",
+    itemAnswerHint:
+      "如果 Bot 需要你的答复，请先在对话中回复，再更新此事项的状态。对话回复不会自动更新事项。",
+    itemFinal: "事项关闭后无法重新打开。",
+    itemKeep: "保持未关闭",
+    itemConfirm: "确认",
+    itemRefused: "Bot 拒绝了此次修改，未保存任何内容。请核对事项后再决定。",
+    itemReason: "原因",
+    itemUnknown:
+      "此次修改未得到确认，可能已经保存。重试会重复同一请求，不会重复生效。",
+    itemUnsent:
+      "Bot 暂时无法处理此次修改，未保存任何内容。你可以重试同一请求。",
+    itemRetry: "重试此次修改",
+    itemDismiss: "不再重试",
+    itemStates: {
+      planned: "已计划",
+      in_progress: "进行中",
+      waiting: "等待中",
+      needs_you: "需要你处理",
+      done: "已完成",
+      canceled: "已取消",
+    },
+    itemMoves: {
+      in_progress: "开始或继续",
+      waiting: "设为等待",
+      needs_you: "需要我处理…",
+      done: "标记完成…",
+      canceled: "取消事项…",
+    },
     handoffRejected:
       "Bot Host 已拒绝此次转交。请先检查目标 Bot 及其对话再决定是否重发。",
     blockedEditable:

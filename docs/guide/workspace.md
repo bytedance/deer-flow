@@ -165,6 +165,16 @@ Sending a message queues it once. After the Bot starts its Run, the workspace jo
 
 If streaming is interrupted, the workspace keeps the last preview visible and tries to rejoin the same Run up to three times. Replayed text replaces the preview only after the same message ID and the full visible prefix match. If the beginning of a long reply is no longer available, the workspace shows new text below a partial-reply notice and keeps earlier fragments separate. If another reconnect skips more text, those fragments remain visible until the saved reply arrives. After 15 seconds of stable streaming, the next interruption gets a fresh set of retries. The workspace keeps checking for a saved reply and never resends the message. The saved reply replaces the preview when complete. Scroll up to pause automatic scrolling and return to the bottom to resume it.
 
+### Bot Items
+
+Open **Items** above a Bot conversation to see the durable work records of that Bot. Opening the section sends nothing. Choose **Wake Bot and load Items** to read them: Bot Host keeps no copy, so every listing or change wakes a sleeping Bot and can wait behind a running turn. The workspace never loads Items on a timer, on focus, after a reconnect or when you return to the page.
+
+The list shows the Items that need you with their question, the other open Items and the ones that closed last. You can create an Item and move it to another state. Moving it to **Needs you** requires a question. Closing an Item as done or canceled asks for a confirmation, because it cannot be opened again. Bot Host accepts at most 100 open Items and three that need you. Answer a question in the chat and then move the Item: a chat reply does not move it, and an Item does not send a message.
+
+Each move names the revision on screen. If the Item changed elsewhere, the Bot refuses the move, and the workspace reloads the list and leaves the decision to you. If a result is not confirmed, the change may already be saved. **Retry this change** repeats exactly the same request, which the Bot applies at most once. Nothing is repeated without that click. **Stop retrying** gives up the request. Then reload the Items to see whether it was saved before you make the change again.
+
+The Items, drafts and unconfirmed changes on screen are discarded when you sign out, switch the account or the Bot, open the settings, or when the settings, registration or owner authorization of the Bot change. The page does not send a discarded change again, but a request that already reached Bot Host can still finish there. Load the Items again to check. Items need a Bot Host and desk with the Item API, and a rebuilt image for cloud units.
+
 ### Connect the DeerFlow catalog
 
 Start the matching Bot Host with `BOT_DEERFLOW_ROOT=/absolute/path/to/deer-flow` before the host command in step 1. Use the same trusted checkout, local data directory and operator environment as the single-user Gateway, with authorization disabled. The process and local container backends support this integration; Kubernetes does not. Without this setting, built-in choices still work.
