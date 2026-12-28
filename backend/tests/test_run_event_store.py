@@ -2159,3 +2159,41 @@ async def test_stores_reject_seq_allocation_past_max_event_seq(tmp_path, backend
             from deerflow.persistence.engine import close_engine
 
             await close_engine()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
+async def test_stores_reject_batch_that_would_overrun_the_last_seq_slot(tmp_path, backend):
+    from deerflow.constants import MAX_EVENT_SEQ
+    from deerflow.runtime.events.store.base import RunEventSequenceExhaustedError
+
+    event_store = await _make_store_at_seq_watermark(backend, tmp_path, MAX_EVENT_SEQ - 1)
+    try:
+        events = [
+            {
+                "thread_id": "t1",
+                "run_id": "r1",
+                "event_type": "ai_message",
+                "category": "message",
+                "content": f"batch-{index}",
+            }
+            for index in range(2)
+        ]
+        with pytest.raises(RunEventSequenceExhaustedError):
+            await event_store.put_batch(events)
+
+        assert await event_store.list_messages("t1", user_id=None) == []
+
+        at_limit = await event_store.put(
+            thread_id="t1",
+            run_id="r1",
+            event_type="human_message",
+            category="message",
+            content="at-limit",
+        )
+        assert at_limit["seq"] == MAX_EVENT_SEQ
+    finally:
+        if backend == "db":
+            from deerflow.persistence.engine import close_engine
+
+            await close_engine()

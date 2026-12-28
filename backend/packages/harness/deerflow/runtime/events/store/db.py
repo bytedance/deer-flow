@@ -365,7 +365,7 @@ class DbRunEventStore(RunEventStore):
                     async with session.begin():
                         await self._admit_events(session, events)
                         max_seq = await self._max_seq_for_thread(session, thread_id)
-                        seq = allocate_event_seq(max_seq)
+                        seq = allocate_event_seq(max_seq, count=len(events))
                         rows = []
                         for e in events:
                             content = e.get("content", "")
