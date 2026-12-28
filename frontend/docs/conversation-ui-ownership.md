@@ -29,6 +29,32 @@ This expands the ownership index in `frontend/src/AGENTS.md`.
   frame, and owns object-URL revocation. Keep the Gateway's legacy JSON/base64
   frame path for older clients.
 
+## Leaving a chat
+
+A chat view owns the history and runs reads and the side-chat lookup that it
+starts. The shared LangGraph client queues thread requests and run requests, four
+at a time each, so a read without an abort signal can start after the next view
+opens.
+
+- **Abort history reads and the side-chat lookup in a layout-effect cleanup.**
+  After a link click, the router changes the URL in the commit that removes the
+  chat, and a passive cleanup can run later. On Back and Forward the browser
+  changes the URL before that commit, so a read that starts in between still
+  belongs to the chat on screen. React Query aborts the runs read later, when its
+  last observer unsubscribes.
+- **An aborted request is not retried.** The SDK would otherwise retry it with
+  backoff and keep its queue slot, which delays the reads of the next chat.
+- **An aborted join is not a finished run.** It throws `AbortError`, so the SDK
+  skips its success handler, which would read the final history and remove the
+  reconnect pointer.
+- **A run submission is not a read.** It uses a separate signal that aborts in
+  the passive cleanup, and a submission that starts after unmount has no such
+  signal. A submission that started before the cleanup is aborted.
+- **An aborted side-chat lookup is not "no side chat".** It ends the send without
+  creating a side chat, storing a thread ID or showing an error. All callers for
+  one parent chat share one lookup, because two can disagree and the loser would
+  create a second side chat.
+
 # Sidebar customization
 
 `components/workspace/workspace-sidebar-frame.tsx`: rail/drawer mount one tree;

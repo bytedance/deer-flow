@@ -14,6 +14,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -2271,6 +2272,7 @@ function conflictingApprovals(
 
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
+  getReadSignal: () => AbortSignal | undefined,
   getUnmountSignal: () => AbortSignal | undefined,
 ): T {
   const runs = baseClient?.runs;
@@ -2294,13 +2296,10 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       ) => {
         const nextOptions =
           options instanceof AbortSignal
-            ? { signal: combineAbortSignals(options, getUnmountSignal()) }
+            ? { signal: combineAbortSignals(options, getReadSignal()) }
             : {
                 ...options,
-                signal: combineAbortSignals(
-                  options?.signal,
-                  getUnmountSignal(),
-                ),
+                signal: combineAbortSignals(options?.signal, getReadSignal()),
               };
         return runs.joinStream(threadId, runId, nextOptions);
       }) as typeof runs.joinStream;
@@ -2325,7 +2324,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       options?: Parameters<typeof threads.getHistory>[1],
     ) => {
       const started = nextThreadInterruptSeq();
-      const result = await threads.getHistory(historyThreadId, options);
+      const remountSettled = Promise.resolve();
+      await remountSettled;
+      const readSignal = getReadSignal();
+      const result = await threads
+        .getHistory(historyThreadId, {
+          ...options,
+          signal: combineAbortSignals(options?.signal, readSignal),
+        })
+        .catch((error: unknown) => {
+          if (readSignal?.aborted) return [];
+          throw error;
+        });
       if (result[0]) {
         interruptReads.set(result[0], {
           threadId: historyThreadId,
@@ -2615,6 +2625,12 @@ export function useThreadStream({
       }
     };
   }, []);
+  const readAbortRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    readAbortRef.current = controller;
+    return () => controller.abort();
+  }, []);
   const liveInterruptSnapshotSeqRef = useRef<{
     threadId: string | null;
     seq: number;
@@ -2646,7 +2662,11 @@ export function useThreadStream({
   const baseClient = getAPIClient(isMock);
   const streamClient = useMemo(
     () =>
-      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
+      withUnmountAbortClient(
+        baseClient,
+        () => readAbortRef.current?.signal,
+        () => unmountAbortRef.current?.signal,
+      ),
     [baseClient],
   );
 
@@ -4796,11 +4816,11 @@ export function useThreadRuns(
   const apiClient = getAPIClient();
   return useQuery<AppRun[]>({
     queryKey: ["thread", threadId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return [];
       }
-      const response = await apiClient.runs.list(threadId);
+      const response = await apiClient.runs.list(threadId, { signal });
       return response as AppRun[];
     },
     enabled: enabled && Boolean(threadId),

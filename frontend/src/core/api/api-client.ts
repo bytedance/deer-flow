@@ -504,6 +504,21 @@ class StreamRecoveryClient extends RunsClient {
   }
 }
 
+async function fetchWithoutAbortRetries(
+  ...args: Parameters<typeof fetch>
+): Promise<Response> {
+  try {
+    return await fetch(...args);
+  } catch (error) {
+    const stopsRetries =
+      error instanceof Error && error.message.startsWith("AbortError");
+    if (args[1]?.signal?.aborted && !stopsRetries) {
+      throw new DOMException("AbortError", "AbortError");
+    }
+    throw error;
+  }
+}
+
 function createCompatibleClient(isMock?: boolean): LangGraphClient {
   if (isStaticWebsiteOnly()) {
     return createStaticClient();
@@ -512,6 +527,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
+    callerOptions: { fetch: fetchWithoutAbortRetries },
     onRequest: withGatewaySession,
   });
 
@@ -521,7 +537,10 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   // GETs, which must retain normal HTTP retries (including transient 5xx).
   // Those GETs arrive already prepared by ``withGatewaySession`` below, so the
   // recovery client needs no hook of its own.
-  const streamRecoveryClient = new StreamRecoveryClient({ apiUrl });
+  const streamRecoveryClient = new StreamRecoveryClient({
+    apiUrl,
+    callerOptions: { fetch: fetchWithoutAbortRetries },
+  });
   const runCreationClient = new RunsClient({
     apiUrl,
     callerOptions: {
@@ -643,6 +662,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
           }),
       }),
     });
+    reconnectSignal?.throwIfAborted();
   } as typeof client.runs.joinStream;
 
   return client;
