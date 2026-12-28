@@ -345,6 +345,21 @@ async def test_current_loop_poll_skips_checkpoint_history(monkeypatch):
     writes = [("task", "__interrupt__", [pause])]
     assert await poll(writes) == {"task": [pause]}
     assert await poll([*writes, ("task", "__resume__", True)]) == {}
+    # A partial async saver may only implement get_tuple. It must resolve
+    # the selected head off-loop rather than searching for an older pause.
+    loop_thread = threading.get_ident()
+
+    class SyncHead:
+        async def aget_tuple(self, config):
+            raise NotImplementedError
+
+        def get_tuple(self, config):
+            assert config == snapshot.config
+            assert threading.get_ident() != loop_thread
+            return SimpleNamespace(pending_writes=writes)
+
+    accessor = SimpleNamespace(aget=AsyncMock(return_value=snapshot), checkpointer=SyncHead())
+    assert await hitl_approval.current_approval_request_ids(SimpleNamespace(), "thread", accessor=accessor, read_config={"configurable": {"thread_id": "thread"}}) == legacy_rejection(pause.value)
     history.assert_not_called()
 
 

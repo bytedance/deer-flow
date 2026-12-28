@@ -356,7 +356,8 @@ def _pause_legacy_calls(client, csrf, tid, ids):
             return self.after_model(state, runtime)
 
     def seed(middlewares, *args, **kwargs):
-        middlewares.append(HitlApprovalMiddleware())
+        # The retired v1 middleware was registered first (after_model runs last).
+        middlewares.insert(0, HitlApprovalMiddleware())
 
     args = {"path": "/mnt/user-data/workspace/legacy.txt", "content": "never write"}
     calls = [{"name": "write_file", "id": key, "args": args} for key in ids]
@@ -847,6 +848,49 @@ def test_stale_all_reject_cannot_dismiss_newer_pause(isolated_app):
         cleanup = _resume(client, csrf, tid, "reject", tool_call_id="call_hitl_2", request_id=second_request_id)
         assert cleanup.status_code == 200, cleanup.text
         _wait_run_terminal(client, tid, cleanup.json()["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_finished_loop_does_not_recover_a_legacy_pause_from_an_older_turn(monkeypatch):
+    from fastapi import HTTPException
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import MessagesState, StateGraph
+    from langgraph.types import interrupt
+
+    from app.gateway.hitl_approval import current_approval_request_ids, find_pending_interrupts, validate_resume_request
+
+    class EmptyRunStore:
+        async def list_by_thread(self, thread_id, limit):
+            return []
+
+    monkeypatch.setattr("app.gateway.deps.get_run_store", lambda request: EmptyRunStore())
+    action = {"tool_name": "write_file", "tool_call_id": None, "request_id": "hitl_approval:old:None", "args_summary": {}}
+    pause = {"kind": "hitl_approval", "version": 1, "request_id": action["request_id"], "actions": [action], "pending_tool_call_ids": [None], "allowed_decisions": ["approve", "reject"]}
+
+    def answer(state):
+        if state["messages"][-1].content == "old":
+            interrupt(pause)
+        return {"messages": [AIMessage(content="finished")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("answer", answer)
+    builder.set_entry_point("answer")
+    builder.set_finish_point("answer")
+    saver = InMemorySaver()
+    graph = builder.compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "legacy-history"}}
+    await graph.ainvoke({"messages": [HumanMessage(content="old")]}, config)
+    assert (await graph.aget_state(config)).next
+    # A new graph input supersedes the old task without writing a resume marker.
+    await graph.ainvoke({"messages": [HumanMessage(content="new")]}, config)
+    assert not (await graph.aget_state(config)).next
+    kwargs = dict(request=SimpleNamespace(), thread_id="legacy-history", accessor=SimpleNamespace(aget=graph.aget_state, checkpointer=saver), read_config=config)
+    assert await find_pending_interrupts(**kwargs) == {}
+    assert await current_approval_request_ids(**kwargs) is None
+    body = SimpleNamespace(command={"resume": {"responses": [{"tool_call_id": None, "request_id": action["request_id"], "option_id": "reject"}]}})
+    with pytest.raises(HTTPException) as error:
+        await validate_resume_request(**kwargs, enabled=True, body=body)
+    assert error.value.status_code == 409
 
 
 @pytest.mark.asyncio

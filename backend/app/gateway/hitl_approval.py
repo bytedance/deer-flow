@@ -6,6 +6,7 @@ All checks live here (called from ``services.start_run``) so every entry point
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -172,6 +173,28 @@ async def _interrupt_from_checkpoint_history(accessor: Any, read_config: dict[st
     return None
 
 
+def _is_current_loop(snapshot: Any, read_config: dict[str, Any] | None) -> bool:
+    return bool(
+        snapshot is not None
+        and (getattr(snapshot, "metadata", None) or {}).get("source") == "loop"
+        and (getattr(snapshot, "config", None) or {}).get("configurable", {}).get("checkpoint_id")
+        and not (read_config or {}).get("configurable", {}).get("checkpoint_id")
+    )
+
+
+async def _loop_head_writes(checkpointer: Any, config: dict[str, Any]) -> Sequence[Any]:
+    """Read only the snapshot's pinned checkpoint, including on sync-only savers."""
+    read = getattr(checkpointer, "aget_tuple", None)
+    if callable(read):
+        try:
+            checkpoint = await read(config)
+            return getattr(checkpoint, "pending_writes", None) or ()
+        except NotImplementedError:
+            pass
+    checkpoint = await asyncio.to_thread(checkpointer.get_tuple, config)
+    return getattr(checkpoint, "pending_writes", None) or ()
+
+
 async def find_pending_interrupts(
     request: Any,
     thread_id: str,
@@ -222,25 +245,17 @@ async def find_pending_interrupts(
     checkpointer = getattr(accessor, "checkpointer", None)
     # A retired v1 task can disappear from the snapshot before its interrupt
     # is consumed. After the run row is answered, check only this loop head
-    # so polling cannot resurrect an older pause.
-    if (
-        not for_resume
-        and snapshot is not None
-        and (state_read is None or state_read.pending_writes_known)
-        and (getattr(snapshot, "metadata", None) or {}).get("source") == "loop"
-        and (getattr(snapshot, "config", None) or {}).get("configurable", {}).get("checkpoint_id")
-        and not (read_config or {}).get("configurable", {}).get("checkpoint_id")
-        and not any(run.get("status") == "waiting_for_input" for run in runs)
-    ):
+    # for both polling and resume. A fresh input may have superseded an
+    # older interrupt without ever writing a __resume__ marker for it.
+    if _is_current_loop(snapshot, read_config) and (state_read is None or state_read.pending_writes_known) and not any(run.get("status") == "waiting_for_input" for run in runs):
         pending_writes = state_read.pending_writes if state_read is not None else None
         if pending_writes is None:
             messages = (getattr(snapshot, "values", None) or {}).get("messages") or []
-            if checkpointer is None or not messages or not getattr(messages[-1], "tool_calls", None):
+            if checkpointer is None or (not for_resume and (not messages or not getattr(messages[-1], "tool_calls", None))):
                 return {}
-            checkpoint = await checkpointer.aget_tuple(snapshot.config)
-            pending_writes = getattr(checkpoint, "pending_writes", None) or []
+            pending_writes = await _loop_head_writes(checkpointer, snapshot.config)
         grouped = _interrupts_from_writes(pending_writes) or {}
-        return grouped if _legacy_pause(grouped, hitl_approval_payloads(grouped)) else {}
+        return grouped if for_resume or _legacy_pause(grouped, hitl_approval_payloads(grouped)) else {}
 
     empty_read = state_read is not None and state_read.head_classification == "empty"
     selected_parent = getattr(snapshot, "parent_config", None) if state_read is not None else None
@@ -334,7 +349,7 @@ async def validate_resume_request(*, request: Any, thread_id: str, accessor: Any
     pending = await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=read_config, snapshot=snapshot, for_resume=True)
     payloads = hitl_approval_payloads(pending)
     has_waiting_run = await has_waiting_for_input_run(request, thread_id)
-    has_pending_interrupt = not pending and await has_any_pending_interrupt(accessor, read_config)
+    has_pending_interrupt = not pending and not _is_current_loop(snapshot, read_config) and await has_any_pending_interrupt(accessor, read_config)
     head_checkpoint_id = (getattr(snapshot, "config", None) or {}).get("configurable", {}).get("checkpoint_id")
     if not pending and not has_waiting_run and not (getattr(snapshot, "next", None) or ()) and not has_pending_interrupt:
         raise _error(409, "no_pending_approval", "No resumable pause exists for this thread")
