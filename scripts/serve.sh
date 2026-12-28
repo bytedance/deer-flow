@@ -214,46 +214,104 @@ _win_read_process_row() {
     return 1
 }
 
-# Match a worktree root at a path boundary inside one slash-normalized string.
-# A root such as /c/Users/me/deer-flow also appears as C:/Users/me/deer-flow
-# when Git Bash hands the path to a native program.
+# True when slash-normalized text names the worktree root or a path under it.
+# "root/..." is a descendant and always accepted. A root followed by a space is
+# NOT accepted on its own: that space can be part of a quoted sibling directory
+# such as "C:/Projects/deer-flow backup/run.py". Quoted exact paths and
+# unquoted exact tokens separated by whitespace are accepted.
+_win_text_has_prefix_root() {
+    local text="$1" prefix="$2" dq='"' sq="'"
+    case "$text" in
+        "$prefix"|"$prefix"[[:space:]]*|*[[:space:]]"$prefix"[[:space:]]*|*[[:space:]]"$prefix") return 0 ;;
+        *"$prefix/"*) return 0 ;;
+        *"$dq$prefix$dq"*|*"$sq$prefix$sq"*) return 0 ;;
+    esac
+    return 1
+}
+
+# Case-insensitive wrapper: a root such as /c/Users/me/deer-flow also appears
+# as C:/Users/me/deer-flow when Git Bash hands the path to a native program.
 _win_text_has_root() {
-    local text="$1" root="$2" prefix=""
+    local text="$1" root="$2" win_root="" restore_nocasematch=0 matched=0
     [ -n "$text" ] || return 1
     case "$root" in
-        /[a-zA-Z]/*) prefix="${root:1:1}:${root:2}" ;;
+        /[a-zA-Z]/*) win_root="${root:1:1}:${root:2}" ;;
     esac
-    case "$text" in
-        *"$root/"*|*"$root "*|*"$root\""*|*"$root'"*|"$root") return 0 ;;
-    esac
-    if [ -n "$prefix" ]; then
-        case "$text" in
-            *"$prefix/"*|*"$prefix "*|*"$prefix\""*|*"$prefix'"*|"$prefix") return 0 ;;
-        esac
+    shopt -q nocasematch || restore_nocasematch=1
+    shopt -s nocasematch
+    if _win_text_has_prefix_root "$text" "$root"; then
+        matched=1
+    elif [ -n "$win_root" ] && _win_text_has_prefix_root "$text" "$win_root"; then
+        matched=1
     fi
+    if [ "$restore_nocasematch" = 1 ]; then
+        shopt -u nocasematch
+    fi
+    [ "$matched" = 1 ]
+}
+
+# Ancestor ownership only propagates through launchers used by serve.sh, and
+# only from a DeerFlow service path. An editor or terminal that merely mentions
+# the checkout cannot make an unrelated child service look like ours.
+_win_ancestor_allowed_launcher() {
+    local base="${_WIN_ROW_EXE//\\//}" restore_nocasematch=0 allowed=0
+    if [ -z "$base" ]; then
+        base="${_WIN_ROW_CMD//\\//}"
+        base="${base#\"}"
+        base="${base%% *}"
+    fi
+    base="${base##*/}"
+    shopt -q nocasematch || restore_nocasematch=1
+    shopt -s nocasematch
+    case "$base" in
+        sh|sh.exe|bash|bash.exe|dash|dash.exe|env|env.exe|nohup|nohup.exe|uv|uv.exe|uvicorn|uvicorn.exe|python|python.exe|pythonw|pythonw.exe|node|node.exe|pnpm|pnpm.exe|pnpm.cmd|cmd|cmd.exe)
+            allowed=1
+            ;;
+    esac
+    if [ "$restore_nocasematch" = 1 ]; then
+        shopt -u nocasematch
+    fi
+    [ "$allowed" = 1 ]
+}
+
+# True when an allowed launcher ancestor proves it belongs to this worktree:
+# either its executable lives under the root (venv python/uvicorn), or its
+# command line carries a DeerFlow service entry point under the root.
+_win_ancestor_has_service_marker() {
+    local exe="$1" cmd="$2" root="$3" win_root="" prefix
+    case "$root" in
+        /[a-zA-Z]/*) win_root="${root:1:1}:${root:2}" ;;
+    esac
+    if [ -n "$exe" ] && _win_text_has_root "$exe" "$root"; then
+        return 0
+    fi
+    for prefix in "$root" "$win_root"; do
+        [ -n "$prefix" ] || continue
+        case "$cmd" in
+            *"$prefix/backend/.venv/"*|*"$prefix/.venv/"*|*"$prefix/frontend/node_modules/"*|*"$prefix/scripts/pnpm.py"*|*"$prefix/scripts/serve.sh"*|*"$prefix/docker/nginx/nginx.local.conf"*|*"$prefix/temp/nginx.local.conf"*) return 0 ;;
+        esac
+    done
     return 1
 }
 
 # Set _WIN_OWNER_ROOT to the worktree root that owns a Windows PID (most
-# specific root first) and return 0, or clear it and return 1. The executable
-# path or command line of the process, or of one of its ancestors, must name a
-# root: serve.sh starts worktree-local entry points (venv uvicorn, next,
-# pnpm.py, nginx with -p/-c under the checkout), while an unrelated project on
-# the same port has no such path. The result is a global rather than stdout so
-# callers avoid the command-substitution subshell that Git Bash makes costly.
+# specific root first) and return 0, or clear it and return 1. Direct evidence
+# is the process's own executable path or a path argument naming a root or a
+# descendant. Inherited evidence walks up only through known launchers and
+# requires a DeerFlow service path, covering children such as next-server that
+# omit the checkout from their own command line. The result is a global rather
+# than stdout so callers avoid the command-substitution subshell that Git Bash
+# makes costly.
 _WIN_OWNER_ROOT=""
 _win_owner_root_of_pid() {
-    local want="$1" current="$1" depth=0 root owner=""
+    local want="$1" current="" depth=0 root owner=""
     local norm_exe norm_cmd
     local restore_nocasematch=0
 
     _WIN_OWNER_ROOT=""
     shopt -q nocasematch || restore_nocasematch=1
     shopt -s nocasematch
-    while [ -n "$current" ] && [ "$current" != "0" ] && [ "$depth" -lt 16 ] && [ -z "$owner" ]; do
-        if ! _win_read_process_row "$current"; then
-            break
-        fi
+    if _win_read_process_row "$want"; then
         norm_exe="${_WIN_ROW_EXE//\\//}"
         norm_cmd="${_WIN_ROW_CMD//\\//}"
         while IFS= read -r root; do
@@ -264,7 +322,25 @@ _win_owner_root_of_pid() {
             fi
         done <<< "$DEERFLOW_ROOTS"
         current="$_WIN_ROW_PPID"
+    fi
+    while [ -z "$owner" ] && [ -n "$current" ] && [ "$current" != "0" ] && [ "$depth" -lt 16 ]; do
+        if ! _win_read_process_row "$current"; then
+            break
+        fi
         depth=$((depth + 1))
+        if ! _win_ancestor_allowed_launcher; then
+            break
+        fi
+        norm_exe="${_WIN_ROW_EXE//\\//}"
+        norm_cmd="${_WIN_ROW_CMD//\\//}"
+        while IFS= read -r root; do
+            [ -n "$root" ] || continue
+            if _win_ancestor_has_service_marker "$norm_exe" "$norm_cmd" "$root"; then
+                owner="$root"
+                break
+            fi
+        done <<< "$DEERFLOW_ROOTS"
+        current="$_WIN_ROW_PPID"
     done
     if [ "$restore_nocasematch" = 1 ]; then
         shopt -u nocasematch
@@ -306,24 +382,30 @@ _win_roots_equal() {
 _WIN_LISTENERS_8001=()
 _WIN_LISTENERS_3000=()
 _WIN_LISTENERS_2026=()
-_WIN_LISTENERS_LOADED=0
+_WIN_LISTENERS_STATE=""
 _WIN_LISTENERS_FOR_PORT=()
 _win_load_all_listeners() {
-    if [ "$_WIN_LISTENERS_LOADED" = 1 ]; then
-        return 0
-    fi
-    _WIN_LISTENERS_LOADED=1
+    case "$_WIN_LISTENERS_STATE" in
+        ok) return 0 ;;
+        failed) return 1 ;;
+    esac
     _WIN_LISTENERS_8001=()
     _WIN_LISTENERS_3000=()
     _WIN_LISTENERS_2026=()
-    local row last
+    local listing row last
     local -a netstat_rows
+    # Capture netstat's output before splitting so a failing netstat is reported
+    # instead of masquerading as an empty listener list.
+    if ! listing="$(netstat -ano 2>/dev/null)"; then
+        _WIN_LISTENERS_STATE=failed
+        return 1
+    fi
     if type mapfile >/dev/null 2>&1; then
-        mapfile -t netstat_rows < <(netstat -ano 2>/dev/null)
+        mapfile -t netstat_rows < <(printf '%s\n' "$listing")
     else
         while IFS= read -r row; do
             netstat_rows+=("$row")
-        done < <(netstat -ano 2>/dev/null)
+        done < <(printf '%s\n' "$listing")
     fi
     for row in "${netstat_rows[@]}"; do
         row="${row%$'\r'}"
@@ -347,6 +429,8 @@ _win_load_all_listeners() {
             2026) _WIN_LISTENERS_2026+=("$last") ;;
         esac
     done
+    _WIN_LISTENERS_STATE=ok
+    return 0
 }
 
 _win_load_port_listeners() {
@@ -358,6 +442,19 @@ _win_load_port_listeners() {
     esac
 }
 
+# Snapshots are scoped to one stop_all run. stop_all runs again from the signal
+# cleanup handler, when the services may have been restarted with new PIDs.
+_win_reset_snapshots() {
+    _WIN_PROCESS_TABLE_STATE=""
+    _WIN_TABLE_ROWS=()
+    _WIN_OWNER_ROOT=""
+    _WIN_LISTENERS_STATE=""
+    _WIN_LISTENERS_8001=()
+    _WIN_LISTENERS_3000=()
+    _WIN_LISTENERS_2026=()
+    _WIN_LISTENERS_FOR_PORT=()
+}
+
 _win_taskkill() {
     local pid
     for pid in "$@"; do
@@ -365,32 +462,34 @@ _win_taskkill() {
     done
 }
 
-# Kill worktree-owned processes whose command line matches a pgrep-style
-# pattern. Also matches the `.exe` spelling Windows adds to console-script
-# launchers: `uvicorn app.gateway.app:app` runs as
-# `uvicorn.exe app.gateway.app:app` here.
-_win_kill_processes_matching() {
-    local pattern="$1" row pid pids="" alt=""
-    _win_ensure_process_table || return 1
+# Match one "<pid>|<ppid>|<exe>|<cmdline>" row against a pgrep-style pattern.
+# Quotes are stripped for matching so quoted launchers such as
+# "C:\...\uvicorn.exe" app.gateway.app:app match the Windows `.exe` spelling
+# too. Without this, stopping during Gateway startup (before it listens) misses
+# the quoted uvicorn process.
+_win_row_matches_pattern() {
+    local row="$1" pattern="$2" flat alt=""
     case "$pattern" in
         *" "*)
             alt="${pattern%% *}.exe ${pattern#* }"
             ;;
     esac
+    flat="${row//\"/}"
+    case "$row" in *"$pattern"*) return 0 ;; esac
+    case "$flat" in *"$pattern"*) return 0 ;; esac
+    if [ -n "$alt" ]; then
+        case "$row" in *"$alt"*) return 0 ;; esac
+        case "$flat" in *"$alt"*) return 0 ;; esac
+    fi
+    return 1
+}
+
+_win_kill_processes_matching() {
+    local pattern="$1" row pid pids=""
+    _win_ensure_process_table || return 1
     for row in "${_WIN_TABLE_ROWS[@]}"; do
         row="${row%$'\r'}"
-        case "$row" in
-            *"$pattern"*) ;;
-            *)
-                if [ -z "$alt" ]; then
-                    continue
-                fi
-                case "$row" in
-                    *"$alt"*) ;;
-                    *) continue ;;
-                esac
-                ;;
-        esac
+        _win_row_matches_pattern "$row" "$pattern" || continue
         pid="${row%%|*}"
         case "$pid" in
             ''|*[!0-9]*) continue ;;
@@ -436,8 +535,8 @@ _win_nginx_pid_matches() {
 _report_reclaimed_ports() {
     local port pid files root owner
     if _is_windows_host; then
-        _win_ensure_process_table || return 0
-        _win_load_all_listeners
+        _win_ensure_process_table || return 1
+        _win_load_all_listeners || return 1
         for port in 8001 3000 2026; do
             _win_load_port_listeners "$port"
             for pid in "${_WIN_LISTENERS_FOR_PORT[@]}"; do
@@ -498,7 +597,7 @@ _kill_repo_port() {
 
     if _is_windows_host; then
         _win_ensure_process_table || return 1
-        _win_load_all_listeners
+        _win_load_all_listeners || return 1
         _win_load_port_listeners "$port"
         for pid in "${_WIN_LISTENERS_FOR_PORT[@]}"; do
             if _win_owner_root_of_pid "$pid"; then
@@ -611,20 +710,88 @@ _kill_repo_nginx() {
     fi
 }
 
-stop_all() {
-    local stop_status=0
-
-    echo "Stopping all services..."
-    # On Windows, an unavailable process table means nothing below can find or
-    # kill anything; remember it so the command does not report success.
-    if _is_windows_host; then
-        if _win_ensure_process_table; then
-            _win_load_all_listeners
-        else
-            stop_status=1
+# Re-read both Windows snapshots after the kill pass and list anything owned
+# that is still present. A taskkill that was denied leaves its service alive;
+# a PID that had already exited is simply absent from the fresh table.
+_WIN_LEFTOVER=""
+_win_verify_stopped() {
+    local port pid row pattern left="" seen=" "
+    _WIN_LEFTOVER=""
+    _win_reset_snapshots
+    if ! _win_ensure_process_table || ! _win_load_all_listeners; then
+        _WIN_LEFTOVER="could not re-read the process table and listeners to verify the stop"
+        return 1
+    fi
+    for port in 8001 3000 2026; do
+        _win_load_port_listeners "$port"
+        for pid in "${_WIN_LISTENERS_FOR_PORT[@]}"; do
+            _win_owner_root_of_pid "$pid" || continue
+            case "$seen" in
+                *" $pid "*) ;;
+                *)
+                    seen="$seen$pid "
+                    left="$left port-$port=$pid"
+                    ;;
+            esac
+        done
+    done
+    for pattern in "uvicorn app.gateway.app:app" "next dev" "next start" "next-server"; do
+        for row in "${_WIN_TABLE_ROWS[@]}"; do
+            row="${row%$'\r'}"
+            _win_row_matches_pattern "$row" "$pattern" || continue
+            pid="${row%%|*}"
+            case "$pid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            _win_owner_root_of_pid "$pid" || continue
+            case "$seen" in
+                *" $pid "*) ;;
+                *)
+                    seen="$seen$pid "
+                    left="$left process=$pid"
+                    ;;
+            esac
+        done
+    done
+    if [ -f "$REPO_ROOT/logs/nginx.pid" ]; then
+        read -r pid < "$REPO_ROOT/logs/nginx.pid" || true
+        if [ -n "$pid" ] && _win_nginx_pid_matches "$pid"; then
+            case "$seen" in
+                *" $pid "*) ;;
+                *)
+                    seen="$seen$pid "
+                    left="$left nginx=$pid"
+                    ;;
+            esac
         fi
     fi
-    _report_reclaimed_ports
+    if [ -n "$left" ]; then
+        _WIN_LEFTOVER="${left# }"
+        return 1
+    fi
+    return 0
+}
+
+stop_all() {
+    local stop_status=0
+    local win_enum_error=""
+
+    echo "Stopping all services..."
+    # On Windows every stop run takes fresh process and listener snapshots, so
+    # a second call from the cleanup handler does not keep stale PIDs. An
+    # unavailable process table or listener list is remembered instead of
+    # reporting success.
+    if _is_windows_host; then
+        _win_reset_snapshots
+        if ! _win_ensure_process_table; then
+            stop_status=1
+            win_enum_error=table
+        elif ! _win_load_all_listeners; then
+            stop_status=1
+            win_enum_error=netstat
+        fi
+    fi
+    _report_reclaimed_ports || stop_status=1
     _kill_repo_processes "uvicorn app.gateway.app:app" || stop_status=1
     _kill_repo_processes "next dev" || stop_status=1
     _kill_repo_processes "next start" || stop_status=1
@@ -643,11 +810,25 @@ stop_all() {
     _kill_repo_port 3000 || stop_status=1
     _kill_repo_port 2026 || stop_status=1
     bash ./scripts/cleanup-containers.sh deer-flow-sandbox 2>/dev/null || true
+    if [ "$stop_status" = 0 ] && _is_windows_host; then
+        if ! _win_verify_stopped; then
+            echo "⚠ DeerFlow services are still running after stop: $_WIN_LEFTOVER" >&2
+            stop_status=1
+        fi
+    fi
     if [ "$stop_status" = 0 ]; then
         echo "✓ All services stopped"
     else
-        echo "⚠ Could not read the Windows process table (Windows PowerShell required);" >&2
-        echo "  services may still be running. Stop them with Task Manager or taskkill." >&2
+        case "$win_enum_error" in
+            table)
+                echo "⚠ Could not read the Windows process table (Windows PowerShell required);" >&2
+                echo "  services may still be running. Stop them with Task Manager or taskkill." >&2
+                ;;
+            netstat)
+                echo "⚠ Could not list listening ports with netstat -ano;" >&2
+                echo "  services may still be running. Stop them with Task Manager or taskkill." >&2
+                ;;
+        esac
     fi
     return "$stop_status"
 }
