@@ -8,7 +8,7 @@ from typing import Any, Literal, Self
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.acp_config import ACPAgentConfig
@@ -32,6 +32,7 @@ from deerflow.config.harness_guard_config import HarnessGuardConfig
 from deerflow.config.hitl_approval_config import HitlApprovalConfig
 from deerflow.config.input_polish_config import InputPolishConfig
 from deerflow.config.knowledge_base_config import KnowledgeBaseConfig
+from deerflow.config.lead_agent_config import LeadAgentConfig
 from deerflow.config.loop_detection_config import LoopDetectionConfig
 from deerflow.config.mcp_agent_auth_config import BindingId, McpAgentCredentialBinding
 from deerflow.config.mcp_tasks_config import McpTasksConfig
@@ -76,6 +77,8 @@ if not load_selected_env_file():
     load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+_RECURSION_LIMIT_INT = TypeAdapter(int)
 
 
 CONFIG_FILE_DATABASE_DEFAULTS = {
@@ -263,12 +266,26 @@ class AppConfig(BaseModel):
     recursion_limit: int = Field(
         default=100,
         ge=1,
-        description="Default LangGraph recursion_limit for Gateway runs when the client does not provide one. Applied per run and capped by max_recursion_limit.",
+        description=(
+            "Fallback raw LangGraph super-step budget for Gateway runs when no lead_agent.max_turns budget applies "
+            "(lead_agent.max_turns is null or the run uses a bare graph) and the request does not provide an explicit "
+            "recursion_limit. LangGraph counts super-steps (graph node executions), not model/tool turns; one turn "
+            "spends one node per middleware hook as well as the model and tools nodes. Capped by max_recursion_limit."
+        ),
     )
     max_recursion_limit: int = Field(
         default=1000,
         ge=1,
-        description="Hard server-side ceiling for configured defaults and client-supplied run recursion_limit values. Values above this are clamped; prevents runaway LangGraph super-steps (LLM cost / DoS).",
+        description=(
+            "Hard server-side ceiling for raw recursion_limit values (the configured fallback and explicit request "
+            "values). Values above this are clamped. It does not clamp the super-step budget resolved from "
+            "lead_agent.max_turns, which is operator-owned configuration; a resolved budget above this ceiling logs "
+            "a warning instead."
+        ),
+    )
+    lead_agent: LeadAgentConfig = Field(
+        default_factory=LeadAgentConfig,
+        description=("Lead Agent run budget. max_turns is converted to LangGraph super-steps from the assembled middleware chain and is the default budget for Lead Agent runs unless the request supplies an explicit recursion_limit."),
     )
 
     @field_validator("recursion_limit", "max_recursion_limit", mode="before")
@@ -531,6 +548,10 @@ class AppConfig(BaseModel):
         # Check config version before processing
         cls._check_config_version(config_data, resolved_path)
 
+        # Decide the legacy budget fallback on the raw values: it shares its
+        # normalization with the upgrade script, which never sees resolved ones.
+        cls._apply_legacy_lead_agent_budget_defaults(config_data)
+
         config_data = cls.resolve_env_variables(config_data)
         cls._apply_database_defaults(config_data)
 
@@ -614,6 +635,52 @@ class AppConfig(BaseModel):
             return
         for key, value in CONFIG_FILE_DATABASE_DEFAULTS.items():
             database_config.setdefault(key, value)
+
+    @classmethod
+    def _apply_legacy_lead_agent_budget_defaults(cls, config_data: dict[str, Any]) -> None:
+        """Preserve custom raw limits when ``lead_agent.max_turns`` is omitted.
+
+        In any config version, a custom ``recursion_limit`` or
+        ``max_recursion_limit`` disables the default turn budget unless
+        ``lead_agent.max_turns`` is explicitly set.
+        """
+        lead_agent = config_data.get("lead_agent")
+        if isinstance(lead_agent, Mapping):
+            if "max_turns" in lead_agent:
+                return
+            merged = dict(lead_agent)
+        elif lead_agent is None:
+            merged = {}
+        else:
+            return
+        if not cls.has_custom_recursion_limits(config_data):
+            return
+        merged["max_turns"] = None
+        config_data["lead_agent"] = merged
+
+    @classmethod
+    def has_custom_recursion_limits(cls, config_data: Mapping[str, Any]) -> bool:
+        """Whether raw config data sets the recursion limits away from their defaults.
+
+        Takes the values exactly as they appear in ``config.yaml``, unresolved:
+        a ``$VAR`` reference is resolved the way :meth:`resolve_env_variables`
+        does and numeric strings compare as integers. The loader and the
+        upgrade script both decide through this one function, so a quoted
+        ``"100"`` or an environment reference that resolves to a default is
+        not mistaken for a customized limit. An unset referenced variable
+        raises ``ValueError`` here, as it would when the file is loaded.
+        """
+
+        def differs(key: str, default: int) -> bool:
+            value = cls.resolve_env_variables(config_data.get(key))
+            if value is None:
+                return False
+            try:
+                return _RECURSION_LIMIT_INT.validate_python(value) != default
+            except ValueError:
+                return True
+
+        return differs("recursion_limit", 100) or differs("max_recursion_limit", 1000)
 
     @classmethod
     def _check_config_version(cls, config_data: dict, config_path: Path) -> None:

@@ -23,7 +23,11 @@ import {
   describeScheduledTaskError,
   type ScheduledTaskErrorDescription,
 } from "@/core/scheduled-tasks/errors";
-import { displayTimeZone, formatTaskTime } from "@/core/scheduled-tasks/format";
+import {
+  displayTimeZone,
+  formatTaskTime,
+  storedTimeText,
+} from "@/core/scheduled-tasks/format";
 import { useResumeScheduledTask } from "@/core/scheduled-tasks/hooks";
 import type {
   ScheduledTask,
@@ -107,8 +111,8 @@ export function RenewLimitsDialog({
     task.max_runs != null ? String(task.max_runs) : "",
   );
   const [removeMaxRuns, setRemoveMaxRuns] = useState(false);
-  const [endAtLocal, setEndAtLocal] = useState(
-    task.end_at ? utcToZonedLocalInput(task.end_at, timeZone) : "",
+  const [endAtLocal, setEndAtLocal] = useState(() =>
+    utcToZonedLocalInput(task.end_at ?? "", timeZone),
   );
   const [removeEndAt, setRemoveEndAt] = useState(false);
   const [error, setError] = useState<ScheduledTaskErrorDescription | null>(
@@ -224,12 +228,17 @@ export function RenewLimitsDialog({
               </label>
               <Input
                 id={`${ids}-end-at`}
-                type="datetime-local"
-                value={endAtLocal}
-                disabled={removeEndAt}
+                type={endAtLocal === null ? "text" : "datetime-local"}
+                value={endAtLocal ?? storedTimeText(task.end_at ?? "")}
+                disabled={endAtLocal === null || removeEndAt}
                 aria-invalid={Boolean(endAtLocal && !endAtIso)}
                 onChange={(event) => setEndAtLocal(event.target.value)}
               />
+              {endAtLocal === null && (
+                <p className="text-sm">
+                  {fill(st.fields.unsupportedTimezone, { tz: timeZone })}
+                </p>
+              )}
               {hasEndCap && (
                 <RemoveCapToggle
                   id={`${ids}-remove-end-at`}

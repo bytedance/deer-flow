@@ -99,7 +99,7 @@ B pending. If you retry A before resuming, B can run as soon as A succeeds.
 To keep B from starting automatically, resume the batch while A is still
 failed. Resuming can also start independent work. Wait until a worker marks B
 as failed, then retry A. Retry B separately when you want it to run.
-Items created before migration `0071` lack the marker required for bulk recovery.
+Items created before migration `0073` lack the marker required for bulk recovery.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
@@ -219,11 +219,11 @@ through existing observers; refresh never launches work. Chat Stop remains avail
 
 ## Upgrade and verification
 
-Migration `0071_batch_dependency_state` follows `0070_group_shared_agents` and
+Migration `0073_batch_dependency_state` follows `0072_scheduled_cron_cursor` and
 adds a nullable eligibility marker.
 Upgrade all workers before using the action. Older rows have no marker and
 remain eligible only for the existing individual retry when failed. A single
-`downgrade -1` from `0071_batch_dependency_state` drops only the marker.
+`downgrade -1` from `0073_batch_dependency_state` drops only the marker.
 Reapplying the migration cannot restore it.
 
 Migration `0052_batch_continuation` adds dependency edges and nullable follow-up data,

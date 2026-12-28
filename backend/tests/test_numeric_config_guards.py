@@ -85,6 +85,28 @@ def test_recursion_limits_keep_numeric_inputs() -> None:
     assert config.recursion_limit == 25
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_lead_agent_max_turns_rejects_booleans(value: bool) -> None:
+    from deerflow.config.lead_agent_config import LeadAgentConfig
+
+    with pytest.raises(ValidationError, match="must be an integer, not a boolean"):
+        LeadAgentConfig(max_turns=value)
+
+
+def test_lead_agent_max_turns_defaults_to_fifty_turns() -> None:
+    config = _app_config()
+    assert config.lead_agent.max_turns == 50
+
+
+def test_lead_agent_max_turns_accepts_null_and_positive_integers() -> None:
+    from deerflow.config.lead_agent_config import LeadAgentConfig
+
+    assert LeadAgentConfig(max_turns=None).max_turns is None
+    assert LeadAgentConfig(max_turns="25").max_turns == 25
+    with pytest.raises(ValidationError):
+        LeadAgentConfig(max_turns=0)
+
+
 # --- test_scheduler_config_boolean_integers ---
 
 SCHEDULER_INT_FIELDS = (
