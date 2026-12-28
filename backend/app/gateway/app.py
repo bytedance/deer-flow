@@ -340,30 +340,35 @@ def _close_idle_memory_backend(manager) -> None:
 async def _shutdown_memory_backend(*, retrieval_warm_finished: bool, lifecycle: GatewayLifecycle | None = None) -> None:
     """Resolve, drain, and close memory within the caller's cancellation shield.
 
+    The loaded backend decides, not ``memory.enabled``: a reload that disables
+    memory leaves queued updates behind. A process without a backend builds none.
+    ``get_memory_manager`` then applies reloaded judging settings before the flush.
+
     Backend ``close()`` overrides must be quick or internally bounded: unlike
     ``shutdown_flush``, close has no host timeout and is drained even on cancellation.
     """
     manager = None
     try:
         app_cfg: AppConfig = await asyncio.to_thread(get_app_config)
-        if app_cfg.memory.enabled:
-            from deerflow.agents.memory import get_memory_manager
+        from deerflow.agents.memory import get_memory_manager, peek_memory_manager
 
-            flush_timeout = app_cfg.memory.shutdown_flush_timeout_seconds
-            if lifecycle is not None:
-                flush_timeout = await lifecycle.join_memory_flush(flush_timeout)
-                if flush_timeout is None:
-                    logger.warning("Memory drain still running at shutdown deadline; leaving backend open")
-                    return
-            manager = await asyncio.to_thread(get_memory_manager)
-            completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
-            if completed:
-                logger.info("Memory queue flush completed within %.1fs", flush_timeout)
-            else:
-                logger.warning(
-                    "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
-                    flush_timeout,
-                )
+        flush_timeout = app_cfg.memory.shutdown_flush_timeout_seconds
+        if lifecycle is not None:
+            flush_timeout = await lifecycle.join_memory_flush(flush_timeout)
+            if flush_timeout is None:
+                logger.warning("Memory drain still running at shutdown deadline; leaving backend open")
+                return
+        if peek_memory_manager() is None:
+            return
+        manager = await asyncio.to_thread(get_memory_manager)
+        completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
+        if completed:
+            logger.info("Memory queue flush completed within %.1fs", flush_timeout)
+        else:
+            logger.warning(
+                "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                flush_timeout,
+            )
     except Exception:
         logger.exception("Failed to flush memory queue on shutdown")
     finally:

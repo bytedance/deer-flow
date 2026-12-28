@@ -325,12 +325,13 @@ async def _run_lifespan_with_memory_flush(
     enabled: bool,
     flush_return: bool | Exception,
     shutdown_events: list[str] | None = None,
+    loaded: bool = True,
 ) -> MagicMock:
     """Drive lifespan with a spied memory manager.shutdown_flush.
 
     Returns the manager mock so the caller can assert the shutdown flush was
     reached (and with what timeout). The host calls ``shutdown_flush``
-    unconditionally when memory is enabled -- there is no host-level
+    whenever a backend is loaded -- there is no host-level
     ``pending_count/is_processing`` gate, because the backend short-circuits on
     an idle buffer and keeping the in-flight race inside the backend means the
     host cannot "forget" it (review #6 on the original PR).
@@ -381,6 +382,7 @@ async def _run_lifespan_with_memory_flush(
         patch("app.channels.service.start_channel_service", side_effect=fake_start),
         patch("app.channels.service.stop_channel_service", stop_channel_service),
         patch("deerflow.agents.memory.get_memory_manager", return_value=manager),
+        patch("deerflow.agents.memory.peek_memory_manager", return_value=manager if loaded else None),
         patch("deerflow.extensions.notify.suspend_extension_system_observations", suspend_system_observations),
     ):
         async with lifespan(app):
@@ -389,13 +391,15 @@ async def _run_lifespan_with_memory_flush(
     return manager
 
 
-def test_lifespan_drains_memory_on_shutdown_with_configured_timeout(caplog) -> None:
-    """When memory is enabled, shutdown calls manager.shutdown_flush with the
+@pytest.mark.parametrize("enabled", [True, False])
+def test_lifespan_drains_memory_on_shutdown_with_configured_timeout(enabled, caplog) -> None:
+    """While a backend is loaded, shutdown calls manager.shutdown_flush with the
     configured timeout (asserts the timeout is forwarded, review #3) and logs
     'completed' at INFO when the drain finishes."""
     caplog.set_level(logging.INFO, logger="app.gateway.app")
-    manager = asyncio.run(_run_lifespan_with_memory_flush(enabled=True, flush_return=True))
+    manager = asyncio.run(_run_lifespan_with_memory_flush(enabled=enabled, flush_return=True))
     manager.shutdown_flush.assert_called_once_with(5.0)
+    manager.close.assert_called_once_with()
     assert any(r.levelno == logging.INFO and "flush completed" in r.message for r in caplog.records)
 
 
@@ -426,10 +430,11 @@ def test_lifespan_warns_when_memory_flush_does_not_finish(caplog) -> None:
     assert not any("flush completed" in r.message for r in caplog.records)
 
 
-def test_lifespan_skips_memory_flush_when_disabled() -> None:
-    """memory.enabled=False skips the drain entirely."""
-    manager = asyncio.run(_run_lifespan_with_memory_flush(enabled=False, flush_return=True))
+@pytest.mark.parametrize("enabled", [True, False])
+def test_lifespan_skips_memory_flush_without_a_loaded_backend(enabled) -> None:
+    manager = asyncio.run(_run_lifespan_with_memory_flush(enabled=enabled, flush_return=True, loaded=False))
     manager.shutdown_flush.assert_not_called()
+    manager.close.assert_not_called()
 
 
 def test_lifespan_closes_memory_manager_when_flush_raises() -> None:
@@ -593,6 +598,7 @@ async def _run_shutdown_with_blocked_retrieval_warm() -> tuple[float, MagicMock]
         patch("app.channels.service.start_channel_service", side_effect=fake_start),
         patch("app.channels.service.stop_channel_service", AsyncMock()),
         patch("deerflow.agents.memory.get_memory_manager", return_value=manager),
+        patch("deerflow.agents.memory.peek_memory_manager", return_value=manager),
     ):
         context = lifespan(app)
         await context.__aenter__()
@@ -713,7 +719,8 @@ async def test_lifespan_stops_admission_before_workers_close():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_joins_cancelled_waiters_memory_worker(monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_shutdown_joins_cancelled_waiters_memory_worker(enabled, monkeypatch):
     from app.gateway.app import _shutdown_memory_backend
     from app.gateway.lifecycle import GatewayLifecycle
     from deerflow.agents.memory.manager import MemoryDrainReport
@@ -736,10 +743,11 @@ async def test_shutdown_joins_cancelled_waiters_memory_worker(monkeypatch):
     manager.drain_pending.side_effect = drain_pending
     manager.shutdown_flush.side_effect = lambda timeout: events.append("shutdown") or True
     manager.close.side_effect = lambda: events.append("close")
-    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, shutdown_flush_timeout_seconds=5.0))
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=enabled, shutdown_flush_timeout_seconds=5.0))
     monkeypatch.setattr("app.gateway.app.get_app_config", lambda: config)
     monkeypatch.setattr("app.gateway.lifecycle.peek_memory_manager", lambda: manager)
     monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.memory.peek_memory_manager", lambda: manager)
     lifecycle = GatewayLifecycle(RunManager())
     lifecycle.begin_drain()
     join = lifecycle.join_memory_flush
@@ -769,8 +777,9 @@ async def test_shutdown_joins_cancelled_waiters_memory_worker(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("stalled", ["processing", "before_pickup"])
-async def test_shutdown_leaves_storage_open_while_timed_out_flush_can_still_write(stalled, tmp_path, monkeypatch, caplog):
+async def test_shutdown_leaves_storage_open_while_timed_out_flush_can_still_write(stalled, enabled, tmp_path, monkeypatch, caplog):
     """The flush threads of a real DeerMem queue outlive both nested timeouts."""
     from app.gateway.app import _shutdown_memory_backend
     from app.gateway.lifecycle import DrainOutcome, GatewayLifecycle
@@ -803,10 +812,11 @@ async def test_shutdown_leaves_storage_open_while_timed_out_flush_can_still_writ
     monkeypatch.setattr(manager._updater, "update_memory", update_memory)
     if stalled == "before_pickup":
         monkeypatch.setattr(queue, "flush", flush_before_pickup)
-    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, shutdown_flush_timeout_seconds=0.05))
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=enabled, shutdown_flush_timeout_seconds=0.05))
     monkeypatch.setattr("app.gateway.app.get_app_config", lambda: config)
     monkeypatch.setattr("app.gateway.lifecycle.peek_memory_manager", lambda: manager)
     monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.memory.peek_memory_manager", lambda: manager)
     lifecycle = GatewayLifecycle(RunManager())
     try:
         queue.add(thread_id="thread", messages=["remember"])
@@ -876,6 +886,7 @@ async def _lifespan_with_run_drain(manager, events, *, finalize=None, enabled=Tr
                 stack.enter_context(patcher)
             stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
             stack.enter_context(patch("deerflow.agents.memory.get_memory_manager", return_value=manager))
+            stack.enter_context(patch("deerflow.agents.memory.peek_memory_manager", return_value=manager))
             stack.enter_context(patch("deerflow.extensions.notify.suspend_extension_system_observations", side_effect=lambda: events.append("system_observations_suspended")))
             async with lifespan(FastAPI()):
                 if finalize is not None:
@@ -1028,6 +1039,7 @@ async def test_lifespan_flushes_memory_once_when_run_drain_exhausts_budget(caplo
             stack.enter_context(patch("app.gateway.app.langgraph_runtime", deps.langgraph_runtime))
             stack.enter_context(patch.object(deps, "_RUN_DRAIN_TIMEOUT_SECONDS", 0.01))
             stack.enter_context(patch("deerflow.agents.memory.get_memory_manager", return_value=manager))
+            stack.enter_context(patch("deerflow.agents.memory.peek_memory_manager", return_value=manager))
             stack.enter_context(patch("deerflow.extensions.notify.suspend_extension_system_observations", side_effect=lambda: events.append("suspend")))
             async with lifespan(app):
                 runs = app.state.run_manager
@@ -1104,7 +1116,7 @@ async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, ca
     assert events.index("drain_end") < events.index("system_observations_suspended")
     if case in {"config_error", "flush_error"}:
         assert "Failed to flush memory queue on shutdown" in caplog.text
-    if case in {"memory_disabled", "config_error"}:
+    if case == "config_error":
         manager.shutdown_flush.assert_not_called()
         manager.close.assert_not_called()
     else:

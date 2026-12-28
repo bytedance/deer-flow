@@ -87,6 +87,7 @@ def test_lifespan_cancellation_drains_memory_flush_and_close(config_outcome: str
             patch("app.channels.service.start_channel_service", side_effect=fake_start),
             patch("app.channels.service.stop_channel_service", AsyncMock()),
             patch("deerflow.agents.memory.get_memory_manager", return_value=manager),
+            patch("deerflow.agents.memory.peek_memory_manager", return_value=manager),
             patch("deerflow.extensions.notify.suspend_extension_system_observations"),
         ):
             context = lifespan(app)
@@ -206,6 +207,7 @@ def test_lifespan_cancellation_shields_run_drain_before_memory_flush_and_close()
             patch("app.channels.service.start_channel_service", AsyncMock(return_value=service)),
             patch("app.channels.service.stop_channel_service", AsyncMock()),
             patch("deerflow.agents.memory.get_memory_manager", return_value=manager),
+            patch("deerflow.agents.memory.peek_memory_manager", return_value=manager),
             patch("deerflow.extensions.notify.suspend_extension_system_observations"),
         ):
             context = lifespan(FastAPI())

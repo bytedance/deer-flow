@@ -502,20 +502,19 @@ async def test_deermem_extraction_failure_survives_empty_queue(tmp_path, monkeyp
         backend.close()
 
 
-async def test_drain_flushes_memory_enabled_by_config_reload(tmp_path, monkeypatch):
-    from app.gateway.deps import langgraph_runtime
-    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
-    from deerflow.config.app_config import get_app_config, reset_app_config
+@pytest.fixture
+def write_memory_config(tmp_path, monkeypatch):
+    from deerflow.config.app_config import reset_app_config
     from deerflow.config.memory_config import load_memory_config_from_dict
     from deerflow.config.paths import Paths
 
     config_path = tmp_path / "config.yaml"
 
-    def write_config(*, enabled):
+    def write_config(*, enabled, **memory_settings):
         settings = {
             "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
             "database": {"backend": "memory"},
-            "memory": {"enabled": enabled, "backend_config": {"storage_path": str(tmp_path / "memory"), "debounce_seconds": 300, "token_counting": "char"}},
+            "memory": {"enabled": enabled, "backend_config": {"storage_path": str(tmp_path / "memory"), "debounce_seconds": 300, "token_counting": "char"}, **memory_settings},
         }
         config_path.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
@@ -523,38 +522,87 @@ async def test_drain_flushes_memory_enabled_by_config_reload(tmp_path, monkeypat
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(tmp_path / "extensions_config.json"))
     monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
-    monkeypatch.setattr(memory, "_memory_manager", None)
-    write_config(enabled=False)
+    memory.reset_memory_manager()
     reset_app_config()
-    app = FastAPI()
-    backend = None
     try:
-        startup_config = get_app_config()
-        assert not startup_config.memory.enabled
-        async with langgraph_runtime(app, startup_config):
-            lifecycle = app.state.lifecycle
-            write_config(enabled=True)
-            assert get_app_config().memory.enabled
-            assert lifecycle.drain_status().memory == memory.MemoryDrainSnapshot()
-            assert memory.peek_memory_manager() is None, "status must not build a backend"
-
-            backend = memory.get_memory_manager()
-            assert isinstance(backend, DeerMem)
-            update = Mock(return_value=True)
-            monkeypatch.setattr(backend._updater, "update_memory", update)
-            backend._queue.add(thread_id="thread", messages=["remember"])
-            assert lifecycle.begin_drain().memory.pending_updates == 1
-            update.assert_not_called()
-            result = await lifecycle.wait_drained(timeout=5)
-            assert result.outcome == DrainOutcome.DRAINED
-            update.assert_called_once()
-            assert result.status.memory == memory.MemoryDrainSnapshot()
+        yield write_config
     finally:
+        backend = memory.peek_memory_manager()
         if backend is not None:
             backend._queue.clear()
             backend.close()
+        memory.reset_memory_manager()
         load_memory_config_from_dict({})
         reset_app_config()
+
+
+async def test_drain_flushes_memory_enabled_by_config_reload(write_memory_config, monkeypatch):
+    from app.gateway.deps import langgraph_runtime
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+    from deerflow.config.app_config import get_app_config
+
+    write_memory_config(enabled=False)
+    app = FastAPI()
+    startup_config = get_app_config()
+    assert not startup_config.memory.enabled
+    async with langgraph_runtime(app, startup_config):
+        lifecycle = app.state.lifecycle
+        write_memory_config(enabled=True)
+        assert get_app_config().memory.enabled
+        assert lifecycle.drain_status().memory == memory.MemoryDrainSnapshot()
+        assert memory.peek_memory_manager() is None, "status must not build a backend"
+
+        backend = memory.get_memory_manager()
+        assert isinstance(backend, DeerMem)
+        update = Mock(return_value=True)
+        monkeypatch.setattr(backend._updater, "update_memory", update)
+        backend._queue.add(thread_id="thread", messages=["remember"])
+        assert lifecycle.begin_drain().memory.pending_updates == 1
+        update.assert_not_called()
+        result = await lifecycle.wait_drained(timeout=5)
+        assert result.outcome == DrainOutcome.DRAINED
+        update.assert_called_once()
+        assert result.status.memory == memory.MemoryDrainSnapshot()
+
+
+async def test_shutdown_flushes_memory_disabled_by_config_reload(write_memory_config, monkeypatch):
+    from app.gateway.app import _shutdown_memory_backend
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+    from deerflow.config.app_config import get_app_config
+
+    prescreen = {"mode": "enforce", "use": "deerflow.agents.memory.prescreen.typesafe:TypeSafeMemoryPrescreen", "config": {"api_key": secrets.token_urlsafe()}}
+    write_memory_config(enabled=True, prescreen=prescreen)
+    assert get_app_config().memory.enabled
+    backend = memory.get_memory_manager()
+    assert isinstance(backend, DeerMem)
+    assert backend._config.judge is not None
+    events = []
+
+    def update_memory(**_kwargs):
+        events.append(("update", backend._config.judge))
+        return True
+
+    close_storage = backend._storage.close
+    monkeypatch.setattr(backend._updater, "update_memory", update_memory)
+    monkeypatch.setattr(backend._storage, "close", lambda: events.append(("close", None)) or close_storage())
+    backend._queue.add(thread_id="thread", messages=["remember"])
+    write_memory_config(enabled=False)
+
+    await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=GatewayLifecycle(RunManager()))
+
+    assert not get_app_config().memory.enabled
+    assert events == [("update", None), ("close", None)]
+    assert backend.drain_snapshot() == memory.MemoryDrainSnapshot()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_shutdown_does_not_build_an_absent_memory_backend(enabled, write_memory_config, caplog):
+    from app.gateway.app import _shutdown_memory_backend
+
+    write_memory_config(enabled=enabled)
+    await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=GatewayLifecycle(RunManager()))
+    assert memory.peek_memory_manager() is None
+    assert "Failed to" not in caplog.text
 
 
 @pytest_asyncio.fixture

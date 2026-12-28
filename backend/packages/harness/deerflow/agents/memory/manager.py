@@ -506,7 +506,7 @@ class MemoryManager(BaseModel):
         timeout or failure (the caller logs a warning and proceeds to exit --
         any unfinished tail is dropped, strictly better than no flush). Default:
         ``True`` (a backend with no buffer has nothing to drain), so the host may
-        call this unconditionally when memory is enabled; backends with a debounce
+        call this whenever a backend is loaded; backends with a debounce
         queue override to flush within ``timeout``.
         """
         return True
