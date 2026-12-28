@@ -586,7 +586,7 @@ class TestSearxngTools:
             message = await tools.web_search_tool.ainvoke(ToolCall(type="tool_call", name="web_search", id="searxng-1", args={"query": "test query"}))
 
         assert isinstance(message, ToolMessage)
-        assert json.loads(message.content) == {"error": f"HTTP {status}", "query": "test query"}
+        assert json.loads(message.content) == {"error": f"SearXNG search API error: HTTP {status}", "query": "test query"}
         assert message.artifact == {"deerflow_http_response": {"status_code": status}}
         meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
         assert (meta["status"], meta["error_type"]) == ("error", error_type)

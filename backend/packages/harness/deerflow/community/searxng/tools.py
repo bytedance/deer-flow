@@ -97,7 +97,8 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
         return _unexpected_format_error(query), None
     except httpx.HTTPStatusError as e:
         logger.error(f"Error in web_search_tool: {e}")
-        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False), {"deerflow_http_response": {"status_code": e.response.status_code}}
+        status = e.response.status_code
+        return json.dumps({"error": f"SearXNG search API error: HTTP {status}", "query": query}, ensure_ascii=False), {"deerflow_http_response": {"status_code": status}}
     except Exception as e:
         logger.error(f"Error in web_search_tool: {e}")
         return json.dumps({"error": str(e), "query": query}, ensure_ascii=False), None
