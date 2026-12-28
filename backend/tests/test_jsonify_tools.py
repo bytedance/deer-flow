@@ -153,7 +153,7 @@ async def _invoke_rows(respond) -> ToolMessage:
     call = ToolCall(type="tool_call", name="jsonify_dataset_rows", id="rows-1", args={"dataset": "pricing"})
     with (
         patch.object(tools, "get_app_config", return_value=_config({"datasets": {"pricing": SERVE_URL}})),
-        patch.object(tools, "httpx", SimpleNamespace(AsyncClient=client, HTTPStatusError=httpx.HTTPStatusError, HTTPError=httpx.HTTPError)),
+        patch.object(tools, "httpx", SimpleNamespace(**(vars(httpx) | {"AsyncClient": client}))),
     ):
         direct = await tools.dataset_rows_tool.ainvoke(call["args"])
         message = await tools.dataset_rows_tool.ainvoke(call)
