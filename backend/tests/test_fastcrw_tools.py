@@ -6,6 +6,7 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 
 @pytest.fixture
@@ -29,16 +30,20 @@ class TestWebSearchTool:
         ],
     )
     @patch.dict("os.environ", {}, clear=True)
-    @patch("deerflow.community.fastcrw.tools.FirecrawlApp")
+    @patch("requests.Session.send")
     @patch("deerflow.community.fastcrw.tools.get_app_config")
-    def test_search_uses_web_search_config(self, mock_get_app_config, mock_fastcrw_cls, filters, kept):
+    def test_search_uses_web_search_config(self, mock_get_app_config, mock_send, filters, kept):
         search_config = MagicMock()
         search_config.model_extra = {"api_key": "fastcrw-search-key", "max_results": 7, **filters}
         mock_get_app_config.return_value.get_tool_config.return_value = search_config
 
         # The final URL is trimmed for display but must fail an active filter on the raw URL.
         urls = ["https://docs.example.com", "https://cdn.ads.example.com", "https://example.org", "https://example.com", " https://example.com/page"]
-        mock_fastcrw_cls.return_value.search.return_value.web = [MagicMock(title="Result", url=url, description="Snippet") for url in urls]
+        rows = [{"title": "Result", "url": url, "description": "Snippet"} for url in urls]
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"success": True, "data": {"web": rows}}).encode()
+        mock_send.return_value = response
 
         from deerflow.community.fastcrw.tools import web_search_tool
 
@@ -46,8 +51,14 @@ class TestWebSearchTool:
 
         assert json.loads(result) == [{"title": "Result", "url": urls[i].strip(), "snippet": "Snippet"} for i in kept]
         mock_get_app_config.return_value.get_tool_config.assert_called_once_with("web_search")
-        mock_fastcrw_cls.assert_called_once_with(api_key="fastcrw-search-key", api_url="https://fastcrw.com/api")
-        mock_fastcrw_cls.return_value.search.assert_called_once_with("test query", limit=7)
+        mock_send.assert_called_once()
+        request = mock_send.call_args.args[0]
+        assert request.method == "POST"
+        assert request.url == "https://fastcrw.com/v2/search"
+        assert request.headers["Authorization"] == "Bearer fastcrw-search-key"
+        payload = json.loads(request.body)
+        assert payload["query"] == "test query"
+        assert payload["limit"] == 7
 
     @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
     @patch("deerflow.community.fastcrw.tools.FirecrawlApp")
