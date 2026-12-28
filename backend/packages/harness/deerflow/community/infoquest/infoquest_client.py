@@ -36,6 +36,12 @@ class InfoQuestHTTPFailure(str):
     def __getnewargs__(self) -> tuple[str, int]:
         return str(self), self.status_code
 
+    @classmethod
+    def forbidden(cls, tool: str, alternative: str) -> Self:
+        message = f"InfoQuest denied access (HTTP 403). Check account permissions and regional availability. The operator can switch {tool} to {alternative} in config.yaml."
+        logger.warning("%s", message)
+        return cls(f"Error: {message}", 403)
+
 
 class InfoQuestResponseError(ValueError):
     """Raised when InfoQuest answers HTTP 200 with a payload that is not a result page.
@@ -101,6 +107,8 @@ class InfoQuestClient:
 
             # Check if status code is not 200
             if response.status_code != 200:
+                if response.status_code == 403:
+                    return InfoQuestHTTPFailure.forbidden("web_fetch", "Jina AI Reader")
                 error_message = f"fetch API returned status {response.status_code}: {response.text}"
                 logger.debug("InfoQuest Crawler fetch API return status %d: %s for URL: %s", response.status_code, response.text, url)
                 if 400 <= response.status_code <= 599:
@@ -403,6 +411,8 @@ class InfoQuestClient:
         except InfoQuestResponseError:
             return "Error: InfoQuest returned an unexpected response format"
         except HTTPStatusError as e:
+            if e.response.status_code == 403:
+                return InfoQuestHTTPFailure.forbidden("web_search", "DuckDuckGo")
             error_message = f"InfoQuest Web-Search - Search tool execution failed | mode=asynchronous | error={str(e)}"
             logger.error(error_message)
             if 400 <= e.response.status_code <= 599:
@@ -536,6 +546,8 @@ class InfoQuestClient:
         except InfoQuestResponseError:
             return "Error: InfoQuest returned an unexpected response format"
         except HTTPStatusError as e:
+            if e.response.status_code == 403:
+                return InfoQuestHTTPFailure.forbidden("image_search", "DuckDuckGo")
             error_message = f"InfoQuest Image Search - Image search tool execution failed | mode=asynchronous | error={str(e)}"
             logger.error(error_message)
             if 400 <= e.response.status_code <= 599:

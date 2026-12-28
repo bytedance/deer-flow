@@ -705,6 +705,24 @@ async def _call_infoquest_tool(tool, args) -> ToolMessage:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("tool", "args"), _INFOQUEST_TOOLS)
+async def test_infoquest_forbidden_suggests_an_alternative_without_retrying(mock_infoquest_http, caplog, tool, args):
+    outcomes, requests = mock_infoquest_http
+    outcomes.append(httpx.Response(403, text="private provider body"))
+
+    with caplog.at_level(logging.DEBUG, logger=infoquest_client.__name__):
+        message = await _call_infoquest_tool(tool, args)
+
+    assert len(requests) == 1
+    assert "403" in message.content
+    assert tool.name in message.content
+    assert "config.yaml" in message.content
+    assert ("Jina AI" if tool.name == "web_fetch" else "DuckDuckGo") in message.content
+    assert "private provider body" not in message.content
+    assert "private provider body" not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("tool", "args"), _INFOQUEST_TOOLS)
 @pytest.mark.parametrize(
     ("status_code", "category"),
     [(401, "auth"), (403, "auth"), (404, "not_found"), (408, "transient"), (429, "rate_limited"), (500, "internal"), (502, "transient"), (503, "transient"), (504, "transient")],
