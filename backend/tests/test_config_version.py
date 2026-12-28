@@ -982,8 +982,8 @@ def test_config_upgrade_adds_the_turn_budget_only_to_default_limits(tmp_path, co
     _, upgraded = _upgrade_limits_config(checkout, config_version, limits)
 
     expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
-    assert expected_version == 72
-    assert upgraded["config_version"] == 72
+    assert expected_version >= 72
+    assert upgraded["config_version"] == expected_version
     assert upgraded["lead_agent"]["max_turns"] == expected_max_turns
     assert upgraded["recursion_limit"] == limits["recursion_limit"]
     assert upgraded["max_recursion_limit"] == limits["max_recursion_limit"]
