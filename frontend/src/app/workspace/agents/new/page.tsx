@@ -170,8 +170,7 @@ export default function NewAgentPage() {
     // A successful approval submission acknowledges creation of the run, not
     // completion of setup_agent. Reconcile once, only after the run is terminal.
     if (
-      !acceptedSave ||
-      acceptedSave.attempt !== saveAttempt.current ||
+      acceptedSave?.attempt !== saveAttempt.current ||
       !thread.error ||
       thread.error === acceptedSave.previousError ||
       thread.isLoading ||
