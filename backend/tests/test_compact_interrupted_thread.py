@@ -698,3 +698,139 @@ async def test_compact_rejects_interrupt_hidden_by_metadata_only_update(mode: st
             response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
             assert response.status_code == 200, response.text
             assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_rejects_copied_paused_checkpoint_and_allows_copied_completed_checkpoint(
+    mode: str,
+    tmp_path: Path,
+    _summarization_app_config,
+    _fake_summary_model,
+):
+    """A ``__copy__`` fork of a paused checkpoint keeps its pending trigger while a copy of a completed checkpoint compacts."""
+
+    def pause(state):
+        answer = interrupt({"question": "Continue?"})
+        return {"messages": [AIMessage(content=f"resumed:{answer}", id="resumed")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("pause", pause)
+    builder.add_edge(START, "pause")
+    builder.add_edge("pause", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+        copy_graph = build_state_mutation_graph("__copy__", mode, get_thread_state_schema(mode))
+        copy_accessor = CheckpointStateAccessor.bind(copy_graph, checkpointer, mode=mode, direct_namespace=True)
+
+        await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+        paused_raw = await checkpointer.aget_tuple(config)
+        assert paused_raw is not None
+
+        await copy_accessor.aupdate(config, {}, as_node="__copy__")
+        copied_head = await checkpointer.aget_tuple(config)
+        assert copied_head is not None
+        assert copied_head.metadata["source"] == "fork"
+        assert not list(copied_head.pending_writes or ())
+        assert copied_head.parent_config == paused_raw.parent_config
+        copied_checkpoint_id = copied_head.config["configurable"]["checkpoint_id"]
+        assert list((await graph.aget_state(config)).next) == ["pause"]
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+            assert (await graph.aget_state(config)).config["configurable"]["checkpoint_id"] == copied_checkpoint_id
+
+            await graph.ainvoke(Command(resume="yes"), config)
+            final_state = await graph.aget_state(config)
+            assert not final_state.next
+            assert any(isinstance(message, AIMessage) and message.content == "resumed:yes" for message in final_state.values["messages"])
+            completed_checkpoint_id = final_state.config["configurable"]["checkpoint_id"]
+
+            await copy_accessor.aupdate(config, {}, as_node="__copy__")
+            completed_copy = await checkpointer.aget_tuple(config)
+            assert completed_copy is not None
+            assert completed_copy.metadata["source"] == "fork"
+            assert not (await graph.aget_state(config)).next
+
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
+
+            # Start a second turn that pauses, then copy the earlier completed
+            # checkpoint by ID; the off-lineage paused sibling must not block
+            # compaction of the completed fork.
+            await graph.ainvoke({"messages": [HumanMessage(content="turn-2", id="h2")]}, config)
+            assert list((await graph.aget_state(config)).next) == ["pause"]
+            completed_config = {
+                "configurable": {
+                    "thread_id": THREAD_ID,
+                    "checkpoint_id": completed_checkpoint_id,
+                }
+            }
+            inject_checkpoint_mode(completed_config, mode)
+            await copy_accessor.aupdate(completed_config, {}, as_node="__copy__")
+            assert not (await graph.aget_state(config)).next
+
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_rejects_interrupt_hidden_beyond_default_history_window(
+    mode: str,
+    tmp_path: Path,
+    _summarization_app_config,
+    _fake_summary_model,
+):
+    """Metadata-only updates filling the 20-item history window must not hide a live interrupt."""
+    from deerflow.runtime.runs.worker import persist_run_history_metadata
+
+    def pause(state):
+        answer = interrupt({"question": "Continue?"})
+        return {"messages": [AIMessage(content=f"resumed:{answer}", id="resumed")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("pause", pause)
+    builder.add_edge(START, "pause")
+    builder.add_edge("pause", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+
+        await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+        for index in range(20):
+            await persist_run_history_metadata(
+                checkpointer=checkpointer,
+                thread_id=THREAD_ID,
+                durations={f"run-paused-{index}": index + 1},
+            )
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+
+            await graph.ainvoke(Command(resume="yes"), config)
+            final_state = await graph.aget_state(config)
+            assert not final_state.next
+            assert any(isinstance(message, AIMessage) and message.content == "resumed:yes" for message in final_state.values["messages"])
+
+            for index in range(20):
+                await persist_run_history_metadata(
+                    checkpointer=checkpointer,
+                    thread_id=THREAD_ID,
+                    durations={f"run-done-{index}": index + 1},
+                )
+
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True

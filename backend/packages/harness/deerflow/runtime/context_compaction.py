@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from langgraph._internal._constants import ERROR, ERROR_SOURCE_NODE, INTERRUPT, NULL_TASK_ID, RESUME
+from langgraph._internal._constants import ERROR, ERROR_SOURCE_NODE, INTERRUPT, NULL_TASK_ID, RESUME, TASKS
+from langgraph.constants import START
 from langgraph.types import Overwrite
 
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummaryGenerationError, create_summarization_middleware
@@ -79,6 +80,82 @@ def _checkpoint_id_from_config(config: object) -> str | None:
         return None
     checkpoint_id = configurable.get("checkpoint_id")
     return checkpoint_id if isinstance(checkpoint_id, str) and checkpoint_id else None
+
+
+def _checkpoint_parent_read_config(read_config: Mapping[str, object], parent_config: object) -> dict[str, object] | None:
+    parent_id = _checkpoint_id_from_config(parent_config)
+    if parent_id is None:
+        return None
+    base_configurable = read_config.get("configurable")
+    parent_configurable = parent_config.get("configurable") if isinstance(parent_config, Mapping) else None
+    configurable = {
+        **(base_configurable if isinstance(base_configurable, Mapping) else {}),
+        **(parent_configurable if isinstance(parent_configurable, Mapping) else {}),
+        "checkpoint_id": parent_id,
+    }
+    return {**read_config, "configurable": configurable}
+
+
+def _is_channel_version_unseen(
+    node: str,
+    channel: str,
+    channel_versions: Mapping[object, object],
+    versions_seen: Mapping[object, object],
+) -> bool:
+    node_seen = versions_seen.get(node)
+    seen_version = node_seen.get(channel) if isinstance(node_seen, Mapping) else None
+    if seen_version is None:
+        return True
+    current_version = channel_versions.get(channel)
+    if current_version is None:
+        return False
+    try:
+        return bool(current_version > seen_version)
+    except TypeError:
+        return current_version != seen_version
+
+
+def _has_pending_checkpoint_execution(checkpoint: object) -> bool:
+    """Detect pending sends or unseen node triggers on a checkpoint itself.
+
+    A checkpoint created via ``as_node="__copy__"`` (``source="fork"``) has
+    empty ``pending_writes`` and shares ``parent_config`` with the original
+    pause, so lineage traversal skips the sibling holding ``__interrupt__``.
+    Checking the checkpoint's own ``__pregel_tasks`` and unseen trigger
+    channels (``__start__``, ``branch:to:*``, ready ``join:*``) catches live
+    execution on the fork without treating unrelated sibling interrupts as
+    pending.
+    """
+    if not isinstance(checkpoint, Mapping):
+        return False
+    channel_values = checkpoint.get("channel_values")
+    if not isinstance(channel_values, Mapping):
+        return False
+    if channel_values.get(TASKS):
+        return True
+    raw_versions = checkpoint.get("channel_versions")
+    channel_versions = raw_versions if isinstance(raw_versions, Mapping) else {}
+    raw_seen = checkpoint.get("versions_seen")
+    versions_seen = raw_seen if isinstance(raw_seen, Mapping) else {}
+    for channel, value in channel_values.items():
+        if not isinstance(channel, str):
+            continue
+        if channel == START:
+            if _is_channel_version_unseen(START, channel, channel_versions, versions_seen):
+                return True
+        elif channel.startswith("branch:to:"):
+            node = channel[len("branch:to:") :]
+            if node and _is_channel_version_unseen(node, channel, channel_versions, versions_seen):
+                return True
+        elif channel.startswith("join:"):
+            parts = channel.split(":", 2)
+            if len(parts) != 3:
+                continue
+            starts_str, node = parts[1], parts[2]
+            required = {part for part in starts_str.split("+") if part}
+            if node and required and isinstance(value, (set, frozenset, list, tuple)) and required.issubset(value) and _is_channel_version_unseen(node, channel, channel_versions, versions_seen):
+                return True
+    return False
 
 
 def _checkpoint_agent_binding(metadata: object) -> tuple[bool, str | None]:
@@ -233,26 +310,41 @@ async def compact_thread_context(
     checkpoint_tuple = await _call_checkpointer_method(accessor, "aget_tuple", "get_tuple", read_config)
     if checkpoint_tuple is None:
         raise ContextCompactionPendingWork("Thread checkpoint is unavailable. Cannot verify pending execution before compacting.")
-    pending_sends = (checkpoint_tuple.checkpoint.get("channel_values") or {}).get("__pregel_tasks")
-    # Static breakpoints retain pending sends. A dynamic/HITL pause is instead
-    # durable as a task's __interrupt__ write; the production state-mutation
-    # accessor does not know the agent nodes and therefore can return empty
-    # snapshot.next/tasks even while that write is genuinely resumable. Walk
-    # recent history because a head-moving state write can hide the pause. The
-    # newest checkpoint carrying either marker wins, so an answered pause is
-    # not revived by its older interrupt write. Scanning stops after checking a
-    # committed ``source="loop"`` step or fresh ``source="input"`` checkpoint
-    # (both mark completion of any prior superstep, including legacy no-output
-    # resumes without ``__no_writes__``), while continuing through
-    # ``source="update"`` checkpoints that can hide a live pause.
+    pending_checkpoint_execution = _has_pending_checkpoint_execution(checkpoint_tuple.checkpoint)
+    # Static breakpoints retain pending sends and copied paused checkpoints
+    # (``source="fork"``) retain unseen trigger channels (``__pregel_tasks``,
+    # ``branch:to:*``, ready ``join:*``, ``__start__``). A dynamic/HITL pause
+    # is durable as a task's ``__interrupt__`` write; the production
+    # state-mutation accessor does not know the agent nodes and therefore can
+    # return empty snapshot.next/tasks even while that write is genuinely
+    # resumable. Walk active ``parent_config`` lineage because a head-moving
+    # state write can hide the pause. The newest checkpoint carrying either
+    # marker wins, so an answered pause is not revived by its older interrupt
+    # write. Scanning stops after checking a committed ``source="loop"`` step,
+    # a fresh ``source="input"`` checkpoint, or a ``source="fork"`` copy (its
+    # parent belongs to the copied checkpoint, not the fork's own pending
+    # state), while continuing through ``source="update"`` checkpoints — and
+    # following ``parent_config`` by ID past the default history window when
+    # updates fill it.
     history_checked = False
     history_pending = False
+    history_settled = False
     resumed_in_newer_checkpoints: set[object] = set()
+    visited_checkpoint_ids: set[str] = set()
     expected_checkpoint_id = _checkpoint_id_from_config(getattr(checkpoint_tuple, "config", None))
-    async for historical_tuple in recent_checkpoint_history(getattr(accessor, "checkpointer", None), read_config):
+    next_parent_config: dict[str, object] | None = None
+    checkpointer = getattr(accessor, "checkpointer", None)
+
+    def _inspect_tuple(historical_tuple: object) -> bool:
+        """Analyze one lineage checkpoint; return True when scanning should stop."""
+        nonlocal history_checked, history_pending, history_settled, expected_checkpoint_id, next_parent_config
         tuple_checkpoint_id = _checkpoint_id_from_config(getattr(historical_tuple, "config", None))
-        if expected_checkpoint_id is not None and tuple_checkpoint_id is not None and tuple_checkpoint_id != expected_checkpoint_id:
-            continue
+        if tuple_checkpoint_id is not None:
+            if tuple_checkpoint_id in visited_checkpoint_ids:
+                history_settled = True
+                next_parent_config = None
+                return True
+            visited_checkpoint_ids.add(tuple_checkpoint_id)
         history_checked = True
         has_pending, stop_history, new_resumed = _analyze_checkpoint_interrupt_writes(
             list(getattr(historical_tuple, "pending_writes", ()) or ()),
@@ -260,15 +352,36 @@ async def compact_thread_context(
         )
         if has_pending:
             history_pending = True
-            break
+            next_parent_config = None
+            return True
         metadata = getattr(historical_tuple, "metadata", None)
         parent_config = getattr(historical_tuple, "parent_config", None)
         reached_root = parent_config is None and tuple_checkpoint_id is not None
-        if stop_history or reached_root or (isinstance(metadata, Mapping) and metadata.get("source") in {"input", "loop"}):
-            break
+        if stop_history or reached_root or (isinstance(metadata, Mapping) and metadata.get("source") in {"input", "loop", "fork"}):
+            history_settled = True
+            next_parent_config = None
+            return True
         resumed_in_newer_checkpoints.update(new_resumed)
-        if parent_config is not None:
-            expected_checkpoint_id = _checkpoint_id_from_config(parent_config)
+        next_parent_config = _checkpoint_parent_read_config(read_config, parent_config)
+        expected_checkpoint_id = _checkpoint_id_from_config(parent_config) if parent_config is not None else None
+        return False
+
+    async for historical_tuple in recent_checkpoint_history(checkpointer, read_config):
+        tuple_checkpoint_id = _checkpoint_id_from_config(getattr(historical_tuple, "config", None))
+        if expected_checkpoint_id is not None and tuple_checkpoint_id is not None and tuple_checkpoint_id != expected_checkpoint_id:
+            continue
+        if _inspect_tuple(historical_tuple):
+            break
+    if not history_pending and not history_settled and next_parent_config is not None and checkpointer is not None and (callable(getattr(checkpointer, "aget_tuple", None)) or callable(getattr(checkpointer, "get_tuple", None))):
+        while not history_pending and not history_settled and next_parent_config is not None:
+            parent_id = _checkpoint_id_from_config(next_parent_config)
+            if parent_id is None or parent_id in visited_checkpoint_ids:
+                break
+            parent_tuple = await _call_checkpointer_method(checkpointer, "aget_tuple", "get_tuple", next_parent_config)
+            if parent_tuple is None:
+                break
+            if _inspect_tuple(parent_tuple):
+                break
     if not history_checked:
         history_pending, _, _ = _analyze_checkpoint_interrupt_writes(
             list(getattr(checkpoint_tuple, "pending_writes", ()) or ()),
@@ -276,7 +389,7 @@ async def compact_thread_context(
         )
     pending_next = getattr(snapshot, "next", None) or ()
     snapshot_interrupts = bool(pending_next) and any(getattr(task, "interrupts", None) or () for task in (getattr(snapshot, "tasks", None) or ()))
-    if pending_sends or snapshot_interrupts or history_pending:
+    if pending_checkpoint_execution or snapshot_interrupts or history_pending:
         raise ContextCompactionPendingWork("Thread has resumable pending execution. Resume the paused run before compacting.")
 
     binding_known, checkpoint_agent_name = _checkpoint_agent_binding(getattr(snapshot, "metadata", None))
