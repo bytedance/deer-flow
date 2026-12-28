@@ -34,7 +34,7 @@ from support.run_start import reporting_reuse
 
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, CancelOutcome, RunManager, RunRecord, RunStatus
 from deerflow.runtime.runs.schemas import DisconnectMode
-from deerflow.runtime.stream_bridge.base import END_SENTINEL
+from deerflow.runtime.stream_bridge.base import END_SENTINEL, StreamBridge
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
 THREAD_ID = "thread-wait-3265"
@@ -89,7 +89,7 @@ class _DisconnectWhenEndDelivered:
         return _entries()
 
 
-class _MissingStreamBridge:
+class _MissingStreamBridge(StreamBridge):
     """Bridge stub that can report no retained stream for terminal records."""
 
     supports_cross_process = True

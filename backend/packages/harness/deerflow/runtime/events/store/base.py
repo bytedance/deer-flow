@@ -258,19 +258,19 @@ class RunEventStore(abc.ABC):
         *,
         event_types: list[str] | None = None,
         task_id: str | None = None,
+        dispatch_message_id: str | None = None,
         limit: int = 500,
         after_seq: int | None = None,
         user_id: str | None | _AutoSentinel = AUTO,
     ) -> list[dict]:
         """Return the full event stream for a run, ordered by seq ascending.
 
-        Optionally filter by ``event_types`` and/or ``task_id`` (matched against
-        ``metadata["task_id"]``). ``after_seq`` is a forward cursor returning the
-        first ``limit`` records with seq > after_seq, so callers can page through
-        a single subagent task's events without the run-wide ``limit`` truncating
-        the tail (#3779). Returned records are detached snapshots, including nested
-        content and metadata. ``user_id`` follows the same explicit-caller semantics
-        as :meth:`list_messages`.
+        Combine ``event_types``, ``task_id`` and ``dispatch_message_id`` filters
+        before applying the limit. Both IDs match the corresponding metadata
+        fields. ``after_seq`` is a forward cursor returning the first ``limit``
+        matches with seq > after_seq. Returned records are detached snapshots,
+        including nested content and metadata. ``user_id`` follows the same
+        explicit-caller semantics as :meth:`list_messages`.
         """
 
     @abc.abstractmethod

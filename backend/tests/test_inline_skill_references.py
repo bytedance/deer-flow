@@ -75,6 +75,7 @@ def test_inline_batch_activates_once_with_owner_scoped_secrets_and_usage(catalog
     assert reminder.additional_kwargs["hide_from_ui"] is True
     assert reminder.additional_kwargs["deerflow_producer_kind"]
     assert "Do &lt;safe&gt; work." in reminder.content
+    assert reminder.content.index("</skill_content>") < reminder.content.index("<user_request>")
     assert reminder.content.count("Compare &lt;inputs&gt;") == 1
     assert original.state["messages"] == original.messages
     expected_paths = tuple(skill.get_container_file_path() for skill in skills[:count])

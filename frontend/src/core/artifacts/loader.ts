@@ -1,6 +1,7 @@
 import type { BaseStream } from "@langchain/langgraph-sdk/react";
 
 import { fetch } from "@/core/api/fetcher";
+import { getToolCalls } from "@/core/messages/tool-calls";
 import { getFileExtension } from "@/core/utils/files";
 
 import type { AgentThreadState } from "../threads";
@@ -153,7 +154,7 @@ export function loadArtifactContentFromToolCall({
   if (messageId && toolCallId) {
     const message = thread.messages.find((message) => message.id === messageId);
     if (message?.type === "ai" && message.tool_calls) {
-      const toolCall = message.tool_calls.find(
+      const toolCall = getToolCalls(message).find(
         (toolCall) => toolCall.id === toolCallId,
       );
       if (toolCall) {

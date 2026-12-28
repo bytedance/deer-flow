@@ -15,7 +15,7 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
-from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
+from deerflow.mcp.session_pool import MCPSessionPool, StaleMCPBindingError, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     mcp_scope_belongs_to_thread,
@@ -3048,6 +3048,53 @@ class _CloseTrackingCm:
         return False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True], ids=["close", "cache-reset"])
+async def test_same_loop_close_before_owner_starts_wakes_both_callers(reset):
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    pool = get_session_pool()
+    conn = {"transport": "stdio", "command": "unused", "args": []}
+    with patch("langchain_mcp_adapters.sessions.create_session") as create:
+        # FIFO puts the close after both callers but before the owner the first
+        # caller schedules. No session coroutine gets a turn to signal readiness.
+        callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
+        asyncio.get_running_loop().call_soon(reset_mcp_tools_cache if reset else pool.close_all_sync)
+        outcomes = await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=5)
+
+    create.assert_not_called()
+    expected = StaleMCPBindingError if reset else asyncio.CancelledError
+    assert all(isinstance(outcome, expected) for outcome in outcomes)
+
+
+@pytest.mark.asyncio
+async def test_reset_before_owner_starts_with_all_callers_cancelled():
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    pool = get_session_pool()
+    conn = {"transport": "stdio", "command": "unused", "args": []}
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    errors = []
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session") as create:
+            callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
+            loop.call_soon(reset_mcp_tools_cache)
+            # Detach both shields before the cancelled owner's done callback runs.
+            for caller in callers:
+                loop.call_soon(caller.cancel)
+            outcomes = await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=5)
+        create.assert_not_called()
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+        await asyncio.sleep(0)  # Let the loop release the completed gather handle.
+        del callers, caller, outcomes
+        gc.collect()
+        assert not errors
+    finally:
+        loop.set_exception_handler(previous)
+
+
 def test_reset_mcp_tools_cache_from_running_loop_is_bounded():
     """reset_mcp_tools_cache() must not deadlock when called from inside a
     running loop that owns sessions (#3392 CR blocker).
@@ -3255,6 +3302,8 @@ async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
                 await asyncio.gather(cm.owner, return_exceptions=True)
             while pool._teardown_tasks:
                 await asyncio.gather(*list(pool._teardown_tasks), return_exceptions=True)
+                # Completed gathers may not yield; let reaper discard callbacks run.
+                await asyncio.sleep(0)
 
     assert not pool._teardown_tasks
 
@@ -3449,24 +3498,28 @@ async def test_cross_loop_eviction_tracks_detached_owner_teardown():
             assert not foreign_owner.done()
             assert reaper_tracked is True
         finally:
-            if victim_release_box:
-                foreign_loop.call_soon_threadsafe(victim_release_box[0].set)
-            await pool.close_all()
+            try:
+                if victim_release_box:
+                    foreign_loop.call_soon_threadsafe(victim_release_box[0].set)
+                await pool.close_all()
 
-            async def _drain_foreign() -> None:
-                if foreign_owner_box:
-                    await asyncio.gather(*foreign_owner_box, return_exceptions=True)
-                while True:
-                    same_loop = [t for t in list(pool._teardown_tasks) if t.get_loop() is foreign_loop]
-                    if not same_loop:
-                        break
-                    await asyncio.gather(*same_loop, return_exceptions=True)
+                async def _drain_foreign() -> None:
+                    if foreign_owner_box:
+                        await asyncio.gather(*foreign_owner_box, return_exceptions=True)
+                    while True:
+                        same_loop = [t for t in list(pool._teardown_tasks) if t.get_loop() is foreign_loop]
+                        if not same_loop:
+                            break
+                        await asyncio.gather(*same_loop, return_exceptions=True)
+                        # A done gather must yield before the next registry read.
+                        await asyncio.sleep(0)
 
-            await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain_foreign(), foreign_loop)), timeout=2.0)
-            foreign_loop.call_soon_threadsafe(foreign_loop.stop)
-            foreign_thread.join(timeout=5.0)
-            assert not foreign_thread.is_alive()
-            foreign_loop.close()
+                await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain_foreign(), foreign_loop)), timeout=2.0)
+            finally:
+                foreign_loop.call_soon_threadsafe(foreign_loop.stop)
+                foreign_thread.join(timeout=5.0)
+                assert not foreign_thread.is_alive()
+                foreign_loop.close()
 
     assert not pool._teardown_tasks
 

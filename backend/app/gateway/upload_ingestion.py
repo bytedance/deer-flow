@@ -210,7 +210,13 @@ class ThreadUploadIngestionService:
         self._uploads_dir = await run_file_io(uploads.ensure_uploads_dir, self._thread_id, user_id=self._user_id)
         listing = await run_file_io(uploads.list_files_in_dir, self._uploads_dir)
         self._seen_filenames.update(entry["filename"] for entry in listing["files"])
-        sandbox_provider = uploads.get_sandbox_provider()
+        try:
+            sandbox_provider = uploads.get_sandbox_provider()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to initialize sandbox provider during upload")
+            raise HTTPException(status_code=500, detail="Failed to initialize sandbox provider") from exc
         if not uploads._uses_thread_data_mounts(sandbox_provider):
 
             async def acquire_lease() -> None:
@@ -343,7 +349,7 @@ class ThreadUploadIngestionService:
                 if self._total_size > self._limits.max_total_size:
                     raise HTTPException(status_code=413, detail="Total upload size too large")
                 await await_drained(run_file_io(uploads._write_upload_chunk, upload_temp, chunk))
-            if self._auto_convert and Path(safe_filename).suffix.lower() in uploads.CONVERTIBLE_EXTENSIONS:
+            if self._auto_convert and uploads.is_convertible_suffix(Path(safe_filename).suffix):
                 # Conversion must read the bytes this request staged. Once the
                 # name is committed a sandbox process can replace it with a
                 # symlink, and converting by name would then pull a host file

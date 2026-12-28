@@ -25,8 +25,9 @@ in `globals.css` and exposed to Tailwind through `@theme inline`
   (paper, not pure white). Dark surfaces use hue 106.64 at chroma 0.0036.
 - **Primary is pure black in light mode and pure white in dark mode.** There is
   no brand hue; contrast does the work.
-- **The only chromatic UI color is the focus ring** (`--ring`, blue at hue 255)
-  plus `--destructive` (red). Charts use `--chart-1..5`.
+- **Chromatic accents are for focus and status.** Use `--ring` for focus,
+  `--destructive` for errors, and `--run-completed` / `--run-attention` for
+  sidebar status markers. Charts use `--chart-1..5`.
 
 | Token                  | Light                        | Dark                                 | Use                                 |
 | ---------------------- | ---------------------------- | ------------------------------------ | ----------------------------------- |

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import tempfile
@@ -81,6 +82,27 @@ def _feishu_file_channel(*responses):
     channel._api_client = MagicMock()
     channel._api_client.im.v1.message_resource.get.side_effect = responses
     return channel
+
+
+# Valid 1x1 images for the receive-file naming cases. The WebP payload carries
+# only the signature that the channel and ``view_image`` check.
+JPEG_BYTES = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAKBueIx4ZKCMgoy0qqC+8P//8Nzc8P//////////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AF//Z"
+)
+PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+GIF_BYTES = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+WEBP_BYTES = b"RIFF\x18\x00\x00\x00WEBPVP8L\x06\x00\x00\x00\x00\x00\x00\x00"
+
+
+def _receive_image_channel(tmp_path, monkeypatch, *responses):
+    """A channel whose resources land in a thread directory served by a mounted sandbox."""
+    from deerflow.config.paths import Paths
+
+    provider = MagicMock()
+    provider.uses_thread_data_mounts = True
+    monkeypatch.setattr("app.channels.feishu.get_paths", lambda: Paths(base_dir=tmp_path))
+    monkeypatch.setattr("app.channels.feishu.get_sandbox_provider", lambda: provider)
+    return _feishu_file_channel(*responses)
 
 
 @pytest.mark.parametrize("failure", [None, "sync", "release"])
@@ -776,6 +798,143 @@ def test_feishu_receive_file_rejects_oversized_resource(tmp_path, monkeypatch):
         assert virtual_path == "Failed to obtain the [file]"
         assert stream.requested_size == 5
         assert list(uploads.iterdir()) == []
+
+    _run(go())
+
+
+@pytest.mark.parametrize(
+    ("file_name", "content", "expected_name"),
+    [
+        # Feishu reports an image, not its format: the name it sends can disagree with the bytes.
+        pytest.param("capture.png", JPEG_BYTES, "capture.jpg", id="mislabeled-extension"),
+        pytest.param("../shot.png", JPEG_BYTES, "shot.jpg", id="path-stripped-before-correction"),
+        pytest.param("shot.jpg", WEBP_BYTES, "shot.webp", id="webp-named-jpeg"),
+        pytest.param("clip.png", GIF_BYTES, "clip.gif", id="gif-mislabeled-as-png"),
+        pytest.param("photo", JPEG_BYTES, "photo.jpg", id="missing-extension"),
+        pytest.param(None, JPEG_BYTES, "feishu_img-key-1234.jpg", id="missing-name"),
+        pytest.param("bad:name.png", JPEG_BYTES, "feishu_img-key-1234.jpg", id="illegal-name"),
+        # Appending the extension would exceed the 255-byte filename limit.
+        pytest.param("a" * 255, JPEG_BYTES, "feishu_img-key-1234.jpg", id="name-too-long-after-correction"),
+        # A name that already matches the content is left exactly as it arrived.
+        pytest.param("photo.jpeg", JPEG_BYTES, "photo.jpeg", id="matching-jpeg-spelling"),
+        pytest.param("PHOTO.JPG", JPEG_BYTES, "PHOTO.JPG", id="matching-uppercase-jpg"),
+        pytest.param("diagram", PNG_BYTES, "diagram.png", id="png-without-extension"),
+    ],
+)
+def test_feishu_receive_file_names_image_after_its_detected_format(tmp_path, monkeypatch, file_name, content, expected_name):
+    async def go():
+        channel = _receive_image_channel(tmp_path, monkeypatch, _feishu_file_response(file_name, content))
+
+        virtual_path = await channel._receive_single_file("message-1", "img-key-1234", "image", "thread-1", user_id="ou-user")
+
+        assert virtual_path == f"/mnt/user-data/uploads/{expected_name}"
+        saved = tmp_path / "users" / "ou-user" / "threads" / "thread-1" / "user-data" / "uploads" / expected_name
+        assert saved.read_bytes() == content
+
+    _run(go())
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"RIFF\x00", id="short-riff"),
+        pytest.param(b"RIFF\x04\x00\x00\x00WAVEfmt ", id="riff-container-that-is-not-webp"),
+        pytest.param(b"not an image", id="plain-bytes"),
+    ],
+)
+@pytest.mark.parametrize(("file_name", "expected_name"), [("capture.bin", "capture.bin"), (None, "feishu_img-key-1234.png")])
+def test_feishu_receive_file_keeps_name_of_image_with_unrecognized_bytes(tmp_path, monkeypatch, content, file_name, expected_name):
+    async def go():
+        channel = _receive_image_channel(tmp_path, monkeypatch, _feishu_file_response(file_name, content))
+
+        virtual_path = await channel._receive_single_file("message-1", "img-key-1234", "image", "thread-1", user_id="ou-user")
+
+        assert virtual_path == f"/mnt/user-data/uploads/{expected_name}"
+
+    _run(go())
+
+
+@pytest.mark.parametrize(("file_name", "expected_name"), [("notes.png", "notes.png"), (None, "feishu_img-key-1234.bin")])
+def test_feishu_receive_file_keeps_file_type_naming_for_non_images(tmp_path, monkeypatch, file_name, expected_name):
+    async def go():
+        channel = _receive_image_channel(tmp_path, monkeypatch, _feishu_file_response(file_name, JPEG_BYTES))
+
+        virtual_path = await channel._receive_single_file("message-1", "img-key-1234", "file", "thread-1", user_id="ou-user")
+
+        assert virtual_path == f"/mnt/user-data/uploads/{expected_name}"
+
+    _run(go())
+
+
+def test_feishu_receive_file_corrected_image_names_skip_planted_symlink(tmp_path, monkeypatch):
+    async def go():
+        from deerflow.config.paths import Paths
+
+        paths = Paths(base_dir=tmp_path)
+        paths.ensure_thread_dirs("thread-1", user_id="ou-user")
+        uploads = paths.sandbox_uploads_dir("thread-1", user_id="ou-user")
+        victim = tmp_path / "victim.jpg"
+        victim.write_bytes(b"SAFE")
+        symlink_or_skip(uploads / "shot.jpg", victim)
+        # Both names are corrected to ``shot.jpg``; a trailing byte tells the payloads apart.
+        second_jpeg = JPEG_BYTES + b"\x00"
+        channel = _receive_image_channel(
+            tmp_path,
+            monkeypatch,
+            _feishu_file_response("shot.png", JPEG_BYTES),
+            _feishu_file_response("shot", second_jpeg),
+        )
+
+        first = await channel._receive_single_file("message-1", "img-key-0001", "image", "thread-1", user_id="ou-user")
+        second = await channel._receive_single_file("message-2", "img-key-0002", "image", "thread-1", user_id="ou-user")
+
+        assert first == "/mnt/user-data/uploads/shot_1.jpg"
+        assert second == "/mnt/user-data/uploads/shot_2.jpg"
+        assert (uploads / "shot_1.jpg").read_bytes() == JPEG_BYTES
+        assert (uploads / "shot_2.jpg").read_bytes() == second_jpeg
+        assert victim.read_bytes() == b"SAFE"
+        assert (uploads / "shot.jpg").is_symlink()
+
+    _run(go())
+
+
+def test_feishu_receive_file_image_is_readable_by_view_image(tmp_path, monkeypatch):
+    """The stored name must satisfy the strict content check of the tool that reads it first."""
+
+    async def go():
+        from deerflow.config.paths import Paths
+        from deerflow.tools.builtins.view_image_tool import view_image_tool
+
+        channel = _receive_image_channel(
+            tmp_path,
+            monkeypatch,
+            _feishu_file_response("capture.png", JPEG_BYTES),
+            # Bytes with no recognized signature keep the name Feishu sent.
+            _feishu_file_response("capture.png", b"RIFF\x00"),
+        )
+
+        jpeg_path = await channel._receive_single_file("message-1", "img-key-0001", "image", "thread-1", user_id="ou-user")
+        opaque_path = await channel._receive_single_file("message-2", "img-key-0002", "image", "thread-1", user_id="ou-user")
+
+        assert jpeg_path == "/mnt/user-data/uploads/capture.jpg"
+        assert opaque_path == "/mnt/user-data/uploads/capture.png"
+
+        paths = Paths(base_dir=tmp_path)
+        user_data = paths.sandbox_uploads_dir("thread-1", user_id="ou-user").parent
+        thread_data = {
+            "workspace_path": str(user_data / "workspace"),
+            "uploads_path": str(user_data / "uploads"),
+            "outputs_path": str(user_data / "outputs"),
+        }
+        runtime = SimpleNamespace(state={"thread_data": thread_data}, context={"thread_id": "thread-1"}, config={})
+
+        viewed = view_image_tool.func(runtime=runtime, image_path=jpeg_path, tool_call_id="tc-jpeg")
+        refused = view_image_tool.func(runtime=runtime, image_path=opaque_path, tool_call_id="tc-opaque")
+
+        assert viewed.update["messages"][0].content == "Successfully read image"
+        assert viewed.update["viewed_images"][jpeg_path]["mime_type"] == "image/jpeg"
+        assert "do not match a supported image format" in refused.update["messages"][0].content
+        assert "viewed_images" not in refused.update
 
     _run(go())
 

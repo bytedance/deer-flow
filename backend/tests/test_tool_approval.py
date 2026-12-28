@@ -20,6 +20,8 @@ from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from support.str_replace import TEST_PATH, edit_agent, read_then_replace
+from support.str_replace import batch_file as batch_file
 from test_hitl_approval_api import (  # noqa: F401
     _MODEL_PATCH,
     _create_thread,
@@ -500,18 +502,18 @@ async def test_reviewer_model_permission_denial_falls_back_without_calling_model
 # --- test_tool_approval_runtime ---
 
 
-def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=None):
+def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=None, tool_name="external_write"):
     calls = []
 
-    @tool
+    @tool(tool_name)
     def external_write(value: str) -> str:
         """Write externally."""
         calls.append(value)
         return "written"
 
-    policy = HitlApprovalConfig(enabled=True, tools=["external_write"], default_mode=mode, **{"allowed_modes": ["ask", "auto", "full"], **(policy_overrides or {})})
+    policy = HitlApprovalConfig(enabled=True, tools=[tool_name], default_mode=mode, **{"allowed_modes": ["ask", "auto", "full"], **(policy_overrides or {})})
     middleware = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy), reviewer=reviewer)
-    model = build_single_tool_call_model(tool_name="external_write", tool_args={"value": "original"}, tool_call_id="call")
+    model = build_single_tool_call_model(tool_name=tool_name, tool_args={"value": "original"}, tool_call_id="call")
     graph = create_agent(model, tools=[external_write], middleware=[middleware, *([inner] if inner else [])], checkpointer=InMemorySaver())
     return graph, {"configurable": {"thread_id": "approval-thread"}}, calls
 
@@ -529,6 +531,117 @@ async def test_ask_really_stops_then_executes_exact_call_once():
     assert not calls
     await graph.ainvoke(Command(resume=response(paused, "approve")), config)
     assert calls == ["original"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("decision", "changed"), [("approve", False), ("reject", False), ("approve", True)])
+async def test_batch_str_replace_approval_applies_to_one_file_version(batch_file, decision, changed):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+
+    target, _, writes, state = batch_file
+    source = b"old first\r\nold second\n"
+    target.write_bytes(source)
+    edits = [{"old_str": "old first", "new_str": "new first"}, {"old_str": "old second", "new_str": "new second"}]
+    policy = HitlApprovalConfig(enabled=True, tools=["str_replace"], default_mode="ask")
+    approval = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy))
+    graph = edit_agent(read_then_replace(TEST_PATH, edits=edits), approval, ReadBeforeWriteMiddleware(), checkpointer=InMemorySaver())
+    context = {"thread_id": "approval-test"}
+    config = {"configurable": context.copy()}
+    paused = await graph.ainvoke(state, config, context=context)
+    actions = paused["__interrupt__"][0].value["actions"]
+    assert len(actions) == 1
+    assert actions[0]["tool_call_id"] == "replace"
+    assert actions[0]["args_summary"] == {"path": TEST_PATH, "edits": edits}
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+
+    # Leave both anchors in place. Only the version check can refuse this case.
+    externally_changed = source + b"another writer\r\n"
+    if changed:
+        target.write_bytes(externally_changed)
+    result = await graph.ainvoke(Command(resume=response(paused, decision)), config, context=context)
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "replace")
+    if decision == "approve" and not changed:
+        assert message.content == "OK"
+        assert writes.call_count == 1
+        assert target.read_bytes() == b"new first\r\nnew second\n"
+    else:
+        assert message.status == "error"
+        assert (WRITE_BLOCK_KEY in message.additional_kwargs) is changed
+        writes.assert_not_called()
+        assert target.read_bytes() == (externally_changed if changed else source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["approve", "edit", "approve_thread", "reject", "revoked"])
+async def test_reject_replayed_approval_reports_uncertain_execution(first):
+    from copy import deepcopy
+
+    bridge = ApprovalRuntime(ApprovalStore(), scope=("owner", "approval-thread", "incarnation"), run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "approval-thread"}
+    graph, config, calls = graph_fixture()
+    paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+    # Restore only the interrupted graph. The approval store and external
+    # effect survive, as when the next checkpoint did not reach storage.
+    interrupted = deepcopy(graph.checkpointer)
+    extra = {"args": {"value": "edited"}} if first == "edit" else {}
+    await graph.ainvoke(Command(resume=response(paused, "approve_thread" if first == "revoked" else first, **extra)), config, context=context)
+    if first == "revoked":
+        await bridge.store.revoke(scope=bridge.scope)
+    for _ in range(2):
+        graph.checkpointer = deepcopy(interrupted)
+        result = await graph.ainvoke(Command(resume=response(paused, "reject", value="stop now")), config, context=context)
+        message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert message.status == "error"
+        if first == "revoked":
+            assert message.content.startswith("The approval could not be processed.")
+            assert "unavailable" not in message.content
+            row = await bridge.store.get(paused["__interrupt__"][0].value["actions"][0]["request_id"], scope=bridge.scope)
+            assert row["status"] == "revoked"
+        else:
+            assert "stop now" in message.content
+        assert "Do not retry without new user authorization" in message.content
+        assert ("execution is unknown" in message.content) == (first != "reject")
+        assert ("was not executed" in message.content) == (first == "reject")
+        assert calls == ([] if first == "reject" else ["edited" if first == "edit" else "original"])
+        assert not await bridge.store.list(scope=bridge.scope, grants=True)
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay", [False, True])
+async def test_task_denial_survives_delegation_ledger_truncation(replay):
+    from copy import deepcopy
+
+    from deerflow.agents.middlewares.delegation_ledger import render_delegation_ledger
+    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+
+    bridge = ApprovalRuntime(ApprovalStore(), scope=("owner", "approval-thread", "incarnation"), run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "approval-thread"}
+    graph, config, calls = graph_fixture(tool_name="task")
+    try:
+        paused = await graph.ainvoke({"messages": [("user", "delegate")]}, config, context=context)
+        if replay:
+            interrupted = deepcopy(graph.checkpointer)
+            await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
+            graph.checkpointer = interrupted
+        result = await graph.ainvoke(Command(resume=response(paused, "reject", value="stop now " * 200)), config, context=context)
+        assert calls == (["original"] if replay else [])
+        update = await DurableContextMiddleware().abefore_model(result, None)
+        entries = update["delegations"]
+        (entry,) = entries
+        assert entry["status"] == "cancelled"
+        rendered = render_delegation_ledger(entries)
+        assert "approval denied" in rendered
+        assert "may retry with a changed plan" not in rendered
+        for text in (entry["result_brief"].split("stop now")[0], rendered):
+            assert "fresh approval" in text
+            assert ("execution unknown" in text) == replay
+            assert ("Check side effects" in text) == replay
+            assert ("Not executed on this attempt" in text) != replay
+        assert "stop now" in entry["result_brief"]
+    finally:
+        await bridge.close()
 
 
 @pytest.mark.asyncio
@@ -702,8 +815,7 @@ async def test_noninteractive_auto_uncertainty_fails_closed_without_parking():
     assert not result.get("__interrupt__")
 
 
-@pytest.mark.asyncio
-async def test_parallel_approval_uses_each_interrupt_identity_without_replaying_sibling():
+def _parallel_approval_graph():
     from _approval_test_helpers import StateAwareToolModel
 
     calls = []
@@ -723,6 +835,12 @@ async def test_parallel_approval_uses_each_interrupt_identity_without_replaying_
         checkpointer=InMemorySaver(),
     )
     config = {"configurable": {"thread_id": "parallel"}}
+    return graph, config, calls
+
+
+@pytest.mark.asyncio
+async def test_parallel_approval_uses_each_interrupt_identity_without_replaying_sibling():
+    graph, config, calls = _parallel_approval_graph()
     paused = await graph.ainvoke({"messages": [("user", "write a and b")]}, config)
     assert len(paused["__interrupt__"]) == 2
     assert not calls
@@ -732,6 +850,34 @@ async def test_parallel_approval_uses_each_interrupt_identity_without_replaying_
         resume[item.id] = {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "approve"}]}
     await graph.ainvoke(Command(resume=resume), config)
     assert sorted(calls) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_replayed_mixed_approval_keeps_uncertainty_local_to_one_call():
+    from copy import deepcopy
+
+    graph, config, calls = _parallel_approval_graph()
+    bridge = ApprovalRuntime(ApprovalStore(), scope=("owner", "parallel", "incarnation"), run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "parallel"}
+    paused = await graph.ainvoke({"messages": [("user", "write a and b")]}, config, context=context)
+    interrupted = deepcopy(graph.checkpointer)
+
+    def resume(approved):
+        replies = {}
+        for item in reversed(paused["__interrupt__"]):
+            action = item.value["actions"][0]
+            call = action["tool_call_id"]
+            replies[item.id] = {"responses": [{"request_id": action["request_id"], "tool_call_id": call, "option_id": "approve" if call == approved else "reject"}]}
+        return Command(resume=replies)
+
+    await graph.ainvoke(resume("b"), config, context=context)
+    graph.checkpointer = interrupted
+    result = await graph.ainvoke(resume(None), config, context=context)
+    messages = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
+    assert "execution is unknown" not in messages["a"] and "was not executed" in messages["a"]
+    assert "execution is unknown" in messages["b"]
+    assert calls == ["b"]
+    await bridge.close()
 
 
 @pytest.mark.asyncio

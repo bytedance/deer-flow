@@ -84,6 +84,7 @@ beforeEach(() => {
             provider("wecom"),
             provider("wechat"),
             provider("qq"),
+            { ...provider("dingtalk"), private_notification_ready: true },
             provider("slack", true, false),
           ],
         })
@@ -108,6 +109,78 @@ test("offers connected push-capable apps even when browser notifications are uns
     screen.getByText("Your browser does not support notifications."),
   ).toBeTruthy();
   expect(screen.getByText(/does not affect chatting/)).toBeTruthy();
+});
+
+test.each([undefined, false, "true"])(
+  "a connected DingTalk bot with readiness %j cannot opt in without a private binding",
+  async (ready) => {
+    const original = rs.mocked(fetcher).getMockImplementation()!;
+    rs.mocked(fetcher).mockImplementation((url, init) =>
+      (typeof url === "string" ? url : url.url).endsWith("/providers")
+        ? Promise.resolve(
+            json({
+              enabled: true,
+              providers: [
+                { ...provider("dingtalk"), private_notification_ready: ready },
+                provider("qq"),
+              ],
+            }),
+          )
+        : original(url, init),
+    );
+    mount();
+    expect(
+      await screen.findByText(/send it privately to the bot/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: /DingTalk/ })).toBeNull();
+    expect(screen.getByRole("switch", { name: /QQ/ })).toBeTruthy();
+  },
+);
+
+test("a DingTalk account outside the allowlist sees why there is no switch", async () => {
+  const original = rs.mocked(fetcher).getMockImplementation()!;
+  rs.mocked(fetcher).mockImplementation((url, init) =>
+    (typeof url === "string" ? url : url.url).endsWith("/providers")
+      ? Promise.resolve(
+          json({
+            enabled: true,
+            providers: [
+              {
+                ...provider("dingtalk"),
+                private_notification_ready: false,
+                private_notification_restricted: true,
+              },
+            ],
+          }),
+        )
+      : original(url, init),
+  );
+  mount();
+  expect(
+    await screen.findByText(enUS.channels.scheduledUpdates.dingtalkRestricted),
+  ).toBeTruthy();
+  expect(screen.queryByRole("switch", { name: /DingTalk/ })).toBeNull();
+  expect(screen.queryByText(/send it privately to the bot/)).toBeNull();
+});
+
+test("DingTalk opts in to private notifications without enabling runtime events", async () => {
+  const original = rs.mocked(fetcher).getMockImplementation()!;
+  rs.mocked(fetcher).mockImplementation((url, init) =>
+    init?.method === "PATCH"
+      ? Promise.resolve(json({ ...defaults, dingtalk: true }))
+      : original(url, init),
+  );
+  mount();
+  const toggle = await screen.findByRole("switch", {
+    name: "DingTalk (private chat only) scheduled task notifications",
+  });
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+  const [, request] = rs
+    .mocked(fetcher)
+    .mock.calls.find(([, init]) => init?.method === "PATCH")!;
+  expect(JSON.parse(request!.body as string)).toEqual({ dingtalk: true });
 });
 
 test("saves only the changed provider with the current viewer and waits for acknowledgement", async () => {

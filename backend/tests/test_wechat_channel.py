@@ -799,6 +799,182 @@ def test_send_uses_cached_context_token(monkeypatch):
     _run(go())
 
 
+def test_send_rejects_a_nonzero_errcode_even_when_ret_is_zero():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={"ret": 0, "errcode": 40001, "errmsg": "context-token-leaked"})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError, match=r"iLink sendmessage was not acknowledged \(ret=0 errcode=40001\)") as excinfo:
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+        assert len(requests) == 1
+        assert requests[0].url.path.endswith("/ilink/bot/sendmessage")
+        # The provider's errmsg can echo context credentials; it must not reach
+        # the exception that the retry helper logs.
+        assert "context-token-leaked" not in str(excinfo.value)
+
+    _run(go())
+
+
+def test_send_does_not_put_a_malformed_ack_code_into_the_error():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        def handler(_request: httpx.Request) -> httpx.Response:
+            # A malformed code is provider-controlled text and can echo a
+            # context credential.
+            return httpx.Response(200, json={"ret": "ctx-secret", "errcode": 40001})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError) as excinfo:
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+        assert "ctx-secret" not in str(excinfo.value)
+        assert "ret=<str>" in str(excinfo.value)
+        assert "errcode=40001" in str(excinfo.value)
+
+    _run(go())
+
+
+@pytest.mark.parametrize("payload", [{"ret": 0}, {"ret": 0, "errcode": 0}, {"ret": None, "errcode": 0}])
+def test_send_accepts_omitted_and_zero_success_codes(payload):
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=payload)
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            await channel.send(
+                OutboundMessage(
+                    channel_name="wechat",
+                    chat_id="wx-user-1",
+                    thread_id="thread-1",
+                    text="reply text",
+                ),
+                _max_retries=1,
+            )
+        finally:
+            await channel._client.aclose()
+
+        assert len(requests) == 1
+        body = json.loads(requests[0].content)
+        assert body["msg"]["to_user_id"] == "wx-user-1"
+        assert body["msg"]["context_token"] == "ctx-send"
+
+    _run(go())
+
+
+@pytest.mark.parametrize("body", [b"null", b"[]", b'"text"'])
+def test_send_rejects_a_non_object_acknowledgement(body):
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        try:
+            with pytest.raises(RuntimeError, match="iLink response is not a JSON object"):
+                await channel.send(
+                    OutboundMessage(
+                        channel_name="wechat",
+                        chat_id="wx-user-1",
+                        thread_id="thread-1",
+                        text="reply text",
+                    ),
+                    _max_retries=1,
+                )
+        finally:
+            await channel._client.aclose()
+
+    _run(go())
+
+
+def test_send_retries_a_rejected_acknowledgement_and_delivers():
+    import httpx
+
+    from app.channels.wechat import WechatChannel
+
+    async def go():
+        responses = iter([{"ret": 0, "errcode": 40001}, {"ret": 0}])
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=next(responses))
+
+        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "bot-token"})
+        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        channel._context_tokens_by_chat["wx-user-1"] = "ctx-send"
+        channel._outbound_retry_delay = lambda attempt, exc: 0  # type: ignore[method-assign]
+        try:
+            await channel.send(
+                OutboundMessage(
+                    channel_name="wechat",
+                    chat_id="wx-user-1",
+                    thread_id="thread-1",
+                    text="reply text",
+                ),
+                _max_retries=2,
+            )
+        finally:
+            await channel._client.aclose()
+
+        assert len(requests) == 2
+        assert json.loads(requests[1].content)["msg"]["context_token"] == "ctx-send"
+
+    _run(go())
+
+
 def test_send_skips_when_context_token_missing(monkeypatch):
     from app.channels.wechat import WechatChannel
 

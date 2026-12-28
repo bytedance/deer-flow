@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import bcrypt
 import httpx
 import pytest
 import uvicorn
@@ -260,7 +261,6 @@ def _preserve_process_config_singletons(monkeypatch: pytest.MonkeyPatch) -> None
     """
 
     from deerflow.config import (
-        acp_config,
         agents_api_config,
         checkpointer_config,
         guardrails_config,
@@ -282,7 +282,6 @@ def _preserve_process_config_singletons(monkeypatch: pytest.MonkeyPatch) -> None
         (guardrails_config, "_guardrails_config"),
         (checkpointer_config, "_checkpointer_config"),
         (stream_bridge_config, "_stream_bridge_config"),
-        (acp_config, "_acp_agents"),
     ):
         monkeypatch.setattr(module, attr, getattr(module, attr), raising=False)
 
@@ -331,10 +330,14 @@ def isolated_app_with_title(isolated_deer_flow_home: Path, monkeypatch: pytest.M
 
 
 def _register_user(client, *, email: str = "runtime-e2e@example.com") -> str:
-    response = client.post(
-        "/api/v1/auth/register",
-        json={"email": email, "password": "very-strong-password-123"},
-    )
+    # Registration is setup here. Keep real hashes with a fresh salt per user,
+    # and leave the production work factor to the auth suite.
+    with patch("app.gateway.auth.password.bcrypt", wraps=bcrypt) as hasher:
+        hasher.gensalt = partial(bcrypt.gensalt, rounds=4)
+        response = client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": "very-strong-password-123"},
+        )
     assert response.status_code == 201, response.text
     csrf_token = client.cookies.get("csrf_token")
     assert csrf_token
@@ -806,6 +809,31 @@ def test_stream_run_executes_real_lead_agent_setup_agent_business_path(isolated_
         assert not (isolated_deer_flow_home / "users" / "default" / "agents" / agent_name).exists()
 
 
+@pytest.mark.parametrize(("mode", "nodes"), [("full", ["model"]), ("delta", "*")], ids=["full-model", "delta-all"])
+def test_pre_model_breakpoint_preserves_new_prompt_in_existing_history(isolated_app, mode, nodes):
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+
+    get_app_config().database.checkpoint_channel_mode = mode
+    model = FakeToolCallingModel(responses=[AIMessage(content="First answer"), AIMessage(content="Second answer")])
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        token = _register_user(client)
+        headers = {"X-CSRF-Token": token}
+        root = f"/api/threads/{_create_thread(client, token)}"
+        body = _run_body(context={"thinking_enabled": False, "is_plan_mode": False, "subagent_enabled": False})
+        client.post(f"{root}/runs/wait", json=body, headers=headers).raise_for_status()
+        prompt = {"messages": [{"role": "user", "content": "Second question"}]}
+        paused = client.post(f"{root}/runs/stream", json={**body, "input": prompt, "interrupt_before": nodes}, headers=headers).raise_for_status()
+        paused_id = _run_id_from_response(paused)
+        assert client.get(f"{root}/state").raise_for_status().json()["next"]
+        assert client.get(f"{root}/runs/{paused_id}").raise_for_status().json()["message_count"] == 1
+        client.post(f"{root}/runs/wait", json={**body, "input": None}, headers=headers).raise_for_status()
+        page = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        assert [row["content"]["content"] for row in page] == ["Run lifecycle E2E prompt", "First answer", "Second question", "Second answer"]
+        assert page[2]["run_id"] == paused_id and page[3]["run_id"] != paused_id
+
+
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
 @pytest.mark.parametrize("interrupt_at", ["interrupt_before", "interrupt_after"])
 @pytest.mark.parametrize("endpoint", ["", "/wait", "/stream"])
@@ -872,6 +900,8 @@ def test_static_breakpoint_resumes_with_null_input(isolated_app, checkpoint_mode
         assert state["next"] == [], state
         replies = [message["content"] for message in state["values"]["messages"] if message["type"] == "ai"]
         assert replies == ["One model call."]
+        page = client.get(f"/api/threads/{thread_id}/messages/page").raise_for_status().json()["data"]
+        assert [row["content"]["content"] for row in page if row["event_type"] == "llm.human.input"] == ["Run lifecycle E2E prompt"]
         assert "failed to project MCP task state" not in caplog.text
 
 

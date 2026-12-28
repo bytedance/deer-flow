@@ -517,14 +517,22 @@ async def test_uncertain_renewal_cleanup_hands_off_without_stalling_other_tasks(
                 self.stopped.set()
 
     monkeypatch.setattr(repo, "renew_control_claim", uncooperative_renewal)
-    monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
     driver = DrainingDriver()
     service = make_service(repo, driver, lease_seconds=1)
+    drain = service._drain_cancellation_task
+
+    async def expire_blocked_drain(task, *, action, task_id, deadline):
+        if task_id == "task-1":
+            # Expire the blocked cleanup's deadline while keeping the normal claim timeout.
+            deadline = asyncio.get_running_loop().time()
+        return await drain(task, action=action, task_id=task_id, deadline=deadline)
+
+    monkeypatch.setattr(service, "_drain_cancellation_task", expire_blocked_drain)
     cycle = asyncio.create_task(service.run_once(now=Clock.current))
     try:
         await asyncio.wait_for(renewal_started.wait(), timeout=3)
         await asyncio.wait_for(cleanup_started.wait(), timeout=3)
-        await asyncio.wait_for(asyncio.shield(cycle), timeout=0.5)
+        await asyncio.wait_for(asyncio.shield(cycle), timeout=3)
         assert driver.stopped.is_set() == (uncooperative_child == "renewal")
         assert (await read_task(repo))["status"] == "working"
         # A draining renewal still owns its local slot, even after its old

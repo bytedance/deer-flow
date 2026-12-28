@@ -91,6 +91,9 @@ def setup_agent(
     agent_name: str | None = runtime.context.get("agent_name") if runtime.context else None
 
     try:
+        # setup runs on every visit, including for an agent that already
+        # exists, so the name check stays permissive. The store applies the
+        # reserved-name rule only when this call would create the definition.
         agent_name = validate_agent_name(agent_name)
         if agent_name:
             # Custom agents are persisted under the current user's bucket (via

@@ -1,5 +1,18 @@
 # Skills & Tools
 
+The chat Steps panel also accepts saved tool-call lists and argument objects
+encoded as complete JSON strings. Each valid named call remains one step, and
+its ID links it to the corresponding result. Malformed JSON lists, non-list
+values, and entries without a valid tool name are hidden from Steps. An ID
+on a hidden call still counts when checking whether a result or shared
+artifact receipt is ambiguous. Only an absent call list or a list that decodes
+to an empty array allows assistant text to end a turn or replace an artifact.
+This keeps intermediate text with its tool result on reconnect and prevents
+Branch and Edit from appearing on an interrupted step. If a named call's
+arguments are missing or cannot be read as a JSON object, its step uses the
+normal fallback label and empty arguments while retaining the result. This
+compatibility handling is for display; it does not repair or execute calls.
+
 **Runtime tool approvals.** HITL approval is **disabled by default**. When it is
 disabled, tool calls can execute without runtime human review, and the Gateway
 logs a warning at startup. Enable `hitl_approval.enabled` to offer Ask and Auto
@@ -45,7 +58,8 @@ General preferences remain in Settings.
 Failed skill requests retain their HTTP error status and a readable fallback
 when the server returns an unusable error body.
 
-The **ppt-generation** skill applies photo EXIF orientation before fitting and
+The **ppt-generation** skill accepts UTF-8 presentation plans with or without a
+byte order mark (BOM). It applies photo EXIF orientation before fitting and
 embedding slide images, so rotated or mirrored photos retain their displayed
 orientation.
 
@@ -62,9 +76,30 @@ CSV paths passed to `--files` select individual files. For example, quote
 A missing input, unsupported file format, or CSV import failure stops the
 analysis without exporting partial results or caching that import. Older cache
 entries are rebuilt on demand.
+CSV input must be UTF-8, with or without a BOM. A CSV in another encoding, such
+as GBK from Excel on Chinese Windows, stops with a message that asks you to
+convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+If the reader skips an unreadable workbook or a failed sheet, `query` and
+`summary` can still use the readable tables. The next run retries the import.
+Because a recovered sheet can change which table a SQL name refers to,
+`inspect` stops before listing tables. If a query fails or a summary cannot
+find its table during a partial import, the error directs you to run
+`inspect` again after fixing the input or with only the readable files.
+
+The data-analysis console displays carriage returns and line feeds as `\r`
+and `\n` in table and column names, sample rows (`inspect`), query results
+(`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
+Export to CSV or JSON to preserve the original line breaks.
+
+When stdout uses a limited encoding, such as a Windows code page in a pipe,
+the CLI escapes only characters it cannot print (for example, `茶` as `\u8336`).
+Exported files keep the original Unicode text.
+
+If a SQL query fails, the CLI reports the error on stderr and exits with
+status 1. Any existing file at `--output-file` keeps its previous contents.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
@@ -233,6 +268,8 @@ Its optional `is_instrumental` field accepts the JSON booleans `true` and `false
 If `MINIMAX_API_KEY` is missing, the CLI prints the error to stderr, exits with status 1, and preserves any existing output file.
 
 The bundled skill-creator trigger evaluator drains CLI output through EOF, so a completed subprocess does not turn a recorded skill trigger into a false negative.
+The skill-creator optimizer requires unique query text in `--eval-set` so the same prompt cannot appear in both training and held-out scores. Use `--runs-per-query` for repeated trials.
+
 The bundled skill-creator description optimizer reads YAML frontmatter consistently with skill validation, preserving quoted strings and multiline descriptions. Its scripts require PyYAML, as does the skill package validator. Invalid skill metadata is reported on stderr with a nonzero exit status rather than a traceback.
 
 Skills are loaded progressively — only when the task needs them, not all at once. This keeps the context window lean and makes DeerFlow work well even with token-sensitive models.
@@ -250,6 +287,9 @@ The bundled chart-visualization command does the same for an unknown chart tool,
 a spec missing `tool`, or a chart-service HTTP failure. Successful chart URLs,
 including spreadsheets (`generate_spreadsheet`), stay on stdout. A mixed batch
 still prints URLs for the charts that succeeded, then exits with status 1.
+The `tool` field must be a string naming a registered chart tool. The CLI rejects
+inherited names like `constructor` and arrays like `["generate_spreadsheet"]`
+before making a request.
 
 When deferred skill discovery is enabled, `describe_skill` ranks installed skills by bounded, Unicode-normalized intent-term coverage across names and descriptions. Natural multi-term requests can therefore find a relevant skill without requiring one exact phrase, while exact `select:` and required-name `+prefix` lookups remain available. Ranked searches use up to 256 characters and return up to five results; exact `select:` lists are not truncated and return all requested catalog matches.
 
@@ -287,12 +327,16 @@ File reads accept raw repository-relative paths and preserve spaces, Unicode,
 Directory listings ask for the repository's own default branch, so a repository that
 uses neither `main` nor `master` reports its current tree instead of a stale branch.
 They indicate when GitHub or the local output limit truncates the listing.
+The tree view quotes names containing nonprintable characters or backslashes
+and escapes them so each entry stays on one line. Use the original path for file reads.
 The `issues` command excludes pull requests and follows additional pages to fill
 its requested issue limit; the `prs` command remains available for pull requests.
 
 Users can explicitly activate an enabled skill for a single turn by starting the request with `/skill-name`, for example `/data-analysis analyze uploads/foo.csv`. DeerFlow loads that skill's `SKILL.md` as hidden current-turn context while leaving the base prompt limited to skill metadata. Slash activation respects disabled skills, custom-agent skill whitelists, and existing channel commands such as `/new` and `/help`.
 
 Data-analysis Markdown exports escape table delimiters, inline Markdown syntax, and HTML in column names and values so the preview preserves the original text. Actual cell line breaks render as `<br>` so multiline data stays within its table cell.
+
+Data-analysis CSV and Markdown exports and the printed query table write nested LIST, STRUCT and MAP values as JSON text, with dates, times and timestamps as text and BLOBs as hex, instead of Python reprs. Non-finite floats inside those values are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so every nested cell is valid JSON. Top-level BLOB columns are also written as hex, matching the JSON export (`'ab'::BLOB` is `6162`, not `b'ab'`), and a top-level NaN or infinity cell keeps DuckDB's plain text (`nan`, `inf`). NULL is an empty cell in both exports and `NULL` in the printed table. In Markdown the nested JSON text gets the same escaping as any other cell (for example `[` becomes `&#91;`), so it renders as the literal text.
 
 Data-analysis JSON exports require unique result column names. For joins that
 return repeated names such as `id`, use SQL aliases (`AS left_id`, `AS right_id`)
@@ -314,10 +358,10 @@ every digit as text.
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. A MAP key that is a
 date, timestamp, decimal, or blob is written as its text form, because JSON
-object keys are text. A result column whose MAP keys have a UNION or TIMESTAMP_NS
-type, at any depth, stops the export before the output file is opened, because the
-DuckDB Python client can merge keys that DuckDB keeps apart, such as a DECIMAL key
-`1.50` and a DOUBLE key `1.5`, and the merged entry would be lost without an error.
+object keys are text. JSON export stops before opening the output file if a MAP
+at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
+The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
+`1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
 Use `map_entries(<column>)` to export the key-value pairs as a list, or CAST the
 keys to one plain type, such as `VARCHAR`. Two keys that would be written as the
 same JSON text also stop the export.
@@ -421,21 +465,58 @@ Gateway needs outbound internet access for that step (it falls back to a
 bottom-line pinned version if the release lookup fails). The settings page shows
 the installed version and, when available, the newest published version so an
 admin can reinstall to upgrade. Air-gapped deployments can pre-stage the archive
-and point `DEER_FLOW_LARK_CLI_SKILLS_ARCHIVE` at the local file. Integrity does
-not depend on a pinned archive byte hash (GitHub does not guarantee stable
+and point `DEER_FLOW_LARK_CLI_SKILLS_ARCHIVE` at the local file.
+
+For online installs, the Gateway checks the archive against the selected CLI's
+`lark-cli skills list` output. A failed listing or a mismatched pack stops the
+install. For offline installs, the administrator supplies the trusted archive.
+The Gateway reads its top-level `lark-*` skills without contacting GitHub.
+Both paths require `lark-shared`, validate each skill's name and declared
+`metadata.requires.skills` dependencies, and save the inventory in the
+installation manifest. Settings uses this inventory for the expected count
+and checks the installed files and each user's enabled state separately.
+
+Integrity does not depend on a pinned archive byte hash (GitHub does not guarantee stable
 source-archive bytes); instead the download is restricted to the official GitHub
 host, every archive member passes structural safety guards, and a content hash
 of the effective installed skill tree (including DeerFlow's injected shared
 guidance) is recorded so content changes are auditable across reinstalls.
 
-When `sandbox.use` selects the AIO provider, the same install also downloads the
+The Gateway serializes installs across workers. It stages the managed CLI,
+skill pack and any required local AIO runtime before publishing the skill
+manifest last. If preparation fails, the old installation stays in place.
+If publication fails, the installer rolls back earlier changes. Separate
+renames do not protect against a process or machine crash. An offline skill
+archive leaves the Gateway CLI under operator control.
+
+When `sandbox.use` selects the local AIO provider, the same install also downloads the
 official Linux amd64 and arm64 CLI release archives, verifies their published
 SHA-256 checksums, safely extracts one executable per architecture, and mounts
 the resulting runtime read-only at `/mnt/integrations/lark-cli/runtime`. An
 architecture-selecting launcher in that mount makes `lark-cli` available in the
 sandbox `PATH`. Air-gapped AIO deployments can pre-stage a symlink-free runtime
 tree containing `bin/lark-cli` plus both `linux-{amd64,arm64}/lark-cli` files and
-set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory.
+set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory. The source
+can be read-only. On POSIX the Gateway temporarily grants owner write access
+to its managed directories during the update and restores their permissions
+after success or rollback. The source tree and the sandbox's read-only
+mount remain unchanged.
+
+Local AIO sandboxes that already mount the runtime can use an upgraded or
+downgraded CLI without restarting. The installer keeps the mounted directory
+in place and replaces each executable atomically. A running CLI process can
+finish on its original binary. The files switch individually, so concurrent
+commands can see different versions during an upgrade.
+
+If the first install fails during publication, the installer can leave an
+empty mount point. The runtime reports that it is unavailable until a retry
+succeeds. Sandboxes that mounted the directory during the failed install
+pick up the CLI on retry.
+
+If an older Gateway version left a sandbox with an empty mount after a
+successful upgrade, wait for active tasks to finish and restart that Docker
+container. Recreate sandboxes that started before the runtime directory
+existed so they can mount it.
 
 > **Sandbox trust boundary:** the browser never receives the Lark app secret, but
 > agent conversations run `lark-cli` inside the sandbox, so the per-user
@@ -478,6 +559,15 @@ executing the command, and broker execution logs omit argument values. See the
 image rebuild requirements.
 
 If a trusted operator manages the configured skills directory through an external mount such as MinIO, NFS, or CSI, an administrator can call `POST /api/skills/reload` after changing files. This invalidates skill prompt caches in the handling Gateway process, waits up to the bounded refresh timeout, and then advances a durable reset marker (`.extensions_config.json.skills-cache-reset.json`) in the writable config directory. Every Gateway worker or Pod mounting that directory notices the marker within about a second of its next prompt build and rescans the latest files, so one call reaches every replica sharing the volume; the response reports `scope: shared_config`, or `scope: process` when no extensions config path is available. Running tasks are unchanged. Skill installs, edits, deletions, rollbacks and enable/disable toggles made through the API publish the same marker, so a change made on one replica takes effect on the others without a restart. A loader-level filesystem failure returns a generic server error and preserves the last successfully loaded process cache rather than publishing an empty catalog. Replicas with independent filesystems are not covered. Direct mount writes bypass the validation, SkillScan, and history applied by DeerFlow's install/edit APIs, so only operator-controlled systems should have write access.
+
+After a successful `DeerFlowClient.install_skill()`, the embedded client rebuilds
+its agent on the next turn and publishes a reset for the installing user when
+an extensions config is available. Other processes sharing the config and skill
+files pick up the reset on a subsequent catalog lookup. Existing graphs in
+other clients keep their current tools until rebuilt. If local cache invalidation
+or publication fails, the client logs a warning and returns the successful
+install result. If local invalidation fails but publication succeeds, the
+installing process retries invalidation when it next observes the reset.
 
 Agent assembly already in progress may use the catalog snapshot its scan read.
 After a Gateway applies a user-scoped cache reset, either locally or after
@@ -554,6 +644,21 @@ empty envelope; provider failures remain errors. Omitted or empty lists preserve
 existing behavior. Model arguments and DDG image search are unchanged. See
 [DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
 for validation and the source-selection security boundary.
+
+For You.com `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter both web and news results locally. For example, include
+`example.com` and exclude `ads.example.com` to keep other subdomains. This works
+with or without an API key. See
+[You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
+for limits and empty results.
+
+For Serply `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter `search`, `news` and `scholar` results before applying
+`max_results`. Each list accepts up to 10 domains. Omit it or use `[]` for
+no restriction. Exclusions take priority and cover subdomains. Scholar keeps
+matching articles even when it must clear an out-of-scope PDF link. See
+[Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
+for an example and details on empty results.
 
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
@@ -654,7 +759,12 @@ Then make sure DeerFlow is running (default at `http://localhost:2026`) and use 
 DEERFLOW_URL=http://localhost:2026            # Unified proxy base URL
 DEERFLOW_GATEWAY_URL=http://localhost:2026    # Gateway API
 DEERFLOW_LANGGRAPH_URL=http://localhost:2026/api/langgraph  # LangGraph API
+DEERFLOW_TOKEN=dfp_...                        # Personal access token, needed when authentication is on
+export DEERFLOW_TOKEN
 ```
+
+Export these variables before starting Claude Code or running the skill's scripts; a plain
+shell assignment is not passed on to them.
 
 See [`skills/public/claude-to-deerflow/SKILL.md`](../../skills/public/claude-to-deerflow/SKILL.md) for the full API reference.
 

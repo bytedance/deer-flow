@@ -2,10 +2,16 @@
 
 import json
 import logging
+from collections.abc import Callable, Mapping
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 
 KEYED_ENDPOINT = "https://api.you.com/v1/search"
 KEYLESS_ENDPOINT = "https://api.you.com/v1/agents/search"
@@ -150,8 +156,117 @@ class TestEndpointSelection:
         assert "youdotcom-integration/bytedance-deer-flow" in user_agent
 
 
+def _patch_transport(monkeypatch: pytest.MonkeyPatch, respond: Callable[[httpx.Request], httpx.Response]) -> None:
+    from deerflow.community.youcom import tools
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(AsyncClient=client, HTTPStatusError=httpx.HTTPStatusError))
+
+
+async def _search_as_tool_call(monkeypatch: pytest.MonkeyPatch, query: str, respond: Callable[[httpx.Request], httpx.Response]) -> ToolMessage:
+    from deerflow.community.youcom.tools import web_search_tool
+
+    _patch_transport(monkeypatch, respond)
+    call = ToolCall(type="tool_call", name="web_search", id="search-1", args={"query": query})
+    direct = await web_search_tool.ainvoke(call["args"])
+    message = await web_search_tool.ainvoke(call)
+    assert isinstance(direct, str)
+    assert isinstance(message, ToolMessage)
+    assert message.content == direct
+    return normalize_tool_message(message)
+
+
+async def _search_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Mapping[str, object],
+    payload: Mapping[str, object],
+    **arguments: object,
+) -> tuple[list[dict[str, str]] | dict[str, str], list[httpx.Request]]:
+    from deerflow.community.youcom import tools
+    from deerflow.config.tool_config import ToolConfig
+
+    config = ToolConfig(name="web_search", group="web", use="deerflow.community.youcom.tools:web_search_tool", **settings)
+    monkeypatch.delenv("YDC_API_KEY", raising=False)
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=payload)
+
+    _patch_transport(monkeypatch, respond)
+    result = await tools.web_search_tool.ainvoke({"query": "search terms", **arguments})
+    return json.loads(result), requests
+
+
 class TestWebSearchTool:
-    async def test_returns_normalized_list_with_joined_snippets(self, mock_config_with_key):
+    @pytest.mark.parametrize(("key", "endpoint"), [(None, KEYLESS_ENDPOINT), ("test-key", KEYED_ENDPOINT)], ids=["keyless", "keyed"])
+    async def test_filters_web_and_news_before_trimming_to_count(self, monkeypatch, key, endpoint):
+        settings = {"api_key": key, "include_domains": ["EXAMPLE.COM.", "bücher.de"], "exclude_domains": ["ads.example.com"]}
+        payload = {
+            "results": {
+                "web": [_web(url="https://ads.example.com/ad"), _web(url="https://docs.example.com/guide")],
+                "news": [{"title": "News", "url": "https://xn--bcher-kva.de/", "description": "story"}, _web(url="https://example.com/extra")],
+            }
+        }
+
+        result, requests = await _search_offline(monkeypatch, settings, payload, max_results=2)
+
+        assert result == [
+            {"title": "A", "url": "https://docs.example.com/guide", "snippet": "s1\ns2"},
+            {"title": "News", "url": "https://xn--bcher-kva.de/", "snippet": "story"},
+        ]
+        (request,) = requests
+        assert str(request.url.copy_with(query=None)) == endpoint
+        assert dict(request.url.params) == {"query": "search terms", "count": "2"}
+        assert request.headers.get("X-API-Key") == key
+
+    @pytest.mark.parametrize(
+        ("settings", "expected"),
+        [
+            ({}, ["example.com", "example.com.evil.test", "search.localhost"]),
+            ({"include_domains": [], "exclude_domains": []}, ["example.com", "example.com.evil.test", "search.localhost"]),
+            ({"include_domains": ["example.com"]}, ["example.com"]),
+            ({"exclude_domains": ["example.com"]}, ["example.com.evil.test", "search.localhost"]),
+            ({"include_domains": ["search.localhost"]}, ["search.localhost"]),
+            ({"include_domains": ["unrelated.example"]}, []),
+        ],
+    )
+    async def test_domain_filters_match_original_hosts_before_url_screening(self, monkeypatch, settings, expected):
+        web = [_web(title="example.com", url="https://example.com/")]
+        news = [{"title": host, "url": f"https://{host}/"} for host in ("example.com.evil.test", "search.localhost")]
+        result, requests = await _search_offline(monkeypatch, settings, {"results": {"web": web, "news": news}})
+
+        assert isinstance(result, list)
+        assert [row["title"] for row in result] == expected
+        assert [row["url"] for row in result] == ["" if host == "search.localhost" else f"https://{host}/" for host in expected]
+        assert len(requests) == 1
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    async def test_empty_upstream_with_active_filter_returns_empty_list(self, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+        result, requests = await _search_offline(monkeypatch, {field: ["example.com"]}, {"results": {"web": [], "news": []}})
+        assert result == []
+        assert len(requests) == 1
+
+    async def test_empty_domain_lists_preserve_empty_upstream_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        result, _ = await _search_offline(monkeypatch, {"include_domains": [], "exclude_domains": []}, {"results": {"web": []}})
+        assert result == {"error": "No results found", "query": "search terms"}
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    async def test_invalid_domain_filters_stop_before_http(self, monkeypatch, caplog, field):
+        invalid = "https://private.example/path"
+        result, requests = await _search_offline(monkeypatch, {field: [invalid]}, {"results": {"web": [_web()]}})
+
+        assert not requests
+        assert isinstance(result, dict)
+        assert field in result["error"]
+        assert invalid not in result["error"]
+        assert "search terms" not in result["error"]
+        errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+        assert len(errors) == 1 and field in errors[0]
+        assert invalid not in errors[0] and "search terms" not in errors[0]
+
+    async def test_returns_normalized_list_with_joined_snippets(self, mock_config_with_key, monkeypatch):
         payload = {
             "results": {
                 "web": [
@@ -160,15 +275,10 @@ class TestWebSearchTool:
                 ]
             }
         }
-        patcher, _ = _patch_get(_make_response(payload))
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "vector databases"}))
-        finally:
-            patcher.stop()
-
-        assert parsed == [
+        message = await _search_as_tool_call(monkeypatch, "vector databases", lambda _: httpx.Response(200, json=payload))
+        assert message.artifact is None
+        assert message.additional_kwargs[TOOL_META_KEY]["status"] == "success"
+        assert json.loads(message.content) == [
             {"title": "A", "url": "https://ex.com/a", "snippet": "s1\ns2"},
             {"title": "B", "url": "https://ex.com/b", "snippet": "s3"},
         ]
@@ -321,38 +431,31 @@ class TestWebSearchTool:
             (402, "You.com credit balance depleted"),
             (429, "rate limit reached — set YDC_API_KEY for higher limits"),
             (500, None),
+            (503, None),
         ],
     )
-    async def test_http_error_returns_structured_error(self, status, hint, mock_config_with_key):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
-            str(status),
-            request=MagicMock(),
-            response=MagicMock(status_code=status, text="boom"),
-        )
-        patcher, _ = _patch_get(mock_resp)
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
+    async def test_http_error_returns_structured_error(self, status, hint, mock_config_with_key, monkeypatch, caplog):
+        def respond(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, text="private body", headers={"X-Debug": "private header"})
 
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "test"}))
-        finally:
-            patcher.stop()
+        message = await _search_as_tool_call(monkeypatch, "test", respond)
+        error = f"You.com API error: HTTP {status}" + (f" ({hint})" if hint else "")
+        assert json.loads(message.content) == {"error": error, "query": "test"}
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert meta["status"] == "error"
+        assert meta["error_type"] == {401: "auth", 402: "unknown", 429: "rate_limited", 500: "internal", 503: "transient"}[status]
+        assert message.artifact == {"deerflow_http_response": {"status_code": status}}
+        assert "private body" not in caplog.text
 
-        assert str(status) in parsed["error"]
-        if hint:
-            assert hint in parsed["error"]
+    async def test_network_exception_returns_error_json(self, mock_config_with_key, monkeypatch):
+        def respond(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("timeout mentioning HTTP 429", request=request)
 
-    async def test_network_exception_returns_error_json(self, mock_config_with_key):
-        patcher, mock_client_cls = _patch_get(MagicMock())
-        mock_client_cls.return_value.__aenter__.return_value.get.side_effect = Exception("timeout")
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "test"}))
-        finally:
-            patcher.stop()
-
-        assert parsed["error"] == "timeout"
+        message = await _search_as_tool_call(monkeypatch, "test", respond)
+        assert json.loads(message.content) == {"error": "timeout mentioning HTTP 429", "query": "test"}
+        assert message.artifact is None
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
 
 
 @pytest.mark.parametrize(

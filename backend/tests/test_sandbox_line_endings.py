@@ -12,15 +12,16 @@ endings as stored, matching the remote providers, and ``str_replace`` spells
 
 import builtins
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
+from langchain.tools import ToolRuntime
 from support.scaling import LINEAR_LIMIT, growth
 
 import deerflow.sandbox.local.local_sandbox as local_sandbox
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.read_file_contract import count_file_lines, slice_file_lines, split_file_lines
 from deerflow.sandbox.tools import _replace_keeping_line_endings, read_current_file_content, str_replace_tool
@@ -28,23 +29,19 @@ from deerflow.sandbox.tools import _replace_keeping_line_endings, read_current_f
 CRLF_SOURCE = b"first\r\nsecond\r\nthird\r\n"
 
 
-def _local_runtime(tmp_path: Path) -> SimpleNamespace:
-    for sub in ("workspace", "uploads", "outputs"):
-        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
-    thread_data = {
-        "workspace_path": str(tmp_path / "workspace"),
-        "uploads_path": str(tmp_path / "uploads"),
-        "outputs_path": str(tmp_path / "outputs"),
-    }
-    return SimpleNamespace(
-        state={"sandbox": {"sandbox_id": "local:t1"}, "thread_data": thread_data},
-        context={"thread_id": "t1"},
-    )
+def _local_runtime(tmp_path: Path) -> ToolRuntime:
+    paths = {f"{name}_path": str(tmp_path / name) for name in ("workspace", "uploads", "outputs")}
+    for directory in paths.values():
+        Path(directory).mkdir(parents=True, exist_ok=True)
+    state = {"sandbox": {"sandbox_id": "local:t1"}, "thread_data": paths}
+    return ToolRuntime(state=state, context={"thread_id": "t1"}, config={}, stream_writer=lambda _: None, tool_call_id=None, store=None, tools=[])
 
 
-def _use_local_sandbox(monkeypatch) -> None:
-    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox("t1"))
+def _use_local_sandbox(monkeypatch) -> LocalSandbox:
+    sandbox = LocalSandbox("t1")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    return sandbox
 
 
 def _str_replace(tmp_path, monkeypatch, source: bytes, *, old_str: str, new_str: str, replace_all: bool = False) -> tuple[str, bytes]:
@@ -61,6 +58,52 @@ def _str_replace(tmp_path, monkeypatch, source: bytes, *, old_str: str, new_str:
         replace_all=replace_all,
     )
     return result, target.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("source", "edits", "expected", "error"),
+    [
+        (b"a\r\nb\nc\r\nd", [{"old_str": "c\nd", "new_str": "C\nD"}, {"old_str": "a\nb", "new_str": "A\nB"}], b"A\r\nB\nC\r\nD", None),
+        (b"abcd", [{"old_str": "cd", "new_str": ""}, {"old_str": "ab", "new_str": "AB"}], b"AB", None),
+        (b"abc", [{"old_str": "a", "new_str": "x"}, {"old_str": "x", "new_str": "y"}], b"abc", "Edit 2"),
+        (b"banana", [{"old_str": "ana", "new_str": "x"}], b"banana", "multiple"),
+        (b"a\r\na\na\r\n", [{"old_str": "a\na", "new_str": "x"}], b"a\r\na\na\r\n", "multiple"),
+        (b"a\r\na\r\na\n", [{"old_str": "a\r\na", "new_str": "x"}], b"a\r\na\r\na\n", "multiple"),
+        (b"abc", [{"old_str": "bc", "new_str": "x"}, {"old_str": "ab", "new_str": "y"}], b"abc", "Edit 1 overlaps edit 2"),
+        (None, [{"old_str": "a", "new_str": "x"}], None, "File not found"),
+        (b"ok\xff", [{"old_str": "ok", "new_str": "x"}], b"ok\xff", "UTF-8"),
+    ],
+)
+def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch, source, edits, expected, error):
+    runtime = _local_runtime(tmp_path)
+    target = tmp_path / "outputs" / "file.txt"
+    if source is not None:
+        target.write_bytes(source)
+    sandbox = _use_local_sandbox(monkeypatch)
+    with patch.object(sandbox, "write_file", wraps=sandbox.write_file) as writes:
+        result = str_replace_tool.invoke({"path": "/mnt/user-data/outputs/file.txt", "runtime": runtime, "edits": edits})
+
+    if error is None:
+        assert result == "OK"
+        writes.assert_called_once()
+    else:
+        assert error in result
+        writes.assert_not_called()
+    actual = target.read_bytes() if target.exists() else None
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_batch_rejects_elided_new_text_before_sandbox_acquisition():
+    placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=900, tool_name="str_replace")
+    edits = [{"old_str": "first", "new_str": "valid"}, {"old_str": "second", "new_str": placeholder}]
+    runtime = ToolRuntime(state={}, context={}, config={}, stream_writer=lambda _: None, tool_call_id=None, store=None, tools=[])
+    payload = {"path": "/mnt/user-data/outputs/file.txt", "runtime": runtime, "edits": edits}
+    with patch("deerflow.sandbox.tools.ensure_sandbox_initialized") as sync_init, patch("deerflow.sandbox.tools.ensure_sandbox_initialized_async") as async_init:
+        for result in (str_replace_tool.invoke(payload), await str_replace_tool.ainvoke(payload)):
+            assert "edit 2 new_str" in result
+        sync_init.assert_not_called()
+        async_init.assert_not_called()
 
 
 def _emulate_windows_text_writes(monkeypatch) -> None:
@@ -342,9 +385,18 @@ def _reference_replace(content: str, old_str: str, new_str: str, replace_all: bo
     return "".join(out + units[copied:]) if found else None
 
 
+def _file_text(min_size=0):
+    return st.lists(st.sampled_from(_PIECES), min_size=min_size, max_size=24).map("".join)
+
+
+_NEW_TEXT = st.lists(st.sampled_from(("X", "\n", "\r\n", "\r")), max_size=4).map("".join)
+# Read properties choose their own snippet and need a nonempty file.
+_READ_CASE = st.tuples(_file_text(min_size=1), _NEW_TEXT, st.booleans())
+
+
 @st.composite
-def _replace_cases(draw, pieces=_PIECES):
-    content = "".join(draw(st.lists(st.sampled_from(pieces), max_size=24)))
+def _replace_cases(draw, *, min_old_size=0):
+    content = draw(_file_text())
     lines = split_file_lines(content)
     source = draw(st.sampled_from(["ranged-read", "full-read", "typed"]))
     if source == "ranged-read" and lines:
@@ -355,10 +407,10 @@ def _replace_cases(draw, pieces=_PIECES):
         text = content
     else:
         text = "".join(draw(st.lists(st.sampled_from(_PIECES), min_size=1, max_size=6)))
-    start = draw(st.integers(0, len(text)))
-    old_str = text[start : draw(st.integers(start, len(text)))]
-    new_str = "".join(draw(st.lists(st.sampled_from(("X", "\n", "\r\n", "\r")), max_size=4)))
-    return content, old_str, new_str, draw(st.booleans())
+    assume(len(text) >= min_old_size)
+    start = draw(st.integers(0, len(text) - min_old_size))
+    old_str = text[start : draw(st.integers(start + min_old_size, len(text)))]
+    return content, old_str, draw(_NEW_TEXT), draw(st.booleans())
 
 
 @settings(max_examples=3000, deadline=None)
@@ -382,41 +434,43 @@ def test_an_edit_that_keeps_the_lines_keeps_every_line_ending(case) -> None:
 
 
 @settings(max_examples=1500, deadline=None)
-@given(_replace_cases(), st.sampled_from(["\n", "\r\n"]), st.sampled_from(["\n", "\r\n"]))
+@given(_replace_cases(min_old_size=1), st.sampled_from(["\n", "\r\n"]), st.sampled_from(["\n", "\r\n"]))
 def test_replace_keeping_line_endings_is_unchanged_on_files_with_one_ending(case, ending, old_ending) -> None:
     content, old_str, new_str, replace_all = case
     content = content.replace("\r\n", "\n").replace("\r", "").replace("\n", ending)
     old_str = old_str.replace("\r\n", "\n").replace("\r", "").replace("\n", old_ending)
-    # str_replace returns before matching an empty old_str.
+    # Normalization can still remove a snippet consisting only of bare CRs.
     assume(old_str)
 
     assert _replace_keeping_line_endings(content, old_str, new_str, replace_all) == _main_replace(content, old_str, new_str, replace_all)
 
 
 @settings(max_examples=1500, deadline=None)
-@given(_replace_cases(), st.data())
+@given(_READ_CASE, st.data())
 def test_a_ranged_read_snippet_is_never_reported_missing(case, data) -> None:
     # Ranged reads drop every trailing "\r"; see the several-CRs case above.
-    content, _, new_str, replace_all = case
+    content, new_str, replace_all = case
     assume("\r\r\n" not in content)
     lines = split_file_lines(content)
-    assume(lines)
-    first = data.draw(st.integers(0, len(lines) - 1))
-    last = data.draw(st.integers(first, len(lines) - 1))
+    # A single blank line gives an empty snippet. Two blank lines still
+    # exercise the separator, so allow an empty first line with a successor.
+    last_start = len(lines) - 1 if lines[-1] else len(lines) - 2
+    assume(last_start >= 0)
+    first = data.draw(st.integers(0, last_start))
+    last = data.draw(st.integers(first if lines[first] else first + 1, len(lines) - 1))
     snippet = "\n".join(lines[first : last + 1])
-    assume(snippet)
 
     assert _replace_keeping_line_endings(content, snippet, new_str, replace_all) is not None
 
 
 @settings(max_examples=1500, deadline=None)
-@given(_replace_cases(), st.data())
+@given(_READ_CASE, st.data())
 def test_a_full_read_snippet_is_found_unless_it_splits_a_crlf(case, data) -> None:
-    content, _, new_str, replace_all = case
-    start = data.draw(st.integers(0, len(content)))
-    stop = data.draw(st.integers(start, len(content)))
+    content, new_str, replace_all = case
+    start = data.draw(st.integers(0, len(content) - 1))
+    stop = data.draw(st.integers(start + 1, len(content)))
     snippet = content[start:stop]
-    assume(snippet and not (snippet.endswith("\r") and content.startswith("\n", stop)))
+    assume(not (snippet.endswith("\r") and content.startswith("\n", stop)))
 
     assert _replace_keeping_line_endings(content, snippet, new_str, replace_all) is not None
 

@@ -1,4 +1,4 @@
-"""Review regressions use real message stores and the SQL index."""
+"""Review regressions use real message stores and checkpoint history."""
 
 import inspect
 from types import SimpleNamespace
@@ -6,8 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langgraph.store.memory import InMemoryStore
-from sqlalchemy import event
-from test_workspace_search import index, manager, put  # noqa: F401
+from test_workspace_search import manager, put
 
 from app.gateway.search_corpus import GatewaySearchCorpus
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
@@ -37,64 +36,6 @@ async def test_latest_versions_cross_pages_and_single_thread_lookup(monkeypatch)
     result = await inspect.unwrap(search.message_context)("t", SimpleNamespace(), message_id="same", seq=222, limit=5)
     assert result["target_seq"] == 222
     threads.search.assert_not_called()
-
-
-@pytest.mark.anyio
-async def test_provider_bounds_membership_parameters(index):  # noqa: F811
-    from deerflow_extension_api.search import SearchMessage, SearchThread
-
-    threads = tuple(SearchThread(f"t-{i}", "v1", "Title", "2026-01-01") for i in range(1200))
-    await index._replace("alice", threads[-1], "revision", [SearchMessage(threads[-1].thread_id, "v1", "message", "run", 1, "assistant", "needle", "2026-01-01")])
-    index._refresh = AsyncMock(return_value=True)
-    counts = []
-
-    def record(connection, cursor, statement, parameters, context, executemany):
-        if "extension_workspace_search_documents" in statement:
-            counts.append(len(parameters))
-
-    event.listen(index._engine.sync_engine, "before_cursor_execute", record)
-    try:
-        result = await index.search(SimpleNamespace(user_id="alice"), query="needle", threads=threads, limit=20)
-        assert [item.thread_id for item in result.items] == [threads[-1].thread_id]
-        assert max(counts) < 300
-    finally:
-        event.remove(index._engine.sync_engine, "before_cursor_execute", record)
-
-
-@pytest.mark.anyio
-async def test_fts_startup_skips_clean_rebuild_and_repairs_fallback_writes(index):  # noqa: F811
-    from deerflow_extension_api import ExtensionRuntimeDeps
-    from deerflow_extension_api.search import SearchMessage, SearchThread
-
-    if not index._fts:
-        pytest.skip("SQLite has no trigram FTS")
-    thread = SearchThread("t", "v1", "Title", "2026-01-01")
-
-    def message(body):
-        return SearchMessage("t", "v1", "message", "run", 1, "assistant", body, "2026-01-01")
-
-    await index._replace("alice", thread, "one", [message("old needle")])
-    await index.stop()
-    original = index.__class__(path=index.path)
-    await original.start(ExtensionRuntimeDeps())
-    original._owns_engine = False
-    sf = original._sf
-    statements = []
-    event.listen(original._engine.sync_engine, "before_cursor_execute", lambda c, cu, sql, p, ctx, many: statements.append(sql))
-    try:
-        await original.start(ExtensionRuntimeDeps(session_factory=sf))
-        assert not any(sql.strip() == "DELETE FROM extension_workspace_search_fts" for sql in statements)
-        original._fts = False
-        await original._replace("alice", thread, "two", [message("fresh needle")])
-        statements.clear()
-        await original.start(ExtensionRuntimeDeps(session_factory=sf))
-        assert any(sql.strip() == "DELETE FROM extension_workspace_search_fts" for sql in statements)
-        original._refresh = AsyncMock(return_value=True)
-        result = await original.search(SimpleNamespace(user_id="alice"), query="fresh", threads=(thread,), limit=20)
-        assert [item.text for item in result.items] == ["fresh needle"]
-    finally:
-        await original.stop()
-        await original._engine.dispose()
 
 
 @pytest.mark.anyio

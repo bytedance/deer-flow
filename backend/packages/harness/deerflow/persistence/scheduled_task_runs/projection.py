@@ -23,6 +23,29 @@ def can_project(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool
     return occurrence.occurrence_seq == task.last_occurrence_seq
 
 
+def run_metadata_matches_occurrence(metadata: object, occurrence_id: str) -> bool:
+    """Whether stored run metadata links to this occurrence or carries no link.
+
+    The column is JSON: a manual or legacy write can leave a non-object value.
+    Treat that as no link so the caller's status and lease checks still decide;
+    it must never fail every recovery pass on the row. This is only enough for
+    a run id recorded directly on the occurrence; a parent hint needs
+    ``run_metadata_links_occurrence``.
+    """
+    linked = metadata.get("scheduled_task_run_id") if isinstance(metadata, dict) else None
+    return linked is None or linked == occurrence_id
+
+
+def run_metadata_links_occurrence(metadata: object, occurrence_id: str) -> bool:
+    """Whether stored run metadata explicitly names this occurrence.
+
+    A parent ``last_run_id`` is a hint from an earlier launch. Malformed or
+    unlinked metadata cannot prove the run belongs to the occurrence, so using
+    it would finalize a new occurrence from the previous run's outcome.
+    """
+    return isinstance(metadata, dict) and metadata.get("scheduled_task_run_id") == occurrence_id
+
+
 def once_run_still_scheduled(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:
     """Whether a ``once`` task's own run is still ahead of this trial.
 

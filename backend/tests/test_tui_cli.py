@@ -194,6 +194,14 @@ def test_resume_specific_thread():
     assert p.thread_id == "thread-abc"
 
 
+@pytest.mark.parametrize("thread", ["", "  "])
+def test_resume_rejects_blank_thread_before_a_run(thread, capsys):
+    with pytest.raises(SystemExit) as exc:
+        plan([f"--resume={thread}", "--print", "hello"])
+    assert exc.value.code == 2
+    assert "--resume" in capsys.readouterr().err
+
+
 def test_chat_subcommand_is_accepted():
     p = plan(["chat"])
     assert p.mode == "tui"

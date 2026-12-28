@@ -60,6 +60,21 @@ class TestSyncMutualExclusion:
                 pass
         assert len(serializer._table) == 0
 
+    def test_try_hold_reports_a_busy_key_without_waiting(self):
+        serializer = AcquireSerializer()
+        with serializer.hold("k"):
+            started = time.monotonic()
+            with serializer.try_hold("k") as held:
+                assert held is False
+            assert time.monotonic() - started < 1.0
+
+        with serializer.try_hold("k") as held:
+            assert held is True
+        # The probe released the key, so a blocking hold still gets through.
+        with serializer.hold("k"):
+            pass
+        assert len(serializer._table) == 0
+
 
 class TestAsyncContract:
     @pytest.mark.asyncio

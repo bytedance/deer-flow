@@ -1,8 +1,8 @@
 import asyncio
 import logging
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field
 
 import deerflow.utils.llm_text as llm_text
@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["input-polish"])
 
+_LENGTH_DETECTORS = (*default_detectors(), OllamaLengthDetector())
+
 
 class InputPolishRequest(BaseModel):
     text: str = Field(..., description="Draft text currently shown in the composer")
@@ -31,10 +33,17 @@ class InputPolishResponse(BaseModel):
     changed: bool = Field(..., description="Whether the model changed the original draft")
 
 
-def _is_length_capped(message: Any) -> bool:
+def _is_length_capped(message: AIMessage) -> bool:
     """Provider-normalized length-cap detection."""
-    detectors = (*default_detectors(), OllamaLengthDetector())
-    return any(detector.detect(message) is not None for detector in detectors)
+    for detector in _LENGTH_DETECTORS:
+        try:
+            hit = detector.detect(message)
+        except Exception:  # noqa: BLE001 - provider detectors must not break the route
+            logger.exception("ModelLengthTerminationDetector %r raised; treating as no-match", getattr(detector, "name", type(detector).__name__))
+            continue
+        if hit is not None:
+            return True
+    return False
 
 
 def _clean_rewritten_text(text: str) -> str:
@@ -54,6 +63,7 @@ def _build_system_instruction() -> str:
         "Rewrite the user's rough draft into a clearer instruction for an AI agent before it is sent.\n"
         "Do not answer the task.\n"
         "Preserve the user's language, intent, entities, file paths, URLs, code blocks, and any leading slash command prefix exactly.\n"
+        "Copy each [[DEERFLOW_REF_...]] placeholder exactly once and keep it attached to the same clause if you reorder the draft.\n"
         "Improve the draft by making the goal, scope, constraints, and desired output explicit when they are implied by the draft.\n"
         "For vague quality words such as 'better', 'good-looking', or 'polished', translate them into concrete but generic quality criteria.\n"
         "Do not invent facts, business context, tools, file names, dates, metrics, or user preferences that are not implied.\n"

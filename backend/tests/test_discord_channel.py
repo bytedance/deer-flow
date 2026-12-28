@@ -910,6 +910,87 @@ class TestDiscordAllowedChannels:
         assert channel._publish_reserved.called is admitted
 
 
+class TestDiscordMentionOnlyEarlierThreads:
+    """A second mention opens a new thread and replaces the channel's mapping. The
+    bot's earlier threads in that channel are still its conversations."""
+
+    FakeThread = type("FakeThread", (), {})
+
+    @classmethod
+    def _thread(cls, thread_id: int, *, owner_id: int = 999):
+        thread = cls.FakeThread()
+        thread.id, thread.parent_id, thread.owner_id = thread_id, 456, owner_id
+        return thread
+
+    @staticmethod
+    def _message(message_id: int, text: str, channel):
+        message = _make_discord_message(text)
+        message.id, message.channel = message_id, channel
+        return message
+
+    @classmethod
+    def _channel(cls, tmp_path) -> DiscordChannel:
+        channel = DiscordChannel(bus=MessageBus(), config={"bot_token": "token", "mention_only": True})
+        channel._thread_store_path = tmp_path / "discord_threads.json"
+        channel._running = True
+        channel._client = SimpleNamespace(user=SimpleNamespace(id=999, mention="<@999>"))
+        channel._discord_module = SimpleNamespace(Thread=cls.FakeThread)
+        channel._main_loop = asyncio.get_running_loop()
+        channel._create_thread = AsyncMock(side_effect=[cls._thread(777), cls._thread(888)])
+        channel._start_typing = AsyncMock(return_value=None)
+        channel._add_reaction = AsyncMock(return_value=None)
+        channel._get_channel_or_thread = AsyncMock(return_value=None)
+        return channel
+
+    @staticmethod
+    async def _routed(channel: DiscordChannel, message) -> tuple[str, str | None] | None:
+        await channel._on_message(message)
+        try:
+            inbound = await asyncio.wait_for(channel.bus.get_inbound(), timeout=1)
+        except TimeoutError:
+            return None
+        channel.bus.inbound_task_done()
+        return inbound.chat_id, inbound.topic_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["what about page 2?", "<@999> what about page 2?"], ids=["no-mention", "mention"])
+    async def test_follow_up_in_an_earlier_thread_continues_its_conversation(self, tmp_path, text) -> None:
+        channel = self._channel(tmp_path)
+        parent = SimpleNamespace(id=456)
+        assert await self._routed(channel, self._message(1, "<@999> summarize the report", parent)) == ("456", "777")
+        assert await self._routed(channel, self._message(2, "<@999> draft the reply", parent)) == ("456", "888")
+
+        # The same chat and topic as the first turn, so the run keeps its DeerFlow thread.
+        assert await self._routed(channel, self._message(3, text, self._thread(777))) == ("456", "777")
+        assert channel._create_thread.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_follow_up_in_an_earlier_thread_survives_a_restart(self, tmp_path) -> None:
+        # The store keeps only the newest thread of each channel.
+        (tmp_path / "discord_threads.json").write_text(json.dumps({"456": "888"}))
+        channel = self._channel(tmp_path)
+        channel._load_active_threads()
+
+        assert await self._routed(channel, self._message(3, "what about page 2?", self._thread(777))) == ("456", "777")
+
+    @pytest.mark.asyncio
+    async def test_mapped_thread_is_routed_whoever_owns_it(self, tmp_path) -> None:
+        # A mapping restored from the store keeps routing even when another
+        # account owns the thread, for example after the bot token changed.
+        (tmp_path / "discord_threads.json").write_text(json.dumps({"456": "888"}))
+        channel = self._channel(tmp_path)
+        channel._load_active_threads()
+
+        assert await self._routed(channel, self._message(5, "and the appendix?", self._thread(888, owner_id=111))) == ("456", "888")
+
+    @pytest.mark.asyncio
+    async def test_thread_a_person_started_still_needs_a_mention(self, tmp_path) -> None:
+        channel = self._channel(tmp_path)
+
+        assert await self._routed(channel, self._message(4, "just chatting", self._thread(555, owner_id=123))) is None
+        channel._create_thread.assert_not_awaited()
+
+
 class TestDiscordDedupeClaimBeforeThreadCreation:
     """Every instance's Discord session receives every MESSAGE_CREATE. The manager
     drops the duplicate, but only after both instances created a Discord thread

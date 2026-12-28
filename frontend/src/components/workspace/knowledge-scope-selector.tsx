@@ -19,7 +19,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   buildKnowledgeScopeSnapshot,
@@ -393,7 +392,7 @@ export function KnowledgeScopeSelector({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <Tooltip content={unavailableReason ?? label}>{trigger}</Tooltip>
-      <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-2xl">
+      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t.knowledge.scope.title}</DialogTitle>
           <DialogDescription>
@@ -425,7 +424,7 @@ export function KnowledgeScopeSelector({
           ))}
         </div>
         {draft.mode === "selected" && (
-          <div className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 p-1">
             <div className="relative">
               <SearchIcon className="text-muted-foreground absolute top-2.5 left-2.5 size-4" />
               <Input
@@ -441,97 +440,88 @@ export function KnowledgeScopeSelector({
             <div className="text-muted-foreground text-xs">
               {t.knowledge.scope.selectedCount(draft.datasets.length)}
             </div>
-            <ScrollArea className="min-h-48 flex-1 pr-3">
-              {capabilities.isError ||
-              (capabilities.isSuccess && !canSelectDatasets) ? (
-                <p className="text-destructive p-3 text-sm">
-                  {t.knowledge.scope.loadFailed}
-                </p>
-              ) : capabilities.isPending || query.isPending ? (
-                <Loader2Icon className="text-muted-foreground mx-auto mt-8 size-5 animate-spin" />
-              ) : query.isError ? (
-                <p className="text-destructive p-3 text-sm">
-                  {t.knowledge.scope.loadFailed}
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {query.data?.items.map((dataset) => {
-                    const selected = selectedDatasets.get(dataset.id);
-                    const expanded = expandedDatasetId === dataset.id;
-                    return (
-                      <div className="rounded-md border p-2" key={dataset.id}>
-                        <div className="flex items-center gap-2">
-                          <input
-                            aria-label={dataset.name}
-                            checked={Boolean(selected)}
-                            disabled={disabled || !dataset.selectable}
-                            type="checkbox"
-                            onChange={(event) =>
-                              toggleDataset(
-                                dataset,
-                                event.currentTarget.checked,
-                              )
-                            }
-                          />
-                          <span
-                            className={cn(
-                              "min-w-0 flex-1 truncate text-sm",
-                              !dataset.selectable && "text-muted-foreground",
-                            )}
-                          >
-                            {dataset.name}
+            {capabilities.isError ||
+            (capabilities.isSuccess && !canSelectDatasets) ? (
+              <p className="text-destructive p-3 text-sm">
+                {t.knowledge.scope.loadFailed}
+              </p>
+            ) : capabilities.isPending || query.isPending ? (
+              <Loader2Icon className="text-muted-foreground mx-auto mt-8 size-5 animate-spin" />
+            ) : query.isError ? (
+              <p className="text-destructive p-3 text-sm">
+                {t.knowledge.scope.loadFailed}
+              </p>
+            ) : (
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain">
+                {query.data?.items.map((dataset) => {
+                  const selected = selectedDatasets.get(dataset.id);
+                  const expanded = expandedDatasetId === dataset.id;
+                  return (
+                    <div className="rounded-md border p-2" key={dataset.id}>
+                      <div className="flex items-center gap-2">
+                        <input
+                          aria-label={dataset.name}
+                          checked={Boolean(selected)}
+                          disabled={disabled || !dataset.selectable}
+                          type="checkbox"
+                          onChange={(event) =>
+                            toggleDataset(dataset, event.currentTarget.checked)
+                          }
+                        />
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 truncate text-sm",
+                            !dataset.selectable && "text-muted-foreground",
+                          )}
+                        >
+                          {dataset.name}
+                        </span>
+                        {!dataset.selectable && (
+                          <span className="text-muted-foreground text-xs">
+                            {t.knowledge.scope.notSearchable}
                           </span>
-                          {!dataset.selectable && (
-                            <span className="text-muted-foreground text-xs">
-                              {t.knowledge.scope.notSearchable}
-                            </span>
-                          )}
-                          {selected && canSelectDocuments && (
-                            <Button
-                              aria-expanded={expanded}
-                              size="sm"
-                              type="button"
-                              variant="ghost"
-                              onClick={() =>
-                                setExpandedDatasetId(
-                                  expanded ? null : dataset.id,
-                                )
-                              }
-                            >
-                              {t.knowledge.scope.files}
-                              <ChevronDownIcon
-                                className={cn(
-                                  "size-3 transition-transform",
-                                  expanded && "rotate-180",
-                                )}
-                              />
-                            </Button>
-                          )}
-                        </div>
-                        {selected && expanded && canSelectDocuments && (
-                          <DocumentSelector
-                            agentName={agentName}
-                            dataset={selected}
-                            disabled={disabled}
-                            onChange={(next) =>
-                              setDraft((current) =>
-                                replaceDataset(current, next),
-                              )
+                        )}
+                        {selected && canSelectDocuments && (
+                          <Button
+                            aria-expanded={expanded}
+                            size="sm"
+                            type="button"
+                            variant="ghost"
+                            onClick={() =>
+                              setExpandedDatasetId(expanded ? null : dataset.id)
                             }
-                          />
+                          >
+                            {t.knowledge.scope.files}
+                            <ChevronDownIcon
+                              className={cn(
+                                "size-3 transition-transform",
+                                expanded && "rotate-180",
+                              )}
+                            />
+                          </Button>
                         )}
                       </div>
-                    );
-                  })}
-                  <CatalogPagination
-                    page={page}
-                    pageSize={PAGE_SIZE}
-                    total={query.data?.total ?? 0}
-                    onPageChange={setPage}
-                  />
-                </div>
-              )}
-            </ScrollArea>
+                      {selected && expanded && canSelectDocuments && (
+                        <DocumentSelector
+                          agentName={agentName}
+                          dataset={selected}
+                          disabled={disabled}
+                          onChange={(next) =>
+                            setDraft((current) => replaceDataset(current, next))
+                          }
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                <CatalogPagination
+                  page={page}
+                  pageSize={PAGE_SIZE}
+                  total={query.data?.total ?? 0}
+                  onPageChange={setPage}
+                />
+              </div>
+            )}
           </div>
         )}
         {(draftExceedsLimits ||

@@ -1,8 +1,10 @@
 """Exercise the authenticated route and real HTTPX multipart encoding offline."""
 
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -20,8 +22,8 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.voice_input_config import VoiceInputConfig
 
 
-def settings(**overrides):
-    return VoiceInputConfig(base_url="https://speech.example/v1", model="stt-test", **overrides)
+def settings(*, base_url="https://speech.example/v1", **overrides):
+    return VoiceInputConfig(base_url=base_url, model="stt-test", **overrides)
 
 
 @pytest.fixture
@@ -39,28 +41,30 @@ def upstream(monkeypatch):
     return state
 
 
-def client_for(config, *, authenticated=True, permitted=True, use_config_loader=False):
+@contextmanager
+def client_for(config=None, *, authenticated=True, permitted=True, load_config=None):
     app = FastAPI()
     app.include_router(voice_input.router)
-    if not use_config_loader:
-        app.dependency_overrides[get_config] = lambda: SimpleNamespace(voice_input=config)
 
     @app.middleware("http")
     async def auth(request, call_next):
         request.state.auth = AuthContext(user=User(email="tester@example.com") if authenticated else None, permissions=["runs:create"] if permitted else [])
         return await call_next(request)
 
-    return TestClient(app)
+    if load_config is None:
+        load_config = Mock(return_value=SimpleNamespace(voice_input=config))
+    with patch.object(deps, "get_app_config", load_config), TestClient(app) as client:
+        yield client
 
 
 def test_recording_is_forwarded_as_multipart_using_server_config(upstream):
-    with client_for(settings(api_key="synthetic-key", language="zh")) as client:
+    with client_for(settings(base_url="https://speech.example/service/v1/", api_key="synthetic-key", language="zh")) as client:
         response = client.post("/api/voice-input/transcribe?model=untrusted&base_url=https://other.example", content=b"encoded audio", headers={"Content-Type": "audio/webm;codecs=opus"})
     assert response.status_code == 200
     assert response.json() == {"text": "Spoken task"}
     assert len(upstream.requests) == 1
     request = upstream.requests[0]
-    assert str(request.url) == "https://speech.example/v1/audio/transcriptions"
+    assert str(request.url) == "https://speech.example/service/v1/audio/transcriptions"
     assert request.headers["authorization"] == "Bearer synthetic-key"
     assert request.headers["accept-encoding"] == "identity"
     assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
@@ -80,9 +84,11 @@ def test_other_browser_recording_formats_and_no_key(upstream, mime, extension):
 
 @pytest.mark.parametrize("authenticated,permitted,status", [(False, False, 401), (True, False, 403)])
 def test_permission_required(upstream, authenticated, permitted, status):
-    with client_for(settings(), authenticated=authenticated, permitted=permitted) as client:
+    load_config = Mock(return_value=SimpleNamespace(voice_input=settings()))
+    with client_for(authenticated=authenticated, permitted=permitted, load_config=load_config) as client:
         response = client.post("/api/voice-input/transcribe", content=b"audio", headers={"Content-Type": "audio/webm"})
     assert response.status_code == status
+    load_config.assert_not_called()
     assert not upstream.requests
 
 
@@ -117,7 +123,7 @@ def test_provider_failures_are_bounded_and_redacted(upstream, provider, status):
     assert "speech.example" not in response.text
 
 
-def test_invalid_voice_key_is_hidden_in_config_errors(monkeypatch, caplog, upstream):
+def test_invalid_voice_key_is_hidden_in_config_errors(caplog, upstream):
     secret_marker = "synthetic-invalid-voice-key"
     voice = {"base_url": "https://speech.example/v1", "model": "stt-test", "api_key": f"{secret_marker}\n"}
 
@@ -128,8 +134,7 @@ def test_invalid_voice_key_is_hidden_in_config_errors(monkeypatch, caplog, upstr
     def load_invalid_config():
         return AppConfig.model_validate({"config_version": 67, "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "voice_input": voice})
 
-    monkeypatch.setattr(deps, "get_app_config", load_invalid_config)
-    with client_for(None, use_config_loader=True) as client:
+    with client_for(load_config=load_invalid_config) as client:
         response = client.post("/api/voice-input/transcribe", content=b"audio", headers={"Content-Type": "audio/webm"})
 
     assert response.status_code == 503
@@ -166,7 +171,8 @@ def test_encoded_provider_response_is_rejected_before_reading(upstream, encoding
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [None, "1"])
-async def test_stream_size_is_enforced_without_trusting_content_length(declared, upstream):
+async def test_stream_size_is_enforced_without_trusting_content_length(monkeypatch, declared, upstream):
+    monkeypatch.setattr(deps, "get_app_config", lambda: SimpleNamespace(voice_input=settings(max_audio_bytes=1024)))
     chunks = iter([b"a" * 800, b"b" * 800])
     headers = [(b"content-type", b"audio/webm")]
     if declared:
@@ -178,7 +184,7 @@ async def test_stream_size_is_enforced_without_trusting_content_length(declared,
     request = Request({"type": "http", "method": "POST", "headers": headers}, receive)
     request.state.auth = AuthContext(user=User(email="tester@example.com"), permissions=["runs:create"])
     with pytest.raises(HTTPException) as error:
-        await voice_input.transcribe_audio(request, config=SimpleNamespace(voice_input=settings(max_audio_bytes=1024)))
+        await voice_input.transcribe_audio(request)
     assert error.value.status_code == 413
     assert not upstream.requests
 
@@ -192,7 +198,7 @@ async def test_auth_precedes_reading_the_audio(authenticated):
     request = Request({"type": "http", "method": "POST", "headers": [(b"content-type", b"audio/webm")]}, receive)
     request.state.auth = AuthContext(user=User(email="tester@example.com") if authenticated else None)
     with pytest.raises(HTTPException) as error:
-        await voice_input.transcribe_audio(request, config=SimpleNamespace(voice_input=settings()))
+        await voice_input.transcribe_audio(request)
     assert error.value.status_code == (403 if authenticated else 401)
 
 

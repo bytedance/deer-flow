@@ -23,12 +23,14 @@ def _make_config(
     hitl_enabled: bool = True,
     always_ask_tools: list[str] | None = None,
     multi_instance: bool = False,
+    secrets: dict[str, str] | None = None,
 ):
     return SimpleNamespace(
         computer_use=ComputerUseConfig(
             enabled=enabled,
             backend=backend,
             local_driver=ComputerLocalDriverConfig(allow_agent_install=allow_agent_install),
+            secrets=secrets or {},
         ),
         hitl_approval=HitlApprovalConfig(
             enabled=hitl_enabled,
@@ -66,6 +68,18 @@ def test_registration_blockers_matrix(monkeypatch: pytest.MonkeyPatch):
         )
     )
     assert install_allowed_present == ()
+
+    missing_type_secret = registration_blockers(_make_config(secrets={"crm": "CRM_PASSWORD"}))
+    assert [b.code for b in missing_type_secret] == ["TYPE_SECRET_NOT_ALWAYS_ASK"]
+    assert "computer_type_secret" in missing_type_secret[0].message
+
+    type_secret_present = registration_blockers(
+        _make_config(
+            secrets={"crm": "CRM_PASSWORD"},
+            always_ask_tools=["computer_session_start", "computer_type_secret"],
+        )
+    )
+    assert type_secret_present == ()
 
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
     multi_worker = registration_blockers(_make_config())

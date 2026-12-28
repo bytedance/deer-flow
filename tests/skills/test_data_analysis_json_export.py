@@ -35,14 +35,6 @@ def cached_source(analysis, tmp_path):
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(temp_root / ".data-analysis-cache")
 
-    def load_csv(con, files):
-        table_map = {}
-        for path in files:
-            analysis["_load_csv"](con, path, table_map)
-        return table_map
-
-    # Seed through real generation publication, bypassing only spatial setup.
-    scope["load_files"] = load_csv
     with analysis["open_analysis_cache"]([str(source)]):
         pass
     return source, temp_root
@@ -282,6 +274,7 @@ def _union_map(first, second, members):
 
 _DATE_VARCHAR = _union_map("DATE '2024-01-02'", "'2024-01-02'", "d DATE, s VARCHAR")
 _NS = "TIMESTAMP_NS '2024-01-01 00:00:00.00000000"
+_TIMETZ_MAP = "MAP([TIMETZ '12:00:00+01', TIMETZ '11:00:00+00'], [17, 23])"
 # DuckDB keeps both entries of each MAP; fetchall() merges or hides the pair.
 _LOSSY_MAPS = [
     _union_map("1.50::DECIMAL(8, 2)", "1.5::DOUBLE", "d DECIMAL(8, 2), f DOUBLE"),
@@ -292,6 +285,7 @@ _LOSSY_MAPS = [
     _union_map("'2024-01-02'", "DATE '2024-01-02'", "s VARCHAR, d DATE"),
     _union_map("1", "'1'", "i INTEGER, s VARCHAR"),
     f"MAP([{_NS}1', {_NS}2'], [17, 23])",
+    _TIMETZ_MAP,
     _DATE_VARCHAR,
     f"[{_DATE_VARCHAR}]",
     f"MAP {{'k': {_DATE_VARCHAR}}}",
@@ -333,6 +327,10 @@ def test_json_export_rejects_distinct_keys_with_the_same_json_text(
     "expression, expected",
     [
         ("MAP {'k': 1::UNION(i INTEGER, s VARCHAR)}", {"k": 1}),
+        (
+            f"map_entries({_TIMETZ_MAP})",
+            [{"key": "12:00:00+01:00", "value": 17}, {"key": "11:00:00+00:00", "value": 23}],
+        ),
         (
             f"map_entries({_LOSSY_MAPS[0]})",
             [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
@@ -533,7 +531,7 @@ def test_empty_cache_is_closed_before_removal(
 ):
     namespace = analysis["main"].__globals__
     monkeypatch.setitem(namespace, "CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setitem(namespace, "load_files", lambda con, files: {})
+    monkeypatch.setitem(namespace, "load_files", lambda con, files: ({}, False))
     removed = []
 
     rmtree = shutil.rmtree

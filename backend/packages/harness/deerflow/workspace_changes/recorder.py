@@ -10,13 +10,14 @@ from typing import Any
 
 from deerflow.config import get_paths
 
-from .diff import OUTPUTS_VIRTUAL_PREFIX, compare_snapshots, get_changed_paths
+from .diff import OUTPUTS_VIRTUAL_PREFIX, _diff_unavailable_reason, compare_snapshots, get_changed_paths
 from .scanner import scan_workspace_roots
 from .types import (
     WORKSPACE_CHANGES_EVENT_CATEGORY,
     WORKSPACE_CHANGES_EVENT_TYPE,
     WORKSPACE_CHANGES_METADATA_KEY,
     WorkspaceChangeLimits,
+    WorkspaceChangeResult,
     WorkspaceRoot,
     WorkspaceSnapshot,
 )
@@ -123,6 +124,30 @@ async def _drain_scan_and_cleanup(
             pass
 
 
+async def _drain_cancelled_comparison(comparison: asyncio.Future[WorkspaceChangeResult], *, thread_id: str) -> None:
+    """Let a cancelled diff finish reading the baseline text cache before cleanup."""
+    if not comparison.done():
+        logger.info(
+            "Waiting for cancelled workspace diff to finish before text-cache cleanup for thread %s",
+            thread_id,
+        )
+
+    while not comparison.done():
+        try:
+            await asyncio.shield(comparison)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            break
+
+    if not comparison.cancelled() and comparison.exception() is not None:
+        logger.warning(
+            "Workspace diff failed after recording cancellation for thread %s",
+            thread_id,
+            exc_info=comparison.exception(),
+        )
+
+
 async def capture_workspace_snapshot(
     thread_id: str,
     *,
@@ -186,6 +211,23 @@ async def capture_workspace_snapshot(
         raise
 
 
+def _missing_after_text_paths(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> set[str]:
+    """Changed after paths whose diff needs text the scan did not load.
+
+    Eligibility is the same two-sided check compare_snapshots uses, so a path
+    whose baseline or after side cannot produce a diff never triggers a rescan.
+    """
+    missing: set[str] = set()
+    for path in get_changed_paths(before, after):
+        after_file = after.files.get(path)
+        if after_file is None or after_file.text is not None or after_file.text_path is not None:
+            continue
+        if _diff_unavailable_reason(before.files.get(path), after_file) is not None:
+            continue
+        missing.add(path)
+    return missing
+
+
 async def record_workspace_changes(
     event_store: Any,
     thread_id: str,
@@ -206,15 +248,46 @@ async def record_workspace_changes(
             extra_excluded_dir_names=extra_excluded_dir_names,
         )
         changed_paths = get_changed_paths(before, after_metadata)
-        after = await asyncio.to_thread(
-            scan_workspace_roots,
-            roots,
-            limits=limits,
-            include_text=True,
-            text_paths=changed_paths,
-            extra_excluded_dir_names=extra_excluded_dir_names,
-        )
-        result = compare_snapshots(before, after, limits=limits)
+        # An edit between scans can add a path that was not selected for text.
+        # Retry only paths that still need after-text, then bound continuous
+        # writers with one final scan. Drop each discarded snapshot before the
+        # next scan builds another copy of the workspace text.
+        for _ in range(2):
+            after = await asyncio.to_thread(
+                scan_workspace_roots,
+                roots,
+                limits=limits,
+                include_text=True,
+                text_paths=changed_paths,
+                extra_excluded_dir_names=extra_excluded_dir_names,
+            )
+            missing_text_paths = _missing_after_text_paths(before, after)
+            if not missing_text_paths:
+                break
+            changed_paths |= missing_text_paths
+            del after
+        else:
+            # Reusing the previous round's path set would miss a path altered
+            # as this scan starts, so the explicit selection is empty and the
+            # scan selects changed text against the baseline instead.
+            after = await asyncio.to_thread(
+                scan_workspace_roots,
+                roots,
+                limits=limits,
+                include_text=True,
+                text_paths=set(),
+                changed_since=before,
+                extra_excluded_dir_names=extra_excluded_dir_names,
+            )
+        # The diff reads cached baseline texts and runs difflib over every
+        # changed file, so it runs in a worker. That worker reads the cache the
+        # finally below removes: a cancelled diff drains first.
+        comparison = asyncio.ensure_future(asyncio.to_thread(compare_snapshots, before, after, limits=limits))
+        try:
+            result = await asyncio.shield(comparison)
+        except asyncio.CancelledError:
+            await _drain_cancelled_comparison(comparison, thread_id=thread_id)
+            raise
         if not result.has_changes():
             return None
 

@@ -7,6 +7,7 @@ skills, so each pair must serialize, not only two routes.
 import asyncio
 import json
 import multiprocessing
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +17,40 @@ def _content(description: str) -> str:
     return f"---\nname: demo-skill\ndescription: {description}\n---\n\n# Demo\n"
 
 
-def _mutate_in_process(base_dir, action, content, gate_phase, ready, start, attempted, parked, release, done):
+def _observe_peer_lock(patch, progress):
+    from deerflow.skills import mutation_lock
+
+    local_lock = mutation_lock.custom_skill_mutation_lock
+
+    def observed_lock(storage):
+        progress.send("attempted")
+        return local_lock(storage)
+
+    patch.setattr(mutation_lock, "custom_skill_mutation_lock", observed_lock)
+    api = mutation_lock.fcntl
+    if api is None:
+        return
+
+    def observed_flock(handle, operation):
+        if operation == api.LOCK_EX:
+            # Probe the real descriptor while the first writer is parked. A
+            # successful probe already owns the lock and must fail the test.
+            try:
+                api.flock(handle, operation | api.LOCK_NB)
+            except BlockingIOError:
+                progress.send("blocked")
+            else:
+                progress.send("acquired")
+                return
+        api.flock(handle, operation)
+
+    # Only observe the mutation lock. Projection has its own file lock.
+    observed_api = SimpleNamespace(**vars(api))
+    observed_api.flock = observed_flock
+    patch.setattr(mutation_lock, "fcntl", observed_api)
+
+
+def _mutate_in_process(base_dir, action, content, gate_phase, ready, start, progress, parked, release, done):
     # Use spawn, not fork: each worker has its own lock registry and storage.
     from app.gateway.routers import skills as router
     from deerflow.config.paths import Paths
@@ -55,15 +89,6 @@ def _mutate_in_process(base_dir, action, content, gate_phase, ready, start, atte
         patch.setattr(skill_manage_tool, "refresh_user_skills_system_prompt_cache_async", refresh)
         patch.setattr(skill_manage_tool, "publish_skills_cache_reset", lambda *, user_id=None: None)
 
-        from deerflow.skills import mutation_lock
-
-        original_lock = mutation_lock.custom_skill_mutation_lock
-
-        def observed_lock(storage):
-            attempted.set()
-            return original_lock(storage)
-
-        patch.setattr(mutation_lock, "custom_skill_mutation_lock", observed_lock)
         if gate_phase:
             method = "write_custom_skill" if gate_phase == "write" else "append_history"
             original = getattr(UserScopedSkillStorage, method)
@@ -74,6 +99,8 @@ def _mutate_in_process(base_dir, action, content, gate_phase, ready, start, atte
                 return original(self, *args, **kwargs)
 
             patch.setattr(UserScopedSkillStorage, method, gated)
+        else:
+            _observe_peer_lock(patch, progress)
 
         request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(system_role="admin")))
         ready.set()
@@ -86,6 +113,8 @@ def _mutate_in_process(base_dir, action, content, gate_phase, ready, start, atte
         else:
             asyncio.run(router.rollback_custom_skill("demo-skill", router.SkillRollbackRequest(history_index=0), request, config))
         done.set()
+        if progress is not None:
+            progress.send("finished")
 
 
 def _mutate_in_two_processes(tmp_path, first_action, peer_action, gate_phase, prior=()):
@@ -104,25 +133,33 @@ def _mutate_in_two_processes(tmp_path, first_action, peer_action, gate_phase, pr
     context = multiprocessing.get_context("spawn")
     parked, release = context.Event(), context.Event()
     workers = []
-    starts, ready_events, attempted_events, done_events = [], [], [], []
+    starts, ready_events, done_events = [], [], []
+    notices, progress = context.Pipe(duplex=False)
     for worker_action, worker_content, phase in [(first_action, _content("Edited"), gate_phase), (peer_action, _content("Concurrent"), None)]:
-        ready, start, attempted, done = (context.Event() for _ in range(4))
-        workers.append(context.Process(target=_mutate_in_process, args=(tmp_path, worker_action, worker_content, phase, ready, start, attempted, parked, release, done)))
+        ready, start, done = (context.Event() for _ in range(3))
+        workers.append(context.Process(target=_mutate_in_process, args=(tmp_path, worker_action, worker_content, phase, ready, start, None if phase else progress, parked, release, done)))
         ready_events.append(ready)
         starts.append(start)
-        attempted_events.append(attempted)
         done_events.append(done)
 
     try:
         for worker in workers:
             worker.start()
+        progress.close()
         for ready in ready_events:
             assert ready.wait(30), "worker did not initialize"
         starts[0].set()
         assert parked.wait(10), "first mutation did not reach the gate"
         starts[1].set()
-        assert attempted_events[1].wait(10), "peer did not reach the mutation lock"
-        assert not done_events[1].wait(2), "peer mutated the skill inside the first process's critical section"
+        assert notices.poll(10), "peer did not reach the mutation lock"
+        assert notices.recv() == "attempted"
+        if os.name == "posix":
+            assert notices.poll(10), "peer did not report file lock contention"
+            assert notices.recv() == "blocked", "peer bypassed the parked writer's file lock"
+            assert not done_events[1].is_set()
+        else:
+            # Keep the existing exclusion check for Windows msvcrt locks.
+            assert not done_events[1].wait(2), "peer mutated the skill inside the first process's critical section"
         release.set()
         for worker in workers:
             worker.join(30)
@@ -139,6 +176,8 @@ def _mutate_in_two_processes(tmp_path, first_action, peer_action, gate_phase, pr
                     worker.terminate()
                     worker.join(10)
                 worker.close()
+        progress.close()
+        notices.close()
 
     entries = [json.loads(line) for line in history_file.read_text(encoding="utf-8").splitlines()]
     return entries, skill_file.read_text(encoding="utf-8")

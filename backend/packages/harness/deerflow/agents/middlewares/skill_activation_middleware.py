@@ -394,9 +394,10 @@ class SkillActivationMiddleware(AgentMiddleware):
         escaped_path = html.escape(activation.container_file_path, quote=True)
         escaped_content_hash = html.escape(activation.content_hash, quote=True)
         editable_str = "true" if activation.editable else "false"
+        # Put the reusable skill body before turn-specific text for prefix caching.
         return f"""<slash_skill_activation>
 The user explicitly activated the `{escaped_skill_name}` skill for this turn.
-{request_block}
+
 Follow this skill before choosing a general workflow. Load supporting resources from the same skill directory only when needed.
 
 <skill name="{escaped_skill_name}" category="{escaped_category}" path="{escaped_path}" sha256="{escaped_content_hash}" editable="{editable_str}">
@@ -404,7 +405,7 @@ Follow this skill before choosing a general workflow. Load supporting resources 
 {escaped_skill_content}
 </skill_content>
 </skill>
-</slash_skill_activation>"""
+{request_block}</slash_skill_activation>"""
 
     @staticmethod
     def _has_existing_activation_for_target(messages: list, target_index: int, target: HumanMessage) -> bool:

@@ -216,7 +216,11 @@ _API_KEY_PATTERN = re.compile(
 # Digit-anchored patterns use digit-aware lookarounds instead of Unicode \b:
 # CJK characters are word characters, so \b fails between a Chinese label and
 # the identifier and the match is lost entirely ("身份证110105…").
-_CREDIT_CARD_PATTERN = re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{1,7}(?!\d)|(?<!\d)\d{13,19}(?!\d)")
+_CREDIT_CARD_PATTERN = re.compile(
+    r"(?<!\d)(?:\d{4}[ -]){3}\d{1,7}(?!\d)"  # 4-4-4-4 groups (Visa, Mastercard, Discover)
+    r"|(?<!\d)\d{4}[ -]\d{6}[ -]\d{4,5}(?!\d)"  # 4-6-5 (American Express) and 4-6-4 (Diners Club)
+    r"|(?<!\d)\d{13,19}(?!\d)"  # no separators
+)
 
 _PHONE_PATTERN = re.compile(
     r"(?<!\d)\+\d{1,3}(?:[ \-]?\d{1,4}){3,6}(?!\d)"  # international +CC form; single-char separators so a candidate cannot run across a newline

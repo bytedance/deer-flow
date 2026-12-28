@@ -105,7 +105,7 @@ async def _list_thread_files(paths: Paths, *, user_id: str, thread_id: str, file
 async def list_project_thread_files(
     project_id: str,
     request: Request,
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     thread_limit: int = Query(default=20, ge=1, le=50),
     file_limit: int = Query(default=50, ge=1, le=200),
 ) -> ThreadFilesResponse:
@@ -124,6 +124,7 @@ async def list_project_thread_files(
     rows = await get_thread_store(request).search(
         project_id=project_id,
         archived=False,
+        exclude_managed_workers=True,
         limit=thread_limit + 1,
         offset=offset,
     )

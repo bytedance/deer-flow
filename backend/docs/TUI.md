@@ -25,7 +25,7 @@ Launch modes:
 | `deerflow --cli` | Force headless/classic mode for one invocation |
 | `deerflow chat` | Same TUI conversation surface |
 | `deerflow --continue` | Resume the most recent thread |
-| `deerflow --resume=THREAD` | Resume a thread by id or exact title (the `=` form accepts ids beginning with `-`) |
+| `deerflow --resume=THREAD` | Resume a thread by a non-blank id or exact title (the `=` form accepts ids beginning with `-`) |
 | `deerflow threads list` | List saved threads (id, updated time, title), newest activity first |
 | `deerflow threads list --json` | Print the same listing as one `thread_list` JSON document |
 | `deerflow threads list --limit 5` | List at most five threads |
@@ -38,9 +38,14 @@ Launch modes:
 
 `--print` and `--json` keep every word of an unquoted message, and words before
 a bare flag (`deerflow summarize this repo --print`) are the message, as with
-`--cli`. A message given on the command line wins over piped stdin. Words on
+`--cli`. A message given on the command line wins over piped stdin. Piped
+messages keep leading indentation and discard trailing whitespace. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
+
+DeerFlow exits with status `2` for empty or whitespace-only piped input.
+If reading or decoding the input fails, DeerFlow exits with status `1` before
+opening a session. `--json` also emits a single error record.
 
 `deerflow threads list` reuses the configured checkpointer and prints each
 thread's full id, latest checkpoint time, and title. Pass a returned id with
@@ -53,8 +58,16 @@ word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
 
+Like `--print`, the plain-text `deerflow threads list` table replaces characters
+that stdout cannot encode with `?`.
+
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
+
+When stdout is not UTF-8, as on Windows when it is redirected or piped and uses
+the ANSI code page, `--json` records escape non-ASCII characters (`✅`), and
+`--print` replaces the characters the code page cannot encode with `?` instead
+of failing. Set `PYTHONUTF8=1` to write UTF-8 instead.
 
 If no TTY is available and no headless flag is given, `deerflow` prints guidance
 instead of hanging.

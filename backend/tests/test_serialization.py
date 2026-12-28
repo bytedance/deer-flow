@@ -120,12 +120,31 @@ def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
     raw = {
         "messages": [],
         "durable_context_snapshot": {"content": "middleware-internal"},
+        "dynamic_context_response_fingerprints": {"resp_1": "digest"},
         "title": "Test",
     }
     result = serialize_channel_values(raw)
     assert result == {"messages": [], "title": "Test"}
     assert serialize(raw, mode="values") == result
     assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
+    assert raw["dynamic_context_response_fingerprints"] == {"resp_1": "digest"}
+
+
+def test_serialize_channel_values_keeps_the_shared_thread_skill_view_out_of_public_values():
+    from deerflow.runtime.serialization import serialize, serialize_channel_values
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
+
+    raw = {
+        "messages": [],
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["allowed"],
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: {"policy": ["allowed"], "source_signature": "s", "view_signature": "v"},
+        "title": "Test",
+    }
+    result = serialize_channel_values(raw)
+    assert result == {"messages": [], "title": "Test"}
+    assert serialize(raw, mode="values") == result
+    assert raw[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ["allowed"]
+    assert raw[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY]["view_signature"] == "v"
 
 
 @pytest.mark.parametrize(

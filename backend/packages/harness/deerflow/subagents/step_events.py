@@ -28,6 +28,7 @@ from deerflow.runtime.events.catalog import (
     SUBAGENT_START_EVENT,
     SUBAGENT_STEP_EVENT,
 )
+from deerflow.runtime.serialization import serialize_lc_object
 from deerflow.utils.messages import message_content_to_text
 
 from .status_contract import normalize_token_usage
@@ -148,12 +149,23 @@ def _bounded_tool_call(call: dict[str, Any], max_chars: int) -> dict[str, Any]:
     row and streamed frame. When the JSON-serialized args exceed ``max_chars`` we
     replace the structured value with a truncated serialized preview and flag it
     with ``args_truncated`` — small args stay structured for the card to inspect.
+
+    Structured args that fit are normalized through the canonical serializer so
+    the persisted history carries the same JSON-safe values as the live custom
+    event (#9760): non-finite floats become ``null``. Because ``null`` is longer
+    than ``NaN``, the bound is re-applied to the normalized serialization;
+    previews truncated before normalization stay byte-identical.
     """
     name = call.get("name")
     args = call.get("args")
     serialized = args if isinstance(args, str) else json.dumps(args, default=str, ensure_ascii=False)
     if max_chars >= 0 and len(serialized) > max_chars:
         return {"name": name, "args": serialized[:max_chars], "args_truncated": True}
+    if not isinstance(args, str):
+        args = serialize_lc_object(args)
+        normalized = json.dumps(args, default=str, ensure_ascii=False)
+        if max_chars >= 0 and len(normalized) > max_chars:
+            return {"name": name, "args": normalized[:max_chars], "args_truncated": True}
     return {"name": name, "args": args}
 
 
@@ -211,6 +223,10 @@ def subagent_run_event(chunk: Any) -> dict[str, Any] | None:
     task_id = chunk.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         return None
+    identity = {"task_id": task_id}
+    dispatch_message_id = chunk.get("dispatch_message_id")
+    if isinstance(dispatch_message_id, str) and dispatch_message_id:
+        identity["dispatch_message_id"] = dispatch_message_id
 
     if event == "task_started":
         description = chunk.get("description")
@@ -219,8 +235,8 @@ def subagent_run_event(chunk: Any) -> dict[str, Any] | None:
         return {
             "event_type": SUBAGENT_START_EVENT.event_type,
             "category": SUBAGENT_START_EVENT.category,
-            "content": {"task_id": task_id, "description": description},
-            "metadata": {"task_id": task_id},
+            "content": {**identity, "description": description},
+            "metadata": identity,
         }
 
     if event == "task_running":
@@ -233,13 +249,13 @@ def subagent_run_event(chunk: Any) -> dict[str, Any] | None:
         return {
             "event_type": SUBAGENT_STEP_EVENT.event_type,
             "category": SUBAGENT_STEP_EVENT.category,
-            "content": build_subagent_step(message, task_id=task_id, message_index=message_index),
-            "metadata": {"task_id": task_id, "message_index": message_index},
+            "content": {**build_subagent_step(message, task_id=task_id, message_index=message_index), **identity},
+            "metadata": {**identity, "message_index": message_index},
         }
 
     status = _TERMINAL_EVENT_STATUS.get(event)
     if status is not None:
-        content: dict[str, Any] = {"task_id": task_id, "status": status}
+        content: dict[str, Any] = {**identity, "status": status}
         model_name = chunk.get("model_name")
         if isinstance(model_name, str) and model_name.strip():
             content["model_name"] = model_name.strip()
@@ -263,7 +279,7 @@ def subagent_run_event(chunk: Any) -> dict[str, Any] | None:
             "event_type": SUBAGENT_END_EVENT.event_type,
             "category": SUBAGENT_END_EVENT.category,
             "content": content,
-            "metadata": {"task_id": task_id},
+            "metadata": identity,
         }
 
     return None

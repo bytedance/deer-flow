@@ -31,7 +31,8 @@ EXPOSE 3000
 # ── Builder: install + compile Next.js ───────────────────────────────────────
 FROM base AS builder
 RUN cd /app/frontend && pnpm install --frozen-lockfile
-# Skip env validation — runtime vars are injected by nginx/container
+# Public registry configuration is bundled by Next.js. An empty value disables it.
+ARG NEXT_PUBLIC_EXTENSION_REGISTRY_URL
 # App version stamp for the About page. Nightly CI passes
 # APP_VERSION=<base>-nightly.<date>-<sha>; release/local builds leave it empty
 # and the frontend falls back to package.json's version.

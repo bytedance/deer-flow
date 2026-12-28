@@ -1,0 +1,60 @@
+# Optional pure-MIT desktop for `computer_use.backend: remote_cua`.
+#
+# DeerFlow publishes no desktop image. This overlay builds one locally from
+# docker/desktop-bridge (Firefox ESR on a virtual display, driven through MIT
+# cua-driver). Set CUA_ENV_TOKEN to 32 or more random characters in .env, then:
+#
+#   docker compose --env-file .env -f docker/docker-compose.yaml \
+#     -f docker/docker-compose.desktop-bridge.yaml up -d --build
+#
+# and point config.yaml at it:
+#
+#   computer_use:
+#     enabled: true
+#     backend: remote_cua
+#     remote:
+#       base_url: http://desktop-bridge:3211
+#       token: $CUA_ENV_TOKEN
+#       allow_insecure_http: true
+#
+# The port is not published: only services on the Compose network reach it.
+# That network also lets the desktop's browser reach the other DeerFlow
+# services, so use this overlay for evaluation and the Kubernetes desktop
+# template, which enforces egress rules, for shared deployments.
+
+services:
+  desktop-bridge:
+    build:
+      context: ./desktop-bridge
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: deer-flow/desktop-bridge:local
+    container_name: deer-flow-desktop-bridge
+    environment:
+      CUA_ENV_TOKEN: ${CUA_ENV_TOKEN:?Set CUA_ENV_TOKEN to 32 or more random characters}
+      DESKTOP_APP_COMMAND: ${DESKTOP_APP_COMMAND:-}
+      DESKTOP_RESET_ON_CLOSE: ${DESKTOP_RESET_ON_CLOSE:-true}
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=1g
+    shm_size: 512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - deer-flow
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3211/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12

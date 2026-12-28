@@ -30,21 +30,28 @@ CONFIG="$(cd "$REPO_ROOT/backend" && REPO_ROOT_WIN_PATH="$REPO_ROOT_WIN" uv run 
 import os
 import sys
 
-from deerflow.env import load_selected_env_file
+try:
+    from deerflow.env import load_selected_env_file
 
-# Honor an explicit DEER_FLOW_ENV_FILE selection first: values loaded here
-# keep precedence over anything app_config's import-time load discovers,
-# matching the Gateway. Only with no selector do we load the checkout .env
-# explicitly, so the probe does not depend on dotenv's frame-based discovery
-# anchoring inside the harness package. Bonus: loading before the import
-# below lets DEER_FLOW_PROJECT_ROOT in the checkout .env win over the
-# setdefault, as it does for the Gateway.
-if not load_selected_env_file():
-    from dotenv import load_dotenv
+    # Honor an explicit DEER_FLOW_ENV_FILE selection first: values loaded here
+    # keep precedence over anything app_config's import-time load discovers,
+    # matching the Gateway. Only with no selector do we load the checkout .env
+    # explicitly, so the probe does not depend on dotenv's frame-based discovery
+    # anchoring inside the harness package. Bonus: loading before the import
+    # below lets DEER_FLOW_PROJECT_ROOT in the checkout .env win over the
+    # setdefault, as it does for the Gateway.
+    if not load_selected_env_file():
+        from dotenv import load_dotenv
 
-    load_dotenv(os.path.join(os.environ['REPO_ROOT_WIN_PATH'], '.env'))
+        load_dotenv(os.path.join(os.environ['REPO_ROOT_WIN_PATH'], '.env'))
 
-from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import AppConfig
+    import yaml  # noqa: F401
+except ModuleNotFoundError as exc:
+    sys.exit(
+        f"ERROR: Backend Python environment is missing '{exc.name}'. "
+        "Sync host dependencies first with: cd backend && uv sync --locked"
+    )
 
 os.environ.setdefault('DEER_FLOW_PROJECT_ROOT', os.environ['REPO_ROOT_WIN_PATH'])
 try:
@@ -85,7 +92,13 @@ import os
 import sys, shutil, copy, re, secrets
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError as exc:
+    sys.exit(
+        f"ERROR: Backend Python environment is missing '{exc.name}'. "
+        "Sync host dependencies first with: cd backend && uv sync --locked"
+    )
 
 config_path = Path(os.environ['CONFIG_WIN_PATH'])
 example_path = Path(os.environ['EXAMPLE_WIN_PATH'])

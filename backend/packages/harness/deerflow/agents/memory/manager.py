@@ -307,6 +307,14 @@ class MemoryManager(BaseModel):
         parameters are the backend's own private config (received via
         ``backend_config`` at construction), NOT a host config on this method.
 
+        The returned text lands in element-text position of the lead-agent
+        ``<memory>`` block, so implementations must HTML-escape ``<``, ``>`` and
+        ``&`` in any stored/remote value they render (e.g.
+        ``html.escape(value, quote=False)``); otherwise a value like
+        ``</memory>`` closes the block. DeerMem does this in
+        ``deermem/core/prompt.py`` (see #4097); the bundled remote backends do it
+        in their own formatters.
+
         Backends configured to tolerate read failures return an empty string.
         Backends configured to require memory context raise
         :class:`MemoryReadError`, which callers must propagate, and expose

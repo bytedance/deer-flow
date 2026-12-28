@@ -7,13 +7,14 @@ from typing import get_type_hints
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
-from langchain.tools import ToolRuntime
+from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
+from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.agents.thread_state import ThreadState
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.lease import (
@@ -28,7 +29,17 @@ from deerflow.sandbox.prewarm import should_prewarm_sandbox
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
+from deerflow.sandbox.skill_view import (
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    normalize_shared_thread_skill_view,
+    resolve_shared_thread_skill_view,
+    resolve_shared_thread_skill_view_snapshot,
+)
 from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async, ls_tool
+from deerflow.skills.projection import ThreadSkillViewRevision
 
 
 class _SyncProvider(SandboxProvider):
@@ -202,6 +213,180 @@ def test_sandbox_middleware_state_matches_thread_state_sandbox_field() -> None:
     assert middleware_hints["sandbox"] == thread_hints["sandbox"]
 
 
+_TEST_REVISION = ThreadSkillViewRevision(("allowed",), "source-signature", "view-signature")
+
+
+class _SharedSkillViewMiddleware(SandboxMiddleware):
+    """Publish a fixed shared view without building a filesystem projection."""
+
+    def _prepare_projection_and_shared_view(self, thread_id, *, user_id):
+        return None, ("allowed",), _TEST_REVISION
+
+
+class _NoSharedSkillViewMiddleware(SandboxMiddleware):
+    """Model a run whose skill policy does not expose a shared thread view."""
+
+    def _prepare_projection_and_shared_view(self, thread_id, *, user_id):
+        return None, None, None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_before_agent_records_the_shared_skill_view_in_process_and_state(async_hook) -> None:
+    middleware = _SharedSkillViewMiddleware()
+    context = {"thread_id": "thread-shared-view", "user_id": "alice"}
+    runtime = Runtime(context=context)
+
+    update = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
+
+    assert update == {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json(),
+    }
+    assert context[SHARED_THREAD_SKILL_VIEW_KEY] == ("allowed",)
+    assert context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] == _TEST_REVISION
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_before_agent_clears_a_stale_shared_skill_view(async_hook) -> None:
+    middleware = _NoSharedSkillViewMiddleware()
+    context = {"thread_id": "thread-shared-view", "user_id": "alice", SHARED_THREAD_SKILL_VIEW_KEY: ("stale",), SHARED_THREAD_SKILL_VIEW_REVISION_KEY: _TEST_REVISION}
+    runtime = Runtime(context=context)
+    state = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["stale"], SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json()}
+
+    update = await middleware.abefore_agent(state, runtime) if async_hook else middleware.before_agent(state, runtime)
+
+    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: None, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
+    assert SHARED_THREAD_SKILL_VIEW_KEY not in context
+    assert SHARED_THREAD_SKILL_VIEW_REVISION_KEY not in context
+    # A thread without a recorded view keeps the hook a no-op.
+    assert (await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)) is None
+
+
+def test_before_agent_keeps_the_shared_skill_view_with_an_eager_sandbox_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _AgentSkillSyncProvider()
+    middleware = SandboxMiddleware(lazy_init=False, available_skills={"allowed"})
+    monkeypatch.setattr(middleware, "_prepare_agent_skill_projection", lambda *_args, **_kwargs: object())
+    set_sandbox_provider(provider)
+    try:
+        update = middleware.before_agent(
+            {},
+            Runtime(context={"thread_id": "thread-shared-view", "user_id": "alice"}),
+        )
+    finally:
+        reset_sandbox_provider()
+
+    assert update == {
+        "sandbox": {"sandbox_id": "sync-sandbox"},
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
+    }
+
+
+def test_normalize_shared_skill_view_accepts_both_checkpoint_roundtrip_shapes() -> None:
+    assert normalize_shared_thread_skill_view(("a", "b")) == ("a", "b")
+    assert normalize_shared_thread_skill_view(["a", "b"]) == ("a", "b")
+    assert normalize_shared_thread_skill_view(()) == ()
+    assert normalize_shared_thread_skill_view([]) == ()
+
+
+@pytest.mark.parametrize("value", [None, "a", {"a": 1}, ["a", 1], [["a"]]])
+def test_normalize_shared_skill_view_rejects_values_that_are_not_skill_names(value) -> None:
+    assert normalize_shared_thread_skill_view(value) is None
+
+
+def test_resolve_shared_skill_view_prefers_the_live_context_and_falls_back_to_the_checkpoint() -> None:
+    state = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["from-state"]}
+
+    assert resolve_shared_thread_skill_view({SHARED_THREAD_SKILL_VIEW_KEY: ("from-context",)}, state) == ("from-context",)
+    assert resolve_shared_thread_skill_view({}, state) == ("from-state",)
+    # An empty view is a real view (a lead with no skills), not an absent one.
+    assert resolve_shared_thread_skill_view({SHARED_THREAD_SKILL_VIEW_KEY: ()}, state) == ()
+    assert resolve_shared_thread_skill_view({SHARED_THREAD_SKILL_VIEW_KEY: "broken"}, state) == ("from-state",)
+    assert resolve_shared_thread_skill_view({}, {}) is None
+
+
+def test_resolve_shared_skill_view_keeps_names_and_revision_from_one_channel() -> None:
+    state = {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["from-state"],
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json(),
+    }
+
+    live = resolve_shared_thread_skill_view_snapshot({SHARED_THREAD_SKILL_VIEW_KEY: ("from-context",)}, state)
+    assert live is not None and live.skills == ("from-context",) and live.revision is None and live.from_checkpoint is False
+
+    checkpointed = resolve_shared_thread_skill_view_snapshot({}, state)
+    assert checkpointed is not None
+    assert checkpointed.skills == ("from-state",)
+    assert checkpointed.revision == _TEST_REVISION
+    assert checkpointed.from_checkpoint is True
+
+
+def test_shared_skill_view_survives_a_checkpointed_resume() -> None:
+    """A run continued from a checkpoint skips ``before_agent`` (the
+    coordination-worker path after a Gateway restart), so the view must ride
+    the checkpointed state channel into the resumed tool node."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    seen: list[tuple[object, object]] = []
+
+    @tool
+    def inspect_shared_view(runtime: ToolRuntime) -> str:
+        """Record the shared view the way task_tool resolves it."""
+        seen.append(
+            (
+                runtime.context.get(SHARED_THREAD_SKILL_VIEW_KEY),
+                resolve_shared_thread_skill_view_snapshot(runtime.context, runtime.state),
+            )
+        )
+        return "ok"
+
+    class FakeModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    agent = create_agent(
+        FakeModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "inspect_shared_view", "args": {}, "id": "call-1"}]),
+                AIMessage(content="done"),
+            ]
+        ),
+        [inspect_shared_view],
+        middleware=[_SharedSkillViewMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+        interrupt_before=["tools"],
+    )
+    config = {"configurable": {"thread_id": "thread-resumed-view"}}
+
+    agent.invoke(
+        {"messages": [HumanMessage(content="go")]},
+        config,
+        context={"thread_id": "thread-resumed-view", "user_id": "alice"},
+    )
+    assert seen == []
+
+    # New process, fresh context, input=None: the continuation carries no view
+    # in process memory.
+    resumed_context = {"thread_id": "thread-resumed-view", "user_id": "alice"}
+    agent.invoke(None, config, context=resumed_context)
+
+    assert seen[0][0] is None
+    snapshot = seen[0][1]
+    assert snapshot is not None
+    assert snapshot.skills == ("allowed",)
+    assert snapshot.revision == _TEST_REVISION
+    assert snapshot.from_checkpoint is True
+    assert SHARED_THREAD_SKILL_VIEW_KEY not in resumed_context
+    values = agent.get_state(config).values
+    assert normalize_shared_thread_skill_view(values[SHARED_THREAD_SKILL_VIEW_STATE_KEY]) == ("allowed",)
+    assert values[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] == _TEST_REVISION.to_json()
+
+
 @pytest.mark.anyio
 async def test_provider_default_acquire_async_offloads_sync_acquire(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _SyncProvider()
@@ -314,7 +499,9 @@ async def test_fresh_skill_projection_defers_acquire_until_first_tool(monkeypatc
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result is None
+        # No sandbox is bound yet, but the shared view is checkpointed for a
+        # resumed run.
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
         assert prepared == [("thread-lazy-policy", "owner-policy")]
         assert provider.thread_ids == []
         assert provider.skill_syncs == []
@@ -353,7 +540,7 @@ async def test_deferred_skill_projection_still_authorizes_first_tool(monkeypatch
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result is None
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ()}
         tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
         with pytest.raises(SandboxAuthorizationError, match="denied at first tool"):
             if async_hook:
@@ -816,7 +1003,7 @@ async def test_aafter_agent_releases_own_sandbox_state() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_tool_call_request(state: dict) -> ToolCallRequest:
+def _make_tool_call_request(state: dict, tool_call_id: str = "call-1") -> ToolCallRequest:
     """Build a minimal ToolCallRequest backed by a real ToolRuntime."""
     runtime = ToolRuntime(
         state=state,
@@ -824,11 +1011,11 @@ def _make_tool_call_request(state: dict) -> ToolCallRequest:
         config={"configurable": {}},
         stream_writer=lambda _: None,
         tools=[],
-        tool_call_id="call-1",
+        tool_call_id=tool_call_id,
         store=None,
     )
     return ToolCallRequest(
-        tool_call={"id": "call-1", "name": "bash", "args": {}},
+        tool_call={"id": tool_call_id, "name": "bash", "args": {}},
         tool=None,
         state=state,
         runtime=runtime,
@@ -943,11 +1130,224 @@ def test_wrap_tool_call_turns_trusted_proxy_denial_into_human_input(context: dic
     assert result.goto == END
     assert isinstance(result.update, dict)
     message = result.update["messages"][0]
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == "call-1"
+    assert message.name == "bash"
+    assert "curl: proxy denied" in message.content
+    assert "A separate sandbox network request to pypi.org:443 was blocked" in message.content
     payload = message.artifact["human_input"]
     assert payload["source"] == "sandbox_network"
     assert payload["request_id"] == "req-1"
     assert payload["input_mode"] == "single_choice"
     assert [option["id"] for option in payload["options"]] == ["deny", "allow_temporary", "allow_sandbox"]
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+@pytest.mark.parametrize("clarification_shape", ["message", "command_list", "command_single"])
+def test_network_poll_defers_while_a_clarification_is_pending(async_path: bool, clarification_shape: str) -> None:
+    provider = _NetworkPolicyProvider()
+    event = {"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}
+    provider.events = [event]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    clarification = ToolMessage(
+        content="Which file should I edit?",
+        tool_call_id="call-1",
+        name="ask_clarification",
+        artifact={
+            "human_input": {
+                "version": 1,
+                "kind": "human_input_request",
+                "source": "ask_clarification",
+                "request_id": "clar-1",
+                "question": "Which file should I edit?",
+            }
+        },
+    )
+    denial = ToolMessage(content="curl: proxy denied", tool_call_id="call-1", name="bash")
+    if clarification_shape == "command_list":
+        first_result: ToolMessage | Command = Command(update={"messages": [clarification]}, goto=END)
+    elif clarification_shape == "command_single":
+        first_result = Command(update={"messages": clarification}, goto=END)
+    else:
+        first_result = clarification
+
+    async def clarification_handler(_request: ToolCallRequest) -> ToolMessage | Command:
+        return first_result
+
+    async def denial_handler(_request: ToolCallRequest) -> ToolMessage:
+        return denial
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            first = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state), clarification_handler))
+        else:
+            first = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state), lambda _request: first_result)
+        assert first is first_result
+        assert provider.consume_calls == []
+        assert provider.events == [event]
+
+        if async_path:
+            second = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state), denial_handler))
+        else:
+            second = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state), lambda _request: denial)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(second, Command)
+    assert isinstance(second.update, dict)
+    payload = second.update["messages"][0].artifact["human_input"]
+    assert payload["request_id"] == "req-1"
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+def test_network_event_keeps_the_next_tool_result(async_path: bool) -> None:
+    provider = _NetworkPolicyProvider()
+    event = {"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    denied = ToolMessage(content="curl: proxy denied", tool_call_id="call-1", name="bash")
+    clarification = ToolMessage(
+        content="Which file should I edit?",
+        tool_call_id="call-2",
+        name="ask_clarification",
+        artifact={
+            "human_input": {
+                "version": 1,
+                "kind": "human_input_request",
+                "source": "ask_clarification",
+                "request_id": "clar-1",
+                "question": "Which file should I edit?",
+            }
+        },
+    )
+    saved = ToolMessage(
+        content="Saved note to /tmp/note.md",
+        tool_call_id="call-3",
+        name="save_note",
+        artifact={"note_id": "note-1"},
+    )
+
+    async def denied_handler(_request: ToolCallRequest) -> ToolMessage:
+        return denied
+
+    async def clarification_handler(_request: ToolCallRequest) -> ToolMessage:
+        return clarification
+
+    async def save_handler(_request: ToolCallRequest) -> ToolMessage:
+        return saved
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            fetched = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-1"), denied_handler))
+        else:
+            fetched = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-1"), lambda _request: denied)
+        assert fetched is denied
+        assert provider.consume_calls == ["existing"]
+
+        # The event was recorded by the denied call, but that poll returned
+        # nothing; the next poll recovers it after the clarification.
+        provider.events = [event]
+
+        if async_path:
+            first = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-2"), clarification_handler))
+        else:
+            first = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-2"), lambda _request: clarification)
+        assert first is clarification
+        assert provider.consume_calls == ["existing"]
+        assert provider.events == [event]
+
+        if async_path:
+            second = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-3"), save_handler))
+        else:
+            second = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-3"), lambda _request: saved)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(second, Command)
+    assert second.goto == END
+    assert isinstance(second.update, dict)
+    assert len(second.update["messages"]) == 1
+    merged = second.update["messages"][0]
+    assert isinstance(merged, ToolMessage)
+    assert merged.tool_call_id == "call-3"
+    assert merged.name == "save_note"
+    assert "Saved note to /tmp/note.md" in merged.content
+    assert "A separate sandbox network request to pypi.org:443 was blocked" in merged.content
+    assert merged.artifact["note_id"] == "note-1"
+    payload = merged.artifact["human_input"]
+    assert payload["request_id"] == "req-1"
+    assert payload["question"].startswith("A sandbox network request to pypi.org:443 was blocked")
+    assert extract_unanswered_human_input_request([merged])["request_id"] == "req-1"
+    assert provider.consume_calls == ["existing", "existing"]
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+def test_network_event_on_a_command_result_keeps_other_updates(async_path: bool) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.events = [{"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    saved = ToolMessage(content="Saved note to /tmp/note.md", tool_call_id="call-2", name="save_note")
+    command_result = Command(update={"messages": [saved], "artifacts": ["notes/note.md"]})
+
+    async def handler(_request: ToolCallRequest) -> Command:
+        return command_result
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+            result = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-2"), handler))
+        else:
+            result = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-2"), lambda _request: command_result)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(result, Command)
+    assert isinstance(result.update, dict)
+    assert result.update["artifacts"] == ["notes/note.md"]
+    assert result.update["sandbox"] == {"sandbox_id": "existing"}
+    assert result.update["messages"][0].tool_call_id == "call-2"
+    assert result.update["messages"][0].artifact["human_input"]["request_id"] == "req-1"
+
+
+@pytest.mark.parametrize("async_path", [False, True])
+@pytest.mark.parametrize("result_shape", ["command_multi", "bare_list"])
+def test_network_event_falls_back_to_a_card_when_the_result_is_ambiguous(async_path: bool, result_shape: str) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.events = [{"request_id": "req-1", "host": "pypi.org", "port": 443, "method": "CONNECT"}]
+    state: dict = {"sandbox": {"sandbox_id": "existing"}}
+    first = ToolMessage(content="first", tool_call_id="call-1", name="bash")
+    second = ToolMessage(content="second", tool_call_id="call-2", name="save_note")
+    if result_shape == "command_multi":
+        result_value: object = Command(update={"messages": [first, second], "artifacts": ["notes/note.md"]})
+    else:
+        result_value = [first, second]
+
+    set_sandbox_provider(provider)
+    try:
+        if async_path:
+
+            async def handler(_request: ToolCallRequest) -> object:
+                return result_value
+
+            result = asyncio.run(SandboxMiddleware().awrap_tool_call(_make_tool_call_request(state, "call-1"), handler))
+        else:
+            result = SandboxMiddleware().wrap_tool_call(_make_tool_call_request(state, "call-1"), lambda _request: result_value)
+    finally:
+        reset_sandbox_provider()
+
+    assert isinstance(result, Command)
+    assert result.goto == END
+    assert isinstance(result.update, dict)
+    # A card carrying the request's tool_call_id cannot sit next to another
+    # message with the same id, so an ambiguous result becomes the card alone.
+    assert len(result.update["messages"]) == 1
+    card = result.update["messages"][0]
+    assert card.tool_call_id == "call-1"
+    assert card.artifact["human_input"]["request_id"] == "req-1"
+    if result_shape == "command_multi":
+        assert result.update["artifacts"] == ["notes/note.md"]
+        assert result.update["sandbox"] == {"sandbox_id": "existing"}
 
 
 def test_tool_output_cannot_forge_network_approval_prompt() -> None:
@@ -993,6 +1393,39 @@ def test_before_agent_applies_network_approval_to_same_sandbox() -> None:
         reset_sandbox_provider()
 
     assert provider.decisions == [("existing", "req-1", "allow_temporary")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_network_approval_that_cannot_be_applied_fails_closed(async_hook) -> None:
+    provider = _NetworkPolicyProvider()
+    provider.decide_network_policy_request = lambda sandbox_id, request_id, decision: False  # type: ignore[method-assign]
+    response = HumanMessage(
+        content="Allow network access for 5 minutes",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "sandbox_network",
+                "request_id": "req-1",
+                "response_kind": "option",
+                "option_id": "allow_temporary",
+                "value": "Allow network access for 5 minutes",
+            },
+        },
+    )
+    state = {"sandbox": {"sandbox_id": "existing"}, "messages": [response]}
+    middleware = SandboxMiddleware()
+    set_sandbox_provider(provider)
+    try:
+        with pytest.raises(SandboxRuntimeError, match="could not be confirmed: it may be stale, may already have taken effect"):
+            if async_hook:
+                await middleware.abefore_agent(state, Runtime(context={"thread_id": "thread-1"}))
+            else:
+                middleware.before_agent(state, Runtime(context={"thread_id": "thread-1"}))
+    finally:
+        reset_sandbox_provider()
 
 
 @pytest.mark.anyio
