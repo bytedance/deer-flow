@@ -7117,12 +7117,13 @@ async def test_run_admission_only_persists_the_bound_w3c_parent(_stub_app_config
     from opentelemetry import context as otel_context
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-    key = "deerflow_traceparent"
+    from deerflow.tracing.context import TRACE_METADATA_KEYS, TRACE_ORIGIN_RUN_KEY, TRACE_PARENT_FALLBACK_KEY, TRACE_PARENT_KEY
+
     parent = "00-11111111111111111111111111111111-2222222222222222-01"
-    forged = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"
+    forged = {TRACE_PARENT_KEY: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01", TRACE_ORIGIN_RUN_KEY: "forged-run", TRACE_PARENT_FALLBACK_KEY: True}
     body = _run_create_request(
-        metadata={key: forged},
-        config={key: forged, **{section: {key: forged} for section in ("metadata", "context", "configurable")}},
+        metadata=dict(forged),
+        config={**forged, **{section: dict(forged) for section in ("metadata", "context", "configurable")}},
     )
 
     token = otel_context.attach(TraceContextTextMapPropagator().extract({"traceparent": parent}))
@@ -7131,11 +7132,12 @@ async def test_run_admission_only_persists_the_bound_w3c_parent(_stub_app_config
     finally:
         otel_context.detach(token)
 
-    assert record.kwargs[key] == parent
-    assert key not in record.metadata
-    assert key not in config and key not in record.kwargs["config"]
-    assert all(key not in config.get(section, {}) for section in ("metadata", "context", "configurable"))
-    assert all(key not in record.kwargs["config"].get(section, {}) for section in ("metadata", "context", "configurable"))
+    assert record.kwargs[TRACE_PARENT_KEY] == parent
+    assert TRACE_METADATA_KEYS.intersection(record.kwargs) == {TRACE_PARENT_KEY}
+    assert TRACE_METADATA_KEYS.isdisjoint(record.metadata)
+    for candidate in (config, record.kwargs["config"]):
+        assert TRACE_METADATA_KEYS.isdisjoint(candidate)
+        assert all(TRACE_METADATA_KEYS.isdisjoint(candidate.get(section, {})) for section in ("metadata", "context", "configurable"))
 
 
 @pytest.mark.anyio
@@ -7144,9 +7146,10 @@ async def test_fresh_run_can_be_resumed_with_a_provider_and_no_upstream_parent(_
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
     exporter = InMemorySpanExporter()
-    provider = TracerProvider()
+    provider = TracerProvider(sampler=ALWAYS_ON)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
     try:
@@ -7159,3 +7162,97 @@ async def test_fresh_run_can_be_resumed_with_a_provider_and_no_upstream_parent(_
     assert span.name == "deerflow.run.admit"
     assert span.parent is None
     assert parent.split("-")[1:3] == [f"{span.context.trace_id:032x}", f"{span.context.span_id:016x}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resume_parent", "prefer_checkpoint"),
+    [(None, True), ("bad-parent", True), ("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01", False)],
+)
+async def test_instrumented_gateway_continuation_prefers_upstream_or_checkpoint(_stub_app_config, monkeypatch, resume_parent, prefer_checkpoint):
+    from fastapi import FastAPI, Request
+    from httpx import ASGITransport, AsyncClient
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import MessagesState, StateGraph
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+    from starlette.datastructures import Headers
+
+    from app.gateway.run_models import RunCreateRequest
+    from app.gateway.services import start_run
+    from app.gateway.trace_middleware import TraceMiddleware
+    from deerflow.runtime import MemoryStreamBridge, RunManager, RunStatus
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(sampler=ALWAYS_ON)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    tracer = provider.get_tracer(__name__)
+    manager = RunManager(store=MemoryRunStore())
+    fixture = _make_start_run_request(manager, stream_bridge=MemoryStreamBridge())
+    app = FastAPI()
+    for key, value in vars(fixture.app.state).items():
+        setattr(app.state, key, value)
+    app.add_middleware(TraceMiddleware)
+    owner = SimpleNamespace(id="trace-owner", system_role="user")
+    thread_id = "thread-instrumented-resume"
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("answer", lambda _state: {"messages": [AIMessage(content="done")]})
+    builder.set_entry_point("answer")
+    builder.set_finish_point("answer")
+    monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *_args, **_kwargs: lambda **_config: builder.compile())
+
+    async def admit(body: RunCreateRequest, request: Request):
+        request.state.user = owner
+        request.state.auth_source = "session"
+        token = set_current_user(owner)
+        try:
+            record = await start_run(body, thread_id, request)
+            await record.task
+            assert record.status == RunStatus.success
+            return {"run_id": record.run_id}
+        finally:
+            reset_current_user(token)
+
+    # These types are imported locally; FastAPI needs the concrete annotations.
+    admit.__annotations__ = {"body": RunCreateRequest, "request": Request}
+    app.post("/run")(admit)
+
+    async def instrumented(scope, receive, send):
+        parent = TraceContextTextMapPropagator().extract(Headers(scope=scope))
+        with tracer.start_as_current_span("http.server", context=parent, kind=trace.SpanKind.SERVER):
+            await app(scope, receive, send)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=instrumented), base_url="http://test") as client:
+            initial = await client.post("/run", json={"input": {"messages": [{"role": "user", "content": "start"}]}})
+            assert initial.status_code == 200, initial.text
+            checkpoint = await app.state.checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+            assert checkpoint is not None
+            headers = {"traceparent": resume_parent} if resume_parent else {}
+            resumed = await client.post("/run", json={"input": None, "checkpoint_id": checkpoint.checkpoint["id"]}, headers=headers)
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["run_id"] != initial.json()["run_id"]
+        run_spans = {span.attributes["deerflow.run.id"]: span for span in exporter.get_finished_spans() if span.name == "deerflow.run"}
+        assert len(run_spans) == 2, [(span.name, span.attributes) for span in exporter.get_finished_spans()]
+        initial_run = run_spans[initial.json()["run_id"]]
+        resumed_run = run_spans[resumed.json()["run_id"]]
+        server_spans = [span for span in exporter.get_finished_spans() if span.name == "http.server"]
+        assert len(server_spans) == 2
+        if prefer_checkpoint:
+            assert server_spans[0].context.trace_id != server_spans[1].context.trace_id
+            assert resumed_run.context.trace_id == initial_run.context.trace_id
+            assert resumed_run.parent.span_id == initial_run.parent.span_id == server_spans[0].context.span_id
+            assert resumed_run.context.span_id != initial_run.context.span_id
+        else:
+            assert resumed_run.context.trace_id == server_spans[1].context.trace_id == int(resume_parent.split("-")[1], 16)
+            assert resumed_run.parent.span_id == server_spans[1].context.span_id
+    finally:
+        provider.shutdown()

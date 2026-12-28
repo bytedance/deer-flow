@@ -113,7 +113,7 @@ from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS, register_s
 from deerflow.scheduler.runtime import SCHEDULER_CAPABILITY_CONTEXT_KEY, SchedulerRunCapability
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_id
 from deerflow.tracing import inject_langfuse_metadata
-from deerflow.tracing.context import TRACE_METADATA_KEYS, TRACE_ORIGIN_RUN_KEY, TRACE_PARENT_KEY, annotate_execution, current_traceparent, execution_span, normalize_traceparent, traceparent_scope
+from deerflow.tracing.context import TRACE_METADATA_KEYS, TRACE_ORIGIN_RUN_KEY, TRACE_PARENT_FALLBACK_KEY, TRACE_PARENT_KEY, annotate_execution, current_traceparent, execution_span, normalize_traceparent, traceparent_scope
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.messages import message_to_text
 from deerflow.workspace_changes import capture_workspace_snapshot, get_changed_output_paths, record_workspace_changes
@@ -1488,9 +1488,11 @@ async def run_agent(
                 **{key: configurable[key] for key in ("checkpoint_id", "checkpoint_map") if key in configurable},
             }
         }
-        parent = normalize_traceparent((record.kwargs or {}).get(TRACE_PARENT_KEY))
+        trace_kwargs = record.kwargs or {}
+        parent = normalize_traceparent(trace_kwargs.get(TRACE_PARENT_KEY))
         trace_origin_run_id = run_id if parent is not None else None
-        if parent is None and current_traceparent() is None and checkpointer is not None and (graph_input is None or _is_resume_command_input(graph_input)):
+        prefer_checkpoint = trace_kwargs.get(TRACE_PARENT_FALLBACK_KEY) is True or (parent is None and current_traceparent() is None)
+        if prefer_checkpoint and checkpointer is not None and (graph_input is None or _is_resume_command_input(graph_input)):
             recovered = await _recover_run_traceparent(checkpointer, selected_checkpoint_config, ctx.checkpoint_channel_mode, run_manager, record)
             if recovered is not None:
                 parent, trace_origin_run_id = recovered

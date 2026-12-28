@@ -121,7 +121,7 @@ from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_ena
 from deerflow.scheduler.schedules import validate_timezone
 from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_RECEIPT_VERDICT_KEY, SUBAGENT_STATUS_VALUES, SUBAGENT_STOP_REASON_VALUES, SUBAGENT_TOOL_RECEIPTS_KEY
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_context, ensure_trace_id
-from deerflow.tracing.context import TRACE_METADATA_KEYS, TRACE_PARENT_KEY, current_traceparent, execution_span
+from deerflow.tracing.context import TRACE_METADATA_KEYS, TRACE_PARENT_FALLBACK_KEY, TRACE_PARENT_KEY, current_traceparent, execution_span
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
@@ -3469,7 +3469,11 @@ async def start_run_reporting_reuse(
                             run_metadata[RUN_GRANT_METADATA] = grant_id
                         if origin and origin["kind"] == "coordination_wakeup":
                             run_metadata[WAKEUP_PARENT_RUN_METADATA] = request.state.coordination_parent_run_id
-                        # Untraced continuations resolve their parent in the Worker.
+                        # Headerless HTTP continuations may inherit a new local
+                        # server span. Keep it as a fallback, but let the Worker
+                        # recover the selected checkpoint's parent first, even
+                        # when it inherits that local span or executes detached.
+                        checkpoint_parent_preferred = (graph_input is None or isinstance(graph_input, Command)) and getattr(request.state, "traceparent_has_upstream", None) is False
                         trace_scope = execution_span("deerflow.run.admit", {"deerflow.run.id": admission_run_id}) if current_traceparent() is None and isinstance(graph_input, dict) else nullcontext()
                         with trace_scope:
                             traceparent = current_traceparent()
@@ -3485,6 +3489,7 @@ async def start_run_reporting_reuse(
                                 kwargs={
                                     "input": run_record_input,
                                     **({TRACE_PARENT_KEY: traceparent} if traceparent is not None else {}),
+                                    **({TRACE_PARENT_FALLBACK_KEY: True} if checkpoint_parent_preferred else {}),
                                     **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
                                     **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
                                     "config": run_record_config,

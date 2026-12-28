@@ -27,6 +27,8 @@ class _FakeAgent:
 
 
 class _FakeRunManager:
+    heartbeat_enabled = False
+
     async def try_start(self, _run_id: str) -> RunStartOutcome:
         return RunStartOutcome.started
 
@@ -98,9 +100,10 @@ def span_exporter(monkeypatch):
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
     exporter = InMemorySpanExporter()
-    provider = TracerProvider()
+    provider = TracerProvider(sampler=ALWAYS_ON)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
     yield exporter
@@ -129,15 +132,18 @@ async def test_worker_span_continues_the_admitted_parent_and_stamps_checkpoint(s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_checkpoint_map", [False, True])
+@pytest.mark.parametrize("fallback_parent", [None, "00-33333333333333333333333333333333-4444444444444444-01"])
 @pytest.mark.parametrize(
     ("source_thread", "source_user"),
     [("thread-trace-binding", None), ("thread-trace-binding", "another-user"), ("other-thread", None), (None, None)],
 )
-async def test_resume_uses_only_the_selected_checkpoint_and_its_owner_bound_run(span_exporter, source_thread, source_user, use_checkpoint_map):
+async def test_resume_uses_only_the_selected_checkpoint_and_its_owner_bound_run(span_exporter, source_thread, source_user, use_checkpoint_map, fallback_parent):
     from unittest.mock import AsyncMock
 
     from langgraph.checkpoint.base import empty_checkpoint
     from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.tracing.context import TRACE_PARENT_FALLBACK_KEY, TRACE_PARENT_KEY
 
     checkpointer = InMemorySaver()
     selected = empty_checkpoint()
@@ -161,6 +167,7 @@ async def test_resume_uses_only_the_selected_checkpoint_and_its_owner_bound_run(
 
     captured = await _run(
         {"configurable": {**read_config["configurable"], **selector}},
+        kwargs={TRACE_PARENT_KEY: fallback_parent, TRACE_PARENT_FALLBACK_KEY: True} if fallback_parent else None,
         resume=True,
         checkpointer=checkpointer,
         run_manager=manager,
@@ -172,9 +179,13 @@ async def test_resume_uses_only_the_selected_checkpoint_and_its_owner_bound_run(
         assert span.parent is not None and span.parent.span_id == 0x2222222222222222
         assert span.context.trace_id == 0x11111111111111111111111111111111
         assert captured["metadata"]["deerflow_trace_run_id"] == source.run_id
-    else:
+    elif fallback_parent is None:
         assert span.parent is None
         assert "deerflow_trace_run_id" not in captured["metadata"]
+    else:
+        assert span.parent is not None and span.parent.span_id == 0x4444444444444444
+        assert span.context.trace_id == 0x33333333333333333333333333333333
+        assert captured["metadata"]["deerflow_trace_run_id"] == "run-trace-binding"
 
 
 @pytest.mark.asyncio

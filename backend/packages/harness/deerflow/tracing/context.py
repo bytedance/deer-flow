@@ -11,8 +11,9 @@ from opentelemetry.trace import StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 TRACE_PARENT_KEY = "deerflow_traceparent"
+TRACE_PARENT_FALLBACK_KEY = "deerflow_traceparent_fallback"
 TRACE_ORIGIN_RUN_KEY = "deerflow_trace_run_id"
-TRACE_METADATA_KEYS = frozenset({TRACE_PARENT_KEY, TRACE_ORIGIN_RUN_KEY})
+TRACE_METADATA_KEYS = frozenset({TRACE_PARENT_KEY, TRACE_PARENT_FALLBACK_KEY, TRACE_ORIGIN_RUN_KEY})
 _PROPAGATOR = TraceContextTextMapPropagator()
 logger = logging.getLogger(__name__)
 

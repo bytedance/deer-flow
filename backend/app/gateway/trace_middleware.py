@@ -6,7 +6,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from deerflow.trace_context import TRACE_ID_HEADER, request_trace_context
-from deerflow.tracing.context import traceparent_scope
+from deerflow.tracing.context import normalize_traceparent, traceparent_scope
 
 
 class TraceMiddleware:
@@ -50,7 +50,11 @@ class TraceMiddleware:
 
         headers = Headers(scope=scope)
         traceparents = headers.getlist("traceparent")
-        parent = traceparents[0] if len(traceparents) == 1 else None
+        parent = normalize_traceparent(traceparents[0]) if len(traceparents) == 1 else None
+        # An instrumented HTTP request may have a local server span even
+        # without an upstream parent. Record the request provenance separately
+        # from the active span before handing admission to downstream code.
+        scope.setdefault("state", {})["traceparent_has_upstream"] = parent is not None
 
         with request_trace_context(headers.get(TRACE_ID_HEADER)) as trace_id, traceparent_scope(parent, prefer_current=True):
             response_started = False
