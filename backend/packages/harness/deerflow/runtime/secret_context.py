@@ -51,10 +51,10 @@ def validate_run_metadata_secrets(metadata: Any) -> None:
 
 
 def redact_metadata_secrets(metadata: Any) -> Any:
-    """Return API-safe metadata without mutating historical storage objects."""
+    """Return API-safe metadata without credentials or durable trace fields, leaving storage unchanged."""
     if not isinstance(metadata, dict):
         return metadata
-    return {key: value for key, value in metadata.items() if key != LEGACY_AUTH_TOKEN_METADATA_KEY}
+    return {key: value for key, value in metadata.items() if key != LEGACY_AUTH_TOKEN_METADATA_KEY and key not in TRACE_METADATA_KEYS}
 
 
 def _string_pairs(raw: Any) -> dict[str, str]:
@@ -259,8 +259,6 @@ def redact_config_secrets(config: Any) -> Any:
     if isinstance(metadata, dict):
         scrubbed_metadata = redact_metadata_secrets(metadata)
         scrubbed_metadata.pop(DEERFLOW_TRACE_METADATA_KEY, None)
-        for key in TRACE_METADATA_KEYS:
-            scrubbed_metadata.pop(key, None)
         redacted["metadata"] = scrubbed_metadata
 
     return redacted

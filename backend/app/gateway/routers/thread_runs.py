@@ -100,6 +100,7 @@ from deerflow.runtime.runs.store.base import format_run_cursor_created_at, norma
 from deerflow.runtime.secret_context import redact_config_secrets, redact_metadata_secrets
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
+from deerflow.tracing.context import TRACE_METADATA_KEYS
 from deerflow.utils.llm_text import strip_leading_think_blocks
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
@@ -532,7 +533,7 @@ def _public_run_error(record: RunRecord) -> str | None:
 
 
 def _record_to_response(record: RunRecord) -> RunResponse:
-    kwargs = dict(record.kwargs or {})
+    kwargs = {key: value for key, value in (record.kwargs or {}).items() if key not in TRACE_METADATA_KEYS}
     legacy_idempotency_request = kwargs.pop(_LEGACY_IDEMPOTENCY_REQUEST_KEY, None)
     if isinstance(legacy_idempotency_request, dict) and legacy_idempotency_request.get("kind") == "resume":
         # Readers may outlive rows written by the pre-0034 rolling-upgrade

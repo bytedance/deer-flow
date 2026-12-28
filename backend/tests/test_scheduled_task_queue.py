@@ -103,6 +103,7 @@ async def test_busy_reuse_thread_is_queued_then_launched_on_a_later_poll(tmp_pat
         assert rows[0]["status"] == "running"
         assert rows[0]["run_id"] == "run-queued"
         assert rows[0]["attempt_count"] == 2
+        assert "traceparent" not in rows[0]
         assert attempts == [parent, parent]
     finally:
         await close_engine()

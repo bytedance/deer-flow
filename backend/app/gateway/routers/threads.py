@@ -479,7 +479,7 @@ class ThreadDeleteResponse(BaseModel):
 class _MetadataRedactingResponse(BaseModel):
     @field_validator("metadata", mode="before", check_fields=False)
     @classmethod
-    def _redact_legacy_metadata_secret(cls, value: Any) -> Any:
+    def _redact_private_metadata(cls, value: Any) -> Any:
         return redact_metadata_secrets(value)
 
 

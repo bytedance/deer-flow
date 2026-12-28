@@ -11,6 +11,7 @@ from deerflow.runtime.secret_context import (
     validate_run_metadata_secrets,
 )
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY
+from deerflow.tracing.context import TRACE_ORIGIN_RUN_KEY, TRACE_PARENT_FALLBACK_KEY, TRACE_PARENT_KEY
 
 
 @pytest.mark.parametrize("value", ["secret", "", None, {"nested": True}])
@@ -158,6 +159,29 @@ def test_run_response_hides_historical_config_metadata_without_mutating_record()
     assert record.kwargs["config"]["context"]["secrets"] == {"MCP_AUTH_TOKEN": "request-secret"}
 
 
+def test_run_response_preserves_correlation_without_internal_trace_fields():
+    internal = {TRACE_PARENT_KEY: "internal-parent", TRACE_ORIGIN_RUN_KEY: "source-run", TRACE_PARENT_FALLBACK_KEY: True}
+    metadata = {**internal, DEERFLOW_TRACE_METADATA_KEY: "request-id", "token_usage": 7}
+    kwargs = {**internal, "input": {}, "config": {"metadata": dict(internal)}}
+    record = RunRecord(
+        run_id="traced-run",
+        thread_id="traced-thread",
+        assistant_id="lead_agent",
+        status=RunStatus.success,
+        on_disconnect=DisconnectMode.cancel,
+        metadata=dict(metadata),
+        kwargs=dict(kwargs),
+    )
+
+    response = _record_to_response(record)
+
+    assert response.metadata == {DEERFLOW_TRACE_METADATA_KEY: "request-id", "token_usage": 7}
+    assert response.kwargs == {"input": {}, "config": {"metadata": {}}}
+    assert record.metadata == metadata
+    assert record.kwargs == kwargs
+    assert record.kwargs["config"]["metadata"] == internal
+
+
 @pytest.mark.parametrize(
     ("response_class", "required_fields"),
     [
@@ -176,3 +200,21 @@ def test_thread_metadata_response_models_hide_historical_auth_token(
 
     assert response.metadata == {"token_usage": 7}
     assert source["auth_token"] == "legacy-secret"
+
+
+@pytest.mark.parametrize(
+    ("response_class", "required_fields"),
+    [
+        (ThreadResponse, {"thread_id": "traced-thread"}),
+        (ThreadStateResponse, {}),
+        (HistoryEntry, {"checkpoint_id": "traced-checkpoint"}),
+    ],
+)
+def test_thread_metadata_projection_keeps_correlation_without_internal_trace_fields(response_class, required_fields):
+    source = {TRACE_PARENT_KEY: "internal-parent", TRACE_ORIGIN_RUN_KEY: "source-run", TRACE_PARENT_FALLBACK_KEY: True, DEERFLOW_TRACE_METADATA_KEY: "request-id", "token_usage": 7}
+    original = dict(source)
+
+    response = response_class(**required_fields, metadata=source)
+
+    assert response.metadata == {DEERFLOW_TRACE_METADATA_KEY: "request-id", "token_usage": 7}
+    assert source == original

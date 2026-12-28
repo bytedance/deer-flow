@@ -57,8 +57,11 @@ schemas, arguments, results, or catalog hash into the promotion event itself.
 
 Gateway accepts the W3C `traceparent` header alongside `X-Trace-Id`. Manual
 scheduled runs and native subagent batches carry the parent across queue
-retries. A checkpoint continuation without a new parent can use the parent
-from its source Run within the same thread and owner.
+retries. A checkpoint continuation without a new upstream parent can use the
+parent from its source Run within the same thread and owner. A new local HTTP
+server span on a headerless continuation is only a fallback if the checkpoint
+parent cannot be recovered. Internal trace fields stay in durable storage.
+Public run, state, and history responses keep the request correlation ID when present.
 
 Configure an OpenTelemetry SDK and exporter in your deployment to record
 `deerflow.run` and `deerflow.subagent` spans. Search by `deerflow.run.id`

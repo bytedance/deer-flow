@@ -18,11 +18,12 @@ Gateway accepts a W3C `traceparent` and keeps the active server span when ASGI
 is already instrumented. Strip untrusted trace headers at the deployment
 ingress if clients should only start new traces. The host persists the
 canonical parent with Run admission and manual scheduled occurrences, and
-captures it in durable batch execution specs. Client JSON cannot set this
-field. A continuation with no active parent resolves the selected checkpoint
-after the Worker startup barrier. Its source Run reference selects the
-admission parent only within the same owner and thread. Only span identity
-and flags cross durable boundaries.
+captures it in durable batch execution specs. Client JSON cannot set these
+fields, and public responses omit them. A continuation without an upstream
+parent resolves the selected checkpoint after the Worker startup barrier. A
+new HTTP server span is only a fallback. The checkpoint's source Run selects
+the admission parent only within the same owner and thread. Durable propagation
+carries span identity, flags and the fallback decision, without tracing baggage.
 
 A fresh Gateway run without a parent starts a `deerflow.run.admit` span.
 The Worker and native subagents emit `deerflow.run` and `deerflow.subagent`
