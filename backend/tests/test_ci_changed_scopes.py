@@ -110,6 +110,8 @@ TRACED_BACKEND_READS_UNDER_FRONTEND = (
 @pytest.mark.parametrize("path", TRACED_BACKEND_READS_UNDER_FRONTEND)
 def test_frontend_files_the_backend_suite_reads_keep_the_backend_scope(path: str) -> None:
     assert scopes_module.scopes_for([path])["backend"] is True
+    if path.rsplit("/", 1)[-1] != "AGENTS.md":
+        assert not scopes_module.docs_only_for([path])
 
 
 def _frontend_path_chain(value: ast.expr, constants: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
@@ -198,6 +200,81 @@ def test_backend_code_names_no_frontend_path_outside_the_backend_scope() -> None
             skipped.add((source, path))
     assert skipped - NAMED_BUT_NOT_READ == set(), "add the read paths to BACKEND_READS_UNDER_SKIPPED in scripts/ci_changed_scopes.py"
     assert NAMED_BUT_NOT_READ <= named, "drop entries from NAMED_BUT_NOT_READ that backend code no longer names"
+    # Preserve the narrow website exception if a future backend test or
+    # script starts naming a blog path. A dynamic child below that directory
+    # also counts as a dependency; don't silently broaden the skip.
+    blog_prefixes = (*scopes_module.BLOG_POST_PREFIXES, scopes_module.BLOG_IMAGE_PREFIX)
+    blog_paths = {(source, path) for source, path in named if any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in blog_prefixes)}
+    assert not blog_paths, "review docs-only eligibility before adding backend reads of blog content"
+
+
+@pytest.mark.parametrize(
+    ("locale", "directory", "should_reject"),
+    [("en", "posts", True), ("zh", "posts", True), ("en", "posts_archive", False)],
+)
+def test_blog_dependency_guard_detects_directory_globs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locale: str, directory: str, should_reject: bool) -> None:
+    source = tmp_path / "backend/tests/test_blog_consumer.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        f'POSTS = ROOT / "frontend" / "src" / "content" / "{locale}" / "{directory}"\nfor post in POSTS.glob("*.mdx"):\n    post.read_text()\n',
+        encoding="utf-8",
+    )
+    post = tmp_path / "frontend" / "src" / "content" / locale / directory / "article.mdx"
+    post.parent.mkdir(parents=True)
+    post.write_text("example", encoding="utf-8")
+    monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "NAMED_BUT_NOT_READ", set())
+
+    if should_reject:
+        with pytest.raises(AssertionError, match="review docs-only eligibility"):
+            test_backend_code_names_no_frontend_path_outside_the_backend_scope()
+    else:
+        test_backend_code_names_no_frontend_path_outside_the_backend_scope()
+
+
+# --- docs-only eligibility is independent of the existing read scopes ---------
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        (["frontend/src/content/en/posts/article.mdx", "frontend/src/content/zh/posts/article.mdx", "frontend/public/images/blog/shot.png"], True),
+        (["README.md", "README_zh.md", "CONTRIBUTING.md", "CHANGELOG.md"], True),
+        (["docs/guide/blog.md", "docs/plans/design.md", "docs/superpowers/specs/design.md"], True),
+        (
+            [
+                "AGENTS.md",
+                "backend/AGENTS.md",
+                "backend/packages/harness/deerflow/runtime/AGENTS.md",
+                "backend/packages/harness/deerflow/skills/AGENTS.md",
+                "frontend/src/AGENTS.md",
+                "scripts/AGENTS.md",
+                "docker/AGENTS.md",
+                "skills/AGENTS.md",
+            ],
+            True,
+        ),
+        (["frontend/src/content/en/posts/article.mdx", "backend/app/gateway/app.py"], False),
+        (["frontend/src/content/en/posts/article.mdx", "frontend/src/content/en/harness/memory.mdx"], False),
+        (["docs/guide/blog.md", "config.example.yaml"], False),
+        (["backend/docs/RUN_EVENT_STREAM.md"], False),
+        (["backend/docs/extension-model-invocation.md"], False),
+        (["skills/public/data-analysis/SKILL.md"], False),
+        (["skills/public/data-analysis/AGENTS.md"], False),
+        (["backend/tests/fixtures/AGENTS.md"], False),
+        (["backend/tests/fixtures/input.md"], False),
+        (["examples/README.md"], False),
+        (["docs/experiments/example/README.md"], False),
+        (["docs/guide/CLAUDE.md"], False),
+        (["docs/guide/unknown.py"], False),
+        (["docs/guide/../contracts/file.md"], False),
+        (["frontend/public/images/blog/unknown.js"], False),
+        ([".github/workflows/backend-unit-tests.yml", "README.md"], False),
+        ([], False),
+    ],
+)
+def test_docs_only_paths_require_an_explicit_document_category(changed: list[str], expected: bool) -> None:
+    assert scopes_module.docs_only_for(changed) is expected
 
 
 # --- the real script on a PR-shaped checkout ---------------------------------
@@ -254,18 +331,47 @@ def test_script_scopes_only_the_pr_changes_not_base_branch_progress(checkout: Pa
     # The base branch changed backend after the PR branched; only the PR's frontend change counts.
     _open_pr_merge_commit(checkout, {"frontend/src/page.tsx": "v2\n"}, base_moves={"backend/app.py": "v2\n"})
 
-    assert _run_script(checkout, "pull_request") == {"backend": "false", "frontend": "true"}
+    assert _run_script(checkout, "pull_request") == {"backend": "false", "frontend": "true", "docs_only": "false"}
+
+
+def test_script_marks_only_document_changes_in_the_pr(checkout: Path) -> None:
+    _open_pr_merge_commit(checkout, {"docs/guide/blog.md": "new guide\n", "AGENTS.md": "instructions\n"}, base_moves={"backend/app.py": "v2\n"})
+
+    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "false", "docs_only": "true"}
+    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true", "docs_only": "false"}
+
+
+def test_script_rejects_executable_document_mode(checkout: Path) -> None:
+    path = "docs/guide/blog.md"
+    _open_pr_merge_commit(checkout, {path: "new guide\n"}, base_moves={"backend/app.py": "v2\n"})
+    _git(checkout, "update-index", "--chmod=+x", path)
+    _git(checkout, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--amend", "--no-edit", "-q")
+
+    assert _run_script(checkout, "pull_request")["docs_only"] == "false"
+
+
+def test_script_does_not_treat_a_code_to_document_rename_as_docs_only(checkout: Path) -> None:
+    # Both paths from a rename must count. The base source is executable code.
+    ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+    _git(checkout, "checkout", "-q", "-b", "pr")
+    (checkout / "docs/guide").mkdir(parents=True)
+    _git(checkout, "mv", "backend/app.py", "docs/guide/moved.md")
+    _git(checkout, *ident, "commit", "-q", "-m", "rename code")
+    _git(checkout, "checkout", "-q", "main")
+    _git(checkout, *ident, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
+
+    assert _run_script(checkout, "pull_request")["docs_only"] == "false"
 
 
 def test_script_runs_every_scope_on_push(checkout: Path) -> None:
     _open_pr_merge_commit(checkout, {"frontend/src/page.tsx": "v2\n"}, base_moves={"backend/app.py": "v2\n"})
 
-    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true"}
+    assert _run_script(checkout, "push") == {"backend": "true", "frontend": "true", "docs_only": "false"}
 
 
 def test_script_fails_open_when_the_diff_is_unknown(checkout: Path) -> None:
     # A single root commit has no HEAD^1, as with a too-shallow checkout.
-    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "true"}
+    assert _run_script(checkout, "pull_request") == {"backend": "true", "frontend": "true", "docs_only": "false"}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the stub git is a POSIX shell script")
@@ -285,7 +391,7 @@ def test_script_fails_open_when_a_changed_path_is_not_utf8(checkout: Path, tmp_p
         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
     )
 
-    assert dict(line.split("=", 1) for line in result.stdout.splitlines()) == {"backend": "true", "frontend": "true"}
+    assert dict(line.split("=", 1) for line in result.stdout.splitlines()) == {"backend": "true", "frontend": "true", "docs_only": "false"}
     assert "running every scope" in result.stderr
 
 
@@ -300,13 +406,29 @@ def test_workflow_gates_heavy_jobs_on_the_shared_change_job(name: str) -> None:
     checkout_step = next(step for step in changes["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout_step["with"]["fetch-depth"] == "2"
     assert any("scripts/ci_changed_scopes.py --event" in step.get("run", "") and step.get("id") == "scopes" for step in changes["steps"])
-    assert set(changes["outputs"]) == set(scopes_module.SCOPES)
+    assert set(changes["outputs"]) == set(scopes_module.SCOPES) | ({"docs_only"} if name == "backend-unit-tests.yml" else set())
 
     for job, scope in GATED_JOBS[name].items():
         assert jobs[job]["needs"] == "changes", f"{name}:{job} must wait for the change job"
-        assert jobs[job]["if"] == f"needs.changes.outputs.{scope} == 'true'"
+        expected_if = f"needs.changes.outputs.{scope} == 'true'"
+        if name == "backend-unit-tests.yml" and job == "backend-unit-tests":
+            expected_if += " && needs.changes.outputs.docs_only != 'true'"
+        assert jobs[job]["if"] == expected_if
     for job in ALWAYS_RUN_JOBS.get(name, ()):
         assert "needs" not in jobs[job] and "if" not in jobs[job], f"{name}:{job} is cheap and must always run"
+
+
+def test_docs_only_reuses_existing_collection_job_for_document_contracts() -> None:
+    workflow = _workflow("backend-unit-tests.yml")
+    jobs = workflow["jobs"]
+    assert jobs["changes"]["outputs"]["docs_only"] == "${{ steps.scopes.outputs.docs_only }}"
+    steps = jobs["default-install-collection"]["steps"]
+    collect = next(step for step in steps if step["name"] == "Collect backend tests")
+    docs = next(step for step in steps if step["name"] == "Validate documentation contracts")
+    assert collect["if"] == "needs.changes.outputs.docs_only != 'true'"
+    assert docs["if"] == "needs.changes.outputs.docs_only == 'true'"
+    assert "tests/test_agent_guidance_check.py" in docs["run"]
+    assert "tests/test_client_live_policy.py::test_documentation_matches_live_test_commands" in docs["run"]
 
 
 @pytest.mark.parametrize("name", sorted(GATED_JOBS))

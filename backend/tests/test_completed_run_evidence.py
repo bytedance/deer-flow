@@ -1268,8 +1268,8 @@ def test_skill_observation_upgrade_preserves_existing_runs_and_downgrades(tmp_pa
     from deerflow.persistence.bootstrap import _get_alembic_config
 
     engine = create_engine(f"sqlite:///{tmp_path / 'observations.db'}")
-    previous = "0070_group_shared_agents"
-    current = "0071_skill_observations"
+    previous = "0072_scheduled_cron_cursor"
+    current = "0073_skill_observations"
     try:
         config = _get_alembic_config(engine)
         config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path / 'observations.db'}")

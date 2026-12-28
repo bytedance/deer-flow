@@ -259,7 +259,7 @@ class _SchedulerCapability:
         """A task this conversation may manage: created here, or one whose run this conversation is."""
         if not isinstance(task_id, str) or not task_id:
             raise scheduler_error(422, "task_id_required", "task_id is required")
-        task = await self._task_repo.get(task_id, user_id=self._owner_id)
+        task = await self._task_repo.get(task_id, user_id=self._owner_id, for_schedule_change=True)
         if task is None or task.get("user_id") != self._owner_id:
             raise scheduler_error(404, "task_not_found", "Scheduled task not found")
         if task.get("origin_thread_id") != self._origin_thread_id:

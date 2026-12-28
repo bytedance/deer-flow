@@ -31,7 +31,9 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0071_skill_observations"
+HEAD = "0073_skill_observations"
+SCHEDULED_CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
+BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
 GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 BATCH_RECOVERY_REVISION = "0069_batch_recovery"
 COORDINATION_REVISION = "0068_coordination_parent_thread"
@@ -398,7 +400,9 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == GROUP_SHARED_AGENTS_REVISION
+    assert script.get_revision(HEAD).down_revision == SCHEDULED_CRON_CURSOR_REVISION
+    assert script.get_revision(SCHEDULED_CRON_CURSOR_REVISION).down_revision == BATCH_CLAIM_ORDER_REVISION
+    assert script.get_revision(BATCH_CLAIM_ORDER_REVISION).down_revision == GROUP_SHARED_AGENTS_REVISION
     assert script.get_revision(GROUP_SHARED_AGENTS_REVISION).down_revision == BATCH_RECOVERY_REVISION
     assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_REVISION
     assert script.get_revision(COORDINATION_REVISION).down_revision == provider_backoff_revision
@@ -720,6 +724,39 @@ async def test_worker_admission_is_atomic_with_cancellation_and_replay(database)
         assert (receipt["status"], receipt["run_id"]) == ("admitted", "native")
     with pytest.raises(ConflictError):
         await runs.create_thread_operation_atomic("late", **kwargs, idempotency_key=RUN_KEY_PREFIX + uuid4().hex)
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_replays_frozen_inputs_once_before_new_inputs(repo):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WORKER_SHUTDOWN
+    from deerflow.persistence.run import RunRepository
+
+    workers, runs = CoordinationWorkerRepository(repo._sessions), RunRepository(repo._sessions)
+    dependency = await workers.create("alice", request_id="research", objective="Research")
+    _, research, _ = await workers.prepare("alice", dependency["id"], "lead_agent")
+    await workers.settle("alice", dependency["id"], research["id"], None, "success", [], result_text="Findings")
+    task = await workers.create("alice", request_id="report", objective="Report", depends_on=[dependency["id"]])
+    task_id = task["id"]
+    await workers.append_input("alice", task_id, request_id="run-input:source:earlier", content="Cover Q2")
+    worker, first, _ = await workers.prepare("alice", task_id, "lead_agent")
+    admission = dict(thread_id=worker["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None)
+    await runs.create_thread_operation_atomic("pending", **admission, idempotency_key=RUN_KEY_PREFIX + first["id"])
+    await workers.append_input("alice", task_id, request_id="later", content="Use Spanish")
+    assert await runs.update_status("pending", "interrupted", stop_reason=WORKER_SHUTDOWN)
+
+    recovered = await asyncio.gather(*(workers.recover_checkpoint("alice", task_id, first["id"], "pending", None) for _ in range(2)))
+    assert sorted(recovered) == [False, True]
+    _, retry, _ = await workers.prepare("alice", task_id)
+    assert retry["turn"] == 2 and retry["covered_seq"] == 2
+    assert await workers.run_for_input("alice", task_id, 1) is None
+    assert [message["content"] for message in retry["frozen_input"]["messages"]] == ["Report", f"Result from prerequisite task {dependency['id']} (Research):\nFindings", "Cover Q2", "Use Spanish"]
+    await runs.create_thread_operation_atomic("started", **admission, idempotency_key=RUN_KEY_PREFIX + retry["id"])
+    assert await runs.start_run("started")
+    assert await runs.update_status("started", "interrupted", stop_reason=WORKER_SHUTDOWN)
+    assert not await workers.recover_checkpoint("alice", task_id, retry["id"], "started", None)
+    receipts, _, _ = await workers.input_receipts("alice", task_id)
+    assert [run_id for _, run_id in receipts] == ["started"]
+    assert await workers.run_for_input("alice", task_id, 1) == "started"
 
 
 @pytest.mark.asyncio
@@ -1271,10 +1308,10 @@ async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, outcom
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["reopen", "replace_parent", "answer", "cancel"])
+@pytest.mark.parametrize("change", ["reopen", "replace_parent", "answer", "rejected_answer", "cancel"])
 async def test_wakeup_start_retires_obsolete_update(repo, change):
     from deerflow.config.run_ownership_config import RunOwnershipConfig
-    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, wakeup_run_key
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WAKEUP_PARENT_RUN_METADATA, wakeup_run_key
     from deerflow.persistence.run import RunRepository
     from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
@@ -1287,7 +1324,7 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
     task = await workers.create("alice", request_id="worker", objective="Review", parent_thread_id="parent", wakeup_state={"thread_incarnation": thread["incarnation"]})
     task_id = task["id"]
     assignment, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
-    paused = change in ("answer", "cancel")
+    paused = change in ("answer", "rejected_answer", "cancel")
     status = "waiting_for_input" if paused else "success"
     await runs.create_thread_operation_atomic("worker", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + execution["id"])
     assert await runs.update_status("worker", status)
@@ -1301,8 +1338,10 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
         elif change == "replace_parent":
             await threads.delete("parent", user_id="alice")
             await threads.create("parent", user_id="alice")
-        elif change == "answer":
-            await workers.resume("alice", task_id, key="answer", value="Yes")
+        elif change in ("answer", "rejected_answer"):
+            _, reply, _ = await workers.resume("alice", task_id, key="answer", value="Yes")
+            if change == "answer":
+                await runs.create_thread_operation_atomic("reply", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + reply["id"])
         else:
             current = await workers.get("alice", task_id)
             await workers.request_cancel("alice", task_id, expected_revision=current["revision"])
@@ -1311,6 +1350,13 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
         assert stored["status"] == pending.status == "interrupted"
         assert await manager.persist_current_status(pending.run_id)
         assert not pending.ownership_lost
+        if change == "rejected_answer":
+            assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+            assert await workers.abort_unadmitted_resume("alice", task_id, reply["id"])
+            assert await workers.reconcile_wakeup("alice", task_id, event_key) == 1
+            metadata = {DEERFLOW_ORIGIN_KEY: make_origin("coordination_wakeup"), WAKEUP_PARENT_RUN_METADATA: pending.run_id}
+            retry = await manager.create_or_reject("parent", user_id="alice", metadata=metadata, idempotency_key=wakeup_run_key(task_id, event_key, 1))
+            assert await manager.try_start(retry.run_id) == RunStartOutcome.started
         assert await workers.wakeup_page("") == []
         assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
         assert await runs.start_run(pending.run_id) is False

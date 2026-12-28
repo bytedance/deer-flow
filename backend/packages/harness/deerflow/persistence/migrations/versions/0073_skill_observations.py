@@ -4,8 +4,8 @@ import sqlalchemy as sa
 
 from deerflow.persistence.migrations._helpers import safe_add_column, safe_drop_column
 
-revision = "0071_skill_observations"
-down_revision = "0070_group_shared_agents"
+revision = "0073_skill_observations"
+down_revision = "0072_scheduled_cron_cursor"
 branch_labels = None
 depends_on = None
 

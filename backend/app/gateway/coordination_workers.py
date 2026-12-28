@@ -474,7 +474,7 @@ class CoordinationWorkers:
 
         event = await self.repo.wakeup_event(owner, task_id, event_key)
         if event is None:
-            await self.repo.suppress_wakeup(owner, task_id, event_key, attempt)
+            # A resume can still roll back. Only reconciliation retires stale events under the tree lock.
             return
         task = await self.repo.get(owner, task_id)
         waiting_for_input = event["event"] == "waiting_for_input"
@@ -545,7 +545,9 @@ class CoordinationWorkers:
                     # Recovery keeps an accepted reply across a temporary delete reservation or grant
                     # rotation. Direct rejections and stale replies roll back for an explicit retry.
                     if not (recovering and (str(exc) == PARENT_DELETING or await self._refresh_rotated_authority(owner, task_id, grant_id) is not None)):
-                        if not await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                        if await self.repo.abort_unadmitted_resume(owner, task_id, execution["id"]):
+                            self._recovery_wakeup.set()
+                        else:
                             logger.warning(
                                 "Declined rollback of unadmitted resume execution %s for task %s after %s rejection",
                                 execution["id"],
@@ -615,15 +617,14 @@ class CoordinationWorkers:
             artifacts = []
             result_text = None
             status = run.status
-            restart = run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
+            orphaned = run.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+            restart = run.stop_reason == WORKER_SHUTDOWN or (orphaned and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
             # Only clarification replies carry messages as well as a resume key.
             answering = execution["resume_key"] is not None and "messages" in execution["frozen_input"]
             if "expected_revision" in execution["frozen_input"]:
                 if not restart and status == "error" and run.error in (GRANT_REVOKED_ERROR, COORDINATOR_GRANT_STALE_ERROR):
                     await self.authority(owner, task_id)
                     restart = True
-                if restart and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
-                    continue
             elif restart or (answering and status == "error"):
                 state = await runs.coordination_recovery_checkpoint(thread_id=thread, run_id=run.run_id)
                 if state and state.get("checkpoint_id"):
@@ -653,13 +654,15 @@ class CoordinationWorkers:
                     else:
                         status = "delivery_failed"
                         result_text = str(exc)[:2000]
+            if restart and status not in WAITING_EXECUTIONS and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
+                continue
             if status == "success" and run.stop_reason:
                 status = "stopped"
             if status == WAITING_FOR_CLARIFICATION:
                 logger.info("Pausing worker inbox for task %s; thread has an unanswered question", task_id)
             if status not in ("success", *WAITING_EXECUTIONS) and result_text is None:
                 result_text = (run.error or (f"Stopped: {run.stop_reason}" if run.stop_reason else f"Worker run ended with status: {status}"))[:2000]
-            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text):
+            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text, orphaned=orphaned):
                 return  # The Coordinator's children are still running.
             self._recovery_wakeup.set()
 

@@ -400,7 +400,7 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
     user = await get_optional_user_from_request(request)
     if user is None:
         raise _authentication_required()
-    existing = await repo.get(task_id, user_id=str(user.id))
+    existing = await repo.get(task_id, user_id=str(user.id), for_schedule_change=True)
     if existing is None:
         raise _task_not_found()
     await _ensure_task_mutable(existing, repo)
@@ -487,7 +487,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
     user = await get_optional_user_from_request(request)
     if user is None:
         raise _authentication_required()
-    existing = await repo.get(task_id, user_id=str(user.id))
+    existing = await repo.get(task_id, user_id=str(user.id), for_schedule_change=True)
     if existing is None:
         raise _task_not_found()
     await _ensure_task_mutable(existing, repo)
