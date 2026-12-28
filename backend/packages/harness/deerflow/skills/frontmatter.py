@@ -17,6 +17,7 @@ ALLOWED_FRONTMATTER_PROPERTIES = {
     "description",
     "license",
     "allowed-tools",
+    "tool-policy",
     "argument-hint",
     "required-secrets",
     "secrets-autonomous",

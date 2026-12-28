@@ -1242,6 +1242,7 @@ def test_build_middlewares_passes_run_model_name_to_summarization(monkeypatch):
 def test_build_middlewares_orders_skill_activation_before_durable_context(monkeypatch):
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
+    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
 
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
@@ -1256,7 +1257,8 @@ def test_build_middlewares_orders_skill_activation_before_durable_context(monkey
 
     activation_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, SkillActivationMiddleware))
     durable_idx = next(i for i, middleware in enumerate(middlewares) if isinstance(middleware, DurableContextMiddleware))
-    assert durable_idx == activation_idx + 1
+    assert isinstance(middlewares[activation_idx + 1], SkillToolPolicyMiddleware)
+    assert durable_idx == activation_idx + 2
 
 
 def test_build_middlewares_places_mcp_routing_before_deferred_filter(monkeypatch):

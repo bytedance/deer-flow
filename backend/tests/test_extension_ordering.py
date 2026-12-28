@@ -113,6 +113,15 @@ def test_core_constraints_are_declared():
     for policy in (GuardrailMiddleware, SandboxAuditMiddleware, ReadBeforeWriteMiddleware, ToolProgressMiddleware):
         assert (ArtifactResolutionMiddleware, policy) in pairs
     assert (ToolReceiptMiddleware, ArtifactResolutionMiddleware) in pairs
+
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
+    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
+    from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
+
+    for outer in (ToolReceiptMiddleware, SkillActivationMiddleware, DeferredToolPromotionAuditMiddleware):
+        assert (outer, SkillToolPolicyMiddleware) in pairs
+    assert (SkillToolPolicyMiddleware, DeferredToolFilterMiddleware) in pairs
     for inner_guard in (
         TokenBudgetMiddleware,
         CompletedSubagentUsageMiddleware,

@@ -2819,9 +2819,9 @@ Custom agents can restrict which skills they discover and activate by defining a
 - **`[]` (empty list)**: Disables all skills for this specific agent.
 - **`["skill-name"]`**: Makes only the explicitly specified skills available.
 
-This field is a discovery and activation allowlist; a listed skill's `allowed-tools` frontmatter is compatibility metadata only and never filters the agent's tools. Use `tool_groups` to define the agent's baseline tools.
+This field is a discovery and activation allowlist; a listed skill's `allowed-tools` frontmatter is compatibility metadata and does not filter the agent's tools, unless the skill sets `tool-policy: strict` and the user [activates it with a slash command](../../docs/guide/skills-and-tools.md). Use `tool_groups` to define the agent's baseline tools.
 
-The same semantics apply to `subagents.agents.<name>.skills` and `subagents.custom_agents.<name>.skills`: omitted or `null` exposes all enabled skills, `[]` exposes none, and a list limits discovery and activation. A skill's `allowed-tools` declaration never removes baseline tools; it is compatibility metadata for other agent frameworks.
+The same semantics apply to `subagents.agents.<name>.skills` and `subagents.custom_agents.<name>.skills`: omitted or `null` exposes all enabled skills, `[]` exposes none, and a list limits discovery and activation. Listing a skill here never removes baseline tools.
 
 `LocalSandboxProvider` applies this view through the workspace file tools and
 managed virtual path mappings. Use AIO, provisioner or E2B for workflows that

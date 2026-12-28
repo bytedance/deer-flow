@@ -264,6 +264,26 @@ def test_shared_skill_parser_accepts_bom_prefixed_frontmatter(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize(
+    ("declaration", "valid"),
+    [
+        ("allowed-tools: [bash]\ntool-policy: strict", True),
+        ("allowed-tools: Bash Read\ntool-policy: strict", True),
+        ("tool-policy: advisory", True),
+        ("tool-policy: strict", False),
+        ("allowed-tools: [bash]\ntool-policy: [strict]", False),
+        ("allowed-tools: Bash(git *)\ntool-policy: strict", False),
+    ],
+)
+def test_validate_skill_tool_policy_matches_runtime(tmp_path: Path, declaration: str, valid: bool) -> None:
+    from deerflow.skills.validation import _validate_skill_frontmatter
+
+    (tmp_path / "SKILL.md").write_text(f"---\nname: demo-skill\ndescription: Handles tools.\n{declaration}\n---\n\n# Demo\n", encoding="utf-8")
+
+    assert _load_validator().validate_skill(tmp_path)[0] is valid
+    assert _validate_skill_frontmatter(tmp_path)[0] is valid
+
+
+@pytest.mark.parametrize(
     ("allowed_tools", "message"),
     [
         ("[Read, 42]", "allowed-tools must contain only strings"),

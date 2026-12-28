@@ -102,6 +102,22 @@ class TestValidateSkillFrontmatter:
         assert msg == "Skill is valid!"
         assert name == "my-skill"
 
+    @pytest.mark.parametrize(
+        ("declaration", "valid"),
+        [
+            ("allowed-tools: [bash]\ntool-policy: strict", True),
+            ("tool-policy: advisory", True),
+            ("tool-policy: strict", False),
+            ("allowed-tools: [bash]\ntool-policy: enforced", False),
+            ("allowed-tools: Bash(git *)\ntool-policy: strict", False),
+        ],
+    )
+    def test_tool_policy_matches_the_loader(self, tmp_path, declaration, valid):
+        skill_dir = _write_skill(tmp_path, f"---\nname: my-skill\ndescription: A skill\n{declaration}\n---\n\nBody\n")
+        accepted, msg, _ = _validate_skill_frontmatter(skill_dir)
+        assert accepted is valid
+        assert valid or "tool-policy" in msg
+
     def test_rejects_allowed_tools_non_string_entry(self, tmp_path):
         skill_dir = _write_skill(
             tmp_path,

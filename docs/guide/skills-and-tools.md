@@ -370,7 +370,29 @@ The **data-analysis** skill preserves each CSV file or Excel sheet when names co
 
 After an answer loads skills, its toolbar includes **Skills used**. Hover over or click the icon to see the skills and their sources; hovering a skill name underlines it. Select a skill to inspect its `SKILL.md` in the resizable side panel (a drawer on mobile). The view uses snapshots captured during successful configured read-tool loads or explicit slash activation, so later edits or removal of a skill do not rewrite its history. Repeated loads appear once per run, in first-load order. Range reads and bounded snapshots are labeled as partial; older conversations without captured evidence do not show this menu. Copy returns the captured Markdown, including YAML frontmatter. Package-relative links and images remain readable references rather than navigating away from the conversation. Skill loads performed through other tools, such as shell commands, are not inferred from answer text.
 
-A skill's `allowed-tools` frontmatter is compatibility metadata carried for interop with other agent frameworks: DeerFlow parses, validates, exports, and describes it, but it never filters model-visible tool schemas, refuses tool calls, or rewrites tool-search promotions. Merely enabling, advertising, or listing a skill in a custom agent or subagent `skills` allowlist never changes an agent's toolset either. Real tool authority lives in Agent configuration and authorization: assembly-time provider filtering, runtime Guardrail enforcement, guardrail allowlists, and the deferred-promotion catalog own the permission ceiling. Skill visibility and activation remain independently enforced: slash activation honors disabled skills and custom-agent whitelists, and the `skill:activate` authorization decision still gates both explicit slash activation and autonomous `SKILL.md` loads.
+By default, a skill's `allowed-tools` frontmatter is compatibility metadata carried for interop with other agent frameworks: DeerFlow parses, validates, exports, and describes it, but it never filters model-visible tool schemas, refuses tool calls, or rewrites tool-search promotions. Merely enabling, advertising, or listing a skill in a custom agent or subagent `skills` allowlist never changes an agent's toolset either. Real tool authority lives in Agent configuration and authorization: assembly-time provider filtering, runtime Guardrail enforcement, guardrail allowlists, and the deferred-promotion catalog own the permission ceiling. Skill visibility and activation remain independently enforced: slash activation honors disabled skills and custom-agent whitelists, and the `skill:activate` authorization decision still gates both explicit slash activation and autonomous `SKILL.md` loads.
+
+A multi-step workflow skill can opt in to enforcement with `tool-policy: strict`:
+
+```yaml
+---
+name: publish-report
+description: Render a report, upload it and publish it after approval
+allowed-tools: [read_file, bash, reports_upload, reports_publish]
+tool-policy: strict
+---
+```
+
+When a user explicitly activates this skill with `/publish-report` or the skill picker, the turn is limited to the listed tools. DeerFlow offers the model only those schemas, `tool_search` returns and promotes only listed MCP tools, and any other call is refused before it runs with a structured `skill_policy.tool_not_allowed` error that names the allowed tools. The rules are:
+
+- **The list only narrows.** A listed tool still has to be configured for the agent and pass authorization. List `read_file` if the skill loads supporting files.
+- **Three host tools stay available without being listed:** `ask_clarification`, `tool_search` and `write_todos`. They let the workflow ask the user, find a listed MCP tool and complete a plan.
+- **The policy lasts for the activated turn.** It covers every model and tool call of the run, including messages that the user sends while the run is active and a run that resumes after a tool approval. The next user message without the slash command gets the full tool set back.
+- **Several activated skills combine their strict lists.** Skills without a strict policy add nothing to the result.
+- **Only explicit activation applies the policy.** A skill that the model loads by reading `SKILL.md` stays advisory.
+- **A listed tool keeps its full power.** Arguments are not inspected, so listing `bash` allows any command, and listing `task` lets a subagent work with its own tools. Leave both out when the workflow must not reach other systems.
+
+`tool-policy` accepts `advisory` (the default) and `strict`. A strict skill needs an `allowed-tools` list of plain tool names. Installation, review and loading reject a strict skill without a list or with a scoped entry such as `Bash(git *)`, because DeerFlow cannot enforce it as written.
 
 When you install `.skill` archives through the Gateway, DeerFlow accepts standard space-separated `allowed-tools`, optional frontmatter metadata, and the Claude-compatible `argument-hint` field instead of rejecting otherwise valid external skills. YAML lists remain supported for `allowed-tools` and preserve exact runtime names. Exact portable spellings such as `WebFetch`, `WebSearch`, `Glob`, `Grep`, and `Read` map to DeerFlow's `web_fetch`, `web_search`, `glob`, `grep`, and `read_file` tools; lowercase or otherwise unknown scalar names remain unchanged so custom and MCP tools keep their exact runtime spelling. Parenthesized entries such as `Bash(tvly *)` are tokenized as one literal entry, including spaces, quoted text, and escaped parentheses; such scoped declarations remain literal compatibility metadata and do not authorize or restrict commands — DeerFlow's Agent configuration and authorization, not tool arguments, decide what may run.
 

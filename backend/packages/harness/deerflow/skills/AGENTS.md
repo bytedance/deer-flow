@@ -34,9 +34,12 @@ their credentials and enabled state stay per user.
   `agents/lead_agent/prompt.py` are the only skill state that can differ between
   Gateway processes that share a home volume. Every mutation route resets them
   through the shared reset.
-- **`allowed-tools` is compatibility metadata.** It is parsed, validated and
-  exported for other agent frameworks. It does not filter tools, refuse calls or
-  narrow a subagent. Tool authority lives in the Agent configuration.
+- **`allowed-tools` is compatibility metadata unless the skill opts in.** It never
+  grants a tool; tool authority lives in the Agent configuration. With
+  `tool-policy: strict`, explicit slash activation limits that turn to the list.
+  A model-side `SKILL.md` read never narrows tools, because an output skill would
+  then hide the tools that read its input. A policy that cannot be enforced as
+  written does not load.
 - **Enrolled owners need the mutation runtime.** A standalone SDK or storage
   process has no publication runtime, so it refuses reads and writes for an owner
   that is enrolled in skill evolution. Check enrollment on each access; a cached

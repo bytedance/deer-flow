@@ -741,25 +741,29 @@ def build_subagent_runtime_middlewares(
 
     # Enabled/configured skills are discoverable metadata, not authority over
     # the tool set. Slash activation or a completed SKILL.md read loads the
-    # skill body (and binds its required-secrets) without narrowing tools;
+    # skill body (and binds its required-secrets). Only slash activation of a
+    # `tool-policy: strict` skill narrows tools, and no skill widens them:
     # agent assembly/execution authorization owns the permission ceiling.
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
 
     slash_source_owner_token = secrets.token_urlsafe(24)
-    middlewares.append(
-        SkillActivationMiddleware(
-            available_skills=available_skills,
-            app_config=app_config,
-            user_id=user_id,
-            slash_source_owner_token=slash_source_owner_token,
-            skill_authorization=skill_authorization,
-            skill_storage=skill_storage,
-        )
+    skill_activation_middleware = SkillActivationMiddleware(
+        available_skills=available_skills,
+        app_config=app_config,
+        user_id=user_id,
+        slash_source_owner_token=slash_source_owner_token,
+        skill_authorization=skill_authorization,
+        skill_storage=skill_storage,
     )
+    middlewares.append(skill_activation_middleware)
     if deferred_setup is not None and deferred_setup.deferred_names:
         from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
 
         middlewares.append(DeferredToolPromotionAuditMiddleware(deferred_setup.deferred_names, deferred_setup.catalog_hash))
+
+    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
+
+    middlewares.append(SkillToolPolicyMiddleware(skill_activation_middleware))
 
     if model_name is None and app_config.models:
         model_name = app_config.models[0].name

@@ -10,7 +10,7 @@ from typing import Any
 
 from deerflow.skills.frontmatter import ALLOWED_FRONTMATTER_PROPERTIES, split_skill_markdown
 from deerflow.skills.package_paths import is_eval_fixture_skill_md
-from deerflow.skills.parser import parse_allowed_tools, parse_required_secrets
+from deerflow.skills.parser import parse_allowed_tools, parse_required_secrets, parse_tool_policy
 from deerflow.skills.review.digest import compute_package_digest
 from deerflow.skills.review.eval_schema import analyze_eval_manifests
 from deerflow.skills.review.models import (
@@ -233,7 +233,7 @@ def _analyze_skill_md(content: str, *, profile: ProfileName, findings: list[dict
         )
 
     try:
-        parse_allowed_tools(metadata.get("allowed-tools"), Path("SKILL.md"))
+        allowed_tools = parse_allowed_tools(metadata.get("allowed-tools"), Path("SKILL.md"))
     except ValueError as exc:
         findings.append(
             make_finding(
@@ -244,6 +244,19 @@ def _analyze_skill_md(content: str, *, profile: ProfileName, findings: list[dict
                 remediation="Declare allowed-tools as a space-separated string or YAML list of non-empty strings.",
             )
         )
+    else:
+        try:
+            parse_tool_policy(metadata.get("tool-policy"), allowed_tools, Path("SKILL.md"))
+        except ValueError as exc:
+            findings.append(
+                make_finding(
+                    "structure.invalid-tool-policy",
+                    severity="error",
+                    path="SKILL.md",
+                    message=str(exc),
+                    remediation="Use advisory or strict. A strict policy needs an allowed-tools list of plain tool names.",
+                )
+            )
 
     required_secrets = metadata.get("required-secrets")
     try:

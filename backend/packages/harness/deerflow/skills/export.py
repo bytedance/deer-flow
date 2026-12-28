@@ -332,7 +332,7 @@ def _manifest(name, entries, blockers, warnings, snapshot, budget):
                                 warnings.append(_issue("skill_export_invalid_declaration", "A malformed required-secrets declaration was omitted; inspect SKILL.md.", "SKILL.md"))
                         else:
                             warnings.append(_issue("skill_export_invalid_declaration", "A malformed required-secrets declaration was omitted; inspect SKILL.md.", "SKILL.md"))
-                if any(key in metadata for key in ("required-secrets", "secrets-autonomous", "allowed-tools")):
+                if any(key in metadata for key in ("required-secrets", "secrets-autonomous", "allowed-tools", "tool-policy")):
                     warnings.append(_issue("skill_export_platform_declarations", "Declared tools and secrets require configuration in the target environment.", "SKILL.md"))
         except _UnsupportedFrontmatter as error:
             blockers.append(_issue(error.code, str(error), "SKILL.md"))

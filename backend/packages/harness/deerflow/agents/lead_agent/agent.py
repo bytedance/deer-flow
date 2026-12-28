@@ -614,16 +614,15 @@ def build_middlewares(
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
 
     slash_source_owner_token = secrets.token_urlsafe(24)
-    middlewares.append(
-        SkillActivationMiddleware(
-            available_skills=available_skills,
-            app_config=resolved_app_config,
-            user_id=user_id,
-            slash_source_owner_token=slash_source_owner_token,
-            skill_authorization=skill_authorization,
-            skill_storage=skill_storage,
-        )
+    skill_activation_middleware = SkillActivationMiddleware(
+        available_skills=available_skills,
+        app_config=resolved_app_config,
+        user_id=user_id,
+        slash_source_owner_token=slash_source_owner_token,
+        skill_authorization=skill_authorization,
+        skill_storage=skill_storage,
     )
+    middlewares.append(skill_activation_middleware)
 
     # Observe the final tool_search Command after every inner result
     # transformer has run. Tool wrappers are first-in-list outermost, so this
@@ -632,6 +631,11 @@ def build_middlewares(
         from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
 
         middlewares.append(DeferredToolPromotionAuditMiddleware(deferred_setup.deferred_names, deferred_setup.catalog_hash))
+
+    # Enforce `allowed-tools` for a slash-activated `tool-policy: strict` skill.
+    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
+
+    middlewares.append(SkillToolPolicyMiddleware(skill_activation_middleware))
 
     # Capture completed task delegations and loaded skill files before
     # summarization can compact them, then inject durable context channels
@@ -733,8 +737,8 @@ def build_middlewares(
 
     # Hide deferred tool schemas from model binding until tool_search promotes them.
     # The lead deferred set + catalog hash come from the full build-time MCP
-    # catalog. Skill `allowed-tools` is compatibility metadata only; agent
-    # assembly/execution authorization owns the permission ceiling.
+    # catalog. Agent assembly/execution authorization owns the permission
+    # ceiling; a strict skill narrows it per turn in SkillToolPolicyMiddleware.
     if deferred_setup is not None and deferred_setup.deferred_names:
         from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
 

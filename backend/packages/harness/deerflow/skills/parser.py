@@ -8,7 +8,7 @@ from deerflow.utils.host_paths import extended_length_path
 
 from .diagnostics import SkillLoadDiagnostic, yaml_load_diagnostic
 from .frontmatter import _FRONTMATTER_RE, load_skill_frontmatter
-from .types import SKILL_MD_FILE, SecretRequirement, Skill, SkillCategory
+from .types import SKILL_MD_FILE, SecretRequirement, Skill, SkillCategory, SkillToolPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +136,28 @@ def parse_allowed_tools(raw: object, skill_file: Path) -> tuple[str, ...] | None
             raise ValueError(f"allowed-tools in {skill_file} cannot contain empty tool names")
         allowed_tools.append(_normalize_unscoped_allowed_tool(tool_name) if normalize_tools else tool_name)
     return tuple(allowed_tools)
+
+
+def parse_tool_policy(raw: object, allowed_tools: tuple[str, ...] | None, skill_file: Path) -> SkillToolPolicy:
+    """Parse the optional ``tool-policy`` frontmatter field (issue #9127).
+
+    Omitted means ``advisory``. ``strict`` turns ``allowed-tools`` into an
+    enforced allowlist, so a declaration that could not be enforced as written
+    raises ValueError instead of degrading to a weaker or a broken policy: a
+    missing list, or a command-scoped entry such as ``Bash(git *)``, whose
+    arguments DeerFlow does not inspect.
+    """
+    if raw is None:
+        return SkillToolPolicy.ADVISORY
+    if not isinstance(raw, str) or raw not in tuple(SkillToolPolicy):
+        raise ValueError(f"tool-policy in {skill_file} must be 'advisory' or 'strict'")
+    policy = SkillToolPolicy(raw)
+    if policy is SkillToolPolicy.STRICT:
+        if allowed_tools is None:
+            raise ValueError(f"tool-policy: strict in {skill_file} requires allowed-tools")
+        if any(re.search(r"[\s()]", tool_name) for tool_name in allowed_tools):
+            raise ValueError(f"tool-policy: strict in {skill_file} requires plain tool names in allowed-tools; scoped patterns cannot be enforced")
+    return policy
 
 
 def parse_required_secrets(raw: object, skill_file: Path) -> tuple[SecretRequirement, ...]:
@@ -275,6 +297,12 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
             return None
 
         try:
+            tool_policy = parse_tool_policy(metadata.get("tool-policy"), allowed_tools, skill_file)
+        except ValueError as exc:
+            logger.error("Invalid tool-policy in %s: %s", skill_file, exc)
+            return None
+
+        try:
             required_secrets = parse_required_secrets(metadata.get("required-secrets"), skill_file)
         except ValueError as exc:
             logger.error("Invalid required-secrets in %s: %s", skill_file, exc)
@@ -294,6 +322,7 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
             enabled=True,  # Actual state comes from the extensions config file.
             required_secrets=required_secrets,
             secrets_autonomous=secrets_autonomous,
+            tool_policy=tool_policy,
         )
 
     except Exception:
