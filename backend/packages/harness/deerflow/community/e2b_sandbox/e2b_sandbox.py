@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 # as the working directory.
 DEFAULT_E2B_HOME_DIR = "/home/user"
 
+# read_file holds the whole file in the Gateway, as the other providers do.
+_MAX_READ_FILE_SIZE = _MAX_DOWNLOAD_SIZE
+
 _E2B_NOT_FOUND_SIGNATURES = (
     "sandbox was not found",
     "sandbox not found",
@@ -272,9 +275,10 @@ class E2BSandbox(Sandbox):
         try:
             # Read bytes: the text format returns httpx's r.text, which decodes
             # with errors="replace", and str_replace would write U+FFFD back.
-            # format="bytes" returns a bytearray, hence the explicit decode.
-            content = self._client.files.read(resolved, format="bytes")
-            text = content.decode("utf-8") if isinstance(content, (bytes, bytearray)) else content or ""
+            # Stream them: format="bytes" buffers the whole response, so a huge
+            # sparse file filled Gateway memory before any size check ran.
+            stream = self._client.files.read(resolved, format="stream")
+            text = read_download_stream(stream, _MAX_READ_FILE_SIZE, path).decode("utf-8")
             if start_line is None and end_line is None:
                 return text
             lines = split_file_lines(text)
@@ -289,6 +293,15 @@ class E2BSandbox(Sandbox):
             # an "Error: ..." string, so re-raise it for the binary-file hint.
             raise
         except Exception as e:
+            if isinstance(e, OSError) and e.errno == errno.EFBIG:
+                # Raise like the other providers: the hint tells the agent how
+                # to read part of the file, and the raised error makes the
+                # read-before-write gate block writes to a file it never saw.
+                raise OSError(
+                    errno.EFBIG,
+                    f"File is larger than {_MAX_READ_FILE_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",
+                    path,
+                ) from None
             logger.error("Failed to read file %s in e2b sandbox: %s", resolved, e)
             return ReadFailureText(f"Error: {e}")
 

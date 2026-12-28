@@ -42,18 +42,21 @@ def _remote_sandbox(name: str, monkeypatch: pytest.MonkeyPatch, remote_files: di
     if name == "e2b":
         from deerflow.community.e2b_sandbox.e2b_sandbox import E2BSandbox
 
-        # read_file asks for format="bytes"; returning a str would not exercise
+        # read_file streams format="stream"; byte chunks, not a str, exercise
         # the adapter's strict decode.
-        return E2BSandbox("line-contract", SimpleNamespace(files=SimpleNamespace(read=lambda path, **_kwargs: read_bytes(path))))
+        return E2BSandbox("line-contract", SimpleNamespace(files=SimpleNamespace(read=lambda path, **_kwargs: iter([read_bytes(path)]))))
     if name == "boxlite":
         from deerflow.community.boxlite.box import BoxliteBox
 
         sandbox = BoxliteBox("line-contract", SimpleNamespace(), run=None)
-        monkeypatch.setattr(
-            sandbox,
-            "_exec",
-            lambda *argv: SimpleNamespace(exit_code=0, stdout=base64.b64encode(read_bytes(argv[-1])).decode("ascii"), stderr=""),
-        )
+
+        def boxlite_read(*argv, **_kwargs):
+            # The bounded read script names the path and ends with its status.
+            (path,) = [path for path in remote_files if path in argv[-1]]
+            payload = read_bytes(path) + b"\n__DF_READ_STATUS__:0\n"
+            return SimpleNamespace(exit_code=0, stdout=base64.b64encode(payload).decode("ascii"), stderr="")
+
+        monkeypatch.setattr(sandbox, "_exec", boxlite_read)
         return sandbox
     if name == "tenki":
         from deerflow.community.tenki.sandbox import TenkiSandbox

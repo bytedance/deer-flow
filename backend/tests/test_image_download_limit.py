@@ -152,7 +152,7 @@ def test_boxlite_bounds_actual_shell_read(tmp_path, size):
     box = object.__new__(BoxliteBox)
     outputs = []
 
-    def run(script):
+    def run(script, env=None, timeout=None):
         script = script.replace(shlex.quote(PATH), shlex.quote(image.as_posix()))
         if os.name == "nt":
             script = "export PATH=/usr/bin:/bin\n" + script
