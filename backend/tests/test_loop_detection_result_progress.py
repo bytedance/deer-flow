@@ -11,10 +11,13 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.messages.content import create_text_block
 from langchain_core.tools import tool
 from pydantic import PrivateAttr
+from support.str_replace import TEST_PATH, edit_agent
+from support.str_replace import batch_file as batch_file
 
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY, ReadBeforeWriteMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
 from deerflow.agents.thread_state import ThreadState
 
@@ -44,6 +47,144 @@ async def _invoke(graph, async_mode, context, **extra_state):
 
 def _warnings(model):
     return [message for messages in model._requests for message in messages if isinstance(message, HumanMessage) and message.name == "loop_warning"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("has_matches", [True, False], ids=["next-match", "missing-anchor"])
+async def test_repeated_first_match_edits(batch_file, async_mode, has_matches):
+    target, _, writes, state = batch_file
+    target.write_bytes(b"status\n" + (b"pending\n" if has_matches else b"done\n") * 6)
+    # Re-read an unchanged header before each successful edit. A failed
+    # lookup leaves the original read valid for the next attempt.
+    responses = []
+    for index in range(6):
+        if has_matches or index == 0:
+            responses.append(AIMessage(content="", tool_calls=[_call("read_file", {"path": TEST_PATH, "end_line": 1})]))
+        args = {"path": TEST_PATH, "old_str": "pending", "new_str": "done"}
+        if not has_matches:
+            args["description"] = f"Update status (attempt {index})"
+        responses.append(AIMessage(content="", tool_calls=[_call("str_replace", args)]))
+    model = _ScriptedModel(responses=[*responses, AIMessage(content="Done.")])
+    graph = edit_agent(model, ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware())
+    context = {"thread_id": "batch-test", "run_id": "status"}
+
+    result = await _invoke(graph, async_mode, context, **state)
+
+    edits = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace"]
+    if has_matches:
+        assert writes.call_count == len(edits) == 6
+        assert all(edit.status == "success" for edit in edits)
+        assert context.get("stop_reason") is None
+        assert not _warnings(model)
+    else:
+        assert len(edits) == 4
+        assert not writes.called
+        assert context["stop_reason"] == "loop_capped"
+        assert len(_warnings(model)) == 1
+    assert target.read_bytes() == b"status\n" + b"done\n" * 6
+
+
+@pytest.mark.asyncio
+async def test_corrected_description_can_run_after_validation_errors(batch_file):
+    target, _, writes, state = batch_file
+    target.write_bytes(b"pending")
+    args = {"path": TEST_PATH, "old_str": "pending", "new_str": "done"}
+    calls = [_call("read_file", {"path": TEST_PATH})]
+    calls.extend(_call("str_replace", {**args, "description": None}) for _ in range(4))
+    calls.append(_call("str_replace", {**args, "description": "Update status"}))
+    model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+    graph = edit_agent(model, ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware())
+    context = {"thread_id": "batch-test", "run_id": "corrected-description"}
+
+    result = await _invoke(graph, True, context, **state)
+
+    edits = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace"]
+    assert [m.status for m in edits] == ["error"] * 4 + ["success"]
+    assert context.get("stop_reason") is None
+    assert writes.call_count == 1
+    assert target.read_bytes() == b"done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["target", "other", "noop"])
+async def test_edit_retries_after_an_intervening_write(batch_file, change):
+    target, _, writes, state = batch_file
+    target.write_bytes(b"draft")
+    target.with_name("other.txt").write_bytes(b"draft")
+    path = TEST_PATH.replace("test.txt", "other.txt") if change == "other" else TEST_PATH
+    read = _call("read_file", {"path": TEST_PATH})
+    edit = _call("str_replace", {"path": TEST_PATH, "old_str": "pending", "new_str": "done"})
+    prepare = _call("str_replace", {"path": path, "old_str": "draft", "new_str": "draft" if change == "noop" else "pending"})
+    # A real change can make the fifth attempt succeed. A no-op or a write
+    # to another file between failures must preserve the original count.
+    if change == "target":
+        calls = [read, edit, edit, edit, edit, prepare, read, edit]
+    elif change == "noop":
+        calls = [read, edit, edit, prepare, read, edit, edit, edit]
+    else:
+        calls = [read, edit, edit, _call("read_file", {"path": path}), prepare, edit, edit, edit]
+    model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+    graph = edit_agent(model, ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware())
+    context = {"thread_id": "batch-test", "run_id": "intervening-write"}
+
+    await _invoke(graph, True, context, **state)
+
+    resumed = change == "target"
+    assert context.get("stop_reason") == (None if resumed else "loop_capped")
+    assert len(_warnings(model)) == 1
+    assert writes.call_count == (2 if resumed else 1)
+    assert target.read_bytes() == (b"done" if resumed else b"draft")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "args", "expected"),
+    [
+        ("write_file", {"append": True, "content": "!"}, b"pending\r\n!!!!"),
+        ("str_replace", {"old_str": "pending", "new_str": "pending!"}, b"pending!!!!\r\n"),
+        ("str_replace", {"old_str": "pending\r\n", "new_str": "pending\n!"}, b"pending\r\n!!!!"),
+    ],
+)
+async def test_growing_the_same_match_is_still_a_loop(batch_file, name, args, expected):
+    from deerflow.sandbox.tools import str_replace_tool, write_file_tool
+
+    target, _, writes, state = batch_file
+    target.write_bytes(b"pending\r\n")
+    responses = []
+    for index in range(6):
+        responses.append(AIMessage(content="", tool_calls=[_call("read_file", {"path": TEST_PATH})]))
+        responses.append(AIMessage(content="", tool_calls=[_call(name, {"path": TEST_PATH, **args, "description": f"Save {index}"})]))
+    model = _ScriptedModel(responses=[*responses, AIMessage(content="Done.")])
+    writer = write_file_tool if name == "write_file" else str_replace_tool
+    graph = edit_agent(model, ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware(), replacement=writer)
+    context = {"thread_id": "batch-test", "run_id": "growing"}
+
+    await _invoke(graph, True, context, **state)
+
+    assert context.get("stop_reason") == "loop_capped"
+    assert len(_warnings(model)) == 1
+    assert writes.call_count == 4
+    assert target.read_bytes() == expected
+
+
+@pytest.mark.asyncio
+async def test_revisiting_an_edit_version_keeps_its_repetition_count(batch_file):
+    target, _, writes, state = batch_file
+    target.write_bytes(b"red")
+    responses = []
+    for old, new in [("red", "blue"), ("blue", "red")] * 5:
+        responses.append(AIMessage(content="", tool_calls=[_call("read_file", {"path": TEST_PATH})]))
+        responses.append(AIMessage(content="", tool_calls=[_call("str_replace", {"path": TEST_PATH, "old_str": old, "new_str": new})]))
+    model = _ScriptedModel(responses=[*responses, AIMessage(content="Done.")])
+    graph = edit_agent(model, ReadBeforeWriteMiddleware(), LoopDetectionMiddleware())
+    context = {"thread_id": "batch-test", "run_id": "oscillating"}
+
+    await _invoke(graph, True, context, **state)
+
+    assert context.get("stop_reason") == "loop_capped"
+    assert writes.call_count == 8
+    assert target.read_bytes() == b"red"
 
 
 @pytest.mark.asyncio
@@ -397,6 +538,45 @@ async def test_noop_writes_still_hit_the_loop_limit(tmp_path):
 
 def _runtime():
     return SimpleNamespace(context={"thread_id": "history", "run_id": "history"})
+
+
+@pytest.mark.parametrize("change", ["target", "unchanged", "unrelated", "mismatched", "conflicting", "missing", "failed", "malformed", "same-batch-write"])
+def test_only_a_confirmed_new_target_version_allows_an_edit_retry(change):
+    loop = LoopDetectionMiddleware()
+    messages = [AIMessage(id="initial", content="", tool_calls=[_call("read_file", {"path": "/report"})])]
+    loop.after_model({"messages": messages}, _runtime())
+    original = {"path": "/report", "hash": "a" * 64}
+    messages.append(ToolMessage(content="header", tool_call_id="call_0", additional_kwargs={READ_MARK_KEY: original}))
+    edit = _call("str_replace", {"path": "/report", "old_str": "pending", "new_str": "done"})
+    for index in range(4):
+        messages.append(AIMessage(id=f"attempt-{index}", content="", tool_calls=[edit]))
+        loop.after_model({"messages": messages}, _runtime())
+        messages.append(ToolMessage(content="Not found", status="error", tool_call_id="call_0"))
+
+    path = "/other" if change in {"unrelated", "mismatched"} else "/report"
+    calls = [_call("read_file", {"path": path})]
+    if change in {"conflicting", "missing"}:
+        calls.append(_call("read_file", {"path": path}, "call_1"))
+    if change == "same-batch-write":
+        calls.append(_call("write_file", {"path": path, "content": "draft"}, "call_1"))
+    messages.append(AIMessage(id="read", content="", tool_calls=calls))
+    loop.after_model({"messages": messages}, _runtime())
+    for index, call in enumerate(calls):
+        if index and change == "missing":
+            continue
+        if call["name"] == "write_file":
+            messages.append(ToolMessage(content="OK", tool_call_id=call["id"]))
+            continue
+        mark = {"path": "/report" if change == "mismatched" else path, "hash": str(index) * 64}
+        if change == "unchanged":
+            mark = original
+        if change == "malformed":
+            mark["hash"] = "invalid"
+        messages.append(ToolMessage(content="header", tool_call_id=call["id"], status="error" if change == "failed" else "success", additional_kwargs={READ_MARK_KEY: mark}))
+    messages.append(AIMessage(id="retry", content="", tool_calls=[edit]))
+    loop.after_model({"messages": messages}, _runtime())
+
+    assert loop.consume_stop_reason("history") == (None if change == "target" else "loop_capped")
 
 
 @pytest.mark.parametrize("metadata", [None, [], {"deerflow_tool_meta": ["error"]}, {READ_MARK_KEY: {"path": [], "hash": {}}}, {READ_MARK_KEY: {"path": "/report", "hash": "not-a-digest"}}])
