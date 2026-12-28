@@ -1346,7 +1346,7 @@ async def test_record_decision_reports_the_decision_that_is_in_effect(store):
     bridge = ApprovalRuntime(store, scope=SCOPE, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
     try:
         await store.create(pending())
-        assert await bridge.record_decision(_runtime_plan(), "approve") == "approve"
+        assert (await bridge.record_decision(_runtime_plan(), "approve")).decision == "approve"
         row = await store.get("request", scope=SCOPE)
         assert row["status"] == "consumed"
         assert row["decision"] == "approve"
@@ -1361,7 +1361,7 @@ async def test_record_decision_reports_the_settled_decision_when_a_write_loses_t
     try:
         await store.create(pending())
         await store.finish("request", scope=SCOPE, decision="approve")
-        assert await bridge.record_decision(_runtime_plan(), "reject") == "approve"
+        assert (await bridge.record_decision(_runtime_plan(), "reject")).decision == "approve"
         row = await store.get("request", scope=SCOPE)
         assert row["decision"] == "approve"
     finally:
@@ -1376,7 +1376,7 @@ async def test_record_decision_reports_the_settled_decision_after_a_human_answer
     try:
         await store.create(pending())
         await store.decide("request", answer, scope=SCOPE, fingerprint="fingerprint")
-        assert await bridge.record_decision(_runtime_plan(), "approve") == "approve"
+        assert (await bridge.record_decision(_runtime_plan(), "approve")).decision == "approve"
         row = await store.get("request", scope=SCOPE)
         assert row["response"] == answer
     finally:
@@ -1391,7 +1391,7 @@ async def test_a_recorded_human_answer_cannot_be_contradicted_by_a_terminal_writ
     try:
         await store.create(pending())
         await store.decide("request", answer, scope=SCOPE, fingerprint="fingerprint")
-        assert await bridge.record_decision(_runtime_plan(), "reject") == "approve"
+        assert (await bridge.record_decision(_runtime_plan(), "reject")).decision == "approve"
         row = await store.get("request", scope=SCOPE)
         # The contradicting write is refused, so the row keeps the answer.
         assert row["status"] == "decided"
@@ -1409,7 +1409,7 @@ async def test_an_audit_record_moves_from_pending_to_consumed(store):
     plan = _runtime_plan("audit-request")
     try:
         # No live row exists, so the runtime writes the audit record itself.
-        assert await bridge.record_decision(plan, "deny") == "deny"
+        assert (await bridge.record_decision(plan, "deny")).decision == "deny"
         row = await store.get("audit-request", scope=scope)
         assert row["kind"] == "audit"
         assert row["status"] == "consumed"
@@ -1447,7 +1447,7 @@ async def test_the_middleware_acts_on_the_decision_that_is_in_effect():
                 "incarnation": scope[2],
                 "run_id": "run",
                 "fingerprint": action["fingerprint"],
-                "kind": "audit",
+                "kind": "live",
                 "status": "consumed",
                 "decision": "approve_thread",
                 "payload": {},
@@ -1489,7 +1489,7 @@ async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
                 "incarnation": scope[2],
                 "run_id": "run",
                 "fingerprint": action["fingerprint"],
-                "kind": "audit",
+                "kind": "live",
                 "status": "consumed",
                 "decision": "edit",
                 "payload": {},
@@ -1503,5 +1503,80 @@ async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
         assert row["decision"] == "edit"
         # The tool did not run, so no arguments were used that nobody approved.
         assert calls == []
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_rejection_records_the_evidence_without_rejudging_an_answer():
+    """The replay evidence is kept, and a recorded answer is not rejudged.
+
+    A checkpoint replays an approval that was already answered. The replayed
+    rejection has to record that an earlier authorization may have taken
+    effect, and that evidence has to be added to the row rather than replace
+    what it holds. A row that carries a recorded human answer is settled by
+    that answer, so the replay cannot rewrite it.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        # A live row that a human already answered.
+        await store.create(pending())
+        answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
+        await store.decide("request", answer, scope=scope, fingerprint="fingerprint")
+
+        recorded = await bridge.record_decision(_runtime_plan(), "reject")
+        # The recorded answer is the decision in effect, not the reject.
+        assert recorded.decision == "approve"
+        row = await store.get("request", scope=scope)
+        assert row["response"] == answer
+        assert row["decision"] is None
+        assert row["status"] == "decided"
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_rejection_keeps_the_evidence_on_an_audit_row():
+    """An audit row carries the replay evidence without keeping a usable grant.
+
+    The audit row records an automatic outcome, so a replayed rejection may
+    settle it with a different decision. That is what stops the row from
+    carrying a usable thread grant. The evidence that an earlier
+    authorization happened is added to the row, not replaced.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    plan = _runtime_plan("audit-request")
+    try:
+        # The audit row is written by the runtime itself, and settles with an
+        # automatic approval.
+        recorded = await bridge.record_decision(plan, "approve")
+        assert recorded.decision == "approve"
+        assert recorded.prior_authorization is False
+        row = await store.get("audit-request", scope=scope)
+        assert row["kind"] == "audit"
+        assert row["decision"] == "approve"
+
+        # The checkpoint replays and the approval is rejected. The row records
+        # that an earlier authorization may have taken effect.
+        recorded = await bridge.record_decision(plan, "reject")
+        assert recorded.prior_authorization is True
+        row = await store.get("audit-request", scope=scope)
+        assert row["status"] == "consumed"
+        assert row["decision"] == "reject"
+        assert row["response"]["prior_authorization"] is True
+        # The evidence is kept, and the row no longer carries a usable grant.
+        assert not await store.has_grant("fingerprint", scope=scope)
+        assert not await store.list(scope=scope, grants=True)
+
+        # A second replay keeps the evidence and does not change the decision.
+        recorded = await bridge.record_decision(plan, "reject")
+        assert recorded.prior_authorization is True
+        row = await store.get("audit-request", scope=scope)
+        assert row["decision"] == "reject"
+        assert row["response"]["prior_authorization"] is True
     finally:
         await bridge.close()
