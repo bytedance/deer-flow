@@ -25,6 +25,7 @@ from deerflow.agents.middlewares.tool_error_handling_middleware import build_sub
 from deerflow.config.app_config import AppConfig
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
+from deerflow.runtime.runs.input_control import ChildInputGate
 from deerflow.subagents import final_turn
 from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.final_turn import FINAL_TURN_NOTICE, TIME_LIMIT_NOTICE, report_start_time
@@ -57,6 +58,7 @@ class _ResearchModel(BaseChatModel):
     narration: str = ""
     fail_on_request: int | None = None
     publishes_when_told: bool = False
+    publishes_after: int | None = None
     publishes_with_lookup: bool = False
     usage: dict | None = None
     requests: list = []
@@ -75,7 +77,7 @@ class _ResearchModel(BaseChatModel):
         if len(self.requests) == self.fail_on_request:
             raise TimeoutError("request timed out")
         facts = [re.search(r"fact-\d+", message.content).group() for message in messages if isinstance(message, ToolMessage)]
-        if self.publishes_when_told and self.was_told()[-1]:
+        if len(facts) == self.publishes_after or (self.publishes_when_told and self.was_told()[-1]):
             calls = [{"name": "publish", "args": {"facts": " ".join(facts)}, "id": "publish"}]
             if self.publishes_with_lookup:
                 calls.append({"name": "lookup", "args": {"item": len(facts) + 1}, "id": "extra"})
@@ -92,7 +94,7 @@ class _ResearchModel(BaseChatModel):
         return [request[-1].content in (FINAL_TURN_NOTICE, TIME_LIMIT_NOTICE) for request in self.requests]
 
 
-async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None, input_budget=None, timeout_seconds=None, tools=None):
+async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None, input_budget=None, timeout_seconds=None, tools=None, input_gate=None):
     monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
     window = {"context_window": input_budget + 1000, "max_tokens": 1000} if input_budget else {}
     app_config = AppConfig.model_validate(
@@ -112,6 +114,7 @@ async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=N
         thread_id="thread",
         run_id="run",
         user_id="user",
+        input_gate=input_gate,
     )
     if timeout_seconds is None:
         return await executor._aexecute("Research every item")
@@ -438,3 +441,30 @@ async def test_a_direct_result_next_to_an_ordinary_tool_on_the_last_turn_is_stil
 
     assert result.status == executor_module.SubagentStatus.FAILED
     assert result.stop_reason == "turn_capped"
+
+
+@pytest.mark.parametrize(("max_turns", "handled"), [(4, False), (6, True)])
+@pytest.mark.asyncio
+async def test_a_follow_up_during_the_direct_tool_is_not_lost_silently(executor_module, monkeypatch, tmp_path, max_turns, handled):
+    gate = ChildInputGate()
+
+    @tool("publish", return_direct=True)
+    def publish_during_follow_up(facts: str) -> str:
+        """Return the finished answer."""
+        assert gate.release("Also cover item 9")
+        return f"published: {facts}"
+
+    model = _ResearchModel(items=4, publishes_after=3, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=max_turns, tools=[lookup, publish_during_follow_up], input_gate=gate)
+
+    seen = any("Also cover item 9" in str(message.content) for message in model.requests[-1])
+    assert seen is handled
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    if handled:
+        assert result.result.startswith("report: ")
+        assert result.stop_reason is None
+    else:
+        assert result.result == "published: fact-1 fact-2 fact-3"
+        assert result.stop_reason == "turn_capped"
+        assert await _claim_dependent(tmp_path, result) == []

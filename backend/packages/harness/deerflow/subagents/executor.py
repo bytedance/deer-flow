@@ -2023,8 +2023,12 @@ class SubagentExecutor:
                 return None
             return _harvest_tool_receipts(final_state, prefer_citing_turn=prefer_citing_turn)
 
-        def settle_direct_results(direct_results: list[ToolMessage]) -> None:
-            """Publish a finished batch of direct-return tools as the outcome."""
+        def settle_direct_results(direct_results: list[ToolMessage], *, follow_up_pending: bool = False) -> None:
+            """Publish a finished batch of direct-return tools as the outcome.
+
+            ``follow_up_pending`` means that the user added a requirement which
+            no turn is left to handle, so the outcome stays marked as capped.
+            """
             final_result = _extract_final_result(
                 final_state,
                 trace_id=self.trace_id,
@@ -2042,7 +2046,9 @@ class SubagentExecutor:
                 )
                 return
             stop_reason = self._consume_guard_stop_reason()
-            if stop_reason in ("turn_capped", "time_capped"):
+            if follow_up_pending:
+                stop_reason = stop_reason or "turn_capped"
+            elif stop_reason in ("turn_capped", "time_capped"):
                 # The notice asked for an early report, but the tools delivered
                 # the complete answer instead.
                 stop_reason = None
@@ -2333,8 +2339,9 @@ class SubagentExecutor:
             if direct_results is not None:
                 # Direct-return tools that finish on the last turn end the run,
                 # but only after the last super-step the turn budget pays for.
-                # Nothing was cut off.
-                settle_direct_results(direct_results)
+                # Nothing was cut off, unless a follow-up accepted while they
+                # ran was appended to send the graph back to the model.
+                settle_direct_results(direct_results, follow_up_pending=isinstance(final_state["messages"][-1], HumanMessage))
                 return result
 
             # ``recursion_limit`` on run_config is ``self.config.max_turns``
