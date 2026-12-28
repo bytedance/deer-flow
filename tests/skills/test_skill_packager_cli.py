@@ -172,18 +172,28 @@ def test_init_rejects_windows_device_names_before_creating_directories(tmp_path,
     assert not root.exists()
 
 
+def _symlink_or_skip(link, target, *, target_is_directory=False):
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows requires permission to create symbolic links (WinError 1314)")
+
+
 def test_init_rejects_existing_directory_link(tmp_path):
     root = tmp_path / "skills"
     root.mkdir()
     target = tmp_path / "existing"
     target.mkdir()
-    (root / "my-skill").symlink_to(target, target_is_directory=True)
+    _symlink_or_skip(root / "my-skill", target, target_is_directory=True)
     result = run_cli("init_skill", "my-skill", "--path", root, cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert not list(target.iterdir())
 
 
-def test_package_includes_regular_files_and_skips_symbolic_links(tmp_path):
+@pytest.mark.parametrize("with_links", [False, True], ids=["regular", "symlinks"])
+def test_package_includes_only_regular_files(tmp_path, with_links):
     # Existing skills may use names up to the validator's 64-character limit.
     name = "s" * 64
     skill = tmp_path / name
@@ -192,17 +202,18 @@ def test_package_includes_regular_files_and_skips_symbolic_links(tmp_path):
     (skill / "SKILL.md").write_text(
         f"---\nname: {name}\ndescription: Example skill.\n---\n", encoding="utf-8"
     )
-    (assets / "example.txt").write_text("Example asset.\n", encoding="utf-8")
+    (assets / "example.txt").write_bytes(b"Example asset.\n")
     (assets / "cached.pyc").touch()
     (skill / "evals").mkdir()
     (skill / "evals" / "fixture.json").touch()
-    fixtures = tmp_path / "fixtures"
-    fixtures.mkdir()
-    (fixtures / "sample.txt").write_text("Sample fixture.\n", encoding="utf-8")
-    (assets / "file-link").symlink_to(fixtures / "sample.txt")
-    (assets / "dir-link").symlink_to(fixtures, target_is_directory=True)
-    (assets / "internal-link").symlink_to("example.txt")
-    (assets / "broken-link").symlink_to("missing")
+    if with_links:
+        fixtures = tmp_path / "fixtures"
+        fixtures.mkdir()
+        (fixtures / "sample.txt").write_text("Sample fixture.\n", encoding="utf-8")
+        _symlink_or_skip(assets / "file-link", fixtures / "sample.txt")
+        _symlink_or_skip(assets / "dir-link", fixtures, target_is_directory=True)
+        _symlink_or_skip(assets / "internal-link", "example.txt")
+        _symlink_or_skip(assets / "broken-link", "missing")
 
     # The default output can be the source directory, including on a repeat run.
     for _ in range(2):
@@ -223,7 +234,7 @@ def test_package_requires_regular_manifest(tmp_path):
     template.write_text(
         "---\nname: example-skill\ndescription: Example skill.\n---\n", encoding="utf-8"
     )
-    (skill / "SKILL.md").symlink_to(template)
+    _symlink_or_skip(skill / "SKILL.md", template)
     output = tmp_path / "dist"
     result = run_cli("package_skill", skill, output, cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
@@ -239,7 +250,7 @@ def test_package_rejects_output_file_link(tmp_path):
     target = tmp_path / "sample.txt"
     target.write_bytes(b"Example fixture.")
     archive = tmp_path / "example-skill.skill"
-    archive.symlink_to(target)
+    _symlink_or_skip(archive, target)
     result = run_cli("package_skill", skill, cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert archive.is_symlink()
