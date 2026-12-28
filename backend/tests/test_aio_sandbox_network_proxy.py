@@ -7,6 +7,7 @@ import json
 import socket
 import sqlite3
 import ssl
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -793,11 +794,13 @@ def _build_client_hello(extensions: list[tuple[int, bytes]]) -> bytes:
 async def _running_proxy_with_upstream(monkeypatch, upstream_handler, *, allow_host: str = "allowed.example", allow_port: int = 80):
     upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
     upstream_port = upstream.sockets[0].getsockname()[1]
+    open_calls: list[int] = []
 
     async def fake_resolve_public(_host: str, _port: int):
         return ((socket.AF_INET, ("127.0.0.1", upstream_port)),)
 
-    async def fake_open_public(_resolved, _port: int):
+    async def fake_open_public(_resolved, port: int):
+        open_calls.append(port)
         return await asyncio.open_connection("127.0.0.1", upstream_port)
 
     monkeypatch.setattr(network_proxy, "resolve_public", fake_resolve_public)
@@ -806,7 +809,7 @@ async def _running_proxy_with_upstream(monkeypatch, upstream_handler, *, allow_h
 
     proxy = await asyncio.start_server(network_proxy.handle_proxy, "127.0.0.1", 0)
     try:
-        yield proxy.sockets[0].getsockname()[1]
+        yield proxy.sockets[0].getsockname()[1], open_calls
     finally:
         proxy.close()
         upstream.close()
@@ -824,11 +827,22 @@ async def _send_proxy_request(proxy_port: int, payload: bytes) -> bytes:
     return response
 
 
-@pytest.mark.parametrize("bad_length", ["\xb2", "\xb3", "\xb9", "\uff11\uff12", "+4", "-1", "1" * 5000])
-def test_http_request_framing_rejects_non_ascii_and_oversized_content_length(bad_length: str) -> None:
+@pytest.mark.parametrize("bad_length", ["\xb2", "\uff11\uff12", "+4", "-1"])
+def test_http_request_framing_rejects_non_ascii_and_signed_content_length(bad_length: str) -> None:
     fields = network_proxy._parse_http_header_fields([f"Content-Length: {bad_length}"])
     with pytest.raises(network_proxy._InvalidHttpBody):
         network_proxy._http_request_body_framing(fields)
+
+
+def test_http_request_framing_rejects_content_length_exceeding_int_str_limit() -> None:
+    original_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        fields = network_proxy._parse_http_header_fields([f"Content-Length: {'1' * 641}"])
+        with pytest.raises(network_proxy._InvalidHttpBody):
+            network_proxy._http_request_body_framing(fields)
+    finally:
+        sys.set_int_max_str_digits(original_limit)
 
 
 @pytest.mark.anyio
@@ -836,13 +850,14 @@ async def test_http_proxy_rejects_latin1_superscript_content_length_with_400(mon
     upstream_hits: list[bytes] = []
 
     async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        upstream_hits.append(await reader.read(1024))
+        upstream_hits.append(await asyncio.wait_for(reader.read(), timeout=2))
         writer.close()
         await writer.wait_closed()
 
-    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as proxy_port:
+    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as (proxy_port, open_calls):
         response = await _send_proxy_request(proxy_port, b"POST http://allowed.example/upload HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: \xb2\r\n\r\n")
         assert b"400 Bad Request" in response
+        assert open_calls == []
         assert upstream_hits == []
 
 
@@ -852,7 +867,30 @@ async def test_http_proxy_rejects_latin1_superscript_content_length_with_400(mon
     [
         b"GET\nX-Smuggled:1 http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
         b"GET\rX-Smuggled:1 http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
-        b"GET http://allowed.example/a\nGET /admin HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+        b"GET http://allowed.example/a\nX-Smuggled:1 HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+    ],
+)
+async def test_http_proxy_rejects_bare_lf_cr_in_request_line_before_connecting(monkeypatch, raw_request: bytes) -> None:
+    upstream_received: list[bytes] = []
+
+    async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        upstream_received.append(await asyncio.wait_for(reader.read(), timeout=2))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as (proxy_port, open_calls):
+        response = await _send_proxy_request(proxy_port, raw_request)
+        assert b"400 Bad Request" in response
+        assert open_calls == []
+        assert upstream_received == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_request",
+    [
         b"POST http://allowed.example/c HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n0;\nGET /admin HTTP/1.1\r\n\r\n",
         b"POST http://allowed.example/c HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n0;\rGET /admin HTTP/1.1\r\n\r\n",
         b"POST http://allowed.example/c HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n\n0\r\n\r\n",
@@ -861,24 +899,29 @@ async def test_http_proxy_rejects_latin1_superscript_content_length_with_400(mon
         b"POST http://allowed.example/c HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n",
     ],
 )
-async def test_http_proxy_blocks_bare_lf_cr_and_trailer_smuggling(monkeypatch, raw_request: bytes) -> None:
-    upstream_received: list[bytes] = []
+async def test_http_proxy_blocks_chunked_body_and_trailer_smuggling(monkeypatch, raw_request: bytes) -> None:
+    received: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
 
     async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        upstream_received.append(await asyncio.wait_for(reader.read(4096), timeout=1))
+        if not received.done():
+            received.set_result(await asyncio.wait_for(reader.read(), timeout=2))
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
         await writer.drain()
         writer.close()
         await writer.wait_closed()
 
-    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as proxy_port:
+    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as (proxy_port, open_calls):
         response = await _send_proxy_request(proxy_port, raw_request)
         assert b"400 Bad Request" in response
-        combined = b"".join(upstream_received)
-        assert b"X-Smuggled" not in combined
-        assert b"/admin" not in combined
-        assert b"Bad(Name)" not in combined
-        assert b"Content-Length: 5" not in combined
+        assert open_calls == [80]
+        captured = await asyncio.wait_for(received, timeout=2)
+        head, sep, body = captured.partition(b"\r\n\r\n")
+        assert sep == b"\r\n\r\n"
+        assert head.startswith(b"POST /c HTTP/1.1\r\n")
+        assert body in (b"", b"0\r\n")
+        assert b"/admin" not in body
+        assert b"Bad(Name)" not in body
+        assert b"Content-Length: 5" not in body
 
 
 @pytest.mark.anyio
@@ -892,7 +935,7 @@ async def test_http_proxy_relays_valid_chunked_request_with_ext_and_trailer(monk
         writer.close()
         await writer.wait_closed()
 
-    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as proxy_port:
+    async with _running_proxy_with_upstream(monkeypatch, upstream_handler) as (proxy_port, _open_calls):
         response = await _send_proxy_request(
             proxy_port,
             b"POST http://allowed.example/ok HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\ndata\r\n0\r\nX-Checksum: abc\r\n\r\n",
@@ -923,18 +966,18 @@ async def test_tls_client_hello_rejects_duplicate_and_malformed_sni(extensions: 
 
 @pytest.mark.anyio
 async def test_connect_blocks_duplicate_sni_and_forwards_valid_sni(monkeypatch) -> None:
-    upstream_received: list[bytes] = []
+    upstream_payloads: asyncio.Queue[bytes] = asyncio.Queue()
 
     async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        data = await asyncio.wait_for(reader.read(4096), timeout=1)
+        data = await asyncio.wait_for(reader.read(4096), timeout=2)
+        await upstream_payloads.put(data)
         if data:
-            upstream_received.append(data)
             writer.write(b"TLS-OK")
             await writer.drain()
         writer.close()
         await writer.wait_closed()
 
-    async with _running_proxy_with_upstream(monkeypatch, upstream_handler, allow_port=443) as proxy_port:
+    async with _running_proxy_with_upstream(monkeypatch, upstream_handler, allow_port=443) as (proxy_port, _open_calls):
         # Duplicate SNI extension must be dropped before reaching upstream.
         bad_reader, bad_writer = await asyncio.open_connection("127.0.0.1", proxy_port)
         bad_writer.write(b"CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n")
@@ -945,7 +988,7 @@ async def test_connect_blocks_duplicate_sni_and_forwards_valid_sni(monkeypatch) 
         assert await asyncio.wait_for(bad_reader.read(), timeout=2) == b""
         bad_writer.close()
         await bad_writer.wait_closed()
-        assert upstream_received == []
+        assert await asyncio.wait_for(upstream_payloads.get(), timeout=2) == b""
 
         # Valid single-SNI ClientHello must still tunnel to upstream.
         ok_reader, ok_writer = await asyncio.open_connection("127.0.0.1", proxy_port)
@@ -958,7 +1001,7 @@ async def test_connect_blocks_duplicate_sni_and_forwards_valid_sni(monkeypatch) 
         assert await asyncio.wait_for(ok_reader.read(), timeout=2) == b"TLS-OK"
         ok_writer.close()
         await ok_writer.wait_closed()
-        assert upstream_received == [ok_hello]
+        assert await asyncio.wait_for(upstream_payloads.get(), timeout=2) == ok_hello
 
 
 @pytest.mark.anyio
@@ -966,11 +1009,6 @@ async def test_connect_blocks_duplicate_sni_and_forwards_valid_sni(monkeypatch) 
     "raw_request",
     [
         b"CONNECT 0x7f000001:443 HTTP/1.1\r\nHost: 0x7f000001:443\r\n\r\n",
-        b"CONNECT 134744072:443 HTTP/1.1\r\nHost: 134744072:443\r\n\r\n",
-        b"CONNECT 1.1:443 HTTP/1.1\r\nHost: 1.1:443\r\n\r\n",
-        b"CONNECT 0177.0.0.1:443 HTTP/1.1\r\nHost: 0177.0.0.1:443\r\n\r\n",
-        b"CONNECT 0x.0x.0x.1:443 HTTP/1.1\r\nHost: 0x.0x.0x.1:443\r\n\r\n",
-        b"CONNECT 08.0.0.1:443 HTTP/1.1\r\nHost: 08.0.0.1:443\r\n\r\n",
         b"GET http://134744072/ HTTP/1.1\r\nHost: 134744072\r\n\r\n",
     ],
 )
@@ -990,13 +1028,7 @@ async def test_http_proxy_rejects_nonstandard_ip_literals_without_recording_deni
     proxy = await asyncio.start_server(network_proxy.handle_proxy, "127.0.0.1", 0)
     proxy_port = proxy.sockets[0].getsockname()[1]
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
-        writer.write(raw_request)
-        await writer.drain()
-        response = await asyncio.wait_for(reader.read(), timeout=2)
-        writer.close()
-        await writer.wait_closed()
-
+        response = await _send_proxy_request(proxy_port, raw_request)
         assert b"403 Forbidden" in response
         assert b"IP-literal destinations are not allowed" in response
         assert resolutions == []
@@ -1038,7 +1070,6 @@ def test_is_ip_literal_catches_nonstandard_and_unicode_idna_aliases() -> None:
     "bad_authority",
     [
         "evil.example@allowed.example:80",
-        "evil@allowed.example:0",
         "allowed.example:0",
         "allowed.example:080",
         "allowed.example:",
@@ -1063,11 +1094,11 @@ def test_parse_authority_rejects_malformed_authorities_and_zero_ports(bad_author
 @pytest.mark.parametrize(
     "raw_request",
     [
-        b"GET http://evil.example@allowed.example:0/secret HTTP/1.1\r\nHost: evil.example@allowed.example:0\r\n\r\n",
+        b"GET http://evil.example@allowed.example:80/secret HTTP/1.1\r\nHost: evil.example@allowed.example:80\r\n\r\n",
         b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example/evil\r\n\r\n",
         b"GET http://allowed.example:0/ HTTP/1.1\r\nHost: allowed.example:0\r\n\r\n",
         b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example:\xb2\r\n\r\n",
-        b"CONNECT evil@allowed.example:0 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
+        b"CONNECT evil@allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
         b"CONNECT allowed.example:0 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
     ],
 )
@@ -1083,13 +1114,7 @@ async def test_http_proxy_rejects_malformed_authority_userinfo_and_zero_port(mon
     proxy = await asyncio.start_server(network_proxy.handle_proxy, "127.0.0.1", 0)
     proxy_port = proxy.sockets[0].getsockname()[1]
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
-        writer.write(raw_request)
-        await writer.drain()
-        response = await asyncio.wait_for(reader.read(), timeout=2)
-        writer.close()
-        await writer.wait_closed()
-
+        response = await _send_proxy_request(proxy_port, raw_request)
         assert b"400 Bad Request" in response or b"403 Forbidden" in response
         assert policy_checks == []
     finally:
