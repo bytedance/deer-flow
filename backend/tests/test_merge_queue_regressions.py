@@ -84,3 +84,42 @@ def test_workflow_keeps_pilot_independent():
             if step.get("uses", "").startswith("actions/checkout@"):
                 assert step["with"]["persist-credentials"] == "false"
     assert "pull_request_target" not in workflow["on"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable Git shim")
+def test_report_checks_exact_checkout_in_ci_container(tmp_path, monkeypatch):
+    """A checkout owned by another UID needs an explicit, scoped safe.directory."""
+    import os
+
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    shim = tmp_path / "git"
+    shim.write_text(
+        f"#!{sys.executable}\nimport sys\nexpected = ['-c', 'safe.directory={ROOT}', 'rev-parse', 'HEAD']\nif sys.argv[1:] != expected:\n    print('fatal: detected dubious ownership', file=sys.stderr)\n    sys.exit(128)\nprint({head!r})\n"
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(ROOT))
+    monkeypatch.setenv("GITHUB_SHA", head)
+    junit = tmp_path / "results.xml"
+    junit.write_text('<testsuite><testcase name="first"/><testcase name="second"/></testsuite>')
+    report = tmp_path / "summary.json"
+    args = ("summarize", "--suite", "frontend", "--junit", str(junit), "--exit-code", "0", "--report", str(report))
+    result = invoke(*args)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(report.read_text())["candidate_sha"] == head
+
+    # Even in CI, a different workspace must not authorize another directory.
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    result = invoke(*args)
+    assert result.returncode != 0
+    assert "dubious ownership" in result.stderr
+
+
+def test_candidate_mismatch_still_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_SHA", "0" * 40)
+    report = tmp_path / "plan.json"
+    result = invoke("plan", "--event", "merge_group", "--report", str(report))
+    assert result.returncode != 0
+    assert "checkout does not match the event candidate SHA" in result.stderr
+    assert not report.exists()

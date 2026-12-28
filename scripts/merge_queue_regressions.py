@@ -37,7 +37,14 @@ def manifest():
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT, stderr=subprocess.DEVNULL)
+    command = ["git"]
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    if os.environ.get("GITHUB_ACTIONS") == "true" and workspace and Path(workspace).resolve() == ROOT:
+        # Container jobs may run as a different UID from actions/checkout.
+        # Trust only this verified checkout for this Git invocation, never a
+        # wildcard or a persistent global configuration. Still compare HEAD.
+        command.extend(["-c", f"safe.directory={ROOT}"])
+    return subprocess.check_output([*command, *args], cwd=ROOT)
 
 
 def candidate_sha():
@@ -119,6 +126,7 @@ def write_report(path, data):
 
 
 def run_suite(suite, junit, report):
+    candidate_sha()  # Fail before spending runner time on the wrong checkout.
     data, _ = manifest()
     selectors = [item["selector"] for item in data[suite]["selectors"]]
     junit = junit.resolve()
