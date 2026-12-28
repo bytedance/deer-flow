@@ -1,6 +1,7 @@
 """Tests for StreamBridge implementations."""
 
 import asyncio
+import json
 import os
 import re
 import uuid
@@ -23,7 +24,7 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # RedisStreamBridge is no longer re-exported from deerflow.runtime (redis is an
 # optional extra; see the NOTE in runtime/stream_bridge/__init__.py). Import it
 # directly from the submodule.
-from deerflow.runtime.stream_bridge.redis import _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
+from deerflow.runtime.stream_bridge.redis import _COMPARE_XADD_SCRIPT, _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
 
 _INVALID_NUMERIC_REDIS_CURSORS = [
     pytest.param("9" * 5000 + "-0", id="oversized-milliseconds"),
@@ -51,6 +52,7 @@ class _FakeRedis:
         self.closed = False
         self.ping_calls = 0
         self.ping_error: Exception | None = None
+        self.round_trips = 0
         self._eval_lock = asyncio.Lock()
 
     async def ping(self):
@@ -122,6 +124,7 @@ class _FakeRedis:
     async def eval(self, script, numkeys, *args):
         # Redis executes a Lua script atomically. Keep the fake's assertion
         # surface faithful even though individual emulated commands yield.
+        self.round_trips += 1
         async with self._eval_lock:
             return await self._eval(script, numkeys, *args)
 
@@ -309,7 +312,12 @@ class _FakeRedisPipeline:
         self.ops.append(("xread", streams, count, block))
         return self
 
-    async def execute(self):
+    def eval(self, script, numkeys, *args):
+        self.ops.append(("eval", script, numkeys, args))
+        return self
+
+    async def execute(self, raise_on_error=True):
+        self.redis.round_trips += 1
         results = []
         for op in self.ops:
             if op[0] == "xadd":
@@ -327,6 +335,15 @@ class _FakeRedisPipeline:
             elif op[0] == "xread":
                 _, streams, count, block = op
                 results.append(await self.redis.xread(streams, count=count, block=block))
+            elif op[0] == "eval":
+                _, script, numkeys, args = op
+                try:
+                    async with self.redis._eval_lock:
+                        results.append(await self.redis._eval(script, numkeys, *args))
+                except Exception as exc:
+                    if raise_on_error:
+                        raise
+                    results.append(exc)
         return results
 
 
@@ -2049,6 +2066,205 @@ async def test_redis_stream_ttl_can_be_disabled():
 
 
 @pytest.mark.anyio
+async def test_redis_message_frames_batch_into_few_round_trips():
+    """Per-token frames coalesce into pipelined batches instead of one round trip each."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=512, client=fake)
+    run_id = "redis-run-batched-messages"
+    key = bridge._stream_key(run_id)
+
+    await bridge.start_producer_lease(run_id)
+    try:
+        before = fake.round_trips
+        for index in range(300):
+            await bridge.publish(run_id, "messages", {"token": index})
+        await bridge.publish_end(run_id)
+        round_trips = fake.round_trips - before
+
+        entries = fake.streams[key]
+        assert [fields["kind"] for _event_id, fields in entries] == ["event"] * 300 + ["end"]
+        assert [json.loads(fields["data"]) for _event_id, fields in entries[:-1]] == [{"token": index} for index in range(300)]
+        # 300 frames plus END in batches of at most 256: a small constant, not one round trip per token.
+        assert 1 <= round_trips <= 4
+    finally:
+        await bridge.finish_producer_lease(run_id)
+
+
+@pytest.mark.anyio
+async def test_redis_message_frames_do_not_wait_for_the_redis_round_trip():
+    """Token frames return while the writer's round trip is still open; ends flush them first."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-batched-progress"
+    key = bridge._stream_key(run_id)
+    flush_open = asyncio.Event()
+    release_flush = asyncio.Event()
+    original_eval = fake.eval
+    gate_first_eval = True
+
+    async def gated_eval(script, numkeys, *args):
+        nonlocal gate_first_eval
+        if gate_first_eval:
+            gate_first_eval = False
+            flush_open.set()
+            await release_flush.wait()
+        return await original_eval(script, numkeys, *args)
+
+    await bridge.start_producer_lease(run_id)
+    fake.eval = gated_eval
+    try:
+        await bridge.publish(run_id, "messages", {"token": 0})
+        await asyncio.wait_for(flush_open.wait(), timeout=1)
+
+        for index in range(1, 6):
+            await asyncio.wait_for(bridge.publish(run_id, "messages", {"token": index}), timeout=1)
+        assert fake.streams.get(key, []) == []
+
+        end_task = asyncio.create_task(bridge.publish_end(run_id))
+        await asyncio.sleep(0)
+        assert not end_task.done()
+
+        release_flush.set()
+        await asyncio.wait_for(end_task, timeout=1)
+
+        entries = fake.streams[key]
+        assert [fields["kind"] for _event_id, fields in entries] == ["event"] * 6 + ["end"]
+        assert [json.loads(fields["data"]) for _event_id, fields in entries[:-1]] == [{"token": index} for index in range(6)]
+    finally:
+        release_flush.set()
+        await bridge.finish_producer_lease(run_id)
+
+
+@pytest.mark.anyio
+async def test_redis_control_frame_flushes_queued_message_frames_first():
+    """A synchronously written frame lands after every queued token frame it follows."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-values-after-messages"
+    key = bridge._stream_key(run_id)
+
+    await bridge.publish(run_id, "messages", {"token": 1})
+    await bridge.publish(run_id, "messages", {"token": 2})
+    await bridge.publish(run_id, "values", {"messages": []})
+
+    entries = fake.streams[key]
+    assert [fields["event"] for _event_id, fields in entries] == ["messages", "messages", "values"]
+    assert json.loads(entries[-1][1]["data"]) == {"messages": []}
+
+
+@pytest.mark.anyio
+async def test_redis_batched_message_write_failure_surfaces_on_next_publish():
+    """A failed background write fails the following publish instead of leaving a gap."""
+    from redis.exceptions import RedisError
+
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-batched-write-error"
+    key = bridge._stream_key(run_id)
+    failure_raised = asyncio.Event()
+    original_eval = fake.eval
+    fail_next_xadd = True
+
+    async def flaky_eval(script, numkeys, *args):
+        nonlocal fail_next_xadd
+        if script == _COMPARE_XADD_SCRIPT and fail_next_xadd:
+            fail_next_xadd = False
+            failure_raised.set()
+            raise RedisError("simulated link failure")
+        return await original_eval(script, numkeys, *args)
+
+    fake.eval = flaky_eval
+    await bridge.start_producer_lease(run_id)
+    try:
+        await bridge.publish(run_id, "messages", {"token": 0})
+        await asyncio.wait_for(failure_raised.wait(), timeout=1)
+
+        with pytest.raises(RedisError, match="simulated link failure"):
+            await bridge.publish(run_id, "messages", {"token": 1})
+        with pytest.raises(RedisError, match="simulated link failure"):
+            await bridge.publish_end(run_id)
+
+        assert fail_next_xadd is False
+        assert fake.streams.get(key, []) == []
+    finally:
+        await bridge.finish_producer_lease(run_id)
+
+
+@pytest.mark.anyio
+async def test_redis_batched_message_frame_reports_a_lost_lease_on_next_publish():
+    """A fence loss discovered by the queued writer cancels its owner and surfaces."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-batched-lost-lease"
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def producer():
+        await bridge.start_producer_lease(run_id)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+            raise
+        finally:
+            await bridge.finish_producer_lease(run_id)
+
+    owner = asyncio.create_task(producer())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    try:
+        await bridge.publish(run_id, "messages", {"token": 0})
+        fake.values[bridge._producer_active_key(run_id)] = "successor-token"
+
+        with pytest.raises(RuntimeError, match="producer lease was lost"):
+            await bridge.publish(run_id, "values", {"messages": []})
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        with pytest.raises(RuntimeError, match="producer lease was lost"):
+            await bridge.publish(run_id, "messages", {"token": 1})
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="producer lease expired"):
+            await asyncio.wait_for(owner, timeout=1)
+
+
+@pytest.mark.anyio
+async def test_redis_finish_producer_lease_flushes_queued_message_frames():
+    """Queued token frames land before the active lease key is released."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-finish-flush"
+    key = bridge._stream_key(run_id)
+
+    await bridge.start_producer_lease(run_id)
+    await bridge.publish(run_id, "messages", {"token": 0})
+    await bridge.publish(run_id, "messages", {"token": 1})
+    await bridge.finish_producer_lease(run_id)
+
+    entries = fake.streams[key]
+    assert [json.loads(fields["data"]) for _event_id, fields in entries] == [{"token": 0}, {"token": 1}]
+    assert bridge._producer_active_key(run_id) not in fake.values
+
+
+@pytest.mark.anyio
+async def test_redis_abort_producer_lease_discards_queued_message_frames():
+    """An aborted producer drops the queued token frames instead of writing them."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-abort-discard"
+    key = bridge._stream_key(run_id)
+
+    await bridge.start_producer_lease(run_id)
+    await bridge.publish(run_id, "messages", {"token": 0})
+    await bridge.abort_producer_lease(run_id)
+
+    assert key not in fake.streams
+    assert bridge._producer_active_key(run_id) not in fake.values
+    assert bridge._producer_tracking_key(run_id) not in fake.values
+
+
+@pytest.mark.anyio
 async def test_redis_subscribe_waits_for_first_publish(redis_bridge: RedisStreamBridge):
     """A subscriber that starts before the first XADD must not receive END."""
     run_id = "redis-run-first-publish"
@@ -2628,6 +2844,33 @@ async def test_redis_integration_publish_subscribe_and_id_format(real_redis_brid
     assert received[-1] is END_SENTINEL
     # Real Redis stream IDs use the <ms>-<seq> format the fake only approximates.
     assert re.match(r"^\d+-\d+$", received[0].id), received[0].id
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+async def test_redis_integration_batched_message_frames_keep_order_in_real_pipelines(real_redis_bridge):
+    """Pipelined token batches are appended in order by a real Redis server."""
+    bridge = RedisStreamBridge(
+        redis_url=REDIS_TEST_URL,
+        queue_maxsize=512,
+        key_prefix=real_redis_bridge._key_prefix,
+        client=real_redis_bridge._redis,
+    )
+    run_id = "integ-batched-messages"
+    key = bridge._stream_key(run_id)
+    await bridge.start_producer_lease(run_id)
+    try:
+        for index in range(300):
+            await bridge.publish(run_id, "messages", {"token": index})
+        await bridge.publish_end(run_id)
+
+        entries = await bridge._redis.xrange(key)
+        kinds = [fields["kind"] for _event_id, fields in entries]
+        assert kinds == ["event"] * 300 + ["end"]
+        assert [json.loads(fields["data"]) for _event_id, fields in entries[:-1]] == [{"token": index} for index in range(300)]
+    finally:
+        await bridge.finish_producer_lease(run_id)
 
 
 @pytest.mark.integration
