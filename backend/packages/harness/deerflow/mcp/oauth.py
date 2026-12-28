@@ -24,6 +24,7 @@ from deerflow.mcp.oauth_store import (
     oauth_config_fingerprint,
     oauth_token_request_fingerprint,
 )
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
@@ -228,8 +229,7 @@ class OAuthTokenManager:
         """
         key, fingerprint, request_fingerprint, oauth = state.store_key, state.fingerprint, state.request_fingerprint, state.config
         assert key is not None and fingerprint is not None and request_fingerprint is not None
-        # A waiter must outlast a live holder, which may renew its lease for
-        # up to REFRESH_MAX_SECONDS; a dead holder's lease expires sooner.
+        # Allow one lease interval beyond the request limit for write-back.
         deadline = time.monotonic() + oauth_store.REFRESH_MAX_SECONDS + oauth_store.REFRESH_LEASE_SECONDS
         while True:
             version, stored, unreadable = await asyncio.to_thread(store.load, key, fingerprint=fingerprint, request_fingerprint=request_fingerprint)
@@ -257,30 +257,39 @@ class OAuthTokenManager:
                 raise McpOAuthTokenStoreUnavailable(f"Timed out waiting for another DeerFlow process to refresh the OAuth token for MCP server '{server_name}'")
             await asyncio.sleep(oauth_store.REFRESH_POLL_SECONDS)
 
-        # A claim on a missing row inserts it at version 0.
-        base_version = 0 if version is None else version
+        # The provider may consume the old refresh token before we see the
+        # response. Drain the exchange and write before waking waiters or
+        # letting a cancelled sync wrapper close its event loop.
+        async def finish_claim() -> _OAuthToken:
+            stop = asyncio.Event()
+            renewal = asyncio.create_task(self._renew_lease(store, key, lease_owner, server_name, stop), name=f"oauth-lease-renewal:{server_name}")
+            try:
+                return await self._refresh_claimed(state, store, server_name, lease_owner, version, unreadable)
+            finally:
+                # Wake a sleeping renewal, but let any in-flight SQL finish.
+                stop.set()
+                await renewal
+
+        return await await_drained(finish_claim())
+
+    async def _refresh_claimed(self, state: _OAuthState, store: McpOAuthTokenStore, server_name: str, lease_owner: str, version: int | None, unreadable: bool) -> _OAuthToken:
+        key, fingerprint, request_fingerprint, oauth = state.store_key, state.fingerprint, state.request_fingerprint, state.config
+        assert key is not None and fingerprint is not None and request_fingerprint is not None
         used_refresh_token = oauth.refresh_token
-        renewal = asyncio.create_task(self._renew_lease(store, key, lease_owner, server_name), name=f"oauth-lease-renewal:{server_name}")
         try:
             async with asyncio.timeout(oauth_store.REFRESH_MAX_SECONDS):
                 fresh = await self._fetch_token(oauth)
-        except asyncio.CancelledError:
-            # A cancelled caller cannot await the release; hand it to a worker
-            # rather than make every peer wait out the lease.
-            asyncio.get_running_loop().run_in_executor(None, self._release_quietly, store, key, lease_owner)
-            raise
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             await asyncio.to_thread(self._release_quietly, store, key, lease_owner)
             if isinstance(exc, _RefreshTokenRejected):
                 exc.stored_chain_unreadable = unreadable
             if isinstance(exc, TimeoutError):
                 raise RuntimeError(f"The OAuth token request for MCP server '{server_name}' did not finish within {oauth_store.REFRESH_MAX_SECONDS:g} seconds") from None
             raise
-        finally:
-            renewal.cancel()
         logger.info(f"Refreshed OAuth access token for MCP server: {server_name}")
-        try:
-            saved = await asyncio.to_thread(
+
+        async def save() -> bool:
+            return await asyncio.to_thread(
                 store.save,
                 key,
                 lease_owner=lease_owner,
@@ -292,18 +301,26 @@ class OAuthTokenManager:
                 refresh_token=oauth.refresh_token or "",
                 rotated=oauth.refresh_token != used_refresh_token,
             )
+
+        try:
+            saved = await save()
         except McpOAuthTokenStoreUnavailable:
-            # Logged by the store. Free the claim so the pending rotation (or a
-            # peer) need not wait out the lease once the database answers again.
-            saved = False
-            await asyncio.to_thread(self._release_quietly, store, key, lease_owner)
+            # Discovery may discard this manager. Retry the write once
+            # under the same lease, never the token exchange or a lost claim.
+            try:
+                saved = await save()
+            except McpOAuthTokenStoreUnavailable:
+                saved = False
+                await asyncio.to_thread(self._release_quietly, store, key, lease_owner)
         if saved:
             state.unsaved_base_version = None
         else:
-            # The token is valid for this process, but peers still read the
-            # refresh token it consumed: keep the new one pending.
-            state.unsaved_base_version = base_version
-            state.unsaved_retry_at = time.monotonic() + _UNSAVED_ROTATION_RETRY_SECONDS
+            # A cancelled owner won't reach the normal cache update. Keep
+            # both tokens for the retry, even on a newly claimed row (version 0).
+            with state.lock:
+                state.token = fresh
+                state.unsaved_base_version = 0 if version is None else version
+                state.unsaved_retry_at = time.monotonic() + _UNSAVED_ROTATION_RETRY_SECONDS
             logger.warning("The new OAuth token for MCP server '%s' could not be stored; this process keeps it and retries storing it before other processes refresh again", server_name)
         return fresh
 
@@ -357,16 +374,20 @@ class OAuthTokenManager:
         except McpOAuthTokenStoreUnavailable:
             pass  # Logged by the store.
 
-    async def _renew_lease(self, store: McpOAuthTokenStore, key: McpOAuthTokenKey, lease_owner: str, server_name: str) -> None:
-        """Keep the claim's lease alive while its token request runs (cancelled when it ends)."""
-        while True:
-            await asyncio.sleep(oauth_store.REFRESH_LEASE_SECONDS / 3)
+    async def _renew_lease(self, store: McpOAuthTokenStore, key: McpOAuthTokenKey, lease_owner: str, server_name: str, stop: asyncio.Event) -> None:
+        """Keep the claim's lease alive through the token request and write."""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), oauth_store.REFRESH_LEASE_SECONDS / 3)
+                return
+            except TimeoutError:
+                pass
             try:
                 renewed = await asyncio.to_thread(store.renew, key, lease_owner)
             except McpOAuthTokenStoreUnavailable:
                 continue  # Logged by the store; the next tick retries.
-            if not renewed:
-                logger.warning("The refresh lease for MCP server '%s' expired while its token request was running; another process may refresh too", server_name)
+            if not renewed and not stop.is_set():
+                logger.warning("Stopping OAuth lease renewal for MCP server '%s' because this process no longer holds the lease", server_name)
                 return
 
     @staticmethod

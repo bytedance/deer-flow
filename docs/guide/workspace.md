@@ -65,12 +65,19 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
-When follow-up suggestions are enabled, they can appear after a successful
-reply even if the settings finish loading later. Stopped or failed replies
-do not trigger suggestions. Switching chats discards pending suggestions.
+After a successful reply in a regular or custom-agent chat, you may see a
+suggested next message in gray in the empty composer. Press **Tab** or click
+**Accept** to copy it into your draft. You can edit the text before pressing
+**Enter** to send. Press **Esc** or start typing to dismiss it for this turn.
 
-Fill in selected template fields before sending, appending a follow-up, or
-using **Send update**. You can send bracketed text you type yourself, including
+[Suggestions](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
+can appear even if the settings finish loading after the reply. Stopped or
+failed replies do not trigger suggestions. Switching chats or models, attaching
+a file, or adding a quote dismisses the suggestion, even if it is still loading.
+Searching the model picker keeps the suggestion available.
+
+Fill in selected template fields before sending or using **Send update**.
+You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
 only part of the field and preserves its text keeps the field unfinished.
 A partially changed field becomes unfinished again if consecutive edits in

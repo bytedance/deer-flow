@@ -45,7 +45,7 @@ from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
 from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
-from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware, SubagentLimitWrapUpMiddleware
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, create_summarization_middleware
 from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 from deerflow.agents.middlewares.title_middleware import TitleMiddleware
@@ -60,7 +60,7 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
-from deerflow.config.agents_config import load_agent_config, validate_agent_name
+from deerflow.config.agents_config import load_agent_definition, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.memory_config import should_use_memory_tools
@@ -873,6 +873,11 @@ def build_middlewares(
         # sandbox and other terminal cleanup hooks execute.
         middlewares.append(RunInputMiddleware())
 
+    if subagent_enabled:
+        # after_agent runs in reverse order: continue before RunInputMiddleware
+        # stops accepting input and before cleanup hooks execute.
+        middlewares.append(SubagentLimitWrapUpMiddleware())
+
     # Extension contributions are merged only here, once the full stack exists.
     # Doing it inside build_lead_runtime_middlewares() would place
     # MODEL_PHYSICAL contributions above the lead-specific middlewares appended
@@ -1155,8 +1160,12 @@ def _assemble_lead_agent(
         agent_config = agent_authority.agent_config()
         if agent_authority.user_id != owner or agent_config is None or agent_config.name != agent_name:
             raise ValueError("Admitted MCP agent definition does not match this run")
+        agent_soul = agent_authority.soul
     else:
-        agent_config = load_agent_config(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        # Take tools and prompt from one definition: a share can change while the run is assembled.
+        agent_definition = load_agent_definition(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        agent_config = agent_definition.config if agent_definition is not None else None
+        agent_soul = (agent_definition.soul or "") if agent_definition is not None else None
     memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
     # Keep compatibility with lightweight AgentConfig-shaped objects used by
     # integrations that predate caller-level subagent restrictions.
@@ -1595,7 +1604,7 @@ def _assemble_lead_agent(
         max_concurrent_subagents=max_concurrent_subagents,
         max_total_subagents=max_total_subagents,
         agent_name=agent_name,
-        agent_soul=agent_authority.soul if pinned_agent else None,
+        agent_soul=agent_soul,
         available_skills=available_skills,
         app_config=resolved_app_config,
         skill_storage=skill_storage,

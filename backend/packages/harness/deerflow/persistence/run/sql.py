@@ -360,6 +360,11 @@ class RunRepository(RunStore):
                 return None
             return self._row_to_dict(row)
 
+    async def find_idempotent_run(self, idempotency_key: str, *, user_id: str | None) -> dict[str, Any] | None:
+        async with self._sf() as session:
+            row = await session.scalar(select(RunRow).where(RunRow.idempotency_key == idempotency_key, RunRow.user_id == user_id))
+            return self._row_to_dict(row) if row is not None else None
+
     async def get_in_session(
         self,
         session: AsyncSession,
@@ -582,7 +587,7 @@ class RunRepository(RunStore):
         return await self.start_run_with_outcome(run_id, owner_worker_id=None) == "running"
 
     async def start_run_with_outcome(self, run_id: str, *, owner_worker_id: str | None) -> str | None:
-        from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX, consume_wakeup_for_start
+        from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WAKEUP_KEY_PREFIX, consume_wakeup_for_start, consume_worker_start
 
         async with self._sf() as session:
             change_seq = await self._next_change_seq(session)
@@ -605,6 +610,8 @@ class RunRepository(RunStore):
             result = await session.execute(update(RunRow).where(*pending).values(status=status, updated_at=datetime.now(UTC), change_seq=change_seq))
             if not result.rowcount:
                 return None
+            if (run.idempotency_key or "").startswith(RUN_KEY_PREFIX):
+                await consume_worker_start(session, run_id)
             await session.commit()
             return status
 

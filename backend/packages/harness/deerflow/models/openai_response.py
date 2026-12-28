@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import Any, Self
 
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
+from pydantic import ModelWrapValidatorHandler, model_validator
 
+from deerflow.models.openai_connections import per_loop_client_for
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
 
 
@@ -102,7 +104,22 @@ def _openai_tool_schema(tool: Any) -> Any:
 
 
 class GuardedChatOpenAI(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, ChatOpenAI):
-    """ChatOpenAI with typed handling for empty choices and truncated tool-call streams."""
+    """ChatOpenAI with connections per event loop, and typed handling for empty choices and truncated tool-call streams."""
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _separate_connections_per_loop(cls, values: Any, build: ModelWrapValidatorHandler[Self]) -> Self:
+        settings = values if isinstance(values, Mapping) else getattr(values, "__dict__", {})
+        # LangChain also accepts settings inside ``model_kwargs``.
+        extra = settings.get("model_kwargs")
+        settings = {**(extra if isinstance(extra, Mapping) else {}), **settings}
+        model = build(values)
+        # LangChain has now filled in both clients. One that is still the given one is the caller's choice.
+        chosen = any(settings.get(name) is not None and settings[name] is getattr(model, name) for name in ("async_client", "root_async_client"))
+        if not chosen and (client := per_loop_client_for(model)) is not None:
+            model.root_async_client = model.root_async_client.with_options(http_client=client)
+            model.async_client = model.root_async_client.chat.completions
+        return model
 
     def _get_request_payload(self, input_: LanguageModelInput, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)

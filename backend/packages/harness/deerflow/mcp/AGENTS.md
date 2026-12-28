@@ -21,6 +21,8 @@ make test-blocking-io
   have separate subprocesses.
 - **Drain session owners before `loop.close()`** so teardown runs.
   `asyncio.run()` handles this for you.
+- **Wake waiters in the session owner's done callback.** A reset can cancel
+  the owner before its first turn. Observe the error even if all waiters cancel.
 - **On thread deletion, call `close_thread_scope`** for all incarnations of the
   user/thread pair. Reserve `close_scope` for one exact scope key.
 - **Check the content signature of the resolved config path.** Coarse clocks
