@@ -37,6 +37,33 @@ def _is_valid_call_id(call_id: Any) -> bool:
     return isinstance(call_id, str) and bool(call_id.strip())
 
 
+def _convert_image_block(block: Any) -> dict[str, Any] | None:
+    """Return an inline image block as a Responses ``input_image`` part, or None for anything else."""
+    if not isinstance(block, dict) or block.get("type") not in ("image", "image_url", "input_image"):
+        return None
+    detail = block.get("detail")
+    if block["type"] == "image":
+        # Standard blocks hold base64 data or a URL; Anthropic blocks nest the data in ``source``.
+        source = block.get("source")
+        if isinstance(source, dict):
+            data, mime_type = source.get("data"), source.get("media_type")
+        else:
+            data, mime_type = block.get("base64") or block.get("data"), block.get("mime_type")
+        url = f"data:{mime_type};base64,{data}" if isinstance(data, str) and isinstance(mime_type, str) and mime_type else block.get("url")
+    else:
+        url = block.get("image_url")
+        if isinstance(url, dict):
+            url, detail = url.get("url"), url.get("detail")
+    # Only inline data is sent as an image. The Codex client no longer sends remote
+    # image URLs, and a rejected one in the thread history would fail every later turn.
+    if not isinstance(url, str) or not url.lower().startswith("data:") or not url.partition(",")[2].strip():
+        return None
+    part = {"type": "input_image", "image_url": url}
+    if detail in ("auto", "low", "high", "original"):
+        part["detail"] = detail
+    return part
+
+
 def _retry_after_ms(error: Exception) -> int | None:
     """Read a bounded retry hint from the error's response headers, if there is one."""
     return retry_after_hint_ms(error, now=time.time())
@@ -244,6 +271,25 @@ class CodexChatModel(BaseChatModel):
         except TypeError:
             return str(content)
 
+    @classmethod
+    def _convert_input_content(cls, content: Any) -> str | list[dict[str, Any]]:
+        """Convert user or tool-result content, keeping inline images as image parts.
+
+        Content without inline images stays a plain string.
+        """
+        if not isinstance(content, list):
+            return cls._normalize_content(content)
+        images = [_convert_image_block(block) for block in content]
+        if not any(images):
+            return cls._normalize_content(content)
+        parts: list[dict[str, Any]] = []
+        for block, image in zip(content, images):
+            if image is not None:
+                parts.append(image)
+            elif text := cls._normalize_content(block):
+                parts.append({"type": "input_text", "text": text})
+        return parts
+
     def _convert_messages(self, messages: list[BaseMessage]) -> tuple[str, list[dict]]:
         """Convert LangChain messages to Responses API format.
 
@@ -258,8 +304,7 @@ class CodexChatModel(BaseChatModel):
                 if content:
                     instructions_parts.append(content)
             elif isinstance(msg, HumanMessage):
-                content = self._normalize_content(msg.content)
-                input_items.append({"role": "user", "content": content})
+                input_items.append({"role": "user", "content": self._convert_input_content(msg.content)})
             elif isinstance(msg, AIMessage):
                 if msg.content:
                     content = self._normalize_content(msg.content)
@@ -292,16 +337,16 @@ class CodexChatModel(BaseChatModel):
                         }
                     )
             elif isinstance(msg, ToolMessage):
-                content = self._normalize_content(msg.content)
                 # A blank ID cannot identify the call this result answers.
                 if not _is_valid_call_id(msg.tool_call_id):
+                    content = self._normalize_content(msg.content)
                     logger.warning("Dropping tool result with blank call_id (content %d chars)", len(content))
                     continue
                 input_items.append(
                     {
                         "type": "function_call_output",
                         "call_id": msg.tool_call_id,
-                        "output": content,
+                        "output": self._convert_input_content(msg.content),
                     }
                 )
 

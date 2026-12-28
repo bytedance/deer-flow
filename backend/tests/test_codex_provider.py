@@ -10,10 +10,13 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import logging
 from unittest.mock import patch
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
@@ -265,6 +268,82 @@ def test_convert_messages_human():
     model = _make_model()
     _, items = model._convert_messages([HumanMessage(content="Hello")])
     assert items == [{"role": "user", "content": "Hello"}]
+
+
+_PNG_URL = "data:image/png;base64,iVBORw0KGgo="
+
+
+@pytest.mark.parametrize("invocation", ["invoke", "ainvoke"])
+def test_inline_images_reach_the_request_as_image_parts(monkeypatch, invocation):
+    """Check the sent JSON for an injected user image and an MCP tool image."""
+    from deerflow.models import openai_codex_provider as provider
+
+    model = _make_model(retry_max_attempts=1)
+    requests = []
+    client_name = "AsyncClient" if invocation == "ainvoke" else "Client"
+    client_class = getattr(httpx, client_name)
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        event = {"type": "response.completed", "response": {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}}
+        return httpx.Response(200, content=f"data: {json.dumps(event)}\n\n".encode())
+
+    monkeypatch.setattr(provider.httpx, client_name, lambda **options: client_class(transport=httpx.MockTransport(handle), **options))
+    messages = [
+        HumanMessage(content=[{"type": "text", "text": "Compare"}, {"type": "image_url", "image_url": {"url": _PNG_URL, "detail": "low"}}, "with this"]),
+        AIMessage(content="", tool_calls=[{"name": "screenshot", "args": {}, "id": "tc1"}]),
+        ToolMessage(content=[{"type": "text", "text": "Captured"}, {"type": "image", "base64": "iVBORw0KGgo=", "mime_type": "image/png"}], tool_call_id="tc1"),
+    ]
+    original = copy.deepcopy(messages)
+
+    answer = asyncio.run(model.ainvoke(messages)) if invocation == "ainvoke" else model.invoke(messages)
+
+    assert answer.content == "ok"
+    assert len(requests) == 1
+    assert requests[0]["input"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Compare"},
+                {"type": "input_image", "image_url": _PNG_URL, "detail": "low"},
+                {"type": "input_text", "text": "with this"},
+            ],
+        },
+        {"type": "function_call", "name": "screenshot", "arguments": "{}", "call_id": "tc1"},
+        {
+            "type": "function_call_output",
+            "call_id": "tc1",
+            "output": [{"type": "input_text", "text": "Captured"}, {"type": "input_image", "image_url": _PNG_URL}],
+        },
+    ]
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param({"type": "input_image", "image_url": _PNG_URL, "detail": "invalid"}, id="responses-invalid-detail"),
+        pytest.param({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}, id="anthropic"),
+    ],
+)
+def test_convert_messages_accepts_other_inline_image_shapes(block):
+    _, items = _make_model()._convert_messages([HumanMessage(content=[block])])
+    assert items == [{"role": "user", "content": [{"type": "input_image", "image_url": _PNG_URL}]}]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}, id="remote-url"),
+        pytest.param({"type": "image", "url": "/mnt/user-data/outputs/a.png"}, id="path"),
+        pytest.param({"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}, id="empty-payload"),
+        pytest.param({"type": "image", "base64": None, "mime_type": "image/png"}, id="null-base64"),
+    ],
+)
+def test_convert_messages_keeps_images_without_inline_data_as_text(block):
+    _, items = _make_model()._convert_messages([HumanMessage(content=[block]), ToolMessage(content=[block], tool_call_id="tc1")])
+    assert items[0]["content"] == json.dumps(block)
+    assert items[1]["output"] == json.dumps(block)
 
 
 def test_convert_messages_system_becomes_instructions():
