@@ -17,7 +17,8 @@ import pytest
 from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, PatchMessageRequest, PatchMessageRequestBody, ReplyMessageRequest, ReplyMessageRequestBody
 from lark_oapi.core.json import JSON
 
-from app.channels.feishu import FEISHU_CARD_MAX_BYTES, FEISHU_MAX_CARDS_PER_REPLY, FeishuChannel, _card_text_budget, _card_text_bytes, _split_card_text
+from app.channels import feishu as feishu_module
+from app.channels.feishu import FEISHU_CARD_MAX_BYTES, FEISHU_MAX_CARDS_PER_REPLY, FeishuChannel, _card_text_budget, _card_text_bytes, _fence_after_line, _split_card_text
 from app.channels.feishu_card_interaction import ClarificationCardRequest, build_button_card
 from app.channels.message_bus import MessageBus, OutboundMessage
 from app.channels.store import JsonChannelStore
@@ -385,6 +386,105 @@ async def test_a_split_never_leaves_an_empty_code_block(padding):
     ):
         for card in _split_card_text(answer):
             assert "```python\n```" not in card
+
+
+def _open_after(card: str):
+    """The block a plain Markdown reader still has open at the end of *card* alone."""
+    state = None
+    for line in card.splitlines(keepends=True):
+        state = _fence_after_line(state, line)
+    return state
+
+
+async def test_a_hard_split_inside_a_block_keeps_the_closing_fence_whole():
+    # The code line fits a card, the synthetic closing line does not: the cut must
+    # fall inside the code, not run on into the original closing fence.
+    answer = "```text\r\n" + "x" * 24_391 + "\r\n```\r\nafter **bold**\n"
+
+    cards = _split_card_text(answer)
+
+    assert [_open_after(card) for card in cards] == [None, None]
+    assert cards[1] == "```text\nx\r\n```\r\nafter **bold**\n"
+    assert cards[0].endswith("\n```")
+    assert cards[0].removesuffix("\n```") + cards[1].removeprefix("```text\n") == answer
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+
+
+@pytest.mark.parametrize("offset", range(-3, 4))
+async def test_a_cut_inside_a_line_never_turns_inline_backticks_into_a_fence(offset):
+    # No fenced block here, only a line holding three backticks. Wherever the cut
+    # falls around them, no card may start (or end) a block the source never had.
+    head = "a" * (_card_text_budget() + offset)
+    answer = head + "```python\n" + "regular **prose**\n" * 2_000
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 2
+    assert "".join(cards) == answer
+    assert [_open_after(card) for card in cards] == [None] * len(cards)
+
+
+@pytest.mark.parametrize("offset", range(-6, 3))
+async def test_a_cut_before_trailing_backticks_inside_a_block_does_not_close_it(offset):
+    opener = "```text\n"
+    # The first line of the block ends in three backticks, and the first card is
+    # cut right before them for some offset.
+    line = "y" * (_card_text_budget() - len(opener) - len("\n```") + offset) + "```\n"
+    answer = opener + line + "more code\n```\ntail\n"
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 1
+    assert [_open_after(card) for card in cards] == [None] * len(cards)
+    rebuilt = cards[0].removesuffix("\n```") + "".join(card.removeprefix(opener).removesuffix("\n```") for card in cards[1:-1]) + cards[-1].removeprefix(opener)
+    assert rebuilt == answer
+
+
+@pytest.mark.parametrize("seed", range(40))
+async def test_random_replies_split_into_balanced_cards_within_budget(seed):
+    import random
+
+    rng = random.Random(seed)
+    pieces = ["```python\n", "```\n", "~~~\n", "    ```sh\r\n", "text **bold** ```x```\n", "tail```\n", "\n", "`\n", "漢字" * 40 + "\n", "x" * 5_000, "y" * 40_000 + "\n", "z = 1\r\n"]
+    answer = "".join(rng.choice(pieces) for _ in range(rng.randint(20, 120)))
+
+    cards = _split_card_text(answer)
+
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+    if len(cards) < FEISHU_MAX_CARDS_PER_REPLY:
+        # Every card but the last is balanced; the last one ends as the reply does.
+        assert [_open_after(card) for card in cards[:-1]] == [None] * (len(cards) - 1)
+        assert (_open_after(cards[-1]) is None) == (_open_after(answer) is None)
+
+
+async def test_an_oversized_line_is_not_measured_from_its_start_for_every_card(monkeypatch):
+    measured: list[int] = []
+    real = feishu_module._card_text_bytes
+    monkeypatch.setattr(feishu_module, "_card_text_bytes", lambda text: measured.append(len(text)) or real(text))
+    budget = _card_text_budget()
+    answer = "a" * (budget * 4)
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) == 4
+    # Only the check that the reply needs splitting looks at the whole text; each
+    # card then measures at most one card's worth of the line.
+    assert len([size for size in measured if size > budget]) == 1
+
+
+async def test_an_unchanged_fence_opener_is_measured_once(monkeypatch):
+    info = "p" * 12_000
+    measured: list[str] = []
+    real = feishu_module._card_text_bytes
+    monkeypatch.setattr(feishu_module, "_card_text_bytes", lambda text: measured.append(text) or real(text))
+    answer = f"```{info}\n" + "x\n" * 3_200 + "```\n" + "t" * 25_000
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 1
+    # Before, every line of the block measured the opener again (over 3,200 times).
+    opener_measurements = [text for text in measured if info in text]
+    assert len(opener_measurements) <= 4
 
 
 async def test_clipped_last_card_keeps_the_block_open_it_continues():
