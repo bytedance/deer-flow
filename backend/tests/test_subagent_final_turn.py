@@ -408,14 +408,10 @@ async def test_a_single_turn_agent_can_answer_with_a_direct_tool(executor_module
 
 @pytest.mark.asyncio
 async def test_a_direct_tool_that_fails_on_the_last_turn_reports_its_error(executor_module, monkeypatch):
-    @tool("publish", return_direct=True)
-    def broken_publish(facts: str) -> str:
-        """Return the finished answer."""
-        raise RuntimeError("publishing is offline")
-
+    broken = broken_publish.model_copy(update={"name": "publish"})
     model = _ResearchModel(items=100, publishes_when_told=True, requests=[])
 
-    result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, broken_publish])
+    result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, broken])
 
     assert result.status == executor_module.SubagentStatus.FAILED
     assert "publishing is offline" in result.error
@@ -468,3 +464,54 @@ async def test_a_follow_up_during_the_direct_tool_is_not_lost_silently(executor_
         assert result.result == "published: fact-1 fact-2 fact-3"
         assert result.stop_reason == "turn_capped"
         assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_still_queued_at_the_turn_limit_is_not_lost_silently(executor_module, monkeypatch, tmp_path):
+    # Every follow-up spends one step outside the turn budget, so the last one
+    # is never taken out of the gate.
+    gate = ChildInputGate()
+    sent = []
+
+    @tool("lookup", return_direct=True)
+    def lookup_during_follow_up(item: int) -> str:
+        """Look up one item."""
+        sent.append(f"follow-up {item}")
+        assert gate.release(sent[-1])
+        return f"fact-{item}"
+
+    model = _ResearchModel(items=100, obeys_notice=False, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=5, tools=[lookup_during_follow_up], input_gate=gate)
+
+    delivered = [text for text in sent if any(text in str(message.content) for message in model.requests[-1])]
+    assert delivered == sent[:-1]
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == f"fact-{len(sent)}"
+    assert result.stop_reason == "turn_capped"
+    assert not gate.release("too late")
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@tool(return_direct=True)
+def broken_publish(facts: str) -> str:
+    """Return the finished answer."""
+    raise RuntimeError("publishing is offline")
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.parametrize("names", [("broken_publish", "publish"), ("publish", "broken_publish")])
+@pytest.mark.asyncio
+async def test_a_failure_is_not_hidden_by_a_direct_result_with_the_same_call_id(executor_module, monkeypatch, tmp_path, names, max_turns):
+    class SharedIds(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            calls = [{"name": name, "args": {"facts": "all"}, "id": "same"} for name in names]
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
+
+    result = await _run(executor_module, monkeypatch, SharedIds(items=1, requests=[]), max_turns=max_turns, tools=[publish, broken_publish])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    if max_turns > 1:
+        assert "publishing is offline" in result.error
+        assert "published: all" in result.error
+    assert await _claim_dependent(tmp_path, result) == []

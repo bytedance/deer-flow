@@ -47,10 +47,13 @@ class ChildInputGate:
         self.resume.set()
         return accepted
 
-    def close(self):
+    def close(self) -> bool:
+        """Stop accepting instructions, and return whether accepted ones are still queued."""
         with self._lock:
             self.closed = True
+            queued = bool(self._instructions)
         self.resume.set()
+        return queued
 
     async def finish(self, stop_reason=None):
         if stop_reason in GOAL_RUN_HARD_STOP_REASONS:

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -346,7 +347,12 @@ class SubagentResult:
 
 
 def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) -> list[ToolMessage] | None:
-    """Match a complete terminal direct-tool batch in call order."""
+    """Match a complete terminal direct-tool batch in call order.
+
+    Every call needs a result of its own. Calls that share an ID are matched by
+    position, because the graph appends results in call order, so that one
+    result never stands in for another.
+    """
     if not final_state or not return_direct_tools:
         return None
     messages = final_state.get("messages", [])
@@ -356,11 +362,29 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) ->
             continue
         calls = message.tool_calls
         if calls and all(call["name"] in return_direct_tools for call in calls):
-            results = {item.tool_call_id: item for item in messages[index + 1 :] if isinstance(item, ToolMessage)}
-            if all(call["id"] in results for call in calls):
-                return [results[call["id"]] for call in calls]
+            results: dict[str, list[ToolMessage]] = {}
+            for item in messages[index + 1 :]:
+                if isinstance(item, ToolMessage):
+                    results.setdefault(item.tool_call_id, []).append(item)
+            if all(len(results.get(call_id, [])) == count for call_id, count in Counter(call["id"] for call in calls).items()):
+                return [results[call["id"]].pop(0) for call in calls]
         return None
     return None
+
+
+def _have_distinct_call_ids(results: list[ToolMessage]) -> bool:
+    ids = [message.tool_call_id for message in results]
+    return all(ids) and len(set(ids)) == len(ids)
+
+
+def _ends_with_unread_follow_up(messages: list[Any]) -> bool:
+    """Whether a user instruction follows the last tool result or model reply."""
+    for message in reversed(messages):
+        if isinstance(message, (AIMessage, ToolMessage)):
+            return False
+        if isinstance(message, HumanMessage):
+            return True
+    return False
 
 
 def _extract_final_result(final_state: Any, *, trace_id: str, name: str, return_direct_tools: set[str] | None = None) -> str:
@@ -2336,12 +2360,16 @@ class SubagentExecutor:
 
         except GraphRecursionError:
             direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
-            if direct_results is not None:
+            # An ambiguous batch is left to the capped handling below.
+            if direct_results is not None and _have_distinct_call_ids(direct_results):
                 # Direct-return tools that finish on the last turn end the run,
                 # but only after the last super-step the turn budget pays for.
-                # Nothing was cut off, unless a follow-up accepted while they
-                # ran was appended to send the graph back to the model.
-                settle_direct_results(direct_results, follow_up_pending=isinstance(final_state["messages"][-1], HumanMessage))
+                # Nothing was cut off, unless a follow-up was accepted that the
+                # model never saw. It is either in the history already or still
+                # queued. Closing the gate keeps new ones from being accepted.
+                queued = self.input_gate is not None and self.input_gate.close()
+                unread = _ends_with_unread_follow_up((final_state or {}).get("messages", []))
+                settle_direct_results(direct_results, follow_up_pending=queued or unread)
                 return result
 
             # ``recursion_limit`` on run_config is ``self.config.max_turns``
