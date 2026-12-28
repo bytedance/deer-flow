@@ -5,7 +5,7 @@ import json
 import os
 import re
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -24,7 +24,12 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # RedisStreamBridge is no longer re-exported from deerflow.runtime (redis is an
 # optional extra; see the NOTE in runtime/stream_bridge/__init__.py). Import it
 # directly from the submodule.
-from deerflow.runtime.stream_bridge.redis import _COMPARE_XADD_SCRIPT, _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
+from deerflow.runtime.stream_bridge.redis import (
+    _COMPARE_XADD_SCRIPT,
+    _RECOVER_EXPIRED_PRODUCER_SCRIPT,
+    _XADD_IF_NO_ACTIVE_PRODUCER_SCRIPT,
+    RedisStreamBridge,
+)
 
 _INVALID_NUMERIC_REDIS_CURSORS = [
     pytest.param("9" * 5000 + "-0", id="oversized-milliseconds"),
@@ -2191,6 +2196,108 @@ async def test_redis_batched_message_write_failure_surfaces_on_next_publish():
 
 
 @pytest.mark.anyio
+async def test_redis_batched_single_frame_error_surfaces_on_next_publish_when_queue_is_empty():
+    """A per-frame pipeline error is recorded even if no queued frame remains."""
+    from redis.exceptions import ResponseError
+
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=64, client=fake)
+    run_id = "redis-run-batched-frame-error"
+    key = bridge._stream_key(run_id)
+    target_error = ResponseError("OOM command not allowed when used memory > 'maxmemory'.")
+    original_eval = fake._eval
+    failed_token_one = asyncio.Event()
+    token_two_processed = asyncio.Event()
+
+    async def flaky_eval(script, numkeys, *args):
+        if script == _COMPARE_XADD_SCRIPT and len(args) == 10:
+            data = json.loads(args[8])
+            token = data.get("token") if isinstance(data, dict) else None
+            if token == 1:
+                failed_token_one.set()
+                raise target_error
+            if token == 2:
+                result = await original_eval(script, numkeys, *args)
+                token_two_processed.set()
+                return result
+        return await original_eval(script, numkeys, *args)
+
+    fake._eval = flaky_eval
+    await bridge.start_producer_lease(run_id)
+    try:
+        await bridge.publish(run_id, "messages", {"token": 0})
+        await bridge.publish(run_id, "messages", {"token": 1})
+        await bridge.publish(run_id, "messages", {"token": 2})
+        await asyncio.wait_for(failed_token_one.wait(), timeout=1)
+        await asyncio.wait_for(token_two_processed.wait(), timeout=1)
+
+        for _ in range(100):
+            state = bridge._publishers.get(run_id)
+            if state is not None and state.error is not None:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("batched frame error was not recorded on the publisher")
+        assert state.pending == deque()
+
+        with pytest.raises(ResponseError, match="OOM command not allowed"):
+            await bridge.publish(run_id, "messages", {"token": 99})
+        with pytest.raises(ResponseError, match="OOM command not allowed"):
+            await bridge.publish(run_id, "values", {"messages": []})
+        with pytest.raises(ResponseError, match="OOM command not allowed"):
+            await bridge.publish_end(run_id)
+
+        entries = fake.streams[key]
+        assert [fields["kind"] for _event_id, fields in entries] == ["event", "event"]
+        assert [json.loads(fields["data"]) for _event_id, fields in entries] == [{"token": 0}, {"token": 2}]
+    finally:
+        await bridge.finish_producer_lease(run_id)
+
+
+@pytest.mark.anyio
+async def test_redis_close_wakes_backpressure_waiter_without_starting_new_writer():
+    """close() fails a publish waiting for queue capacity instead of writing."""
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", queue_maxsize=1, client=fake)
+    run_id = "redis-run-close-backpressure"
+    writer_started = asyncio.Event()
+    release_writer = asyncio.Event()
+    eval_calls = 0
+    original_eval = fake.eval
+
+    async def blocked_eval(script, numkeys, *args):
+        nonlocal eval_calls
+        if script == _XADD_IF_NO_ACTIVE_PRODUCER_SCRIPT:
+            eval_calls += 1
+            writer_started.set()
+            await release_writer.wait()
+        return await original_eval(script, numkeys, *args)
+
+    fake.eval = blocked_eval
+    try:
+        await bridge.publish(run_id, "messages", {"token": 0})
+        await asyncio.wait_for(writer_started.wait(), timeout=1)
+
+        waiter = asyncio.create_task(bridge.publish(run_id, "messages", {"token": 1}))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not waiter.done()
+
+        await asyncio.wait_for(bridge.close(), timeout=1)
+        with pytest.raises(RuntimeError, match="Stream bridge is closing"):
+            await asyncio.wait_for(waiter, timeout=1)
+
+        assert eval_calls == 1
+        assert bridge._publishers == {}
+        assert fake.streams.get(bridge._stream_key(run_id), []) == []
+    finally:
+        release_writer.set()
+        if "waiter" in locals() and not waiter.done():
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_redis_batched_message_frame_reports_a_lost_lease_on_next_publish():
     """A fence loss discovered by the queued writer cancels its owner and surfaces."""
     fake = _FakeRedis()
@@ -2871,6 +2978,28 @@ async def test_redis_integration_batched_message_frames_keep_order_in_real_pipel
         assert [json.loads(fields["data"]) for _event_id, fields in entries[:-1]] == [{"token": index} for index in range(300)]
     finally:
         await bridge.finish_producer_lease(run_id)
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+async def test_redis_integration_batched_publish_after_end_surfaces_already_ended(real_redis_bridge):
+    """A queued message frame rejected by a sealed stream fails the next publish."""
+    bridge = RedisStreamBridge(
+        redis_url=REDIS_TEST_URL,
+        queue_maxsize=64,
+        key_prefix=real_redis_bridge._key_prefix,
+        client=real_redis_bridge._redis,
+    )
+    run_id = "integ-batched-after-end"
+    await bridge.publish(run_id, "metadata", {"run_id": run_id})
+    await bridge.publish_end(run_id)
+
+    await bridge.publish(run_id, "messages", {"token": 0})
+    with pytest.raises(RuntimeError, match="already ended"):
+        await bridge.publish(run_id, "values", {"messages": []})
+    with pytest.raises(RuntimeError, match="already ended"):
+        await bridge.publish_end(run_id)
 
 
 @pytest.mark.integration

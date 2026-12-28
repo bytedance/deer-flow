@@ -681,27 +681,34 @@ class RedisStreamBridge(StreamBridge):
         except BaseException as exc:
             await self._fail_publisher(run_id, state, batch, exc)
             return
-        lost_unawaited: BaseException | None = None
+        lost_unawaited: list[_PendingWrite] = []
+        lost_error: BaseException | None = None
         for item, result in zip(batch, results, strict=True):
             error: BaseException | None = None
             try:
                 self._apply_xadd_result(run_id, item.lease, item.fields, result)
             except BaseException as exc:
                 error = exc
-            state.slots.release()
             completion = item.completion
             if completion is None:
-                if error is not None and lost_unawaited is None:
-                    lost_unawaited = error
+                if error is not None:
+                    # Hand the frame to _fail_publisher so the gap is recorded
+                    # even when no queued or awaited frame remains to carry it.
+                    lost_unawaited.append(item)
+                    if lost_error is None:
+                        lost_error = error
+                else:
+                    state.slots.release()
                 continue
+            state.slots.release()
             if completion.done():
                 continue
             if error is None:
                 completion.set_result(None)
             else:
                 completion.set_exception(error)
-        if lost_unawaited is not None:
-            await self._fail_publisher(run_id, state, [], lost_unawaited)
+        if lost_error is not None:
+            await self._fail_publisher(run_id, state, lost_unawaited, lost_error)
 
     async def _flush_pending(self, run_id: str, state: _RunPublisher) -> None:
         """Write queued frames in queue order, one round trip per batch.
@@ -790,11 +797,17 @@ class RedisStreamBridge(StreamBridge):
             if state is not None:
                 state.retired = True
                 if discard_tracking:
+                    abort_error = RuntimeError(f"Redis stream producer lease was aborted for run {run_id}")
+                    # Poison the publisher even if its queue is already empty, so
+                    # a publish woken from backpressure fails instead of enqueueing.
+                    async with state.lock:
+                        if state.error is None:
+                            state.error = abort_error
                     await self._fail_publisher(
                         run_id,
                         state,
                         [],
-                        RuntimeError(f"Redis stream producer lease was aborted for run {run_id}"),
+                        abort_error,
                     )
                     writer = state.writer
                     if writer is not None and not writer.done():
@@ -1319,11 +1332,17 @@ class RedisStreamBridge(StreamBridge):
             await asyncio.gather(*pending_cleanups, return_exceptions=True)
         for run_id, state in tuple(self._publishers.items()):
             state.retired = True
+            close_error = RuntimeError("Stream bridge is closing")
+            # Poison the publisher even if its queue is already empty, so
+            # a publish woken from backpressure fails instead of enqueueing.
+            async with state.lock:
+                if state.error is None:
+                    state.error = close_error
             await self._fail_publisher(
                 run_id,
                 state,
                 [],
-                RuntimeError("Stream bridge is closing"),
+                close_error,
             )
             writer = state.writer
             if writer is not None and not writer.done():
