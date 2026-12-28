@@ -1625,6 +1625,36 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### Webz source filters
+
+Set `WEBZ_API_KEY` and configure the `web_search` entry in `config.yaml`.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.webz.tools:web_search_tool
+    max_results: 2
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each list accepts up to 10 domains before deduplication and follows the
+[DuckDuckGo domain rules](#duckduckgo-source-filters). Domains match the exact
+host and its subdomains. Exclusions take precedence. Omit a list or use `[]`
+to disable it. Invalid domains and non-list values, including `null`, cause a
+configuration error before any request.
+
+Webz still receives the requested count and any per-call `source` filter.
+DeerFlow checks each original article URL locally, keeps matching articles in
+order and applies `max_results` without requesting another page. For example,
+if Webz returns only `ads.example.com` and `docs.example.com`, the configuration
+above keeps just `docs.example.com` and sets `returned_results` to 1.
+
+An empty page or a page with all valid articles filtered out returns
+`results: []` and `returned_results: 0`. HTTP failures and malformed responses,
+including non-empty pages with no valid articles, remain errors.
+
 #### Serper source filters
 
 ```yaml
@@ -1753,7 +1783,7 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 ```
 
 **Built-in Tools**:
-- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, You.com)
+- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, Webz, You.com)
 - `web_fetch` - Fetch web pages (Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Tavily, Unbrowse)
 - `web_capture` - Capture rendered webpage screenshots as artifacts (Browserless)
 - `image_search` - Search for reference images (DuckDuckGo, InfoQuest, Serper, Brave)
@@ -2829,6 +2859,7 @@ models:
 - `SERPER_BASE_URL` - Optional operator-controlled Serper-compatible base URL for both tools; each tool's `base_url` takes precedence. The provider key is sent to the configured host in `X-API-KEY`, never a query parameter. See [Serper endpoints](#serper-endpoints).
 - `EXA_API_KEY` - [Exa](https://exa.ai) key for `web_search` and `web_fetch`
 - `EXA_BASE_URL` - Optional operator-controlled Exa-compatible base URL for both Exa tools; each tool's `base_url` takes precedence. See [Exa endpoints](#exa-endpoints).
+- `WEBZ_API_KEY` - [Webz.io](#webz-source-filters) key for news search
 - `SERPLY_API_KEY` - [Serply](https://serply.io) key for `web_search` (Google Search, plus Google News and Google Scholar via `vertical`)
 - `GROUNDROUTE_API_KEY` - GroundRoute meta-search API key for `web_search` and `web_fetch` (routes across Serper, Brave, Exa, Tavily, Firecrawl, Perplexity with gain-share pricing)
 - `SOFYA_API_KEY` - [Sofya](https://sofya.co) key for `web_search` and `web_fetch`

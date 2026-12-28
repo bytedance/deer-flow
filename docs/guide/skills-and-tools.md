@@ -728,6 +728,11 @@ days; an explicit `published_from` overrides that bound. Webz searches recent
 news rather than the general web: date filters cannot extend the provider's
 [documented 30-day coverage](https://docs.webz.io/docs/webz/news-search-api-response-format).
 
+For Webz, operators can set [`include_domains` and `exclude_domains`](../../backend/docs/CONFIGURATION.md#webz-source-filters)
+in `config.yaml`. Webz receives the per-call `source` filter as usual. DeerFlow
+then filters the returned article URLs locally, so a search can return fewer
+than `max_results` without making another request.
+
 ## Exporting Custom Skills
 
 Administrators can export their own custom skills from **Capability Center → Skills → My skills → View details → Export**. Review the file list and declared environment requirements, then choose **Download .skill**. The archive contains the currently saved skill, including supporting files and empty directories; disabled skills can also be exported. If the skill changes after preview, refresh the file list before downloading. Import the archive on another DeerFlow instance with **Install .skill**; existing-name conflicts and normal installation security checks still apply.

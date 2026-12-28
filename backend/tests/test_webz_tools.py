@@ -96,6 +96,76 @@ async def test_request_filters_and_normalized_results(webz, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hosts", "expected"),
+    [
+        (["ads.example.com", "docs.example.com", "news.example.com"], ["docs.example.com", "news.example.com"]),
+        (["ads.example.com", "docs.example.com"], ["docs.example.com"]),
+        (["example.com", "docs.example.com", "news.example.com"], ["example.com", "docs.example.com"]),
+        (["notexample.com", "sub.ads.example.com", "example.com "], []),
+        ([], []),
+    ],
+    ids=["filter-before-limit", "no-refill", "cap-matches", "all-filtered", "empty-page"],
+)
+async def test_domain_filters_select_articles_before_limit(webz, hosts, expected):
+    module, options, requests, response, _ = webz
+    options.update(include_domains=["example.com"], exclude_domains=["ads.example.com"], max_results=2)
+    response["results"] = [{"article": {"url": f"https://{host}"}, "metadata": {"domain": "example.com"}} for host in hosts]
+
+    message = await _invoke_tool_call(module, query="news", source=["example.com", "other.org"])
+    assert [json.loads(request.content) for request in requests] == [{"query": "news", "k": 2, "filters": {"domain": ["example.com", "other.org"]}}]
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "success"
+    assert message.artifact is None
+    result = json.loads(message.content)
+    assert result["returned_results"] == len(expected)
+    assert [(row["url"], row["source"]) for row in result["results"]] == [(f"https://{host}", {"domain": "example.com"}) for host in expected]
+
+
+@pytest.mark.asyncio
+async def test_exclude_only_keeps_url_screening_and_skips_malformed_articles(webz):
+    module, options, requests, response, _ = webz
+    options["exclude_domains"] = ["ads.example.com"]
+    response["results"] = [None, {"article": {"url": "https://ads.example.com"}}, {"article": {"title": "Blocked URL", "url": "https://metadata.google.internal"}}]
+    result = json.loads(await module.web_search_tool.ainvoke({"query": "news"}))
+    assert [json.loads(request.content) for request in requests] == [{"query": "news", "k": 5}]
+    assert [(row["title"], row["url"]) for row in result["results"]] == [("Blocked URL", "")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters", [{}, {"include_domains": [], "exclude_domains": []}])
+async def test_disabled_domain_filters_keep_original_page_boundary(webz, filters):
+    module, options, _, response, _ = webz
+    options.update(filters)
+    response["results"] = [None, {"article": {"title": "No URL"}}, {"article": {"url": "https://example.com"}}]
+    result = json.loads(await module.web_search_tool.ainvoke({"query": "news", "max_results": 2}))
+    assert [row["title"] for row in result["results"]] == ["No URL"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("include_domains", None), ("exclude_domains", ["https://private.example"]), ("include_domains", ["private.example"] * 11)])
+async def test_invalid_domain_filters_fail_before_request(webz, field, value, caplog):
+    module, options, requests, _, _ = webz
+    options[field] = value
+    message = await _invoke_tool_call(module, query="private query")
+    assert not requests
+    assert field in json.loads(message.content)["error"]
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert message.artifact is None
+    assert "private.example" not in repr(message) + caplog.text
+    assert "private query" not in message.content + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalid_domain_filter_precedes_missing_key(webz):
+    module, options, requests, _, _ = webz
+    options.clear()
+    options["include_domains"] = None
+    result = json.loads(await module.web_search_tool.ainvoke({"query": "news"}))
+    assert "include_domains" in result["error"]
+    assert not requests
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("window", "start"), [("day", "2026-09-23"), ("week", "2026-09-17"), ("month", "2026-08-25"), ("year", "2025-09-24")])
 async def test_relative_window_uses_utc_and_explicit_lower_bound_wins(webz, monkeypatch, window, start):
     module, _, requests, _, _ = webz
@@ -162,8 +232,10 @@ async def test_invalid_input_never_makes_request(webz, arguments):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status_code", "category"), [(302, "unknown"), (401, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")])
-async def test_http_errors_report_only_provider_status(webz, status_code, category, caplog):
-    module, _, requests, response, reply = webz
+@pytest.mark.parametrize("filters", [{}, {"include_domains": ["example.com"]}])
+async def test_http_errors_report_only_provider_status(webz, status_code, category, caplog, filters):
+    module, options, requests, response, reply = webz
+    options.update(filters)
     response.update(error="private provider body")
     reply.status_code = status_code
     message = await _invoke_tool_call(module, query="news")
@@ -195,11 +267,17 @@ async def test_search_results_do_not_signal_http_errors(webz, titles):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("payload", [{}, {"results": None}, {"results": [None]}, {"results": [{"article": []}]}])
-async def test_malformed_payload_is_an_error(webz, payload, caplog):
-    module, _, _, response, _ = webz
+@pytest.mark.parametrize("filters", [{}, {"exclude_domains": ["example.com"]}])
+async def test_malformed_payload_is_an_error(webz, payload, caplog, filters):
+    module, options, requests, response, _ = webz
+    options.update(filters)
     response.clear()
     response.update(payload)
-    assert "error" in json.loads(await module.web_search_tool.ainvoke({"query": "news"}))
+    message = await _invoke_tool_call(module, query="news")
+    assert "error" in json.loads(message.content)
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert message.artifact is None
+    assert len(requests) == 1
     assert "Webz returned an unexpected response" in caplog.text
 
 
