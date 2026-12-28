@@ -309,9 +309,24 @@ def join_host_path(base: str, *parts: str) -> str:
     return str(result)
 
 
+def _is_forward_slash_unc_path(path: str) -> bool:
+    """Whether *path* is a forward-slash Windows UNC path (``//server/share...``)."""
+    if not path.startswith("//") or path.startswith("///"):
+        return False
+    parts = path[2:].split("/")
+    if len(parts) < 2:
+        return False
+    server, share = parts[0], parts[1]
+    if not server or not share or server in {".", ".."} or share in {".", ".."}:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in (server + share)):
+        return False
+    return bool(PureWindowsPath(path).drive)
+
+
 def _is_windows_host_path(path: str) -> bool:
     """Whether *path* is expressed with Windows host-path syntax (drive or UNC)."""
-    return bool(re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\"))
+    return bool(re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\") or _is_forward_slash_unc_path(path))
 
 
 def _validate_sandbox_id(sandbox_id: str) -> str:

@@ -1151,6 +1151,7 @@ class TestHostPathStyle:
     def test_join_host_path_keeps_windows_base_windows(self, provisioner_module):
         assert provisioner_module.join_host_path(r"C:\state", "users") == r"C:\state\users"
         assert provisioner_module.join_host_path(r"\\server\share", "users") == r"\\server\share\users"
+        assert provisioner_module.join_host_path("//server/share/state", "users") == r"\\server\share\state\users"
 
     def test_norm_host_path_collapses_posix_segments(self, provisioner_module):
         assert provisioner_module._norm_host_path("/state/./users") == "/state/users"
@@ -1211,10 +1212,13 @@ class TestPathAndIdentifierHardening:
         [
             r"/.deer-flow\users\victim",
             "/.deer-flow/users/victim\x00",
+            r"\\server\share\users\alice",
+            "//server/share/users/alice",
+            "///etc/passwd",
         ],
     )
     def test_posix_base_rejects_backslash_and_nul_extra_mounts(self, provisioner_module, host_path):
-        """A backslash or NUL in client input must not bypass a POSIX base directory."""
+        """A backslash, NUL, or UNC path must not bypass a POSIX base directory."""
         provisioner_module.DEER_FLOW_HOST_BASE_DIR = "/.deer-flow"
         assert not provisioner_module._is_path_under_base(host_path, "/.deer-flow")
         with pytest.raises(provisioner_module.HTTPException) as exc_info:
@@ -1253,6 +1257,24 @@ class TestPathAndIdentifierHardening:
                 r"\\server\share\users\alice\integrations\lark-cli\config",
                 "deer-flow/users/alice/integrations/lark-cli/config",
             ),
+            (
+                "//server/share/state",
+                r"\\server\share\state\users\alice\integrations\lark-cli\config",
+                r"\\server\share\state\users\alice\integrations\lark-cli\config",
+                "deer-flow/users/alice/integrations/lark-cli/config",
+            ),
+            (
+                "//server/share/state",
+                "//server/share/state/users/alice/integrations/lark-cli/config",
+                r"\\server\share\state\users\alice\integrations\lark-cli\config",
+                "deer-flow/users/alice/integrations/lark-cli/config",
+            ),
+            (
+                r"\\server\share\state",
+                "//server/share/state/users/alice/integrations/lark-cli/config",
+                r"\\server\share\state\users\alice\integrations\lark-cli\config",
+                "deer-flow/users/alice/integrations/lark-cli/config",
+            ),
         ],
     )
     def test_windows_base_accepts_legitimate_windows_mounts_and_normalizes_pvc_subpath(
@@ -1278,6 +1300,52 @@ class TestPathAndIdentifierHardening:
         sub_path = provisioner_module._extra_mount_pvc_sub_path(mounts[0].host_path)
         assert sub_path == expected_sub_path
         assert "\\" not in sub_path
+
+    @pytest.mark.parametrize(
+        "host_path",
+        [
+            r"\\server\other\state\users\alice",
+            r"\\server\share\state\..\other",
+            r"\\evil\share\state\users\alice",
+            "/etc/passwd",
+        ],
+    )
+    def test_forward_slash_unc_base_rejects_out_of_base_mounts(self, provisioner_module, host_path):
+        """Forward-slash UNC bases reject cross-share, traversal, and POSIX mounts."""
+        provisioner_module.DEER_FLOW_HOST_BASE_DIR = "//server/share/state"
+        assert not provisioner_module._is_path_under_base(host_path, "//server/share/state")
+        with pytest.raises(provisioner_module.HTTPException) as exc_info:
+            provisioner_module._validated_extra_mounts(
+                [
+                    provisioner_module.ExtraMount(
+                        host_path=host_path,
+                        container_path="/mnt/integrations/lark-cli/config",
+                        read_only=True,
+                    )
+                ]
+            )
+        assert exc_info.value.status_code == 400
+        with pytest.raises(provisioner_module.HTTPException) as pvc_exc:
+            provisioner_module._extra_mount_pvc_sub_path(host_path)
+        assert pvc_exc.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "///etc/passwd",
+            "//onlyone",
+            "//onlyone/",
+            "//./share",
+            "//../share",
+            "//server/.",
+            "//server/..",
+            "//server//share",
+            "/.deer-flow",
+        ],
+    )
+    def test_malformed_forward_slash_paths_are_not_windows_unc_roots(self, provisioner_module, path):
+        """Malformed // paths and POSIX roots must not be misclassified as Windows UNC roots."""
+        assert not provisioner_module._is_windows_host_path(path)
 
     @pytest.mark.parametrize("bad_id", ["../../etc", "bad_id", "UPPER", "-leading", "trailing-", "a" * 52, "abc\n"])
     def test_k8s_name_helpers_reject_unsafe_sandbox_ids(self, provisioner_module, bad_id):
