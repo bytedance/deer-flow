@@ -11,6 +11,7 @@ Covers:
 import importlib
 import json
 import signal
+import subprocess
 import threading
 import time
 from datetime import UTC, datetime
@@ -22,14 +23,14 @@ from deerflow.community.aio_sandbox.aio_sandbox_provider import (
     SandboxBeingDestroyedError,
     SandboxPolicyReplacementDeferredError,
 )
-from deerflow.community.aio_sandbox.ownership import compute_lease_ttl
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+from deerflow.sandbox.ownership import OwnershipBackendError, compute_lease_ttl
 
 # ── SandboxBackend.list_running() default ────────────────────────────────────
 
 
 def test_backend_list_running_default_returns_empty():
-    """Base SandboxBackend.list_running() returns empty list (backward compat for RemoteSandboxBackend)."""
+    """Base SandboxBackend.list_running() returns empty for backends with nothing to enumerate."""
     from deerflow.community.aio_sandbox.backend import SandboxBackend
 
     class StubBackend(SandboxBackend):
@@ -80,7 +81,6 @@ def _make_inspect_entry(name: str, created: str, host_port: str | None = None) -
 
 def _mock_ps_and_inspect(monkeypatch, ps_output: str, inspect_payload: list | None):
     """Patch subprocess.run to serve fixed ps + inspect responses."""
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -181,12 +181,10 @@ def test_list_running_includes_containers_without_port(monkeypatch):
     assert infos[0].requires_replacement is True
 
 
-def test_list_running_handles_docker_failure(monkeypatch):
-    """list_running should return empty list when docker ps fails."""
+def test_list_running_raises_when_docker_ps_fails(monkeypatch):
+    """A failed docker ps is not an empty fleet; enumeration must raise."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -197,11 +195,12 @@ def test_list_running_handles_docker_failure(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="docker ps"):
+        backend.list_running()
 
 
-def test_list_running_handles_inspect_failure(monkeypatch):
-    """list_running should return empty list when batch inspect fails."""
+def test_list_running_raises_when_inspect_fails(monkeypatch):
+    """A failed batch inspect is not an empty fleet; enumeration must raise."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
 
@@ -211,15 +210,14 @@ def test_list_running_handles_inspect_failure(monkeypatch):
         inspect_payload=None,  # Signals inspect failure
     )
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
 
 
-def test_list_running_handles_malformed_inspect_json(monkeypatch):
-    """list_running should return empty list when docker inspect emits invalid JSON."""
+def test_list_running_raises_when_inspect_json_is_malformed(monkeypatch):
+    """Malformed docker inspect output is a failed enumeration, not an empty one."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -235,7 +233,27 @@ def test_list_running_handles_malformed_inspect_json(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired("docker", 10), FileNotFoundError("docker"), OSError("socket failed")],
+    ids=["timeout", "not-found", "os-error"],
+)
+def test_list_running_raises_when_runtime_call_fails(monkeypatch, error):
+    """Timeouts and a missing runtime are enumeration failures, not empty fleets."""
+    backend = _make_local_backend()
+    monkeypatch.setattr(backend, "_runtime", "docker")
+
+    def mock_run(cmd, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    with pytest.raises(RuntimeError, match="Failed to list running containers"):
+        backend.list_running()
 
 
 def test_list_running_uses_single_batch_inspect_call(monkeypatch):
@@ -244,8 +262,6 @@ def test_list_running_uses_single_batch_inspect_call(monkeypatch):
     monkeypatch.setattr(backend, "_runtime", "docker")
 
     inspect_call_count = {"count": 0}
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -344,7 +360,7 @@ def _make_shared_ownership_store(**kwargs):
     backend-agnostic. The redis backend's own semantics are pinned separately in
     ``test_sandbox_ownership_store.py``.
     """
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     kwargs.setdefault("ttl_seconds", 600)
     return MemoryOwnershipStore(owner_id="__shared__", **kwargs)
@@ -440,6 +456,9 @@ def _make_provider_for_reconciliation(tmp_path=None, *, worker_id: str = "worker
     provider._active_sandbox_identity = {}
     provider._warm_pool_identity = {}
     provider._unowned_since = {}
+    provider._grace_epoch = {}
+    provider._grace_epoch_counter = 0
+    provider._grace_inflight = {}
     provider._local_teardown = set()
     provider._acquire_epoch = {}
     provider._acquire_epoch_counter = 0
@@ -459,7 +478,7 @@ def _make_provider_for_reconciliation(tmp_path=None, *, worker_id: str = "worker
     provider._owner_id = worker_id
     provider._ownership_config = SandboxOwnershipConfig()
     if store is None:
-        from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+        from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
         provider._ownership = MemoryOwnershipStore(owner_id=worker_id, ttl_seconds=600)
     else:
@@ -567,15 +586,360 @@ def test_reconcile_handles_backend_failure(tmp_path):
     assert provider._warm_pool == {}
 
 
+def test_reconcile_preserves_grace_when_enumeration_fails(monkeypatch):
+    """A failed enumeration must not be read as proof that every container is gone.
+
+    Regression: ``list_running`` used to return ``[]`` when the runtime was
+    unreachable. ``_reconcile_orphans`` treats an empty list as "no containers
+    exist" and drains ``_unowned_since``, so one transient daemon failure reset
+    the recovery grace and delayed adoption of a real orphan.
+    """
+    shared = _make_shared_ownership_store()
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    provider._backend = _make_local_backend()
+    monkeypatch.setattr(provider._backend, "_runtime", "docker")
+
+    def mock_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = "daemon not running"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    first_seen = time.time() - 100
+    provider._unowned_since["ghost"] = (first_seen, None)
+
+    provider._reconcile_orphans()
+
+    assert provider._unowned_since == {"ghost": (first_seen, None)}
+    assert provider._warm_pool == {}
+
+
+def test_partial_remote_listing_keeps_grace_timers_for_both_siblings(monkeypatch):
+    """A malformed sibling fails the whole remote listing before any timer is pruned."""
+    import requests
+
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    provider._backend = RemoteSandboxBackend("http://provisioner:8002")
+    response = MagicMock()
+    response.status_code = 200
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "sandboxes": [
+            {"sandbox_id": "keep01", "sandbox_url": "http://localhost:8080"},
+            {"sandbox_id": "keep02"},
+        ],
+        "count": 2,
+    }
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    now = time.time()
+    provider._unowned_since["keep01"] = (now - 100, None)
+    provider._unowned_since["keep02"] = (now - 100, None)
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert set(provider._unowned_since) == {"keep01", "keep02"}
+    assert provider._warm_pool == {}
+
+
+def test_failed_enumeration_clears_grace_for_a_live_peers_lease():
+    """A failed tick must not leave a spent grace timer over a live peer's lease.
+
+    The timer starts while the container looks unowned, a peer republishes the
+    lease, and the next enumeration fails. Without the ownership recheck that
+    timer survives; when the store later loses the key, it is already spent and
+    this instance adopts a container the peer is still serving (#4206).
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    info = SandboxInfo(
+        sandbox_id="live02",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-live02",
+        created_at=time.time(),
+    )
+    worker_b._backend.list_running.return_value = [info]
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert "live02" in worker_b._unowned_since
+
+    worker_a._publish_ownership("live02")
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 60):
+        worker_b._reconcile_orphans()
+
+    assert "live02" not in worker_b._unowned_since, "a failed tick kept a grace timer over a live peer's lease"
+
+    # The store now loses every key. A timer left over from before the failed
+    # tick would already be spent and B would adopt A's live container here.
+    shared._leases.clear()
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker_b._reconcile_orphans()
+
+    assert "live02" not in worker_b._warm_pool, "a stale timer adopted a container whose lease the store had lost"
+
+
+def test_failed_enumeration_keeps_a_live_peers_replacement_deferred():
+    """The replacement path reads the same timer and must stay fenced too.
+
+    A stale timer would let this instance destroy a peer's live Pod on a policy
+    mismatch, which is the destructive half of the same #4206 window.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    info = SandboxInfo(
+        sandbox_id="live03",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-live03",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert "live03" in worker_b._unowned_since
+    worker_b._backend.destroy.assert_not_called()
+
+    worker_a._publish_ownership("live03")
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 60):
+        worker_b._reconcile_orphans()
+
+    shared._leases.clear()
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker_b._reconcile_orphans()
+
+    worker_b._backend.destroy.assert_not_called()
+    assert "live03" not in worker_b._warm_pool
+
+
+def test_failed_enumeration_clears_grace_when_ownership_is_unreadable(caplog):
+    """A failed tick that cannot read ownership must not carry a timer."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    provider._backend.list_running.side_effect = RuntimeError("daemon down")
+    provider._unowned_since["ghost"] = (time.time() - 100, None)
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+
+    now = time.time()
+    with caplog.at_level("WARNING", logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        with patch.object(aio_mod.time, "time", return_value=now):
+            provider._reconcile_orphans()
+
+    assert "ghost" not in provider._unowned_since
+    # The two unreadable-store paths need different operator follow-up: this one
+    # never enumerated anything.
+    assert "for ghost after a failed enumeration" in caplog.text
+    assert "for ghost during reconciliation" not in caplog.text
+
+
+def test_successful_enumeration_clears_grace_when_ownership_is_unreadable(caplog):
+    """A readable enumeration still observes nothing if the store cannot answer.
+
+    Without this, a store outage can spend a timer that started while the
+    container was truly unowned. When the store recovers empty, the next tick
+    sees a spent timer and adopts a container whose live owner could not renew.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="unknown3",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-unknown3",
+        created_at=time.time(),
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._unowned_since[info.sandbox_id] = (time.time() - 100, info.generation)
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+
+    now = time.time()
+    with caplog.at_level("WARNING", logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        with patch.object(aio_mod.time, "time", return_value=now):
+            provider._reconcile_orphans()
+
+    assert info.sandbox_id not in provider._unowned_since
+    assert f"for {info.sandbox_id} during reconciliation" in caplog.text
+    assert f"for {info.sandbox_id} after a failed enumeration" not in caplog.text
+
+    # Recovery must start a fresh grace from the first confirmed absence.
+    provider._ownership.owner = MagicMock(return_value=None)
+    ttl = compute_lease_ttl(provider._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: (now + ttl, info.generation)}
+    assert info.sandbox_id not in provider._warm_pool
+
+
+@pytest.mark.parametrize("requires_replacement", [False, True], ids=["adopt", "replace"])
+def test_store_outage_does_not_count_toward_grace(requires_replacement):
+    """The first unreadable observation must not start a grace timer.
+
+    The next checker tick can be a full interval away. Starting the timer at
+    the failed read would count that unobserved interval and let the first
+    successful empty read adopt or delete a Pod whose live owner could not
+    renew during the outage.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-b", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="outage01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-outage01",
+        created_at=time.time(),
+        requires_replacement=requires_replacement,
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+    ttl = compute_lease_ttl(provider._ownership_config)
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert info.sandbox_id not in provider._unowned_since
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # The store recovers empty one full checker interval later; the owner's
+    # lease expired during the outage. This first confirmed absence starts it.
+    provider._ownership.owner = MagicMock(return_value=None)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: (now + ttl, info.generation)}
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # One full grace after the confirmed absence, adoption or replacement runs.
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl):
+        provider._reconcile_orphans()
+
+    if requires_replacement:
+        provider._backend.destroy.assert_called_once_with(info)
+        assert info.sandbox_id not in provider._warm_pool
+    else:
+        assert info.sandbox_id in provider._warm_pool
+
+
+@pytest.mark.parametrize("requires_replacement", [False, True], ids=["adopt", "replace"])
+def test_grace_restarts_when_the_container_generation_changes(requires_replacement):
+    """A spent timer belongs to the container that carried the id, not the id.
+
+    A sandbox id outlives its container: one can be destroyed and recreated
+    under the same id while this instance is counting. The successor's creator
+    publishes the lease only once the container exists, so the new container
+    looks unowned for a moment. Inheriting the predecessor's elapsed time would
+    adopt or destroy it inside that window.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="recreated01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-recreated01",
+        container_id="new-generation",
+        created_at=time.time(),
+        requires_replacement=requires_replacement,
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._ownership.owner = MagicMock(return_value=None)
+    ttl = compute_lease_ttl(provider._ownership_config)
+
+    # The previous container with this id had already looked unowned past the
+    # grace when it disappeared.
+    now = time.time()
+    provider._unowned_since[info.sandbox_id] = (now - 2 * ttl, "old-generation")
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: (now, "new-generation")}
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # The successor gets its own full grace.
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    if requires_replacement:
+        provider._backend.destroy.assert_called_once_with(info)
+        assert info.sandbox_id not in provider._warm_pool
+    else:
+        assert info.sandbox_id in provider._warm_pool
+
+
+def test_unexpected_ownership_error_defers_one_container_without_aborting_the_sweep():
+    """A store failure its contract does not name must not end reconciliation.
+
+    ``owner()`` is documented to raise ``OwnershipBackendError``, but a lease
+    value that will not decode escapes as ``UnicodeDecodeError`` — a
+    ``ValueError``. That is unknown ownership for the one container: pop its
+    timer, adopt nothing, and keep sweeping the rest.
+    """
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    broken = SandboxInfo(
+        sandbox_id="corrupt01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-corrupt01",
+        created_at=time.time(),
+    )
+    healthy = SandboxInfo(
+        sandbox_id="healthy01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-healthy01",
+        created_at=time.time(),
+    )
+    provider._backend.list_running.return_value = [broken, healthy]
+
+    def read_owner(sandbox_id):
+        if sandbox_id == broken.sandbox_id:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return None
+
+    provider._ownership.owner = MagicMock(side_effect=read_owner)
+    provider._unowned_since[broken.sandbox_id] = (time.time() - 100, broken.generation)
+
+    provider._reconcile_orphans()
+
+    assert broken.sandbox_id not in provider._unowned_since
+    assert broken.sandbox_id not in provider._warm_pool
+    assert healthy.sandbox_id in provider._unowned_since, "one unreadable container aborted the sweep"
+    assert provider._unowned_since[healthy.sandbox_id][1] == healthy.generation
+
+
 def test_reconcile_no_running_containers(tmp_path):
-    """Reconciliation with no running containers is a no-op."""
+    """A successful empty enumeration is still allowed to drain grace timers."""
     provider = _make_provider_for_reconciliation(tmp_path)
     provider._backend.list_running.return_value = []
+    provider._unowned_since["ghost"] = (time.time() - 100, None)
 
     provider._reconcile_orphans()
 
     provider._backend.destroy.assert_not_called()
     assert provider._warm_pool == {}
+    assert provider._unowned_since == {}
 
 
 def test_reconcile_skips_container_owned_by_peer():
@@ -857,7 +1221,7 @@ def test_acquire_fails_closed_when_ownership_cannot_be_published():
     exclusion while the sandbox was handed out as usable — peers then saw an
     unowned live container and reaped it.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -883,7 +1247,7 @@ def test_acquire_fails_closed_when_ownership_cannot_be_published():
 
 def test_reuse_fails_closed_when_ownership_cannot_be_published():
     """Same fail-closed rule on the in-process reuse path."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     info = SandboxInfo(
@@ -905,7 +1269,7 @@ def test_reuse_fails_closed_when_ownership_cannot_be_published():
 
 def test_destroy_fails_closed_when_ownership_unknown():
     """A store that cannot answer must not be read as 'container is free'."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -925,7 +1289,7 @@ def test_destroy_fails_closed_when_ownership_unknown():
 
 def test_reconcile_fails_closed_when_ownership_unknown():
     """A store outage must not turn every peer container into an adoptable orphan."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-b")
     worker._ownership = MagicMock()
@@ -1000,7 +1364,7 @@ def test_renewal_keeps_the_sandbox_when_the_store_cannot_answer():
     fleet-wide eviction the LAPSED/LOST split exists to prevent, which is pinned
     only for the flushed-store path, never for a raising one.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1035,7 +1399,7 @@ def test_renewal_keeps_the_sandbox_when_lapsed_reclaim_cannot_answer():
     the claim. Renewal must keep the sandbox and retry rather than route the
     claim through the ordinary fail-closed reap helper and evict a live entry.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError, RenewOutcome
+    from deerflow.sandbox.ownership import OwnershipBackendError, RenewOutcome
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1270,7 +1634,7 @@ def test_lost_lease_drops_sandbox_without_destroying_container():
 
 def test_ownership_rollback_on_create_closes_the_client_it_drops():
     """A fenced rollback destroys the container; its host-side client must not leak (#2872)."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1302,7 +1666,7 @@ def test_ownership_rollback_on_create_closes_the_client_it_drops():
 
 def test_ownership_rollback_does_not_destroy_when_teardown_claim_is_unavailable():
     """Unknown ownership is not permission to remove a possibly peer-created container."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1354,6 +1718,504 @@ def test_acquire_takes_over_ownership_so_a_thread_can_move_instances():
     # B serves the thread's next turn and discovers the existing container.
     assert worker_b._register_discovered_sandbox("t1", info, user_id="u1") == "thread01"
     assert shared.owner("thread01") == "worker-b"
+
+
+@pytest.mark.parametrize("race", ["reap-before-take", "reap-during-status", "peer-takeover", "lease-expired", "local-teardown", "newer-acquire"])
+def test_cold_handoff_protects_final_status_from_previous_owner(monkeypatch, tmp_path, race):
+    """Pause at each side of the handoff, including after a healthy status was captured."""
+    import requests
+
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    now = 0
+    shared = _make_shared_ownership_store(time_source=lambda: now)
+    previous = _make_provider_for_reconciliation(worker_id="previous", store=shared)
+    incoming = _make_provider_for_reconciliation(worker_id="incoming", store=shared)
+    previous._backend = RemoteSandboxBackend("http://provisioner.test")
+    incoming._backend = RemoteSandboxBackend("http://provisioner.test")
+    incoming._quarantine = SandboxQuarantine(tmp_path / "quarantine", "handoff")
+    monkeypatch.setattr(incoming, "_lark_integration_active", lambda *_args: False)
+    sid = "handoff"
+    status_url = f"http://provisioner.test/api/sandboxes/{sid}"
+    pod = dict(sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", pod_ready=True, container_id="pod-a", service_pod_uid="pod-a", sandbox_crash_looping=False, lark_cli_broker=False)
+    events = []
+
+    def send(adapter, request, **kwargs):
+        nonlocal now
+        code, payload = 200, {}
+        if request.method == "DELETE":
+            assert request.url == status_url
+            events.append("delete")
+        elif request.method == "GET" and request.url == status_url:
+            if "delete" in events:
+                code = 404
+            else:
+                payload = dict(pod)
+            events.append("status")
+            if events.count("status") == 2:
+                if race == "reap-during-status":
+                    previous._reap_expired_warm(idle_timeout=1)
+                elif race == "peer-takeover":
+                    previous._publish_ownership(sid)
+                elif race == "lease-expired":
+                    now += 601
+                elif race == "newer-acquire":
+                    incoming._publish_ownership(sid)
+                elif race == "local-teardown":
+                    assert incoming._reserve_local_teardown(sid, lambda: True)
+                    assert incoming._claim_ownership(sid, for_destroy=True)
+        elif request.method == "GET" and request.url == f"{status_url}/presence":
+            events.append("presence")
+            payload = {"sandbox_id": sid, "exists": "delete" not in events}
+        else:
+            assert (request.method, request.url) == ("GET", "http://sandbox.test/v1/sandbox")
+            events.append("probe")
+        response = requests.Response()
+        response.status_code = code
+        response.request = request
+        response.url = request.url
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    previous._publish_ownership(sid)
+    info = incoming._backend.discover(sid)
+    previous._warm_pool[sid] = (info, time.monotonic() - 60)
+    take = incoming._ownership.take
+
+    def handoff(sandbox_id):
+        if race == "reap-before-take":
+            previous._reap_expired_warm(idle_timeout=1)
+            assert shared.owner(sid) is None
+        events.append("take")
+        return take(sandbox_id)
+
+    monkeypatch.setattr(incoming._ownership, "take", handoff)
+    client = incoming._new_client(info)
+    monkeypatch.setattr(incoming, "_new_client", lambda candidate: client)
+    try:
+        if race == "reap-during-status":
+            assert incoming._register_discovered_sandbox("t1", info, user_id="u") == sid
+            assert incoming.get(sid) is client
+            assert shared.owner(sid) == "incoming"
+            assert sid in previous._warm_pool
+        else:
+            with pytest.raises((SandboxRecoveryDeferredError, SandboxBeingDestroyedError)):
+                incoming._register_discovered_sandbox("t1", info, user_id="u")
+            assert incoming.get(sid) is None
+            assert client._closed
+            if race == "local-teardown":
+                assert not previous._ownership.take(sid)
+            elif race == "newer-acquire":
+                assert shared.owner(sid) == "incoming"
+            else:
+                assert shared.owner(sid) == ("previous" if race == "peer-takeover" else None)
+        if race == "reap-before-take":
+            assert events == ["status", "probe", "delete", "take", "status", "presence"]
+        elif race == "newer-acquire":
+            assert events == ["status", "probe", "take", "status", "take"]
+        else:
+            assert events == ["status", "probe", "take", "status"]
+    finally:
+        client.close()
+        shared.close()
+
+
+@pytest.fixture
+def cold_gateways(monkeypatch, tmp_path):
+    """Two real remote clients, one ownership clock and a shared quarantine directory."""
+    from types import SimpleNamespace
+
+    import requests
+
+    from deerflow.community.aio_sandbox import aio_sandbox_provider
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.config.paths import Paths
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    monkeypatch.setattr(aio_sandbox_provider, "get_paths", lambda: Paths(base_dir=tmp_path))
+    sid = aio_sandbox_provider.AioSandboxProvider._deterministic_sandbox_id("t1", "u")
+    pod = dict(
+        sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", pod_ready=True, container_id="pod-a", service_pod_uid="pod-a", sandbox_crash_looping=False, lark_cli_broker=False, max_shell_sessions=10, max_bash_sessions=50
+    )
+    state = SimpleNamespace(sid=sid, pod=pod, now=0, events=[], status_hook=None, probe_status=200, deleted=False, before_presence=None, on_probe=None)
+    shared = _make_shared_ownership_store(time_source=lambda: state.now)
+    state.previous = _make_provider_for_reconciliation(worker_id="previous", store=shared)
+    state.incoming = _make_provider_for_reconciliation(worker_id="incoming", store=shared)
+    workers = (state.previous, state.incoming)
+    for worker in workers:
+        worker._backend = RemoteSandboxBackend("http://provisioner.test", required_shell_sessions=5, max_bash_sessions=50)
+        worker._quarantine = SandboxQuarantine(tmp_path / "quarantine", "shared")
+        monkeypatch.setattr(worker, "_lark_integration_active", lambda *_args: False)
+        monkeypatch.setattr(worker, "_ensure_skills_projection", lambda *_args: None)
+
+    status_url = f"http://provisioner.test/api/sandboxes/{sid}"
+
+    def send(adapter, request, **kwargs):
+        code, payload = 200, {}
+        if request.method == "DELETE":
+            assert request.url == f"{status_url}/recovery?pod_uid=pod-a"
+            assert shared.owner(sid) == "incoming"
+            assert not state.previous._ownership.take(sid)
+            state.deleted = True
+            state.events.append("delete")
+        elif request.method == "GET" and request.url == "http://provisioner.test/api/sandboxes":
+            state.events.append("list")
+            payload = {"count": 0, "sandboxes": []}
+        elif request.method == "GET" and request.url == status_url:
+            state.events.append("status")
+            if state.deleted:
+                code = 404
+            elif state.status_hook:
+                code, payload = state.status_hook(state.events.count("status"))
+            else:
+                payload = pod
+        elif request.method == "GET" and request.url == f"{status_url}/presence":
+            state.events.append("presence")
+            if state.before_presence:
+                state.before_presence()
+            payload = dict(sandbox_id=sid, exists=not state.deleted, container_id=None if state.deleted else pod["container_id"])
+        else:
+            assert (request.method, request.url) == ("GET", pod["sandbox_url"] + "/v1/sandbox")
+            state.events.append("probe")
+            if state.on_probe:
+                state.on_probe()
+            code = state.probe_status
+        response = requests.Response()
+        response.request, response.url, response.status_code = request, request.url, code
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    try:
+        yield state
+    finally:
+        for worker in workers:
+            for client in worker._sandboxes.values():
+                client.close_transport()
+            discard_sandbox_lease_manager(worker)
+            worker._acquire_serializer.close()
+            worker._acquire_worker_executor.shutdown()
+        shared.close()
+
+
+@pytest.mark.parametrize("failure", ["probe", "final-status", "success"])
+def test_cold_handoff_renewal_preserves_executing_client(cold_gateways, failure):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    previous._register_discovered_sandbox("t1", previous._backend.discover(sid), user_id="u")
+    client = previous.get(sid)
+    manager = get_sandbox_lease_manager(previous)
+    manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+    state.events.clear()
+
+    def status(count):
+        if count == 2:
+            assert previous._ownership.owner(sid) == "incoming"
+            previous._renew_owned_leases()
+            if failure == "final-status":
+                return 503, {}
+        return 200, state.pod
+
+    state.status_hook = status
+    if failure == "probe":
+        state.probe_status = 503
+    try:
+        candidate = incoming._discover_for_acquire(sid, user_id="u")
+        if failure == "success":
+            assert incoming._register_discovered_sandbox("t1", candidate, user_id="u") == sid
+        else:
+            with pytest.raises(SandboxRecoveryDeferredError):
+                incoming._register_discovered_sandbox("t1", candidate, user_id="u")
+            assert incoming.get(sid) is None
+        assert state.events == (["status", "probe"] if failure == "probe" else ["status", "probe", "status"])
+        assert manager.bound_instance("running", sid) is client and not client._closed
+        assert previous.get(sid) is (client if failure == "probe" else None)
+        previous._renew_owned_leases()
+        assert previous._ownership.owner(sid) == ("incoming" if failure == "success" else "previous")
+        assert not client._closed
+    finally:
+        manager.release("running")
+    previous._renew_owned_leases()
+    if failure == "success":
+        assert previous.get(sid) is None and client._closed
+    elif failure == "final-status":
+        # Reclaiming the lease after a failed handoff does not verify the endpoint.
+        assert previous.get(sid) is None
+        state.status_hook = None
+        state.events.clear()
+        assert previous.acquire_instance("t1", user_id="u").sandbox is not client
+        assert client._closed and state.events == ["status", "probe", "status"]
+    else:
+        assert previous.get(sid) is client and not client._closed
+
+
+def test_cold_handoff_waits_for_direct_sdk_operations(cold_gateways):
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    previous._register_discovered_sandbox("t1", previous._backend.discover(sid), user_id="u")
+    client = previous.get(sid)
+    with client._admit_operation() as admitted:
+        assert admitted
+        incoming._register_discovered_sandbox("t1", incoming._backend.discover(sid), user_id="u")
+        previous._renew_owned_leases()
+        assert previous.get(sid) is None and not client._closed
+    previous._renew_owned_leases()
+    assert previous.get(sid) is None and client._closed
+    assert incoming._ownership.owner(sid) == "incoming"
+
+
+@pytest.mark.parametrize("holder", ["execution", "sdk", "late-failure"])
+def test_cold_handoff_reacquires_successor_before_next_renewal(cold_gateways, monkeypatch, holder):
+    from contextlib import ExitStack
+
+    import httpx
+
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+    from deerflow.sandbox.recovery import SandboxFailureEvidence
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    downloads = []
+
+    def download(transport, request):
+        downloads.append((request.method, request.url.host, request.url.path))
+        return httpx.Response(200, content=b"result")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", download)
+    original = previous.acquire_instance("t1", user_id="u")
+    old = original.sandbox
+    with ExitStack() as stack:
+        if holder == "execution":
+            manager = get_sandbox_lease_manager(previous)
+            manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+            stack.callback(manager.release, "running")
+        else:
+            assert stack.enter_context(old._admit_operation())
+        state.pod.update(container_id="pod-b", service_pod_uid="pod-b", sandbox_url="http://successor.test")
+        incoming.acquire_instance("t1", user_id="u")
+        previous._renew_owned_leases()
+        if holder == "late-failure":
+            previous.report_failure(original, SandboxFailureEvidence.SUSPECT)
+        assert previous.get(sid) is None
+        assert previous.get_scoped(sid, thread_id="t1", user_id="u") is None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            previous.acquire_instance("t1", user_id="u")
+        assert not old._closed
+        assert previous._ownership.owner(sid) == "incoming"
+
+    state.events.clear()
+    current = previous.acquire_instance("t1", user_id="u").sandbox
+    assert current.download_file("/mnt/user-data/outputs/result.txt") == b"result"
+    assert downloads == [("GET", "successor.test", "/v1/file/download")]
+    assert state.events == ["status", "probe", "status"]
+    assert old._closed and current is not old
+
+
+def test_cold_handoff_lost_during_cached_health_check(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    old = previous.acquire_instance("t1", user_id="u").sandbox
+    incoming.acquire_instance("t1", user_id="u")
+
+    def status(count):
+        previous._renew_owned_leases()
+        return 200, state.pod
+
+    state.status_hook = status
+    with old._admit_operation() as admitted:
+        assert admitted
+        with pytest.raises(SandboxRecoveryDeferredError):
+            previous.acquire_instance("t1", user_id="u")
+        assert previous.get(sid) is None and not old._closed
+        assert incoming._ownership.owner(sid) == "incoming"
+
+
+@pytest.mark.parametrize("fence", ["current", "stale", "unknown"])
+def test_cold_quarantine_checks_generation_and_grace_before_cleanup(cold_gateways, fence):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    info = previous._backend.discover(sid)
+    previous._register_discovered_sandbox("t1", info, user_id="u")
+    manager = get_sandbox_lease_manager(previous)
+    manager.retain("running", sid, thread_id="t1", user_id="u", release_on_last=False)
+    generation = {"current": "pod-a", "stale": "retired", "unknown": None}[fence]
+    previous._quarantine.mark(SandboxInfo(sid, "", container_id=generation))
+    state.events.clear()
+    try:
+        if fence == "stale":
+            candidate = incoming._discover_for_acquire(sid, user_id="u")
+            assert candidate.generation == "pod-a"
+            assert previous._ownership.owner(sid) == "previous"
+            assert state.events == ["presence", "status"]
+            return
+        state.now += 601
+        assert previous._ownership.owner(sid) is None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            incoming._discover_for_acquire(sid, user_id="u")
+        assert not state.deleted
+        previous._renew_owned_leases()
+        assert previous._ownership.owner(sid) == "previous"
+        with pytest.raises(SandboxRecoveryDeferredError):
+            incoming._discover_for_acquire(sid, user_id="u")
+        assert sid not in incoming._unowned_since
+    finally:
+        manager.release("running")
+    previous._ownership.release(sid)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert not state.deleted
+    if fence == "current":
+        incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, info.generation)
+        assert incoming._discover_for_acquire(sid, user_id="u") is None
+        assert state.events.count("delete") == 1
+        assert not incoming._quarantine.contains(info)
+
+
+@pytest.mark.parametrize("peer_returns", [False, True])
+def test_cold_quarantine_grace_survives_service_only_enumeration(cold_gateways, peer_returns):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    incoming._quarantine.mark(SandboxInfo(sid, "", container_id="pod-a"))
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    timer = incoming._unowned_since[sid]
+    if peer_returns:
+        state.previous._publish_ownership(sid)
+    incoming._reconcile_orphans()
+    assert state.events == ["presence", "list"]
+    if peer_returns:
+        assert sid not in incoming._unowned_since
+        assert not state.deleted
+    else:
+        assert incoming._unowned_since[sid] == timer
+        incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, timer[1])
+        assert incoming._discover_for_acquire(sid, user_id="u") is None
+        assert state.deleted
+
+
+def test_cold_create_cannot_resume_a_newly_fenced_live_pod_without_grace(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    state.deleted = True
+    assert incoming._discover_for_acquire(sid, user_id="u") is None
+    state.deleted = False
+    info = SandboxInfo(sid, "", container_id="pod-a")
+    incoming._quarantine.mark(info)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._create_sandbox("t1", sid, user_id="u")
+    assert state.events == ["status", "presence", "presence"]
+    assert incoming._quarantine.contains_generation(info)
+    assert incoming._ownership.owner(sid) is None
+
+
+@pytest.mark.parametrize("loss", ["peer", "expired", "unknown"])
+def test_cold_replacement_checks_lease_before_quarantine(cold_gateways, monkeypatch, loss):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    previous, incoming, sid = state.previous, state.incoming, state.sid
+    client = previous.acquire_instance("t1", user_id="u").sandbox
+    incoming._backend = RemoteSandboxBackend("http://provisioner.test", required_shell_sessions=20, max_bash_sessions=50)
+    state.now += 601
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+    state.events.clear()
+
+    def lose_lease():
+        assert incoming._ownership.owner(sid) == "incoming"
+        if loss == "unknown":
+            monkeypatch.setattr(incoming._ownership, "owner", MagicMock(side_effect=OwnershipBackendError("unavailable")))
+        else:
+            state.now += 601
+            if loss == "peer":
+                previous._renew_owned_leases()
+                assert previous._ownership.owner(sid) == "previous"
+
+    state.on_probe = lose_lease
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert "probe" in state.events
+    assert not previous._quarantine.contains(SandboxInfo(sid, ""))
+    assert previous.acquire_instance("t1", user_id="u").sandbox is client
+    assert not state.deleted and previous._ownership.owner(sid) == "previous"
+
+
+def test_cold_replacement_stops_if_lease_lost_during_inspection(cold_gateways):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    state.pod["max_shell_sessions"] = 1
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+
+    def takeover():
+        if state.events.count("presence") == 2:
+            state.now += 601
+            state.previous._publish_ownership(sid)
+
+    state.before_presence = takeover
+    with pytest.raises(SandboxRecoveryDeferredError):
+        incoming._discover_for_acquire(sid, user_id="u")
+    assert not state.deleted and incoming._ownership.owner(sid) == "previous"
+    assert incoming._quarantine.contains_generation(SandboxInfo(sid, "", container_id="pod-a"))
+
+
+@pytest.mark.parametrize("change", ["healthy", "unbound", "not-ready", "address", "failed", "broker", "unknown-capacity", "new-fence", "probe-fence", "stable"])
+def test_cold_policy_replacement_requires_fresh_evidence(cold_gateways, change):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    state = cold_gateways
+    incoming, sid = state.incoming, state.sid
+    state.pod["max_shell_sessions"] = 1
+    changes = {
+        "healthy": {"max_shell_sessions": 10},
+        "unbound": {"service_pod_uid": None},
+        "not-ready": {"pod_ready": False},
+        "address": {"sandbox_url": "http://other.test"},
+        "failed": {"status": "Failed", "pod_ready": False},
+        "broker": {"lark_cli_broker": True},
+        "unknown-capacity": {"max_shell_sessions": None},
+        "new-fence": {},
+        "probe-fence": {},
+        "stable": {},
+    }
+
+    def status(count):
+        if count == 2 and change == "new-fence":
+            incoming._quarantine.mark(SandboxInfo(sid, ""))
+        return 200, state.pod if count == 1 else {**state.pod, **changes[change]}
+
+    state.status_hook = status
+    if change == "probe-fence":
+        state.on_probe = lambda: incoming._quarantine.mark(SandboxInfo(sid, ""))
+    incoming._unowned_since[sid] = (time.time() - compute_lease_ttl(incoming._ownership_config) - 1, "pod-a")
+    if change == "stable":
+        assert incoming._discover_for_acquire(sid, user_id="u") is None
+        assert state.events.count("delete") == 1
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError):
+            incoming._discover_for_acquire(sid, user_id="u")
+        assert state.events == (["status", "status", "probe"] if change == "probe-fence" else ["status", "status"])
+        assert not incoming._quarantine.contains_generation(SandboxInfo(sid, "", container_id="pod-a"))
+        assert incoming._quarantine.contains(SandboxInfo(sid, "")) is (change in ("new-fence", "probe-fence"))
+    assert incoming._ownership.owner(sid) is None
 
 
 def test_store_losing_all_state_does_not_evict_live_sandboxes():
@@ -2579,7 +3441,7 @@ def test_discovered_sandbox_client_is_closed_when_ownership_publish_fails():
     not of the `AioSandbox` HTTP client constructed before the publish. The
     sibling create path already closes it on the same failure.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     provider = _make_provider_for_reconciliation()
     provider._ownership = MagicMock()
@@ -2945,7 +3807,7 @@ def test_registering_a_sandbox_clears_any_stale_warm_entry(register):
     """Active and warm are exclusive states, and only register can violate it.
 
     Reconciliation adopts an untracked-but-running container into the warm pool,
-    and on the `memory` store that happens on sight — `_adoptable_after_grace`
+    and on the `memory` store that happens on sight — `_grace_decision`
     short-circuits when `supports_cross_process` is False, so an id carrying this
     process's *own* lease is treated as adoptable. That is reachable during the
     publish → track window of either register path, which this branch introduced
@@ -3011,3 +3873,659 @@ def test_a_container_adopted_during_register_is_not_reaped_from_the_warm_pool():
     provider._reap_expired_warm(0.01)
     provider._backend.destroy.assert_not_called()
     assert provider.get("adopted") is not None, "warm expiry stopped a container this turn is holding"
+
+
+def test_reconcile_clears_grace_timer_after_failed_adoption_claim():
+    """A peer winning the adoption claim must reset the recovery grace.
+
+    `_reconcile_orphans` reached the claim only because the grace had expired.
+    When `claim()` then fails because a live peer won ownership first, the spent
+    timer must be dropped: otherwise a later reconcile after a store flush would
+    treat the container as long-unowned and adopt it with 0s grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "raced1"
+    info = _info(sid)
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    real_claim = worker_b._claim_ownership
+    claims: list[bool] = []
+
+    def peer_wins_claim(sandbox_id: str, *, for_destroy: bool = False) -> bool:
+        claims.append(for_destroy)
+        worker_a._publish_ownership(sandbox_id)
+        return real_claim(sandbox_id, for_destroy=for_destroy)
+
+    worker_b._claim_ownership = peer_wins_claim
+    try:
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+    finally:
+        worker_b._claim_ownership = real_claim
+
+    assert claims == [False], "precondition: the expired grace must reach the adoption claim"
+    assert sid not in worker_b._warm_pool
+    assert shared.owner(sid) == "worker-a"
+    assert sid not in worker_b._unowned_since, "the spent grace timer survived a failed adoption claim"
+
+    # The store loses everything; A's live lease disappears with it.
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker_b._reconcile_orphans()
+
+    assert sid not in worker_b._warm_pool, "a spent grace timer adopted with 0s grace after the store flush"
+    assert sid in worker_b._unowned_since, "the fresh grace timer never started"
+
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker_b._reconcile_orphans()
+
+    assert sid in worker_b._warm_pool, "a fresh full grace must still end in adoption"
+    assert shared.owner(sid) == "worker-b"
+    assert sid not in worker_b._unowned_since
+
+
+def test_replace_incompatible_sandbox_clears_grace_timer_after_failed_destroy_claim():
+    """A peer winning the destroy claim must reset the recovery grace.
+
+    `_replace_incompatible_sandbox` only cleared the grace timer after a
+    successful destroy. A failed `claim(for_destroy=True)` therefore kept the
+    expired timer, and a later reconcile after a store flush would destroy the
+    container with 0s grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "replace1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    real_claim = worker_b._claim_ownership
+    claims: list[bool] = []
+
+    def peer_wins_claim(sandbox_id: str, *, for_destroy: bool = False) -> bool:
+        claims.append(for_destroy)
+        worker_a._publish_ownership(sandbox_id)
+        return real_claim(sandbox_id, for_destroy=for_destroy)
+
+    worker_b._claim_ownership = peer_wins_claim
+    try:
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+    finally:
+        worker_b._claim_ownership = real_claim
+
+    assert claims == [True], "precondition: the expired grace must reach the destroy claim"
+    assert worker_b._backend.destroy.call_count == 0
+    assert sid not in worker_b._warm_pool
+    assert shared.owner(sid) == "worker-a"
+    assert sid not in worker_b._local_teardown, "the failed replacement leaked its local teardown reservation"
+    assert sid not in worker_b._unowned_since, "the spent grace timer survived a lost destroy claim"
+
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker_b._reconcile_orphans()
+
+    assert worker_b._backend.destroy.call_count == 0, "a spent grace timer destroyed with 0s grace after the store flush"
+    assert sid in worker_b._unowned_since, "the fresh grace timer never started"
+
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker_b._reconcile_orphans()
+
+    worker_b._backend.destroy.assert_called_once_with(info)
+    assert sid not in worker_b._unowned_since
+    assert sid not in worker_b._warm_pool
+
+
+def test_replace_incompatible_sandbox_clears_grace_timer_when_destroy_raises():
+    """A destroy that raises must also clear the spent grace timer.
+
+    The replacement path catches the stop failure and returns False. If the
+    timer survived that failure, a later reconcile after the store was flushed
+    would retry the destroy with 0s grace instead of a fresh recovery grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "failing1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    worker._backend.destroy.side_effect = RuntimeError("container stop failed")
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    assert worker._backend.destroy.call_count == 1, "precondition: the destroy attempt must have fired"
+    assert sid not in worker._local_teardown, "the failed destroy leaked its local teardown reservation"
+    assert sid not in worker._unowned_since, "the spent grace timer survived a failed destroy"
+
+    worker._backend.destroy.reset_mock()
+    worker._backend.destroy.side_effect = None
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    assert worker._backend.destroy.call_count == 0, "a spent grace timer retried the destroy with 0s grace instead of a fresh TTL"
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker._reconcile_orphans()
+
+    worker._backend.destroy.assert_called_once_with(info)
+    assert sid not in worker._unowned_since
+
+
+@pytest.mark.parametrize("skip_reason", ["sandboxes", "warm_pool", "local_teardown"])
+def test_reconcile_clears_grace_timer_on_local_tracking_or_teardown_skip(skip_reason):
+    """A post-claim local skip still consumed the recovery grace.
+
+    Reconciliation returns early when the container is already tracked here or
+    being torn down here. That happens after the grace expired and after a
+    successful claim, so the spent timer must be dropped; otherwise the next
+    reconcile after a store flush adopts immediately.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "tracked1"
+    info = _info(sid)
+    worker._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    warm_entry = None
+    if skip_reason == "sandboxes":
+        worker._sandboxes[sid] = MagicMock()
+    elif skip_reason == "warm_pool":
+        warm_entry = (info, time.monotonic())
+        worker._warm_pool[sid] = warm_entry
+    else:
+        worker._local_teardown.add(sid)
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    if skip_reason == "sandboxes":
+        assert sid not in worker._warm_pool
+    elif skip_reason == "warm_pool":
+        assert worker._warm_pool.get(sid) == warm_entry, "adoption overwrote a locally tracked warm entry"
+    else:
+        assert sid not in worker._warm_pool
+    assert sid not in worker._unowned_since, "the spent grace timer survived a local tracking or teardown skip"
+
+    if skip_reason == "sandboxes":
+        worker._sandboxes.pop(sid, None)
+    elif skip_reason == "warm_pool":
+        worker._warm_pool.pop(sid, None)
+    else:
+        worker._local_teardown.discard(sid)
+
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    assert sid not in worker._warm_pool, "a spent grace timer adopted with 0s grace after the store flush"
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+
+@pytest.mark.parametrize("blocker", ["sandboxes", "sandbox_infos", "warm_pool", "local_teardown"])
+def test_replace_incompatible_sandbox_clears_grace_timer_when_local_reservation_fails(blocker):
+    """A failed local teardown reservation must drop the spent grace timer too.
+
+    `_replace_incompatible_sandbox` defers before claiming when a local tracker or
+    reservation owns the id. The grace had already expired to reach that check,
+    so keeping the timer would let the next reconcile after a store flush destroy
+    the container with no recovery grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "reserved1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    if blocker == "sandboxes":
+        worker._sandboxes[sid] = MagicMock()
+    elif blocker == "sandbox_infos":
+        worker._sandbox_infos[sid] = info
+    elif blocker == "warm_pool":
+        worker._warm_pool[sid] = (info, time.monotonic())
+    else:
+        worker._local_teardown.add(sid)
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    worker._backend.destroy.assert_not_called()
+    assert sid not in worker._unowned_since, "the spent grace timer survived a failed local teardown reservation"
+
+    if blocker == "sandboxes":
+        worker._sandboxes.pop(sid, None)
+    elif blocker == "sandbox_infos":
+        worker._sandbox_infos.pop(sid, None)
+    elif blocker == "warm_pool":
+        worker._warm_pool.pop(sid, None)
+    else:
+        worker._local_teardown.discard(sid)
+
+    shared._leases.clear()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    worker._backend.destroy.assert_not_called()
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+
+def test_reconcile_clears_grace_timer_after_pending_docker_teardown_attempt():
+    """A pending Docker teardown attempt consumes the grace even when it defers again.
+
+    The teardown-resume branch returns `continue` on every path, including a
+    `SandboxRecoveryDeferredError` from `_resume_docker_teardowns` and a
+    successful resume. Leaving the expired timer behind would make the next
+    reconciliation after a store flush skip the recovery grace entirely.
+    """
+    from deerflow.community.aio_sandbox.quarantine import DockerTeardownTarget
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker._ownership_config)
+    sid = "pending1"
+    info = _info(sid)
+    info.container_id = "a" * 64
+    target = DockerTeardownTarget(sandbox_id=sid, container_id=info.container_id)
+    worker._backend.list_running.return_value = [info]
+    worker._pending_docker_teardowns = MagicMock(return_value=[target])
+    worker._destroy_docker_target = MagicMock(return_value=False)
+
+    resume_calls: list[tuple[str, bool]] = []
+    real_resume = worker._resume_docker_teardowns
+
+    def recording_resume(sandbox_id):
+        raised = False
+        try:
+            return real_resume(sandbox_id)
+        except SandboxRecoveryDeferredError:
+            raised = True
+            raise
+        finally:
+            resume_calls.append((sandbox_id, raised))
+
+    worker._resume_docker_teardowns = recording_resume
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [], "resumed a pending teardown before the recovery grace expired"
+    assert sid in worker._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [(sid, True)], "precondition: the deferred teardown attempt must have run and raised"
+    assert worker._destroy_docker_target.call_count == 1
+    assert sid not in worker._unowned_since, "the spent grace timer survived a deferred teardown attempt"
+
+    worker._destroy_docker_target.reset_mock()
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [(sid, True)], "a spent grace timer retried the teardown 5s after the flush instead of waiting a fresh TTL"
+    assert worker._destroy_docker_target.call_count == 0
+    assert sid in worker._unowned_since, "the fresh grace timer never started"
+
+    worker._destroy_docker_target.return_value = True
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl + 7):
+        worker._reconcile_orphans()
+
+    assert resume_calls == [(sid, True), (sid, False)], "a fresh full grace must retry the teardown and succeed"
+    assert sid not in worker._unowned_since, "a successful teardown resume left a stale grace timer behind"
+    assert sid not in worker._warm_pool
+
+
+@pytest.mark.parametrize("pause_at", ["before_reserve", "after_reserve"])
+def test_replace_incompatible_sandbox_fences_in_flight_grace_after_concurrent_reset(pause_at):
+    """A reset while replacement is mid-decision must fence the paused acquire.
+
+    The acquire path passes the recovery grace, then a live peer publishes its
+    lease and reconciliation clears the spent timer. After the store flushes,
+    the paused acquire must not claim and destroy the peer's container with 0s
+    fresh grace; the next tick must start a fresh timer instead.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "fence1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    at_gate = threading.Event()
+    resume = threading.Event()
+    real_reserve = worker_b._reserve_local_teardown
+
+    def gated_reserve(sandbox_id, still_reapable):
+        if pause_at == "before_reserve":
+            if not at_gate.is_set():
+                at_gate.set()
+                if not resume.wait(timeout=5):
+                    raise AssertionError("test gate was never released")
+            return real_reserve(sandbox_id, still_reapable)
+        reserved = real_reserve(sandbox_id, still_reapable)
+        if reserved and not at_gate.is_set():
+            at_gate.set()
+            if not resume.wait(timeout=5):
+                raise AssertionError("test gate was never released")
+        return reserved
+
+    worker_b._reserve_local_teardown = gated_reserve
+    out: dict[str, object] = {}
+
+    def run_replace():
+        try:
+            out["returned"] = worker_b._replace_incompatible_sandbox(info, now + ttl + 1)
+        except BaseException as exc:
+            out["error"] = exc
+
+    thread = threading.Thread(target=run_replace, daemon=True)
+    thread.start()
+    try:
+        assert at_gate.wait(timeout=5), f"replacement never paused {pause_at}"
+        worker_a._publish_ownership(sid)
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+        shared._leases.clear()
+    finally:
+        resume.set()
+        thread.join(timeout=5)
+        worker_b._reserve_local_teardown = real_reserve
+
+    assert not thread.is_alive(), "replacement worker leaked"
+    assert "error" not in out, f"replacement raised: {out.get('error')!r}"
+    assert out.get("returned") is False, "the fenced replacement still destroyed the live peer's container"
+    worker_b._backend.destroy.assert_not_called()
+    assert sid not in worker_b._local_teardown, "the fenced replacement leaked its local teardown reservation"
+
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 6):
+        worker_b._reconcile_orphans()
+
+    worker_b._backend.destroy.assert_not_called()
+    assert sid in worker_b._unowned_since, "a fenced replacement did not start a fresh grace timer"
+
+
+def test_concurrent_reconcile_lost_destroy_claim_cannot_let_paused_acquire_destroy_after_flush():
+    """Copilot's exact interleaving: a peer wins the lease while an acquire is paused.
+
+    On unfixed code, reconciliation races the paused acquire: it reaches the
+    destroy claim, loses it to the peer, clears the spent timer, and after the
+    store flushes the acquire claims and destroys the live peer's container.
+    Fixed code serializes the two grace decisions, so reconciliation defers;
+    the peer then publishes, a tick resets grace, the store flushes, and the
+    paused acquire is fenced.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "copilot1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    at_gate = threading.Event()
+    resume = threading.Event()
+    real_reserve = worker_b._reserve_local_teardown
+
+    def gated_reserve(sandbox_id, still_reapable):
+        if not at_gate.is_set():
+            at_gate.set()
+            if not resume.wait(timeout=5):
+                raise AssertionError("test gate was never released")
+        return real_reserve(sandbox_id, still_reapable)
+
+    worker_b._reserve_local_teardown = gated_reserve
+    real_claim = worker_b._claim_ownership
+    reconcile_claims: list[bool] = []
+
+    def peer_wins_reconcile_claim(sandbox_id: str, *, for_destroy: bool = False) -> bool:
+        reconcile_claims.append(for_destroy)
+        worker_a._publish_ownership(sandbox_id)
+        return real_claim(sandbox_id, for_destroy=for_destroy)
+
+    out: dict[str, object] = {}
+
+    def run_replace():
+        try:
+            out["returned"] = worker_b._replace_incompatible_sandbox(info, now + ttl + 1)
+        except BaseException as exc:
+            out["error"] = exc
+
+    worker_b._claim_ownership = peer_wins_reconcile_claim
+    thread = threading.Thread(target=run_replace, daemon=True)
+    thread.start()
+    try:
+        assert at_gate.wait(timeout=5), "acquire never paused before the local teardown reservation"
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+        if not reconcile_claims:
+            # Fixed code deferred to the in-flight acquire instead of racing it;
+            # a live peer now takes the lease and a tick resets the grace timer.
+            worker_a._publish_ownership(sid)
+            assert shared.owner(sid) == "worker-a"
+            with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+                worker_b._reconcile_orphans()
+        shared._leases.clear()
+    finally:
+        worker_b._claim_ownership = real_claim
+        resume.set()
+        thread.join(timeout=5)
+        worker_b._reserve_local_teardown = real_reserve
+
+    assert not thread.is_alive(), "replacement worker leaked"
+    assert "error" not in out, f"replacement raised: {out.get('error')!r}"
+    assert out.get("returned") is False, "the paused acquire destroyed the live peer's container after the store flushed"
+    worker_b._backend.destroy.assert_not_called()
+    assert reconcile_claims == [], "reconciliation raced an in-flight acquire's grace decision"
+
+
+def test_reconcile_adoption_fences_in_flight_grace_after_concurrent_reset():
+    """A reset while adoption is mid-decision must fence the adoption.
+
+    The symmetric direction: reconciliation passes the recovery grace, then a
+    live peer owns the container and a same-instance takeover clears the spent
+    timer. After the store flushes, adoption must not claim and park Peer A's
+    live container in the warm pool with 0s fresh grace.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "adopt1"
+    info = _info(sid)
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    at_gate = threading.Event()
+    resume = threading.Event()
+    gate_armed = threading.Event()
+    real_owner = worker_b._ownership.owner
+
+    def gated_owner(sandbox_id):
+        owner = real_owner(sandbox_id)
+        if gate_armed.is_set() and owner is None and not at_gate.is_set():
+            at_gate.set()
+            if not resume.wait(timeout=5):
+                raise AssertionError("test gate was never released")
+        return owner
+
+    worker_b._ownership.owner = gated_owner
+    out: dict[str, object] = {}
+
+    def run_adoption():
+        try:
+            with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+                worker_b._reconcile_orphans()
+        except BaseException as exc:
+            out["error"] = exc
+
+    gate_armed.set()
+    thread = threading.Thread(target=run_adoption, daemon=True)
+    thread.start()
+    try:
+        assert at_gate.wait(timeout=5), "reconciliation adoption never passed the ownership read"
+        worker_a._publish_ownership(sid)
+        # A same-instance takeover clears B's spent grace; the peer then owns the lease.
+        worker_b._publish_ownership(sid)
+        worker_a._publish_ownership(sid)
+        assert shared.owner(sid) == "worker-a"
+        shared._leases.clear()
+    finally:
+        resume.set()
+        thread.join(timeout=5)
+        worker_b._ownership.owner = real_owner
+
+    assert not thread.is_alive(), "reconciliation worker leaked"
+    assert "error" not in out, f"reconciliation raised: {out.get('error')!r}"
+    assert sid not in worker_b._warm_pool, "adoption pulled a live peer's container into the warm pool after the store flushed"
+    assert shared.owner(sid) is None, "adoption claimed the flushed lease"
+
+
+def test_concurrent_reconcile_tick_does_not_cancel_in_flight_orphan_replacement():
+    """A reconcile tick must not disturb another thread's in-flight replacement of a true orphan."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    sid = "orphan1"
+    info = SandboxInfo(
+        sandbox_id=sid,
+        sandbox_url="http://localhost:8080",
+        container_name=f"deer-flow-sandbox-{sid}",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+    now = time.time()
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert sid in worker_b._unowned_since, "precondition: the grace timer must start while the container looks unowned"
+
+    at_gate = threading.Event()
+    resume = threading.Event()
+    real_reserve = worker_b._reserve_local_teardown
+
+    def gated_reserve(sandbox_id, still_reapable):
+        reserved = real_reserve(sandbox_id, still_reapable)
+        if reserved and not at_gate.is_set():
+            at_gate.set()
+            if not resume.wait(timeout=5):
+                raise AssertionError("test gate was never released")
+        return reserved
+
+    worker_b._reserve_local_teardown = gated_reserve
+    out: dict[str, object] = {}
+
+    def run_replace():
+        try:
+            out["returned"] = worker_b._replace_incompatible_sandbox(info, now + ttl + 1)
+        except BaseException as exc:
+            out["error"] = exc
+
+    thread = threading.Thread(target=run_replace, daemon=True)
+    thread.start()
+    try:
+        assert at_gate.wait(timeout=5), "replacement never reserved the local teardown"
+        with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+            worker_b._reconcile_orphans()
+    finally:
+        resume.set()
+        thread.join(timeout=5)
+        worker_b._reserve_local_teardown = real_reserve
+
+    assert not thread.is_alive(), "replacement worker leaked"
+    assert "error" not in out, f"replacement raised: {out.get('error')!r}"
+    assert out.get("returned") is True, "a concurrent reconcile tick cancelled the in-flight replacement"
+    worker_b._backend.destroy.assert_called_once_with(info)
+    assert sid not in worker_b._unowned_since
+    assert sid not in worker_b._grace_epoch
+    assert sid not in worker_b._grace_inflight
+    assert sid not in worker_b._local_teardown

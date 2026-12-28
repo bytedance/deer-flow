@@ -163,8 +163,10 @@ class DeferredToolCatalog:
         try:
             for t in self.tools:
                 searchable = _catalog_searchable(t)
-                if compiled.search(searchable, timeout=_remaining_regex_time(deadline)):
-                    scored.append((2 if compiled.search(t.name, timeout=_remaining_regex_time(deadline)) else 1, t))
+                if compiled.search(t.name, timeout=_remaining_regex_time(deadline)):
+                    scored.append((2, t))
+                elif compiled.search(searchable, timeout=_remaining_regex_time(deadline)):
+                    scored.append((1, t))
         except TimeoutError as exc:
             raise ToolSearchLimitError("Regex search exceeded its execution budget.") from exc
         scored.sort(key=lambda x: x[0], reverse=True)

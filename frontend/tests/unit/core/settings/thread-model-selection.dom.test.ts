@@ -1,8 +1,9 @@
 import { afterEach, expect, it, rs } from "@rstest/core";
 
-import { safeLocalStorage } from "@/core/settings/local";
+import { getLocalSettings, safeLocalStorage } from "@/core/settings/local";
 import {
   getBaseSettingsSnapshot,
+  getThreadEffortOverride,
   getThreadModelSnapshot,
   reconcileThreadEffort,
   resolveThreadContext,
@@ -40,6 +41,37 @@ it("submits each chat's own effort after another chat edits the account preferen
   expect(submit("chat-b").reasoning_effort).toBe("medium");
 });
 
+const agentModel = {
+  name: "agent",
+  display_name: "Agent",
+  model: "agent",
+  id: "agent",
+  supports_reasoning_effort: true,
+};
+
+it("keeps effort across chats but resets it on a different model with the same effort options", () => {
+  resolveThreadContext("agent-chat", { model_name: "agent" });
+  updateThreadSettings("agent-chat", "context", { reasoning_effort: "high" });
+  resolveThreadContext("regular-chat", { model_name: "regular" });
+  reconcileThreadEffort("agent-chat", agentModel);
+  expect(getThreadEffortOverride("agent-chat")).toBe("high");
+  expect(getThreadModelSnapshot("agent-chat")).toBeUndefined();
+
+  reconcileThreadEffort("agent-chat", { ...agentModel, name: "replacement" });
+  expect(getThreadEffortOverride("agent-chat")).toBeUndefined();
+});
+
+it("keeps legacy choices only while the thread model supports them", () => {
+  localStorage.setItem("deerflow.thread-reasoning-effort.legacy-chat", "high");
+  reconcileThreadEffort("legacy-chat", agentModel);
+  expect(getThreadEffortOverride("legacy-chat")).toBe("high");
+  reconcileThreadEffort("legacy-chat", {
+    ...agentModel,
+    supports_reasoning_effort: false,
+  });
+  expect(getThreadEffortOverride("legacy-chat")).toBeUndefined();
+});
+
 it("drops an unsupported effort even when another chat has already resolved the fallback model", () => {
   updateLocalSettings("context", { model_name: "extended" });
   updateThreadSettings("old-chat", "context", { reasoning_effort: "max" });
@@ -48,8 +80,12 @@ it("drops an unsupported effort even when another chat has already resolved the 
     model_name: "legacy",
     reasoning_effort: "medium",
   });
+  // An unrelated save must not promote the automatic fallback to a browser choice.
+  updateLocalSettings("notification", { enabled: false });
+  expect(getLocalSettings().context.model_name).toBe("extended");
+  expect(getThreadModelSnapshot("other-chat")).toBeUndefined();
   const settings = getBaseSettingsSnapshot().context;
-  reconcileThreadEffort("old-chat", settings.model_name, {
+  reconcileThreadEffort("old-chat", {
     name: "legacy",
     model: "legacy",
     id: "legacy",
@@ -61,6 +97,26 @@ it("drops an unsupported effort even when another chat has already resolved the 
     reasoning_effort: "medium",
     mode_default_fields: ["thinking_enabled", "reasoning_effort"],
   });
+});
+
+it("keeps model limits out of browser preferences on unrelated edits", () => {
+  const preferred = {
+    model_name: "first",
+    mode: "ultra",
+    reasoning_effort: "high",
+  } as const;
+  updateLocalSettings("context", preferred);
+  resolveThreadContext("agent", {
+    model_name: "limited",
+    mode: "flash",
+    reasoning_effort: undefined,
+  });
+  updateLocalSettings("notification", { enabled: false });
+  expect(getLocalSettings().context).toMatchObject(preferred);
+  expect(getBaseSettingsSnapshot().context.mode).toBe("flash");
+  // Explicitly picking the already displayed mode must still save it.
+  updateThreadSettings("agent", "context", { mode: "flash" });
+  expect(getLocalSettings().context.mode).toBe("flash");
 });
 
 it("does not claim to save a default when browser storage rejects the write", () => {

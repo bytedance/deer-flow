@@ -20,6 +20,7 @@ export const env = createEnv({
    */
   client: {
     NEXT_PUBLIC_BACKEND_BASE_URL: z.string().optional(),
+    NEXT_PUBLIC_EXTENSION_REGISTRY_URL: z.string().optional(),
     NEXT_PUBLIC_LANGGRAPH_BASE_URL: z.string().optional(),
     NEXT_PUBLIC_STATIC_WEBSITE_ONLY: z.string().optional(),
   },
@@ -32,6 +33,12 @@ export const env = createEnv({
     NODE_ENV: process.env.NODE_ENV,
 
     NEXT_PUBLIC_BACKEND_BASE_URL: process.env.NEXT_PUBLIC_BACKEND_BASE_URL,
+    // Default before emptyStringAsUndefined so an explicit empty value disables discovery.
+    // The browser test suite pins its own fixture URL in playwright.config.ts,
+    // so these mocks never depend on this default.
+    NEXT_PUBLIC_EXTENSION_REGISTRY_URL:
+      process.env.NEXT_PUBLIC_EXTENSION_REGISTRY_URL?.trim() ??
+      "https://deer-flow.github.io/deer-flow-registry/catalog.json",
     NEXT_PUBLIC_LANGGRAPH_BASE_URL: process.env.NEXT_PUBLIC_LANGGRAPH_BASE_URL,
     NEXT_PUBLIC_STATIC_WEBSITE_ONLY:
       process.env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY,

@@ -1,15 +1,14 @@
 """Keep worker identities attached to their mentions during edit replay."""
 
-import re
+from collections import Counter
+from collections.abc import Collection
 from typing import Annotated, Any, Self
-from unicodedata import category
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.gateway.mention_edits import ends_mention_label, iter_mention_starts
 from deerflow.coordination_references import MAX_WORKER_MENTION_SPANS, Span, read_worker_mention_spans, read_worker_references, utf16_offsets
 from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH
-
-_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
 
 
 class WorkerMentionSpan(BaseModel):
@@ -45,29 +44,55 @@ def _with_spans(ref: dict, spans: list[Span], offsets: list[int]) -> dict:
     return result
 
 
-def _continues_label(text: str, end: int) -> bool:
-    return end < len(text) and (text[end] in "_-" or category(text[end])[0] in "LMN")
-
-
 def _scan_mentions(text: str, titles: list[str]) -> dict[str, list[Span]]:
     matches: dict[str, list[Span]] = {title: [] for title in titles}
     labels = [(title, f"@{title}") for title in sorted(titles, key=len, reverse=True) if title]
     cursor = 0
-    for match in _MENTION_AT.finditer(text):
-        start = match.end() - 1
+    for start, opening in iter_mention_starts(text):
         if start < cursor:
             continue
-        closing = match[1][::-1]
         for title, label in labels:
             end = start + len(label)
-            if not text.startswith(label, start):
-                continue
-            if _continues_label(text, end) and (not closing or not text.startswith(closing, end) or _continues_label(text, end + len(closing))):
+            if not text.startswith(label, start) or not ends_mention_label(text, end, opening):
                 continue
             matches[title].append((start, end))
             cursor = end
             break
     return matches
+
+
+def _label_prefix(short: str, long: str) -> bool:
+    return bool(short) and long.startswith(short) and ends_mention_label(long, len(short), "")
+
+
+def worker_mention_spans(text: str, raw: Any, selections: Counter[str], *, source_counts: Counter[str] | None = None) -> tuple[list[Span], Counter[str]]:
+    """Reserve worker occurrences for counting, without assigning inferred positions to IDs."""
+    refs = read_worker_references(raw)
+    spans: list[Span] = []
+    inline: Counter[str] = Counter()
+    unplaced: Counter[str] = Counter()
+    if not refs:
+        return spans, inline
+    indices = {offset: index for index, offset in enumerate(utf16_offsets(text))}
+    for ref in refs:
+        if not (title := ref.get("title")) or len(title) > MAX_WORKER_TITLE_LENGTH:
+            continue
+        if known := read_worker_mention_spans(ref, text, indices):
+            spans.extend(known)
+            inline[title] += 1
+        else:
+            unplaced[title] += 1
+    if unplaced:
+        matches = _scan_mentions(text, list(unplaced.keys() | selections.keys()))
+        for title, count in unplaced.items():
+            free = [(a, b) for a, b in matches[title] if not any(a < end and b > start for start, end in spans)]
+            # A legacy worker can be detached. Only surplus source occurrences
+            # establish inline ownership, even if a recipient is later deleted.
+            available = len(free) - selections[title] if source_counts is None else source_counts[title] - inline[title]
+            reserved = free[: min(count, max(0, available))]
+            spans.extend(reserved)
+            inline[title] += len(reserved)
+    return spans, inline
 
 
 def _stable_edges(before: str, after: str) -> tuple[int, int]:
@@ -118,6 +143,7 @@ def resolve_edit_worker_references(
     explicit: list[EditWorkerReference] | None,
     *,
     replay_text: str | None = None,
+    other_labels: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     normalized = replacement_text.strip()
     refs = read_worker_references(raw if explicit is None else [ref.model_dump(exclude_none=True) for ref in explicit])
@@ -138,8 +164,14 @@ def resolve_edit_worker_references(
     groups: dict[str, list[dict]] = {}
     for ref in refs:
         groups.setdefault(ref.get("title", ""), []).append(ref)
-    old_matches = _scan_mentions(before, list(groups))
-    new_matches = _scan_mentions(normalized, list(groups))
+    titles = list(groups)
+    # A longer member label competes only with unplaced workers.
+    for label in other_labels:
+        competing = [ref for title, group in groups.items() if _label_prefix(title, label) for ref in group]
+        if competing and not any(ref.get("mention_spans") for ref in competing):
+            titles.append(label)
+    old_matches = _scan_mentions(before, titles)
+    new_matches = _scan_mentions(normalized, titles)
     resolved = {}
     for title, group in groups.items():
         known = [read_worker_mention_spans(ref, before, indices) for ref in group]
@@ -158,8 +190,11 @@ def resolve_edit_worker_references(
             continue
         elif len(remaining) < len(group):
             raise AmbiguousWorkerMentions
-        elif len(group) == 1 and not (had_plain or has_extra):
+        elif len(group) == 1 and not (had_plain or has_extra) and (had_spans or title not in other_labels):
             spans_by_ref = [remaining]
+        elif not had_spans and any(_label_prefix(label, title) for label in other_labels):
+            # Preserve legacy IDs without promoting a competing label to a selection.
+            spans_by_ref = known
         else:
             spans_by_ref = _surviving_spans(before, normalized, known, previous, remaining)
             # A plain label can survive a deletion or appear in a rewrite.

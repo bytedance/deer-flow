@@ -22,12 +22,15 @@ from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+from support.subagent_batches import create_batch, finalize_item
 
 from app.gateway.routers import console
 from deerflow.persistence.base import Base
 from deerflow.persistence.run.model import RunRow
+from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
+from deerflow.subagents.batch_service import _usage
 
 # Pinned to noon UTC so hour-level seed offsets (NOW - 1h, NOW - 2h) never cross
 # the midnight boundary into the previous calendar day, which would otherwise
@@ -817,6 +820,35 @@ def _insert_user_c_item(session_factory, token_usage: dict, *, model_name: str, 
 
 
 class TestConsoleBatchItemAttempts:
+    def test_missing_batch_report_only_invalidates_affected_costs(self, client, session_factory, monkeypatch):
+        earlier = NOW - timedelta(days=3)
+
+        async def retry():
+            repo = SubagentBatchRepository(session_factory)
+            await create_batch(repo, count=1)
+            [item] = await repo.claim_items(now=earlier, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="outage", now=earlier, missing_usage={"MiniMax-M2-2026-10-01": 1})
+            [retried] = await repo.claim_items(now=NOW, lease_owner="worker", lease_seconds=60, limit=1)
+            known = _usage([{"input_tokens": 800, "output_tokens": 400, "total_tokens": 1200}], "minimax-m2")
+            assert await finalize_item(repo, retried["id"], owner="worker", succeeded=True, at=NOW, token_usage=known)
+
+        asyncio.run(retry())
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-1"))
+        monkeypatch.setattr(console, "get_app_config", _priced_config)
+
+        data = client.get("/api/console/usage", params={"days": 7}).json()
+        days = {d["date"]: d for d in data["days"]}
+        assert data["total_tokens"] == 1200
+        assert data["total_batch_items"] == 1
+        assert days[earlier.date().isoformat()]["batch_items"] == 0
+        assert list(data["by_model"]) == ["minimax-m2"]
+        assert days[earlier.date().isoformat()]["cost"] is None
+        assert days[NOW.date().isoformat()]["cost"] == pytest.approx(0.0192)
+        assert data["by_model"]["minimax-m2"]["cost"] is None
+        assert data["total_cost"] is None
+        assert client.get("/api/console/stats").json()["total_cost"] is None
+        assert client.get("/api/console/usage", params={"days": 1}).json()["total_cost"] == pytest.approx(0.0192)
+
     def test_each_model_of_an_attempt_is_priced_at_its_own_rate_with_cache_hits(self, client, session_factory, monkeypatch):
         at = NOW - timedelta(minutes=10)
         attempt = {

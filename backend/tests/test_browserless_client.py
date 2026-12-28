@@ -3,6 +3,8 @@
 import ipaddress
 import json
 import logging
+from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import quote
@@ -10,8 +12,9 @@ from urllib.parse import quote
 import httpx
 import pytest
 
-from deerflow.community.browserless import tools
-from deerflow.community.browserless.browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessScreenshotResult
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
+from deerflow.community.browserless import browserless_client, tools
+from deerflow.community.browserless.browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessHTTPFailure, BrowserlessScreenshotResult
 
 
 class AsyncMock(MagicMock):
@@ -19,6 +22,14 @@ class AsyncMock(MagicMock):
 
     async def __call__(self, *args, **kwargs):
         return super().__call__(*args, **kwargs)
+
+
+def test_http_failure_requires_status_and_preserves_it_when_copied():
+    with pytest.raises(TypeError):
+        BrowserlessHTTPFailure("upstream error")
+    failure = BrowserlessHTTPFailure("upstream error", 429)
+    assert failure == "upstream error"
+    assert deepcopy(failure).status_code == 429
 
 
 def test_web_fetch_tool_declares_content_and_artifact_return_contract():
@@ -595,6 +606,30 @@ class TestBrowserlessTools:
         with patch("deerflow.community.browserless.tools._validate_backend_base_url", return_value=None):
             yield
 
+    @pytest.mark.parametrize("name", ["web_fetch", "web_capture"])
+    @pytest.mark.parametrize(("status", "category"), [(401, "auth"), (429, "rate_limited"), (503, "transient")])
+    async def test_browserless_http_failure_keeps_provider_status(self, monkeypatch, tmp_path, name, status, category):
+        def respond(request):
+            return httpx.Response(status, headers={"X-Response-Code": "404"}, text="upstream error")
+
+        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+        monkeypatch.setattr(browserless_client, "httpx", SimpleNamespace(AsyncClient=client))
+        monkeypatch.setattr(tools, "_get_tool_config", lambda _: {"token": ""})
+        url = "https://example.com"
+        if name == "web_fetch":
+            result = await tools.web_fetch_tool.ainvoke({"name": name, "args": {"url": url}, "id": "tc-1", "type": "tool_call"})
+        else:
+            runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(tmp_path)}})
+            result = await tools.web_capture_tool.coroutine(runtime=runtime, url=url, tool_call_id="tc-1")
+            assert "artifacts" not in result.update
+
+        normalize_tool_result(result, tool_call_id="tc-1")
+        message = result if name == "web_fetch" else result.update["messages"][0]
+        assert message.content == f"Error: Browserless HTTP {status}: upstream error"
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+        assert message.artifact == {"deerflow_http_response": {"status_code": status}}
+
     async def test_get_browserless_client_uses_env_token_fallback(self):
         """Browserless tools use BROWSERLESS_TOKEN when config omits token."""
         with patch("deerflow.community.browserless.tools._get_tool_config") as mock_cfg:
@@ -808,15 +843,17 @@ class TestBrowserlessTools:
 
     @patch("deerflow.community.browserless.tools._get_browserless_client")
     async def test_web_fetch_tool_error(self, mock_get_client):
-        """web_fetch_tool returns error when fetch fails."""
+        """A plain error string carries no HTTP evidence, even if it quotes a status."""
         mock_client = MagicMock()
-        mock_client.fetch_html_with_status = AsyncMock(return_value="Error: Browserless returned empty response")
+        error = "Error: Browserless HTTP 429: quoted text"
+        mock_client.fetch_html_with_status = AsyncMock(return_value=error)
         mock_get_client.return_value = mock_client
 
         with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
-            result = await tools.web_fetch_tool.ainvoke("https://example.com")
+            result = await tools.web_fetch_tool.ainvoke({"name": "web_fetch", "args": {"url": "https://example.com"}, "id": "tc-1", "type": "tool_call"})
 
-        assert result.startswith("Error:")
+        assert result.content == error
+        assert result.artifact is None
 
     @patch("deerflow.community.browserless.tools._get_browserless_client")
     async def test_web_fetch_tool_exception(self, mock_get_client):

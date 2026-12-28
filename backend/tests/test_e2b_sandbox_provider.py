@@ -239,7 +239,7 @@ class FakeOwnershipStore:
             return True
 
     def renew(self, sandbox_id: str):
-        from deerflow.community.aio_sandbox.ownership import RenewOutcome
+        from deerflow.sandbox.ownership import RenewOutcome
 
         with self._lock:
             current = self._leases.get(sandbox_id)
@@ -2318,7 +2318,7 @@ def test_acquire_keeps_lease_when_warm_pool_reconnect_fails_transiently(monkeypa
 
 
 def test_dead_sandbox_lease_release_failure_does_not_block_rebuild(monkeypatch, tmp_path):
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     _setup_paths(monkeypatch, tmp_path)
     p = _make_provider()
@@ -7312,7 +7312,7 @@ def test_cleanup_lifecycle_remains_available_after_acquire_shutdown(monkeypatch)
 
 
 def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     provider = _make_provider()
     _install_fake_sdk(monkeypatch, provider)
@@ -7354,7 +7354,7 @@ def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
 
 
 def test_warm_sweep_cannot_race_lapsed_lease_reclaim(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership import RenewOutcome
+    from deerflow.sandbox.ownership import RenewOutcome
 
     provider = _make_provider(idle_timeout=30)
     sid = "sb-lapsed"

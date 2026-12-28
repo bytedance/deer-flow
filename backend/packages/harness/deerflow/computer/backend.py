@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 
@@ -54,7 +54,8 @@ class ActionRequest:
     to_y: float | None = None
     button: str = "left"
     count: int = 1
-    text: str | None = None
+    # Typed text can be a resolved secret (computer_type_secret); keep it out of reprs and logs.
+    text: str | None = field(default=None, repr=False)
     key: str | None = None
     modifiers: tuple[str, ...] = ()
     direction: str | None = None

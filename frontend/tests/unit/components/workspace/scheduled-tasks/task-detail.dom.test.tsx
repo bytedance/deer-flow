@@ -344,6 +344,29 @@ describe("TaskDetail", () => {
     }
   });
 
+  test("an unsupported timezone does not make the last safety cap removable", async () => {
+    renderDetail(
+      task({
+        status: "completed",
+        next_run_at: null,
+        timezone: "Not/AZone",
+        schedule_spec: { cron: "*/5 * * * *" },
+        origin_thread_id: "chat",
+        end_at: "2020-01-01T10:00:31Z",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Extend limit" }),
+    );
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByLabelText(/end by/)).toHaveProperty("disabled", true);
+    expect(dialog.getByRole("checkbox")).toHaveProperty("disabled", true);
+    expect(dialog.getByRole("button", { name: "Resume" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+  });
+
   test("a task finished by its run limit offers Extend limit and no Pause", async () => {
     renderDetail(
       task({

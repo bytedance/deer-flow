@@ -54,13 +54,16 @@ summary reads while keeping JSON writes and the existing UI. A hand-edited
 embedded backticks and later fenced notes are supported. Invalid UTF-8 bytes and
 unparseable summary text are moved to `memory.json.corrupt-<timestamp>` for recovery
 before rebuilding. File-access and I/O read errors preserve the original file and
-fail the storage operation; retry after access recovers.
+fail the storage operation. If quarantine fails, storage also fails without
+rebuilding over the original; retry after the filesystem issue is resolved.
 `storage_path` must point to the data root directory, not an existing JSON file.
 Hand-edited DeerMem summaries and fact Markdown files may have a leading UTF-8
 BOM; reads accept it, while writes remain BOM-free UTF-8.
 
 Gateway shutdown drains memory updates before closing the backend, even when
-shutdown is cancelled. Config reload failures are logged without aborting runtime
+shutdown is cancelled. Before flushing, the Gateway cancels active runs and
+waits up to five seconds for run tasks to finish. Later updates are best-effort.
+Config reload failures are logged without aborting runtime
 teardown. For Kubernetes, budget `terminationGracePeriodSeconds` for all shutdown
 hooks, config/backend resolution, `memory.shutdown_flush_timeout_seconds`, and
 backend close plus a safety margin. The flush timeout does not bound `close()`:
@@ -122,12 +125,21 @@ other messages in the batch can still be captured.
 Fact CRUD and Settings-page fact editing are not available for this backend. See
 the [Honcho backend guide](../../backend/packages/harness/deerflow/agents/memory/backends/honcho/README.md).
 
-Memory updates now skip duplicate fact entries at apply time, so repeated preferences and context do not accumulate endlessly across sessions.
+When you create or edit a fact, DeerMem compares its text with other facts for
+the same user and agent. It trims surrounding whitespace, normalizes line
+endings, and applies Unicode case folding. If the text matches, the Gateway
+returns HTTP 409 and the memory tools return `Duplicate fact`.
+The original facts stay unchanged. Edits that only change category or confidence
+skip the text comparison.
+
+Automatic extraction skips exact duplicates at apply time.
 Legacy memory files are normalized when read or imported, including recoverable fact metadata, so older local data remains usable as the schema evolves. Frontend and backend normalization use confidence `0.5` when missing or invalid, default blank sources to `unknown`, and trim fact content. A stored confidence that cannot become a finite float, such as an unbounded JSON integer in a hand-edited file, also falls back to `0.5` instead of failing a memory read, import, prompt build or relevance ranking.
 
 In the default DeerMem `middleware` mode, automatic extraction now classifies every proposed fact by scope, durability, and authority before a deterministic write gate accepts it. The user memory pool stores only durable, descriptive user-level facts. Conversations assigned to a project can also retain durable, descriptive project facts in a separate [project pool](projects.md#project-memory). Temporary task state and one-time action permissions stay in conversation state. User-global summaries require both user scope and descriptive authority, contradiction removals are scope-gated, and a replacement-dependent removal is applied only when its replacement actually survives validation and storage. These classification labels are extraction-only metadata, add no extra LLM call, and are not written into the fact files. The explicit CRUD tools in `memory.mode: tool` remain a separate, model-directed path. Deployments that override the bundled DeerMem prompts via `memory.backend_config.prompts_dir` must add the new classification fields to their custom templates (the `memory_update` fact/summary/removal formats and the `consolidation` consolidated-fact schema): the write gate fails closed, so an un-migrated template stops every extraction-driven fact, summary, and removal write, surfacing only through the `rejected_by_scope_gate` metrics and the high-rejection-rate warning.
 
 When a fact scope reaches `max_facts`, DeerMem still uses the historical confidence-only eviction order by default. Operators can opt in to `memory.backend_config.fact_eviction_policy: hybrid-v1`, which combines bounded confidence (65%), explicit-confirmation freshness (25%), and query-driven access heat (10%). Hybrid signal metadata is collected only while hybrid-v1 or shadow mode is enabled. Automatic confirmation from lexical reinforcement signals and model-selected fact IDs is disabled: a phrase elsewhere in a batch cannot establish that the user confirmed a particular fact. Existing confirmation metadata remains readable; extraction and injection never increment it. Custom prompts may retain factsToReinforce for compatibility, but that proposal alone cannot update confirmation counters or reset staleness. Access heat is stored in a separate decaying sidecar and increases only when `memory_search` actually returns the fact, so reads do not rewrite canonical Markdown or its `updatedAt`. Hybrid mode also reserves up to a bounded number of slots (10% of the cap, at most 10; unused slots return to normal competition) from the ranking tail (`max_facts - reserved_slots` and below) for `eviction_reserved_categories` (default `["correction"]`), so high-scoring winners already well inside the cap do not consume slots needed to rescue at-risk facts below it while protection stays bounded across repeated writes. Capacity deletion remains physical, but a bounded metadata-only audit records fact IDs, categories, policy scores, and reasons without copying fact content. `fact_eviction_shadow_enabled: true` evaluates hybrid-v1 alongside the default policy without changing actual retention. This feature adds no LLM invocation and can be rolled back by selecting `confidence`.
+
+Capacity is enforced before an extraction batch's removals are applied, so a replacement must survive eviction for its removal to land. Seats that landed removals free are then refilled by the same policy: a correction at the cap replaces its target without also evicting an unrelated fact. A replacement whose correction was rejected because eviction pushed it out stays out while that correction's target is stored, so the rejected correction never stores the new fact beside the one it contradicts. The eviction audit still records that replacement. The target of a correction that lands is removed as a correction even when eviction had already pushed it out, so the audit does not list it as a capacity eviction. Shadow mode decides its own corrections the same way, so `wouldEvict` matches what hybrid-v1 would evict on its own.
 
 When `eviction_reserved_categories` includes `correction`, corrections take priority within that tail reserve. Other configured categories use the remaining reserved slots in score order. The audit field `reservedCorrectionSlots` counts the correction facts selected by that reservation. Note that capacity reservation only protects facts during `max_facts` eviction: staleness review (`staleness_protected_categories`, default `["correction"]`) and prompt injection (`guaranteed_categories`, default `["correction"]`) remain independent knobs, so operators expecting end-to-end protection for additional categories (such as `preference`) should configure the same categories in all three settings.
 

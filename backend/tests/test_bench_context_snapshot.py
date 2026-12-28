@@ -14,6 +14,56 @@ from scripts.benchmark.context_snapshot.report import clean_success, summarize, 
 pytestmark = pytest.mark.benchmark
 
 
+def test_handoff_job_ids_are_valid_and_distinct_across_pairs():
+    from deerflow.utils.thread_id import validate_thread_id
+    from scripts.benchmark.context_snapshot.handoff import MODULES, job_id
+
+    jobs = {validate_thread_id(job_id(name, arm, rep)) for name in MODULES for arm in ("full", "compact") for rep in range(2)}
+    assert len(jobs) == 4 * len(MODULES)
+
+
+def test_handoff_uses_the_persisted_correction_and_grades_the_actual_file(tmp_path):
+    from scripts.benchmark.context_snapshot.handoff import MODULES, SOURCE, history, matches, measure
+
+    old, current = MODULES[:2]
+    before, correction, request = history(tmp_path, old, current)
+    assert old in before.content and current not in before.content
+    assert current in correction.content and old not in correction.content
+    assert current not in request.content and old not in request.content
+    data = SOURCE / current
+    with data.open("rb") as stream:
+        counts = {"bytes": data.stat().st_size, "lines": sum(1 for _ in stream)}
+    assert measure(current) == counts and matches(json.dumps(counts), current)
+    assert not matches(json.dumps(measure(old)), current)
+    assert not matches(correction.content, current)
+    with pytest.raises(ValueError, match="Unknown module"):
+        measure(str(data))
+
+
+@pytest.mark.parametrize("prompt", ["old_checkpoints.py", "checkpoints.py or registry.py"])
+def test_handoff_rejects_a_partial_or_ambiguous_basename(prompt):
+    from scripts.benchmark.context_snapshot.handoff import matches_dispatch
+
+    assert not matches_dispatch(prompt, "checkpoints.py")
+
+
+def test_handoff_accepts_whitespace_around_the_corrected_basename():
+    from scripts.benchmark.context_snapshot.handoff import matches_dispatch
+
+    assert matches_dispatch(" checkpoints.py\n", "checkpoints.py")
+
+
+def test_handoff_mean_includes_a_truncated_summary_but_not_unknown_usage():
+    from scripts.benchmark.context_snapshot.handoff import mean_tokens
+
+    # Reduced rows from a live run. The summary hit the output limit before dispatch.
+    completed = {"usage": {"requests": 4, "total_tokens": 5668, "complete": True}, "stages": {"worker": {"requests": 2}}}
+    truncated = {"usage": {"requests": 1, "total_tokens": 3613, "complete": True}, "stages": {"worker": {"requests": 0}}}
+    assert mean_tokens([completed, truncated]) == (5668 + 3613) / 2
+    assert mean_tokens([completed, {"usage": usage([{"usage": None}])}]) is None
+    assert mean_tokens([completed, {"usage": usage([])}]) is None
+
+
 def test_invoice_grader_allows_divmod_and_detects_rounding_errors():
     case = next(case for case in CASES if case.name == "invoice_total")
     correct = """def invoice_total(lines):

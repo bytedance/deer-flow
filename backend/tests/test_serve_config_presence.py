@@ -276,7 +276,7 @@ printf 'upgrade\\n' >> "$TEST_EVENT_LOG"
 
 
 def test_serve_deferred_upgrade_recomputes_extras_and_resyncs(tmp_path: Path) -> None:
-    """Deferred upgrade normalizing flow-style YAML must recompute extras and re-sync backend."""
+    """Deferred upgrade normalizing multi-line flow-style YAML must recompute extras and re-sync backend."""
     import yaml
 
     bash = require_script_bash()
@@ -293,7 +293,7 @@ def test_serve_deferred_upgrade_recomputes_extras_and_resyncs(tmp_path: Path) ->
     (scripts / "wait-for-port.sh").write_text('printf "start:%s\\n" "$3" >> "$TEST_EVENT_LOG"\nexit 1\n', encoding="utf-8", newline="\n")
     (scripts / "pnpm.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8", newline="\n")
     (checkout / "config.yaml").write_text(
-        "config_version: 1\nsandbox: {use: deerflow.sandbox.local:LocalSandboxProvider}\ndatabase: {backend: postgres}\n",
+        "config_version: 1\nsandbox: {use: deerflow.sandbox.local:LocalSandboxProvider}\ndatabase: {\n  backend: postgres\n}\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -380,3 +380,106 @@ exit 1
     upgraded = yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))
     assert upgraded["config_version"] == expected_version
     assert upgraded["database"]["backend"] == "postgres"
+
+
+def test_serve_same_version_flow_style_config_syncs_extras_on_first_pass(tmp_path: Path) -> None:
+    """Same-version single-line flow-style YAML must detect extras without relying on upgrade rewrite."""
+    import yaml
+
+    bash = require_script_bash()
+    checkout = tmp_path / "checkout"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    (checkout / "backend").mkdir()
+    (checkout / "frontend").mkdir()
+    for name in ("serve.sh", "config-upgrade.sh", "dotenv_exports.py", "detect_uv_extras.py"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
+    shutil.copy2(REPO_ROOT / "config.example.yaml", checkout / "config.example.yaml")
+    (scripts / "nginx-local-conf.sh").write_text("printf 'test-nginx.conf\\n'\n", encoding="utf-8", newline="\n")
+    (scripts / "cleanup-containers.sh").write_text("exit 0\n", encoding="utf-8", newline="\n")
+    (scripts / "wait-for-port.sh").write_text('printf "start:%s\\n" "$3" >> "$TEST_EVENT_LOG"\nexit 1\n', encoding="utf-8", newline="\n")
+    (scripts / "pnpm.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8", newline="\n")
+
+    current_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
+    original_config = f"config_version: {current_version}\nsandbox: {{use: deerflow.sandbox.local:LocalSandboxProvider}}\ndatabase: {{backend: postgres}}\n"
+    (checkout / "config.yaml").write_text(original_config, encoding="utf-8", newline="\n")
+
+    uv_bin = tmp_path / "bin"
+    uv_bin.mkdir()
+    uv_shim = uv_bin / "uv"
+    uv_shim.write_text(
+        """#!/usr/bin/env bash
+if [ "$1" = sync ]; then
+    printf '%s\\n' "$*" >> "$TEST_SYNC_LOG"
+    touch "$TEST_SYNC_SENTINEL"
+    exit 0
+fi
+if [ "$1" = run ]; then
+    if [ ! -f "$TEST_SYNC_SENTINEL" ]; then
+        exit 1
+    fi
+    shift
+    if [ "$1" = --no-sync ]; then shift; fi
+    if [ "$1" = python ]; then shift; fi
+    exec "$TEST_PYTHON" "$@"
+fi
+exit 1
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    uv_shim.chmod(0o755)
+
+    env = os.environ.copy()
+    for key in (
+        "DEER_FLOW_CONFIG_PATH",
+        "DEER_FLOW_PROJECT_ROOT",
+        "DEER_FLOW_HOME",
+        "DEER_FLOW_ENV_FILE",
+        "DEER_FLOW_GATEWAY_STARTUP_TIMEOUT",
+        "DEER_FLOW_STREAM_BRIDGE_REDIS_URL",
+        "DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL",
+        "UV_EXTRAS",
+        "UV_PROJECT",
+        "UV_PROJECT_ENVIRONMENT",
+        "PYTHON_DOTENV_DISABLED",
+        "BASH_ENV",
+        "ENV",
+    ):
+        env.pop(key, None)
+
+    sync_log = tmp_path / "sync.log"
+    event_log = tmp_path / "events.log"
+    sync_sentinel = tmp_path / "synced"
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    env.update(
+        TEST_PYTHON=Path(sys.executable).as_posix(),
+        TEST_UV_BIN=uv_bin.as_posix(),
+        TEST_SYNC_LOG=sync_log.as_posix(),
+        TEST_EVENT_LOG=event_log.as_posix(),
+        TEST_SYNC_SENTINEL=sync_sentinel.as_posix(),
+        DEER_FLOW_ENV_FILE=empty_env.as_posix(),
+        DEER_FLOW_HOME=(tmp_path / "runtime").as_posix(),
+        DEER_FLOW_PROJECT_ROOT=checkout.as_posix(),
+    )
+
+    result = subprocess.run(
+        [bash, "-c", _REAL_UPGRADE_PRELUDE, "serve-same-version-flow-test", (scripts / "serve.sh").as_posix(), "--dev"],
+        cwd=checkout,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Gateway failed to start" in result.stdout, result.stdout + result.stderr
+    assert sync_log.read_text(encoding="utf-8").splitlines() == [
+        "sync --locked --quiet --all-packages --extra postgres",
+    ]
+    assert event_log.read_text(encoding="utf-8").splitlines() == ["start:Gateway"]
+    assert (checkout / "config.yaml").read_text(encoding="utf-8") == original_config
+    assert not (checkout / "config.yaml.bak").exists()

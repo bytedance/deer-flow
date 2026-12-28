@@ -1724,3 +1724,43 @@ async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode
 
     assert record.status == RunStatus.success
     assert graph.post_stream_running_snapshots == 0
+
+
+@pytest.mark.anyio
+async def test_delivery_failure_run_end_mirrors_the_error_status(monkeypatch):
+    """A run failed by delivery verification reports that status on ``run.end``.
+
+    Run-row writers must not read a successful terminal frame on a failed run.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    store = MemoryRunEventStore()
+    monkeypatch.setattr(
+        "deerflow.runtime.runs.worker._produced_output_paths",
+        AsyncMock(return_value=["/mnt/user-data/outputs/report.md"]),
+    )
+
+    async def prepare_continuation(**kwargs):
+        kwargs["verdict_callback"]({"continuation_count": 1}, {"satisfied": True}, None)
+        return None
+
+    monkeypatch.setattr("deerflow.runtime.runs.worker._prepare_goal_continuation_input", prepare_continuation)
+
+    class ProseOnlyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            yield {"messages": [AIMessage(content="SESSION SUMMARY")]}
+
+    await run_agent(
+        _make_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=store),
+        agent_factory=lambda *, config: ProseOnlyAgent(),
+        graph_input={},
+        config={},
+    )
+
+    assert record.status == RunStatus.error
+    ends = await store.list_events("thread-1", record.run_id, event_types=["run.end"])
+    assert len(ends) == 1
+    assert ends[0]["metadata"]["status"] == "error"
