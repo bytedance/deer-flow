@@ -22,6 +22,7 @@ import webbrowser
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 # Files to exclude from output listings
 METADATA_FILES = {"transcript.md", "user_notes.md", "metrics.json"}
@@ -243,6 +244,11 @@ def load_previous_iteration(workspace: Path) -> dict[str, dict]:
     return result
 
 
+def script_safe_json(data: Any) -> str:
+    """Serialize data as JSON safe for embedding inside an HTML <script> tag."""
+    return json.dumps(data).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
 def generate_html(
     runs: list[dict],
     skill_name: str,
@@ -272,7 +278,7 @@ def generate_html(
     if benchmark:
         embedded["benchmark"] = benchmark
 
-    data_json = json.dumps(embedded)
+    data_json = script_safe_json(embedded)
 
     return template.replace("/*__EMBEDDED_DATA__*/", f"const EMBEDDED_DATA = {data_json};")
 
