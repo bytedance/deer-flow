@@ -59,9 +59,7 @@ def allocate_event_seq(max_seq: int | None, *, count: int = 1) -> int:
     """
     first = (max_seq or 0) + 1
     if first + count - 1 > MAX_EVENT_SEQ:
-        raise RunEventSequenceExhaustedError(
-            f"Thread event sequence range exhausted: allocating {count} event(s) after seq {max_seq or 0} would exceed the maximum seq {MAX_EVENT_SEQ}"
-        )
+        raise RunEventSequenceExhaustedError(f"Thread event sequence range exhausted: allocating {count} event(s) after seq {max_seq or 0} would exceed the maximum seq {MAX_EVENT_SEQ}")
     return first
 
 
