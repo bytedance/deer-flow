@@ -1625,6 +1625,19 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### fastCRW source filters
+
+Set `include_domains` and `exclude_domains` on the fastCRW `web_search` entry
+in `config.yaml`. For example, `include_domains: [example.com]` with
+`exclude_domains: [ads.example.com]` keeps `example.com` and its subdomains
+except `ads.example.com` and its subdomains. Each list accepts up to 10 entries
+under the [DuckDuckGo domain rules](#duckduckgo-source-filters). Omitted or
+empty lists impose no restriction. Invalid settings fail before the request.
+
+DeerFlow sends the original query and `max_results` to fastCRW once, then
+filters the returned URLs locally in their original order. The result can
+contain fewer rows than requested, including an empty list (`[]`).
+
 #### Serper source filters
 
 ```yaml

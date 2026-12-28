@@ -660,6 +660,10 @@ matching articles even when it must clear an out-of-scope PDF link. See
 [Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
 for an example and details on empty results.
 
+For fastCRW `web_search`, use [source filters](../../backend/docs/CONFIGURATION.md#fastcrw-source-filters)
+to include or exclude domains in `config.yaml`. DeerFlow filters the results
+locally without requesting extra rows.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from

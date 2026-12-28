@@ -19,34 +19,48 @@ def public_dns():
 
 
 class TestWebSearchTool:
+    @pytest.mark.parametrize(
+        ("filters", "kept"),
+        [
+            pytest.param({}, [0, 1, 2, 3, 4], id="omitted"),
+            pytest.param({"include_domains": [], "exclude_domains": []}, [0, 1, 2, 3, 4], id="empty"),
+            pytest.param({"include_domains": ["example.com"], "exclude_domains": ["ads.example.com"]}, [0, 3], id="exclude-wins"),
+            pytest.param({"exclude_domains": ["example.com", "example.org"]}, [], id="all-filtered"),
+        ],
+    )
     @patch.dict("os.environ", {}, clear=True)
     @patch("deerflow.community.fastcrw.tools.FirecrawlApp")
     @patch("deerflow.community.fastcrw.tools.get_app_config")
-    def test_search_uses_web_search_config(self, mock_get_app_config, mock_fastcrw_cls):
+    def test_search_uses_web_search_config(self, mock_get_app_config, mock_fastcrw_cls, filters, kept):
         search_config = MagicMock()
-        search_config.model_extra = {"api_key": "fastcrw-search-key", "max_results": 7}
+        search_config.model_extra = {"api_key": "fastcrw-search-key", "max_results": 7, **filters}
         mock_get_app_config.return_value.get_tool_config.return_value = search_config
 
-        mock_result = MagicMock()
-        mock_result.web = [
-            MagicMock(title="Result", url="https://example.com", description="Snippet"),
-        ]
-        mock_fastcrw_cls.return_value.search.return_value = mock_result
+        # The final URL is trimmed for display but must fail an active filter on the raw URL.
+        urls = ["https://docs.example.com", "https://cdn.ads.example.com", "https://example.org", "https://example.com", " https://example.com/page"]
+        mock_fastcrw_cls.return_value.search.return_value.web = [MagicMock(title="Result", url=url, description="Snippet") for url in urls]
 
         from deerflow.community.fastcrw.tools import web_search_tool
 
         result = web_search_tool.invoke({"query": "test query"})
 
-        assert json.loads(result) == [
-            {
-                "title": "Result",
-                "url": "https://example.com",
-                "snippet": "Snippet",
-            }
-        ]
-        mock_get_app_config.return_value.get_tool_config.assert_called_with("web_search")
+        assert json.loads(result) == [{"title": "Result", "url": urls[i].strip(), "snippet": "Snippet"} for i in kept]
+        mock_get_app_config.return_value.get_tool_config.assert_called_once_with("web_search")
         mock_fastcrw_cls.assert_called_once_with(api_key="fastcrw-search-key", api_url="https://fastcrw.com/api")
         mock_fastcrw_cls.return_value.search.assert_called_once_with("test query", limit=7)
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    @patch("deerflow.community.fastcrw.tools.FirecrawlApp")
+    @patch("deerflow.community.fastcrw.tools.get_app_config")
+    def test_invalid_filter_stops_before_client_creation(self, mock_get_app_config, mock_fastcrw_cls, field):
+        from deerflow.community.fastcrw.tools import web_search_tool
+
+        mock_get_app_config.return_value.get_tool_config.return_value.model_extra = {field: ["https://example.com"]}
+        result = web_search_tool.invoke({"query": "test query"})
+
+        assert result.startswith(f"Error: Invalid {field}")
+        assert "example.com" not in result
+        mock_fastcrw_cls.assert_not_called()
 
     @patch.dict("os.environ", {"CRW_API_KEY": "env-key", "CRW_API_URL": "http://self-hosted:3000"}, clear=True)
     @patch("deerflow.community.fastcrw.tools.FirecrawlApp")
