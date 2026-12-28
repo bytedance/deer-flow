@@ -419,6 +419,11 @@ class SandboxLeaseManager:
             self._request_return_locked(resource, owner_id, key)
         self._release_if_idle(resource, owner_id)
 
+    async def _release_unbound_acquire_async(self, resource: _LeaseResource, owner_id: str, key: tuple[str, str]) -> None:
+        # We still hold the scope lock. Every default worker may be waiting
+        # for that lock in a synchronous read-before-write check.
+        await run_sync_lifecycle_operation(self._release_unbound_acquire, resource, owner_id, key, _executor=self._cleanup_executor)
+
     def _reservation_conflicts(self, resource: _LeaseResource, *, worker: int | None = None) -> bool:
         """A legacy id-only teardown excludes every generation with that id."""
         for key, (holder, _) in self._teardowns_by_sandbox.items():
@@ -729,14 +734,7 @@ class SandboxLeaseManager:
                     exc_info=True,
                 )
                 raise cancellation
-            rollback_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self._release_unbound_acquire,
-                    resource,
-                    owner_id,
-                    key,
-                )
-            )
+            rollback_task = asyncio.create_task(self._release_unbound_acquire_async(resource, owner_id, key))
             try:
                 await _drain_task_after_cancellation(rollback_task)
             except Exception:
@@ -751,7 +749,7 @@ class SandboxLeaseManager:
                 raise SandboxClientUnavailableError(_resource_id(resource))
             ref, previous, release_previous = binding
         except BaseException:
-            await run_sync_lifecycle_operation(self._release_unbound_acquire, resource, owner_id, key)
+            await self._release_unbound_acquire_async(resource, owner_id, key)
             raise
         if release_previous and previous is not None:
             await run_sync_lifecycle_operation(

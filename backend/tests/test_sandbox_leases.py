@@ -10,6 +10,7 @@ import pytest
 
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError
 from deerflow.sandbox.lease import (
+    SandboxClientUnavailableError,
     SandboxLeaseManager,
     acquire_sandbox_client_lease,
     discard_sandbox_lease_manager,
@@ -1089,6 +1090,61 @@ async def test_cancelled_async_acquire_releases_unbound_provider_result() -> Non
 
     assert manager.binding_for("child") is None
     assert provider.release_calls == ["shared"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "missing-client"])
+async def test_acquire_rollback_completes_while_a_writer_waits_for_the_same_scope(cancel, monkeypatch):
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    writer_started = asyncio.Event()
+    spare = threading.Event()
+
+    class Provider(_LeaseProvider):
+        async def acquire_async(self, thread_id=None, *, user_id=None):
+            started.set()
+            await finish.wait()
+            return self.sandbox.id if cancel else "missing"
+
+    provider = Provider()
+    manager = SandboxLeaseManager(provider)
+
+    def write_check():
+        # The synchronous lookup performed by the read-before-write gate.
+        loop.call_soon_threadsafe(writer_started.set)
+        return manager.acquire_ref("writer", "t", user_id="u")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        monkeypatch.setattr(loop, "run_in_executor", lambda executor, fn, *args: submit(pool if executor is None else executor, fn, *args))
+        # Keep one spare worker for teardown so a regression cannot hang pytest.
+        rescue = submit(pool, spare.wait)
+        acquire = asyncio.create_task(manager.acquire_async("child", "t", user_id="u"))
+        writer = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            writer = asyncio.create_task(asyncio.to_thread(write_check))
+            await asyncio.wait_for(writer_started.wait(), 5)
+            if cancel:
+                acquire.cancel()
+            finish.set()
+
+            _, pending = await asyncio.wait([acquire, writer], timeout=5)
+            assert not pending, "rollback must make progress while the writer waits for the scope lock"
+            with pytest.raises(asyncio.CancelledError if cancel else SandboxClientUnavailableError):
+                await acquire
+            assert (await writer).sandbox is provider.sandbox
+            assert manager.binding_for("child") is None
+            assert provider.release_calls == [provider.sandbox.id if cancel else "missing"]
+        finally:
+            spare.set()
+            finish.set()
+            await asyncio.gather(acquire, rescue, return_exceptions=True)
+            if writer is not None:
+                await asyncio.gather(writer, return_exceptions=True)
+            manager.release("writer")
+            manager.close()
 
 
 @pytest.mark.anyio
