@@ -19,6 +19,7 @@ from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_K
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadState
 
 
@@ -135,6 +136,46 @@ async def test_edit_retries_after_an_intervening_write(batch_file, change):
     assert len(_warnings(model)) == 1
     assert writes.call_count == (2 if resumed else 1)
     assert target.read_bytes() == (b"done" if resumed else b"draft")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["bash", "update_status"])
+@pytest.mark.parametrize("recover", [False, True])
+async def test_failing_edit_cannot_renew_its_budget_on_every_reread(batch_file, tool_name, recover):
+    from deerflow.sandbox.tools import read_file_tool, str_replace_tool
+
+    target, _, writes, state = batch_file
+    target.write_bytes(b"header\nv0\n")
+
+    @tool(tool_name)
+    def update(command: str) -> str:
+        """Simulate another writer updating the second line."""
+        target.write_bytes(f"header\n{command}\n".encode())
+        return command
+
+    calls = []
+    for index in range(8):
+        if index:
+            calls.append(_call(tool_name, {"command": "pending" if recover and index == 4 else f"v{index}"}))
+        calls.append(_call("read_file", {"path": TEST_PATH, "end_line": 1}))
+        calls.append(_call("str_replace", {"path": TEST_PATH, "old_str": "pending", "new_str": "done"}))
+        if recover and index == 4:
+            break
+    model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+    graph = create_agent(model, tools=[read_file_tool, str_replace_tool, update], middleware=[ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware()], state_schema=ThreadState)
+    context = {"thread_id": "batch-test", "run_id": "retry"}
+
+    result = await _invoke(graph, True, context, **state)
+
+    messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    versions = [m.additional_kwargs[READ_MARK_KEY]["hash"] for m in messages if m.name == "read_file"]
+    edits = [m.additional_kwargs[TOOL_META_KEY]["status"] for m in messages if m.name == "str_replace"]
+    assert len(set(versions)) == (5 if recover else 6)
+    assert edits == ["error"] * 4 + ["success" if recover else "error"]
+    assert context.get("stop_reason") == (None if recover else "loop_capped")
+    assert len(_warnings(model)) == 1
+    assert writes.call_count == int(recover)
+    assert target.read_bytes() == (b"header\ndone\n" if recover else b"header\nv5\n")
 
 
 @pytest.mark.asyncio
@@ -538,6 +579,37 @@ async def test_noop_writes_still_hit_the_loop_limit(tmp_path):
 
 def _runtime():
     return SimpleNamespace(context={"thread_id": "history", "run_id": "history"})
+
+
+@pytest.mark.parametrize("scenario", ["same", "alternating", "recovered", "other-recovered"])
+def test_parallel_edits_must_repeat_the_same_failure_across_versions(scenario):
+    loop = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3)
+    paths = ["/a", "/b"]
+    reads = [_call("read_file", {"path": path}, path) for path in paths]
+    edits = [_call("str_replace", {"path": path, "old_str": "x", "new_str": "y"}, path) for path in paths]
+    messages = []
+    for index in range(5):
+        if scenario in {"recovered", "other-recovered"} and index == 2:
+            # A successful retry outside the batch ends only its own streak.
+            retry = edits[0 if scenario == "recovered" else 1]
+            messages.append(AIMessage(id="retry", content="", tool_calls=[retry]))
+            loop.after_model({"messages": messages}, _runtime())
+            messages.append(ToolMessage(content="OK", tool_call_id=retry["id"]))
+        messages.append(AIMessage(id=f"read-{index}", content="", tool_calls=reads))
+        loop.after_model({"messages": messages}, _runtime())
+        for path in paths:
+            mark = {"path": path, "hash": str(index) * 64}
+            messages.append(ToolMessage(content="header", tool_call_id=path, additional_kwargs={READ_MARK_KEY: mark}))
+        messages.append(AIMessage(id=f"edit-{index}", content="", tool_calls=edits))
+        if loop.after_model({"messages": messages}, _runtime()):
+            break
+        for position, path in enumerate(paths):
+            failed = position == (index % 2 if scenario == "alternating" else 0)
+            messages.append(ToolMessage(content="Not found" if failed else "OK", tool_call_id=path, status="error" if failed else "success"))
+
+    capped = scenario in {"same", "other-recovered"}
+    assert loop.consume_stop_reason("history") == ("loop_capped" if capped else None)
+    assert index == (3 if capped else 4)
 
 
 @pytest.mark.parametrize("change", ["target", "unchanged", "unrelated", "mismatched", "conflicting", "missing", "failed", "malformed", "same-batch-write"])

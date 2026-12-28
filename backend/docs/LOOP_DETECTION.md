@@ -70,6 +70,19 @@ batch edits, replace-all, and replacements that put the search text back
 also use the call and result. This keeps repeated appends bounded even as
 the file grows.
 
+Within the sliding window, a new file version can allow another attempt
+without clearing completed failures of the same first-match edit. With the
+defaults, five confirmed failures in repeated call sets block the sixth
+attempt, even if every reread finds a different version. The ordinary
+same-version check can still block the fifth. A successful replacement
+ends that edit's streak even when it runs separately. Parallel edits that
+take turns failing do not share a streak.
+
+For the same `write_file` or `str_replace` request, different error classes
+count together even after a write. For example, switching from `NotFoundError`
+to `PermissionError` does not restart the count. Verification commands can
+still distinguish changed error classes after an edit.
+
 ## Detection layers
 
 Three layers report through `_LoopDecision.detection_layer`, and each one keeps

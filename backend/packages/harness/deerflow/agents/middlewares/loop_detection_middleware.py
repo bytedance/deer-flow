@@ -590,6 +590,13 @@ class _CallObservation:
         return self.call_hash, self.result_hash, self.edit_versions
 
     @property
+    def warning_key(self) -> _ObservationKey:
+        # A new version can justify a retry, but should not repeat the warning.
+        if self.edit_versions:
+            return self.call_hash, None, frozenset()
+        return self.key
+
+    @property
     def cycle_signature(self) -> tuple[object, ...]:
         """Semantic step key used for period-k ping-pong cycle detection."""
         if self.is_error:
@@ -670,6 +677,23 @@ def _edit_versions(history: Sequence[_CallObservation], call_hash: str, paths: s
                 versions.setdefault(path, digest)
             break
     return frozenset(versions.items())
+
+
+def _failed_edit_count(history: Sequence[_CallObservation], call_hash: str, calls: Sequence[dict]) -> int:
+    """Count completed batches in which the same first-match edit kept failing."""
+    failures = 0
+    candidates = {_hash_tool_calls([call]) for call in calls if _first_match_path(call) is not None}
+    for entry in reversed(history):
+        if not entry.settled or "str_replace" not in entry.tool_names:
+            continue
+        # Only a complete batch accounts for every edit. A successful retry
+        # ends that edit's streak even when it ran without its siblings.
+        candidates.difference_update(key for name, key, _ in entry.successes if name == "str_replace")
+        if not candidates:
+            break
+        if entry.call_hash == call_hash and "str_replace" in entry.failed_tools:
+            failures += 1
+    return failures
 
 
 def _previous_observation(messages: Sequence, *, distinguish_error_signature: bool = False) -> _CallObservation | None:
@@ -960,7 +984,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v2",
+            "repetition_key": "call_and_result_v3",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -1520,11 +1544,16 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             warned_hashes = self._warned.get(scope_key)
             if warned_hashes is not None:
-                warned_hashes.intersection_update(entry.key for entry in history)
+                warned_hashes.intersection_update(entry.warning_key for entry in history)
                 if not warned_hashes:
                     self._warned.pop(scope_key, None)
 
             count = sum(entry.key == observation.key for entry in history)
+            if edit_versions:
+                # A reread can reveal a newly available match. Give the new
+                # version a chance, but never renew a whole budget on each read.
+                # Only confirmed failures count across versions, not this attempt.
+                count = max(count, _failed_edit_count(history, call_hash, tool_calls))
             tool_names = list(tool_names_tuple)
 
             # --- Layer 1: hash-based (identical call sets) ---
@@ -1553,7 +1582,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # call has been checked. Only the selected warning is marked/logged.
             warning: _LoopDecision | None = None
             stagnation_warn_key: str | None = None
-            if count >= self.warn_threshold and observation.key not in self._warned.get(scope_key, set()):
+            if count >= self.warn_threshold and observation.warning_key not in self._warned.get(scope_key, set()):
                 warning = _LoopDecision(
                     message=_WARNING_MSG,
                     action="warn",
@@ -1632,7 +1661,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             if warning is not None:
                 if warning.detection_layer == "identical_call_set":
-                    self._warned[scope_key].add(observation.key)
+                    self._warned[scope_key].add(observation.warning_key)
                 elif stagnation_warn_key is not None:
                     self._stagnation_warned[scope_key].add(stagnation_warn_key)
                 logger.warning(
