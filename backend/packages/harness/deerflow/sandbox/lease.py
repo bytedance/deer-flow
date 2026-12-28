@@ -13,12 +13,13 @@ import asyncio
 import logging
 import threading
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
@@ -27,7 +28,6 @@ from langgraph._internal._constants import CONFIG_KEY_CALL
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError, SandboxRuntimeError
 from deerflow.sandbox.recovery import SandboxInstanceRef, SandboxRecoveryDrainRequired, supports_instance_recovery
-from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
     from deerflow.sandbox.sandbox import Sandbox
@@ -66,7 +66,26 @@ async def _drain_task_after_cancellation[T](task: asyncio.Future[T]) -> T:
                 return task.result()
 
 
-async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any, _on_cancel: Callable[[], None] | None = None, **kwargs: Any) -> T:
+async def _await_lease_cleanup(cleanup: Coroutine[Any, Any, None], failure_warning: str) -> None:
+    task = asyncio.create_task(cleanup)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await _drain_task_after_cancellation(task)
+        except Exception:
+            logger.warning(failure_warning, exc_info=True)
+        raise
+
+
+async def run_sync_lifecycle_operation[T](
+    func: Callable[..., T],
+    /,
+    *args: Any,
+    _on_cancel: Callable[[], None] | None = None,
+    _executor: ThreadPoolExecutor | None = None,
+    **kwargs: Any,
+) -> T:
     """Run blocking client work without letting cancellation outlive it.
 
     ``asyncio.to_thread`` cannot stop its worker when the awaiting task is
@@ -76,7 +95,11 @@ async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any,
     has terminated; a late worker failure is logged without replacing the
     caller's cancellation.
     """
-    operation_task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    operation_task: asyncio.Future[T]
+    if _executor is None:
+        operation_task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    else:
+        operation_task = asyncio.get_running_loop().run_in_executor(_executor, copy_context().run, partial(func, *args, **kwargs))
     try:
         return await asyncio.shield(operation_task)
     except asyncio.CancelledError as cancellation:
@@ -276,6 +299,9 @@ class SandboxLeaseManager:
         self._serializer = AcquireSerializer[tuple[str, str]](
             thread_name_prefix="sandbox-execution-lease",
         )
+        # Both other pools can be full of work that needs this scope lock.
+        # Submit only cleanup work here, after any wait for the lock.
+        self._cleanup_executor = ThreadPoolExecutor(thread_name_prefix="sandbox-lease-cleanup")
         self._async_acquires: dict[tuple[str, str], _AsyncAcquireGroup] = {}
         self._bindings_by_owner: dict[str, _LeaseBinding] = {}
         self._owners_by_sandbox: dict[_LeaseResource, set[str]] = {}
@@ -1017,11 +1043,14 @@ class SandboxLeaseManager:
         with self._metadata_lock:
             binding = self._bindings_by_owner.get(owner_id)
         if binding is not None:
-            await await_drained(self._cancel_binding_async(owner_id, binding, reset))
+            await _await_lease_cleanup(
+                self._cancel_binding_async(owner_id, binding, reset),
+                "Sandbox command cancellation failed while draining",
+            )
 
     async def _cancel_binding_async(self, owner_id: str, binding: _LeaseBinding, reset: bool) -> None:
         async with self._serializer.hold_async_without_worker(binding.thread_key):
-            await run_sync_lifecycle_operation(self._cancel_binding, owner_id, binding, reset)
+            await run_sync_lifecycle_operation(self._cancel_binding, owner_id, binding, reset, _executor=self._cleanup_executor)
 
     def _failed_returns(self, owner_id: str, expected_ref: SandboxInstanceRef | None) -> list[SandboxInstanceRef]:
         with self._metadata_lock:
@@ -1062,31 +1091,20 @@ class SandboxLeaseManager:
     async def _release_async(self, owner_id: str, expected_ref: SandboxInstanceRef | None) -> None:
         try:
             if failed := self._failed_returns(owner_id, expected_ref):
-                await run_sync_lifecycle_operation(self._settle_returns, failed)
+                await run_sync_lifecycle_operation(self._settle_returns, failed, _executor=self._cleanup_executor)
         finally:
             with self._metadata_lock:
                 binding = self._bindings_by_owner.get(owner_id)
             if binding is not None:
                 async with self._serializer.hold_async_without_worker(binding.thread_key):
-                    await run_sync_lifecycle_operation(self._release_bound_owner, owner_id, binding.thread_key, expected_ref)
+                    await run_sync_lifecycle_operation(self._release_bound_owner, owner_id, binding.thread_key, expected_ref, _executor=self._cleanup_executor)
 
     async def release_async(self, owner_id: str, *, expected_ref: SandboxInstanceRef | None = None) -> None:
         """Release a lease without blocking the caller's event loop."""
-        release_task = asyncio.create_task(self._release_async(owner_id, expected_ref))
-        try:
-            await asyncio.shield(release_task)
-        except asyncio.CancelledError as cancellation:
-            # Complete lifecycle cleanup before allowing cancellation to leave
-            # the agent's finally block.
-            try:
-                await _drain_task_after_cancellation(release_task)
-            except Exception:
-                logger.warning(
-                    "Cancelled sandbox release failed during reconciliation",
-                    exc_info=True,
-                )
-                raise cancellation
-            raise cancellation
+        await _await_lease_cleanup(
+            self._release_async(owner_id, expected_ref),
+            "Cancelled sandbox release failed during reconciliation",
+        )
 
     def bound_instance(self, owner_id: str, sandbox_id: str) -> Sandbox | None:
         """Read the exact instance still held by this owner, including a retired generation."""
@@ -1103,8 +1121,9 @@ class SandboxLeaseManager:
             return _resource_id(binding.resource) if binding is not None else None
 
     def close(self) -> None:
-        """Stop accepting new transitions and release serializer workers."""
+        """Stop accepting new transitions and let submitted cleanup finish."""
         self._serializer.close()
+        self._cleanup_executor.shutdown(wait=False)
 
 
 _manager_lock = threading.Lock()
