@@ -61,17 +61,21 @@ Docker Compose 在容器中运行所有服务。适用于更接近生产的本�
 
 ### 前置条件
 
-- Docker（macOS 上的 Docker Desktop 或 OrbStack）
+- Docker 和 Docker Compose v2.24 或更新版本
+- Make
 - 在仓库根目录中已配置的 `config.yaml`
 
 ### 开发 Compose
 
-```bash
-# 设置 deer-flow 仓库根目录的绝对路径
-export DEER_FLOW_ROOT=/path/to/deer-flow
+在仓库根目录运行：
 
-docker compose -f docker/docker-compose-dev.yaml up --build
+```bash
+make docker-start
 ```
+
+启动脚本会检查 Compose 版本，根据模板创建缺失的 `.env` 文件，并默认将
+`DEER_FLOW_ROOT` 设为仓库路径。它会读取 `config.yaml`，仅在 provisioner
+或 Kubernetes 沙箱模式下启动 provisioner 服务。
 
 打开工作区：[http://localhost:2026/workspace](http://localhost:2026/workspace)。
 如果打开 `http://localhost:2026` 后显示 DeerFlow 欢迎页，请前往 `/workspace` 进入应用。
@@ -84,7 +88,6 @@ docker compose -f docker/docker-compose-dev.yaml up --build
 ```bash
 # .env
 OPENAI_API_KEY=sk-...
-DEER_FLOW_ROOT=/absolute/path/to/deer-flow
 BETTER_AUTH_SECRET=your-secret-here-min-32-chars
 ```
 

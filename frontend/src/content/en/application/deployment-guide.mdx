@@ -62,19 +62,22 @@ Docker Compose runs all services in containers. Use this for a more production-l
 
 ### Prerequisites
 
-- Docker (or Docker Desktop / OrbStack on macOS)
+- Docker with Docker Compose v2.24 or newer
+- Make
 - A configured `config.yaml` at the repo root
 
-### Development compose
+### Development Compose
+
+From the repository root, run:
 
 ```bash
-# Set the absolute path to your deer-flow repo root
-export DEER_FLOW_ROOT=/path/to/deer-flow
-
-docker compose -f docker/docker-compose-dev.yaml up --build
+make docker-start
 ```
 
-Services: nginx, frontend, gateway, and optionally provisioner (for K8s-managed sandboxes).
+The launcher checks the Compose version, creates missing `.env` files from
+their templates, and sets `DEER_FLOW_ROOT` to the checkout path by default. It
+reads `config.yaml` and starts the provisioner only for provisioner or
+Kubernetes sandbox mode.
 
 Open the workspace at [http://localhost:2026/workspace](http://localhost:2026/workspace).
 If you see the DeerFlow landing page at `http://localhost:2026`, go to `/workspace`
@@ -87,7 +90,6 @@ Create a `.env` file in the repo root for secrets and runtime configuration:
 ```bash
 # .env
 OPENAI_API_KEY=sk-...
-DEER_FLOW_ROOT=/absolute/path/to/deer-flow
 BETTER_AUTH_SECRET=your-secret-here-min-32-chars
 ```
 
