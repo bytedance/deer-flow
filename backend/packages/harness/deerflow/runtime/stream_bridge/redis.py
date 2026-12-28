@@ -62,6 +62,10 @@ _PRODUCER_LEASE_START_TIMEOUT_SECONDS = 5.0
 _PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS = 5.0
 _PRODUCER_LEASE_RELEASE_RETRY_SECONDS = 0.05
 _PRODUCER_TRACKING_MIN_TTL_SECONDS = _PRODUCER_LEASE_SECONDS * 4
+# Large replay windows can absorb a burst while subscribers catch up.
+_MESSAGE_BATCH_COUNT = 2048
+_MESSAGE_BATCH_BYTES = 256 * 1024
+_MAX_MESSAGE_BATCH_BYTES = 2 * 1024 * 1024
 _COMPARE_DELETE_SCRIPT = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
@@ -175,6 +179,107 @@ class _ProducerLease:
     stopped: bool = False
     release_completed: bool = False
     discard_tracking_requested: bool = False
+    messages: _MessagePublisher | None = None
+
+
+class _MessagePublisher:
+    """Single-producer worker adapter. Only intermediate model deltas may get ahead of Redis."""
+
+    def __init__(self, bridge: RedisStreamBridge, run_id: str, lease: _ProducerLease) -> None:
+        self.bridge = bridge
+        self.run_id = run_id
+        self.lease = lease
+        # A blocked reader needs a wake-up and a snapshot. At the default
+        # MAXLEN two batches fit in one XREAD. Scale up only with retention.
+        self.batch_limit = min(_MESSAGE_BATCH_COUNT, max(1, bridge._maxsize // 8))
+        self.burst_remaining = bridge._maxsize // 2
+        self.byte_limit = _MAX_MESSAGE_BATCH_BYTES if self.batch_limit > _XREAD_COUNT // 2 else _MESSAGE_BATCH_BYTES
+        self.pending: list[tuple[str, str]] = []
+        self.pending_bytes = 0
+        self.writer: asyncio.Task[None] | None = None
+
+    def _check_owner(self) -> None:
+        self.bridge._ensure_producer_can_publish(self.run_id)
+        if self.bridge._producer_leases.get(self.run_id) is not self.lease:
+            raise RuntimeError(f"Redis stream producer changed for run {self.run_id}")
+
+    async def publish(self, run_id: str, event: str, data: Any) -> None:
+        if run_id != self.run_id:
+            raise ValueError("Cannot share a message publisher across runs")
+        self._check_owner()
+        # A full AIMessage can itself dispatch tools and has no last-chunk
+        # marker. Unknown wire shapes and all non-message frames are barriers.
+        message = data[0] if event.partition("|")[0] == "messages" and isinstance(data, list) and data else None
+        if not isinstance(message, dict) or message.get("type") != "AIMessageChunk":
+            await self.bridge._publish_sync(run_id, event, data)
+            return
+        encoded = self.bridge._encode_data(data)
+        size = len(event.encode()) + len(encoded.encode())
+        if size > _MESSAGE_BATCH_BYTES:
+            await self.bridge._publish_sync(run_id, event, data)
+            return
+        if self.writer is not None and (self.writer.done() or len(self.pending) >= self.batch_limit or self.pending_bytes + size > self.byte_limit):
+            await self.flush()
+        self.pending.append((event, encoded))
+        self.pending_bytes += size
+        # Large batches can outrun XREAD indefinitely. Spend at most half
+        # the retained window on them, once per lease, including across steps.
+        if self.burst_remaining:
+            self.burst_remaining -= 1
+            if not self.burst_remaining:
+                self.batch_limit = min(self.batch_limit, _XREAD_COUNT // 2)
+                self.byte_limit = _MESSAGE_BATCH_BYTES
+        if self.writer is None:
+            self.writer = asyncio.create_task(self._write(), name=f"redis-stream-messages:{run_id}", context=Context())
+        # LangChain can parse a fragment like '{}' as tool_calls long before
+        # the argument is complete. The worker also flushes at node updates
+        # for providers that never send an explicit last chunk.
+        if message.get("chunk_position") == "last":
+            await self.flush()
+
+    async def _write(self) -> None:
+        while self.pending:
+            batch, self.pending = self.pending, []
+            self.pending_bytes = 0
+            if self.lease.lost:
+                raise RuntimeError(f"Redis stream producer lease was lost for run {self.run_id}")
+            # A cancelled owner drains admitted writes, but never waits
+            # indefinitely on a disconnected server.
+            async with asyncio.timeout(_PRODUCER_LEASE_SECONDS):
+                await self.bridge._write_messages(self.run_id, self.lease, batch)
+
+    async def flush(self) -> None:
+        await self.drain()
+        # A concurrent stop may have fenced this writer during the await.
+        self._check_owner()
+
+    async def drain(self) -> None:
+        task = self.writer
+        if task is None:
+            return
+
+        async def join() -> None:
+            await task
+
+        keep_failure = False
+        try:
+            if task.done():
+                task.result()
+            else:
+                await await_drained(join())
+        except asyncio.CancelledError:
+            # Cancellation wins this await. Preserve a failed write for the
+            # next barrier (including END). Lease loss is already persistent.
+            keep_failure = not self.lease.lost and not task.cancelled() and task.exception() is not None
+            raise
+        finally:
+            if self.writer is task:
+                # Never retry a partially acknowledged pipeline, even if the
+                # worker proceeds to publish an error and END.
+                if not keep_failure:
+                    self.writer = None
+                self.pending.clear()
+                self.pending_bytes = 0
 
 
 class RedisStreamBridge(StreamBridge):
@@ -488,15 +593,18 @@ class RedisStreamBridge(StreamBridge):
             )
         )
 
-    async def _xadd_owned(
-        self,
-        run_id: str,
-        lease: _ProducerLease,
-        fields: dict[str, str],
-        *,
-        maxlen: int,
-    ) -> None:
-        result = await self._redis.eval(
+    def message_publisher(self, run_id: str) -> _MessagePublisher | None:
+        """Share the lease's writer with the worker's graph-step barriers."""
+        self._ensure_producer_can_publish(run_id)
+        lease = self._producer_leases.get(run_id)
+        if lease is None:
+            return None
+        if lease.messages is None:
+            lease.messages = _MessagePublisher(self, run_id, lease)
+        return lease.messages
+
+    def _owned_append_args(self, run_id: str, lease: _ProducerLease, maxlen: int, kind: str, event: str, data: str) -> tuple[Any, ...]:
+        return (
             _COMPARE_XADD_SCRIPT,
             3,
             self._producer_active_key(run_id),
@@ -505,20 +613,69 @@ class RedisStreamBridge(StreamBridge):
             lease.token,
             maxlen,
             self._stream_ttl_seconds or 0,
-            fields.get("kind", _KIND_EVENT),
-            fields.get("event", ""),
-            fields.get("data", ""),
+            kind,
+            event,
+            data,
             int(self._legacy_end_scan_enabled),
         )
+
+    async def _write_messages(self, run_id: str, lease: _ProducerLease, batch: list[tuple[str, str]]) -> None:
+        # Pipeline.execute() may replay XADD * after a lost reply, even if
+        # client options show no retries (the pool can set them separately).
+        # Borrow one connection and send this pipeline exactly once without
+        # modifying the retry policy of the shared pool.
+        commands = [("EVAL", *self._owned_append_args(run_id, lease, self._maxsize, _KIND_EVENT, event, data)) for event, data in batch]
+        replies = []
+        async with self._redis.client() as client:
+            connection = client.connection
+            assert connection is not None
+            try:
+                await connection.send_packed_command(connection.pack_commands(commands))
+                for _ in commands:
+                    try:
+                        result = await connection.read_response()
+                        # A later disconnect must not hide a known lease loss.
+                        if result == _XADD_BLOCKED:
+                            self._check_append_result(run_id, lease, _KIND_EVENT, result)
+                        replies.append(result)
+                    except ResponseError as exc:
+                        # A command error consumes one reply. Later commands
+                        # may already have run, including a lease rejection.
+                        replies.append(exc)
+            except BaseException:
+                # Never return a connection with unread replies to the pool.
+                await connection.disconnect()
+                raise
+        for result in replies:
+            if isinstance(result, Exception):
+                raise result
+            self._check_append_result(run_id, lease, _KIND_EVENT, result)
+
+    async def _xadd_owned(
+        self,
+        run_id: str,
+        lease: _ProducerLease,
+        fields: dict[str, str],
+        *,
+        maxlen: int,
+    ) -> None:
+        if lease.messages is not None:
+            await lease.messages.flush()
+        kind = fields.get("kind", _KIND_EVENT)
+        result = await self._redis.eval(*self._owned_append_args(run_id, lease, maxlen, kind, fields.get("event", ""), fields.get("data", "")))
+        self._check_append_result(run_id, lease, kind, result)
+
+    def _check_append_result(self, run_id: str, lease: _ProducerLease, kind: str, result: Any) -> None:
         if result == _XADD_BLOCKED:
             self._cancel_lost_producer(run_id, lease)
             raise RuntimeError(f"Redis stream producer lease was lost for run {run_id}")
         if result == _XADD_ALREADY_ENDED:
-            if fields.get("kind") == _KIND_END:
+            if kind == _KIND_END:
                 return
             raise RuntimeError(f"Redis stream for run {run_id} has already ended")
         # Every remaining successful Lua reply is an XADD stream ID.
-        assert isinstance(result, (str, bytes)), f"Unexpected Redis stream append result: {result!r}"
+        if not isinstance(result, (str, bytes)) or not self.is_replay_cursor(self._decode(result)):
+            raise RuntimeError(f"Unexpected Redis stream append result: {result!r}")
 
     async def _xadd_without_active_producer(
         self,
@@ -572,6 +729,15 @@ class RedisStreamBridge(StreamBridge):
             lease.stopped = True
             discard_tracking = discard_tracking or lease.discard_tracking_requested
 
+            # Fence new admissions first. Keep renewal alive until the last
+            # accepted batch settles, including during close and owner cleanup.
+            drain_error = None
+            if lease.messages is not None:
+                try:
+                    await lease.messages.drain()
+                except (Exception, asyncio.CancelledError) as exc:
+                    drain_error = exc
+
             renewal_task = lease.renewal_task
             if renewal_task is not None:
                 renewal_task.cancel()
@@ -588,6 +754,8 @@ class RedisStreamBridge(StreamBridge):
                     self._producer_leases.pop(run_id, None)
                 elif closing:
                     raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
+                if drain_error is not None:
+                    raise drain_error
                 return
 
             if not lease.release_completed:
@@ -614,6 +782,9 @@ class RedisStreamBridge(StreamBridge):
                     if not discarded:
                         raise RuntimeError(f"Could not discard Redis stream producer tracking for run {run_id}")
                 self._producer_leases.pop(run_id, None)
+
+            if drain_error is not None:
+                raise drain_error
 
     async def finish_producer_lease(self, run_id: str) -> None:
         await self._stop_producer_lease(
@@ -752,6 +923,15 @@ class RedisStreamBridge(StreamBridge):
         return None
 
     async def publish(self, run_id: str, event: str, data: Any) -> None:
+        lease = self._producer_leases.get(run_id)
+        if lease is not None and lease.owner_task is asyncio.current_task() and event.partition("|")[0] == "messages":
+            publisher = self.message_publisher(run_id)
+            assert publisher is not None
+            await publisher.publish(run_id, event, data)
+            return
+        await self._publish_sync(run_id, event, data)
+
+    async def _publish_sync(self, run_id: str, event: str, data: Any) -> None:
         self._ensure_producer_can_publish(run_id)
         lease = self._producer_leases.get(run_id)
         fields = {

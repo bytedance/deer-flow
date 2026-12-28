@@ -149,7 +149,15 @@ sequenceDiagram
 - `app/gateway/services.py::sse_consumer` — 从 bridge 订阅，格式化为 SSE wire 帧。
 - `runtime/serialization.py::serialize` — mode-aware 序列化；`messages` mode 下 `serialize_messages_tuple` 把 `(chunk, metadata)` 转成 `[chunk.model_dump(), metadata]`。
 
-Redis 生产者开始停止时，当前进程立即拒绝后续事件写入和租约复用。若释放请求被取消，后续清理仍可使用原令牌重试。只要 Redis 中的 active key 仍然有效，订阅端就继续等待生产者。
+持有 Redis 生产者租约的任务通过 `publish()` 发送 `messages` 或带子图命名空间的 `AIMessageChunk` 时，中间分片入队后即可返回。Worker 与该任务共用同一个有序写入队列。未持有租约的调用仍等待 Redis 确认。每个运行最多保留一批在途消息和一批待发消息，待发批次满时暂停接收。每条消息仍单独校验租约并获得独立的 Stream ID。
+
+每批条数上限为 `queue_maxsize` 的八分之一（向下取整，至少 1 条，最多 2,048 条）。默认窗口下每批最多 32 条，事件名和数据的 UTF-8 总量最多 256 KiB。允许超过 32 条的批次最多 2 MiB。每份租约累计接收半个保留窗口的分片后，后续批次最多 32 条、256 KiB，为在线订阅端保留读取时间。单帧超过 256 KiB 时同步写入。慢客户端仍可能落后于保留窗口并收到 `StreamGap`。
+
+完整消息、模型末帧、图步骤更新及 END 都会等待前面的写入完成。工具参数分片即使可以独立解析为 JSON，也按普通分片批量发送。Worker 在进入下一步前等待写入确认，不会将内部使用的 `updates` 发送给未订阅它的客户端。每批命令使用独占的池连接发送一次。连接中断时，Worker 会收到错误，已写入的部分可能仍然可见。此时不会自动重放整批消息。
+
+如果等待写入的任务被取消，而这批写入同时失败，下一次发布或发送 END 时仍会收到该错误。一旦 Redis 明确拒绝生产者租约，Worker 就会被取消，无需等待该批的其余回复。
+
+Redis 生产者开始停止时，当前进程立即拒绝后续事件写入和租约复用。若在等待已接收的消息写完时收到取消请求，生产者会先停止续租并尝试释放租约，再传递取消。若释放请求本身被取消，后续清理仍可使用原令牌重试。只要 Redis 中的 active key 仍然有效，订阅端就继续等待生产者。
 
 **`StreamBridge` 的存在价值**：当生产者（`run_agent` 任务）和消费者（HTTP 连接）在不同的 asyncio task 里运行时，需要一个可以跨 task 传递事件的中介。Queue 同时还承担断连重连的 buffer 和多订阅者的 fan-out。
 

@@ -2082,7 +2082,14 @@ async def run_agent(
             nonlocal invocation_id, llm_error_fallback_message
             if input_control is not None:
                 await input_control.inputs.reopen()
-            file_tool_chunk_batcher = _LargeFileToolChunkBatcher() if "messages-tuple" in requested_modes else None
+            # Only an opted-in, leased bridge can buffer token deltas. Ask
+            # LangGraph for a step boundary even for messages-only clients:
+            # providers need not send a final chunk before a tool is scheduled.
+            make_publisher = _declared_bridge_method(bridge, "message_publisher") if "messages" in lg_modes else None
+            publisher = make_publisher(run_id) if make_publisher is not None else None
+            internal_updates = publisher is not None and "updates" not in lg_modes
+            graph_modes = [*lg_modes, "updates"] if internal_updates else lg_modes
+            file_tool_chunk_batcher = _LargeFileToolChunkBatcher() if "messages-tuple" in requested_modes and (len(lg_modes) > 1 or stream_subgraphs) else None
             # A Goal continuation is a distinct graph invocation on the same run and thread.
             invocation = uuid4()
             invocation_id = invocation.hex
@@ -2093,7 +2100,7 @@ async def run_agent(
                 journal.step_limit_root = root_id
             try:
                 async with _checkpoint_thread_lock(thread_id):
-                    if len(lg_modes) == 1 and not stream_subgraphs:
+                    if len(graph_modes) == 1 and not stream_subgraphs:
                         # Single mode, no subgraphs: astream yields raw chunks
                         single_mode = lg_modes[0]
                         stream = agent.astream(input_payload, config=stream_config, stream_mode=single_mode)
@@ -2144,7 +2151,7 @@ async def run_agent(
                     stream = agent.astream(
                         input_payload,
                         config=stream_config,
-                        stream_mode=lg_modes,
+                        stream_mode=graph_modes,
                         subgraphs=stream_subgraphs,
                     )
                     broke_on_abort = False
@@ -2155,8 +2162,14 @@ async def run_agent(
                                 logger.info("Run %s abort requested — stopping", run_id)
                                 break
 
-                            mode, chunk, namespace = _unpack_stream_item(item, lg_modes, stream_subgraphs)
+                            mode, chunk, namespace = _unpack_stream_item(item, graph_modes, stream_subgraphs)
                             if mode is None:
+                                continue
+                            if internal_updates and mode == "updates":
+                                if not namespace and file_tool_chunk_batcher is not None:
+                                    for pending in file_tool_chunk_batcher.flush():
+                                        await publisher.publish(run_id, "messages", serialize(pending, mode="messages"))
+                                await publisher.flush()
                                 continue
 
                             if not namespace and mode != "custom":
@@ -2170,7 +2183,7 @@ async def run_agent(
                                     llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk, scope_ids)
                             observe_stream_pause(mode, chunk, namespace)
                             await _publish_stream_item(
-                                bridge=bridge,
+                                bridge=publisher or bridge,
                                 run_id=run_id,
                                 mode=mode,
                                 chunk=chunk,
@@ -2204,14 +2217,18 @@ async def run_agent(
                 if journal is not None:
                     journal.step_limit_root = None
                 stream_error = sys.exception()
-                if file_tool_chunk_batcher is not None:
+                try:
                     try:
-                        for publish_chunk in file_tool_chunk_batcher.finish():
-                            await bridge.publish(run_id, "messages", serialize(publish_chunk, mode="messages"))
-                    except Exception:
-                        if stream_error is None:
-                            raise
-                        logger.debug("Could not flush pending file-tool chunks for run %s", run_id, exc_info=True)
+                        if file_tool_chunk_batcher is not None:
+                            for publish_chunk in file_tool_chunk_batcher.finish():
+                                await bridge.publish(run_id, "messages", serialize(publish_chunk, mode="messages"))
+                    finally:
+                        if publisher is not None:
+                            await publisher.flush()
+                except Exception:
+                    if stream_error is None:
+                        raise
+                    logger.debug("Could not flush pending stream chunks for run %s", run_id, exc_info=True)
 
         # 7. Stream the requested turn, then optionally continue hidden goal turns.
         # Clear any stale stop_reason before the first (user-visible) turn only.
