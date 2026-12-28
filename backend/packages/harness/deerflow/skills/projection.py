@@ -361,9 +361,14 @@ def _update_tree_digest(
     label: str,
     *,
     follow_package_directory_symlinks: bool = False,
-    ignore_directory_mtime: bool = False,
 ) -> None:
-    """Hash directory metadata (inode/mode/size/mtime), not file contents.
+    """Hash entry metadata, not file contents.
+
+    Directory mtimes are excluded: adding, removing, or renaming an
+    entry already changes the hashed entry list, and a directory
+    timestamp settling on shared storage (source or generated view)
+    must not invalidate the whole scope. File entries keep their
+    mtime so tampered files still repair.
 
     Trade-off: fast enough to run on every sandbox acquire (O(files), no
     reads), but an external edit that preserves inode+size+mtime — unlikely,
@@ -402,11 +407,7 @@ def _update_tree_digest(
                 child_dirs.append((Path(entry.path), relative))
             else:
                 kind = "file"
-            # Generated-view checks may ignore directory mtimes: they settle
-            # after publication on shared storage, and a drifted timestamp on
-            # one package directory must not invalidate the whole scope.
-            # File entries keep their mtime so tampered files still repair.
-            mtime_ns = 0 if ignore_directory_mtime and kind == "dir" else metadata.st_mtime_ns
+            mtime_ns = 0 if kind == "dir" else metadata.st_mtime_ns
             digest.update((f"{label}:{relative.as_posix()}:{kind}:{metadata.st_ino}:{metadata.st_mode}:{metadata.st_size}:{mtime_ns}\0").encode(errors="surrogatepass"))
         stack.extend(reversed(child_dirs))
 
@@ -540,11 +541,11 @@ def _view_signature(paths: SkillProjectionPaths, scope: str) -> str:
         return _thread_view_signature(paths)
     digest = hashlib.sha256()
     if scope == "public":
-        _update_tree_digest(digest, paths.public, "public_view", ignore_directory_mtime=True)
+        _update_tree_digest(digest, paths.public, "public_view")
     elif scope == "user":
-        _update_tree_digest(digest, paths.custom, "custom_view", ignore_directory_mtime=True)
-        _update_tree_digest(digest, paths.legacy, "legacy_view", ignore_directory_mtime=True)
-        _update_tree_digest(digest, paths.integrations, "integrations_view", ignore_directory_mtime=True)
+        _update_tree_digest(digest, paths.custom, "custom_view")
+        _update_tree_digest(digest, paths.legacy, "legacy_view")
+        _update_tree_digest(digest, paths.integrations, "integrations_view")
     else:  # pragma: no cover - internal invariant
         raise ValueError(f"Unknown skill projection scope: {scope}")
     return digest.hexdigest()
