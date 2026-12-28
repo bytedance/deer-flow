@@ -843,6 +843,7 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
         "error_before_consuming_resume",
         "errored_resume",
         "unresolved_interrupt_on_input_checkpoint",
+        "off_head_interrupt_hidden_by_metadata_only_update",
     ],
 )
 @pytest.mark.asyncio
@@ -920,6 +921,19 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
                     pending_writes=(("task-1", "__interrupt__", qa),),
                 ),
             )
+        elif scenario == "off_head_interrupt_hidden_by_metadata_only_update":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "update", "step": 1},
+                    pending_writes=(),
+                ),
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "loop", "step": 0},
+                    pending_writes=(("task-1", "__interrupt__", qa),),
+                ),
+            )
         else:
             tuples = (
                 SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=(("task-1", "__resume__", "a"),)),
@@ -949,10 +963,17 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
     assert accessor.update_args is None
 
 
-@pytest.mark.parametrize("scenario", ["no_writes_completion", "superseded_by_fresh_input"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "no_writes_completion",
+        "superseded_by_fresh_input",
+        "legacy_no_writes_committed_loop_successor",
+    ],
+)
 @pytest.mark.asyncio
 async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatch, scenario):
-    """Tasks settled by ``__no_writes__`` or superseded by a fresh ``source="input"`` turn are no longer pending interrupts."""
+    """Tasks settled by ``__no_writes__``, a committed ``source="loop"`` step, or a fresh ``source="input"`` turn are no longer pending interrupts."""
     messages = [HumanMessage(content="question"), AIMessage(content="answer")]
     q1 = SimpleNamespace(value={"question": "continue?"})
     if scenario == "no_writes_completion":
@@ -965,6 +986,23 @@ async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatc
                     ("task-1", "__resume__", ["yes"]),
                     ("task-1", "__interrupt__", q1),
                     ("task-1", "__no_writes__", None),
+                ),
+            ),
+        )
+    elif scenario == "legacy_no_writes_committed_loop_successor":
+        tuples = (
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 1},
+                pending_writes=(),
+            ),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 0},
+                pending_writes=(
+                    (NULL_TASK_ID, "__resume__", "yes"),
+                    ("task-1", "__resume__", ["yes"]),
+                    ("task-1", "__interrupt__", q1),
                 ),
             ),
         )

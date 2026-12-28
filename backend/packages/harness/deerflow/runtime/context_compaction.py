@@ -71,6 +71,16 @@ def _analyze_checkpoint_interrupt_writes(
     return False, False, resumed_task_ids
 
 
+def _checkpoint_id_from_config(config: object) -> str | None:
+    if not isinstance(config, Mapping):
+        return None
+    configurable = config.get("configurable")
+    if not isinstance(configurable, Mapping):
+        return None
+    checkpoint_id = configurable.get("checkpoint_id")
+    return checkpoint_id if isinstance(checkpoint_id, str) and checkpoint_id else None
+
+
 def _checkpoint_agent_binding(metadata: object) -> tuple[bool, str | None]:
     """Resolve the server-authored agent binding carried by a checkpoint."""
     if not isinstance(metadata, Mapping) or CHECKPOINT_AGENT_NAME_METADATA_KEY not in metadata:
@@ -231,12 +241,18 @@ async def compact_thread_context(
     # recent history because a head-moving state write can hide the pause. The
     # newest checkpoint carrying either marker wins, so an answered pause is
     # not revived by its older interrupt write. Scanning stops after checking a
-    # fresh ``source="input"`` checkpoint so a completed new turn does not
-    # revive a superseded interrupt from an earlier turn.
+    # committed ``source="loop"`` step or fresh ``source="input"`` checkpoint
+    # (both mark completion of any prior superstep, including legacy no-output
+    # resumes without ``__no_writes__``), while continuing through
+    # ``source="update"`` checkpoints that can hide a live pause.
     history_checked = False
     history_pending = False
     resumed_in_newer_checkpoints: set[object] = set()
+    expected_checkpoint_id = _checkpoint_id_from_config(getattr(checkpoint_tuple, "config", None))
     async for historical_tuple in recent_checkpoint_history(getattr(accessor, "checkpointer", None), read_config):
+        tuple_checkpoint_id = _checkpoint_id_from_config(getattr(historical_tuple, "config", None))
+        if expected_checkpoint_id is not None and tuple_checkpoint_id is not None and tuple_checkpoint_id != expected_checkpoint_id:
+            continue
         history_checked = True
         has_pending, stop_history, new_resumed = _analyze_checkpoint_interrupt_writes(
             list(getattr(historical_tuple, "pending_writes", ()) or ()),
@@ -246,9 +262,13 @@ async def compact_thread_context(
             history_pending = True
             break
         metadata = getattr(historical_tuple, "metadata", None)
-        if stop_history or (isinstance(metadata, Mapping) and metadata.get("source") == "input"):
+        parent_config = getattr(historical_tuple, "parent_config", None)
+        reached_root = parent_config is None and tuple_checkpoint_id is not None
+        if stop_history or reached_root or (isinstance(metadata, Mapping) and metadata.get("source") in {"input", "loop"}):
             break
         resumed_in_newer_checkpoints.update(new_resumed)
+        if parent_config is not None:
+            expected_checkpoint_id = _checkpoint_id_from_config(parent_config)
     if not history_checked:
         history_pending, _, _ = _analyze_checkpoint_interrupt_writes(
             list(getattr(checkpoint_tuple, "pending_writes", ()) or ()),

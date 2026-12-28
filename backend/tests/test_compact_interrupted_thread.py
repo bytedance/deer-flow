@@ -30,6 +30,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import tool
+from langgraph._internal._constants import NULL_TASK_ID
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -600,6 +601,100 @@ async def test_compact_allows_completed_fresh_turn_after_partial_resume(mode: st
 
         app = _make_compact_app(mode, checkpointer)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_allows_legacy_completed_no_output_resume_without_no_writes_marker(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
+    """A committed ``source="loop"`` successor settles a legacy no-output resume that lacks ``__no_writes__``."""
+
+    def pause(state):
+        interrupt({"question": "Continue?"})
+        return None
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("pause", pause)
+    builder.add_edge(START, "pause")
+    builder.add_edge("pause", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+
+        await graph.ainvoke(
+            {"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1"), HumanMessage(content="follow-up", id="h2")]},
+            config,
+        )
+        await graph.ainvoke(Command(resume="yes"), config)
+
+        # Simulate a LangGraph 1.2.9 checkpoint DB where completing a no-output
+        # node did not persist a ``__no_writes__`` marker on the parent step.
+        await checkpointer.conn.execute("DELETE FROM writes WHERE channel = ?", ("__no_writes__",))
+        await checkpointer.conn.commit()
+
+        completed = await graph.aget_state(config)
+        assert not completed.next
+        assert not completed.interrupts
+
+        history = [item async for item in checkpointer.alist(config)]
+        head, parent = history[0], history[1]
+        assert head.metadata["source"] == "loop"
+        assert not list(head.pending_writes or ())
+        parent_writes = list(parent.pending_writes or ())
+        assert any(write[1] == "__interrupt__" for write in parent_writes)
+        assert any(write[0] == NULL_TASK_ID and write[1] == "__resume__" for write in parent_writes)
+        assert any(write[0] != NULL_TASK_ID and write[1] == "__resume__" for write in parent_writes)
+        assert not any(write[1] == "__no_writes__" for write in parent_writes)
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 200, response.text
+            assert response.json()["compacted"] is True
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_compact_rejects_interrupt_hidden_by_metadata_only_update(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
+    """A metadata-only ``source="update"`` head must not hide a live interrupt on its parent."""
+
+    def pause(state):
+        answer = interrupt({"question": "Continue?"})
+        return {"messages": [AIMessage(content=f"resumed:{answer}", id="resumed")]}
+
+    builder = StateGraph(get_thread_state_schema(mode))
+    builder.add_node("pause", pause)
+    builder.add_edge(START, "pause")
+    builder.add_edge("pause", END)
+
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer)
+        config = _config(mode)
+
+        await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+        await graph.aupdate_state(config, None)
+
+        raw_head = await checkpointer.aget_tuple(config)
+        assert raw_head is not None
+        assert raw_head.metadata["source"] == "update"
+        assert not list(raw_head.pending_writes or ())
+        paused_checkpoint_id = raw_head.config["configurable"]["checkpoint_id"]
+
+        app = _make_compact_app(mode, checkpointer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
+            assert (await graph.aget_state(config)).config["configurable"]["checkpoint_id"] == paused_checkpoint_id
+
+            await graph.ainvoke(Command(resume="yes"), config)
+            final_state = await graph.aget_state(config)
+            assert not final_state.next
+            assert any(isinstance(message, AIMessage) and message.content == "resumed:yes" for message in final_state.values["messages"])
+
             response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
             assert response.status_code == 200, response.text
             assert response.json()["compacted"] is True
