@@ -53,12 +53,12 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  T["主 Agent 或子 Agent 发起工具调用"] --> GM["DeerFlow GuardrailMiddleware（fail-closed）"]
+  T["主 Agent 或子 Agent 发起工具调用"] --> MW["IsolatedMiddleware -> BoostWriteGateMiddleware（观测模式，TOOL_VISIBLE）"]
+  MW --> GM["DeerFlow GuardrailMiddleware（fail-closed）"]
   GM --> GP["BoostGuardrailProvider.evaluate()"]
   GP -->|"校验 (owner, thread_id) 与当前阶段"| EN["BoostEngine（SQLite / Memory）"]
   GP -->|"allow=False（实施前写入源码）"| ERR["工具执行前直接返回错误 ToolMessage"]
-  GP -->|"allow=True（只读、白名单文档、execute/verify、非 Boost 线程）"| MW["IsolatedMiddleware -> BoostWriteGateMiddleware（观测模式）"]
-  MW --> EXEC["执行工具"]
+  GP -->|"allow=True（只读、白名单文档、execute/verify、非 Boost 线程）"| EXEC["执行工具"]
 ```
 
 ## 安装与配置（`v0.1.0`）
@@ -213,7 +213,8 @@ Next steps:
 | 写入白名单文档路径（`docs/**`、`*.md`、`.deerflow/**`，拒绝 `..` 路径穿越） | 实施前阶段**放行**。 |
 | 只读工具与 `boost_*` 治理工具 | 全阶段**放行**。 |
 | 非 Boost 线程（存在有效 `BoostEngine` 和 `thread_id`，且未启动 Boost 会话） | **放行**，不影响普通对话。 |
-| 受保护写入工具缺少上下文（未绑定 `BoostEngine`、缺失 `thread_id`，或 SQLite 状态损坏） | **默认 Fail-Closed 拦截**（`fail_closed_on_missing_context=True`，返回 `boost.write_gate.missing_engine` 或 `boost.write_gate.missing_thread_id`）。 |
+| 受保护写入工具缺少上下文（未绑定 `BoostEngine` 或缺失 `thread_id`） | **默认 Fail-Closed 拦截**（`fail_closed_on_missing_context=True`，返回 `boost.write_gate.missing_engine` 或 `boost.write_gate.missing_thread_id`）。 |
+| 存储的 Boost 会话状态损坏（`BoostEngine` 与 `thread_id` 均有效，但状态不可读或损坏） | 在 `"block"` 模式下**拦截**并返回 `boost.write_gate.blocked`；修改文件前需先调用 `boost_start` 或 `reset` 恢复。 |
 | 通用 Shell / 命令执行工具（`bash`、`execute_command` 等） | **默认不拦截**，因为只读探索常需要运行 `git status`、`rg`、`pytest`。若需更严格收口，可将工具名加入 `extra_gated_tools`（实施前全部拦截），或结合 DeerFlow 沙箱 / OAP 命令策略使用。 |
 | 仅启用插件但未配置 `guardrails.provider` | **仅观测记录**——DeerFlow 0.2.x 的 `registry.middlewares(...)` 跑在 fail-open 的 `IsolatedMiddleware` 下。 |
 

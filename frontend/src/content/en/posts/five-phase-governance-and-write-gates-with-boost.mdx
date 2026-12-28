@@ -53,12 +53,12 @@ To give operators real blocking without importing private host modules, `BoostWr
 
 ```mermaid
 flowchart TB
-  T["Lead agent or subagent tool call"] --> GM["DeerFlow GuardrailMiddleware (fail-closed)"]
+  T["Lead agent or subagent tool call"] --> MW["IsolatedMiddleware -> BoostWriteGateMiddleware (observational, TOOL_VISIBLE)"]
+  MW --> GM["DeerFlow GuardrailMiddleware (fail-closed)"]
   GM --> GP["BoostGuardrailProvider.evaluate()"]
   GP -->|"checks (owner, thread_id) & phase"| EN["BoostEngine (SQLite / Memory)"]
   GP -->|"allow=False (pre-execute source write)"| ERR["Error ToolMessage returned before execution"]
-  GP -->|"allow=True (reads, allowlisted docs, execute/verify, non-Boost threads)"| MW["IsolatedMiddleware -> BoostWriteGateMiddleware (observational)"]
-  MW --> EXEC["Tool execution"]
+  GP -->|"allow=True (reads, allowlisted docs, execute/verify, non-Boost threads)"| EXEC["Tool execution"]
 ```
 
 ## Install and configure (`v0.1.0`)
@@ -212,7 +212,8 @@ Boost aims to make its runtime guarantees explicit rather than overstated:
 | Allowlisted doc paths (`docs/**`, `*.md`, `.deerflow/**`, with `..` traversal rejected) | **Allowed** in pre-execute phases. |
 | Read-only tools and `boost_*` governance tools | **Allowed** in all phases. |
 | Non-Boost threads (valid `BoostEngine` + valid `thread_id`, no active Boost session) | **Allowed**—non-Boost conversations are unaffected. |
-| Unexpected missing context on protected write tools (missing `BoostEngine`, missing `thread_id`, or corrupted SQLite state) | **Denied** (`fail_closed_on_missing_context=True` by default, returning `boost.write_gate.missing_engine` or `boost.write_gate.missing_thread_id`). |
+| Unexpected missing context on protected write tools (missing `BoostEngine` or missing `thread_id`) | **Denied** (`fail_closed_on_missing_context=True` by default, returning `boost.write_gate.missing_engine` or `boost.write_gate.missing_thread_id`). |
+| Corrupted stored Boost session (valid `BoostEngine` + valid `thread_id`, unreadable or corrupt state) | **Denied** in `"block"` mode, returning `boost.write_gate.blocked`; recover by calling `boost_start` or `reset` before editing. |
 | Arbitrary shell / command tools (`bash`, `execute_command`, etc.) | **Not gated by default**, because read-only exploration often relies on shell commands (`git status`, `rg`, `pytest`). Add tool names to `extra_gated_tools` to block them before `execute`, or pair Boost with DeerFlow sandbox / OAP command policies. |
 | Plugin-only deployment without `guardrails.provider` | **Observational only**—DeerFlow 0.2.x wraps `registry.middlewares(...)` in fail-open `IsolatedMiddleware`. |
 
