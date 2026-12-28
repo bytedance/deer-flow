@@ -29,24 +29,23 @@ fi
 CONFIG="$(cd "$REPO_ROOT/backend" && REPO_ROOT_WIN_PATH="$REPO_ROOT_WIN" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
 import os
 import sys
+from pathlib import Path
 
 try:
     from deerflow.env import load_selected_env_file
 
-    # Honor an explicit DEER_FLOW_ENV_FILE selection first: values loaded here
-    # keep precedence over anything app_config's import-time load discovers,
-    # matching the Gateway. Only with no selector do we load the checkout .env
-    # explicitly, so the probe does not depend on dotenv's frame-based discovery
-    # anchoring inside the harness package. Bonus: loading before the import
-    # below lets DEER_FLOW_PROJECT_ROOT in the checkout .env win over the
-    # setdefault, as it does for the Gateway.
+    # Match the Gateway by loading DEER_FLOW_ENV_FILE before importing app_config.
+    # Without a selector, load the checkout .env explicitly so dotenv does not
+    # start its search inside the harness package. This also lets a configured
+    # DEER_FLOW_PROJECT_ROOT take precedence over the setdefault below.
     if not load_selected_env_file():
         from dotenv import load_dotenv
 
         load_dotenv(os.path.join(os.environ['REPO_ROOT_WIN_PATH'], '.env'))
 
+    import yaml
+
     from deerflow.config.app_config import AppConfig
-    import yaml  # noqa: F401
 except ModuleNotFoundError as exc:
     sys.exit(
         f"ERROR: Backend Python environment is missing '{exc.name}'. "
@@ -54,8 +53,9 @@ except ModuleNotFoundError as exc:
     )
 
 os.environ.setdefault('DEER_FLOW_PROJECT_ROOT', os.environ['REPO_ROOT_WIN_PATH'])
+config_path = ''
 try:
-    sys.stdout.write(str(AppConfig.resolve_config_path()))
+    config_path = AppConfig.resolve_config_path()
 except FileNotFoundError as exc:
     # An explicit DEER_FLOW_CONFIG_PATH that does not exist stops the Gateway
     # too; never upgrade a fallback file in its place.
@@ -63,8 +63,25 @@ except FileNotFoundError as exc:
         sys.exit(f'ERROR {exc}')
 except ValueError as exc:
     sys.exit(f'ERROR {exc}')
+sys.stdout.write(f'{config_path}\n')
+if config_path:
+    # Line 2 reports whether the raw recursion limits are customized.
+    # Use the same environment and normalization as the Gateway so the
+    # migration interprets quoted numbers and variable references consistently.
+    try:
+        raw = yaml.safe_load(Path(config_path).read_text(encoding='utf-8')) or {}
+        limits = 'custom' if AppConfig.has_custom_recursion_limits(raw) else 'default'
+    except ValueError:
+        # A referenced variable is unset here; the migration keeps the raw limits.
+        limits = 'unresolved'
+    sys.stdout.write(f'{limits}\n')
 DEERFLOW_UPGRADE_PY
 )"
+
+# Native Windows Python can end both the config path and the verdict with CRLF.
+CONFIG="${CONFIG//$'\r'/}"
+CUSTOM_RECURSION_LIMITS="$(printf '%s\n' "$CONFIG" | sed -n '2p')"
+CONFIG="$(printf '%s\n' "$CONFIG" | sed -n '1p')"
 
 if [ ! -f "$EXAMPLE" ]; then
     echo "✗ config.example.yaml not found at $EXAMPLE"
@@ -87,7 +104,7 @@ else
     EXAMPLE_WIN="$EXAMPLE"
 fi
 
-cd "$REPO_ROOT/backend" && CONFIG_WIN_PATH="$CONFIG_WIN" EXAMPLE_WIN_PATH="$EXAMPLE_WIN" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
+cd "$REPO_ROOT/backend" && CONFIG_WIN_PATH="$CONFIG_WIN" EXAMPLE_WIN_PATH="$EXAMPLE_WIN" CUSTOM_RECURSION_LIMITS="$CUSTOM_RECURSION_LIMITS" uv run --no-sync python - <<'DEERFLOW_UPGRADE_PY'
 import os
 import sys, shutil, copy, re, secrets
 from pathlib import Path
@@ -228,6 +245,37 @@ def migrate_pii_token_secret(data):
 MIGRATIONS[47] = {
     'description': 'Generate a token_secret for deployments with pii_redaction enabled (now mandatory)',
     'data_transform': migrate_pii_token_secret,
+}
+
+
+def migrate_lead_agent_turn_budget(data):
+    # v72 adds lead_agent.max_turns (50 in config.example.yaml). An existing
+    # installation that customized recursion_limit / max_recursion_limit keeps
+    # its raw super-step policy by pinning max_turns to null until an operator
+    # opts into the turn budget explicitly.
+    #
+    # "Customized" is decided by the loader (CUSTOM_RECURSION_LIMITS, set from
+    # the probe above), never from this raw text: a quoted "100" or a $VAR
+    # reference that resolves to a default is not a customized limit, and the
+    # Gateway must not read the file differently after the upgrade. Only the
+    # decision uses resolved values; what is written back keeps the references.
+    verdict = os.environ.get('CUSTOM_RECURSION_LIMITS')
+    if verdict not in ('custom', 'unresolved'):
+        return []
+    lead_agent = data.get('lead_agent')
+    if not isinstance(lead_agent, dict):
+        lead_agent = data['lead_agent'] = {}
+    if 'max_turns' in lead_agent:
+        return []
+    lead_agent['max_turns'] = None
+    if verdict == 'unresolved':
+        return ['lead_agent.max_turns set to null (a variable referenced by recursion_limit or max_recursion_limit is unset here, so the raw limits are kept; set a positive max_turns to opt in)']
+    return ['lead_agent.max_turns set to null (preserves custom recursion limits; set a positive max_turns to opt in)']
+
+
+MIGRATIONS[72] = {
+    'description': 'Keep custom recursion limits unchanged until the operator opts into lead_agent.max_turns',
+    'data_transform': migrate_lead_agent_turn_budget,
 }
 
 # Apply migrations in order for versions (user_version, example_version]
