@@ -48,15 +48,19 @@ class ArtifactPlannedTask(PlannedTask):
         description=f"Select a key from depends_on to read its file with read_prerequisite_artifact. Ask that Worker to present exactly one file of at most {MAX_PREREQUISITE_BYTES} bytes.",
     )
 
-    @model_validator(mode="after")
-    def validate_artifact_source(self):
-        if self.artifact_from is not None and self.artifact_from not in self.depends_on:
-            raise ValueError("artifact_from must name a direct dependency in depends_on")
-        return self
-
 
 class ArtifactTaskDecision(TaskDecision):
     tasks: list[ArtifactPlannedTask] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def validate_artifact_sources(self):
+        seen: set[str] = set()
+        for task in self.tasks:
+            source = task.artifact_from
+            if source is not None and (source not in task.depends_on or source not in seen):
+                raise ValueError("artifact_from must name an earlier task listed in depends_on")
+            seen.add(task.key)
+        return self
 
 
 class _InvalidPlannerReply(ValueError):

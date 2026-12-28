@@ -2724,7 +2724,12 @@ async def test_coordinator_bounds_retries_before_committing_a_decision(worker_ga
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("inspect_first", [False, True])
-async def test_coordinator_retries_unrelated_artifact_source_before_committing_one_plan(worker_gateway, monkeypatch, inspect_first):
+@pytest.mark.parametrize(
+    ("source", "depends_on"),
+    [("quote", []), ("missing", ["missing"]), ("total", ["total"])],
+    ids=["unrelated", "missing", "self"],
+)
+async def test_coordinator_retries_invalid_artifact_source_before_committing_one_plan(worker_gateway, monkeypatch, inspect_first, source, depends_on):
     from langchain_core.messages import AIMessage
     from sqlalchemy import select
 
@@ -2732,14 +2737,14 @@ async def test_coordinator_retries_unrelated_artifact_source_before_committing_o
 
     client, runs, state, _, _ = worker_gateway
 
-    def decision(source):
+    def decision(source, depends_on):
         tasks = [
             {"key": "quote", "objective": "Deliver items.csv"},
-            {"key": "total", "objective": "Sum the amounts", "depends_on": ["quote"], "artifact_from": source},
+            {"key": "total", "objective": "Sum the amounts", "depends_on": depends_on, "artifact_from": source},
         ]
         return AIMessage(content="", tool_calls=[{"name": "submit_task_decision", "id": f"from-{source}", "args": {"tasks": tasks}}])
 
-    replies = [decision("unrelated"), decision("quote")]
+    replies = [decision(source, depends_on), decision("quote", ["quote"])]
     if inspect_first:
         replies.insert(0, AIMessage(content="", tool_calls=[{"name": "inspect_task", "id": "inspect", "args": {}}]))
     model = Mock()

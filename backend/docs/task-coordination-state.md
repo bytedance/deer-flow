@@ -283,8 +283,9 @@ Content-Type: application/json
 ```
 
 The flag gives the planner a choice. If it supplies `artifact_from` in
-`submit_task_decision`, the key must appear in that Worker's `depends_on`.
-An unrelated key triggers the planner's one retry before submission.
+`submit_task_decision`, the key must name an earlier task listed in that
+Worker's `depends_on`. An invalid source triggers the planner's one retry
+before submission.
 For example, the planner can submit this plan.
 
 ```json
