@@ -302,6 +302,25 @@ def test_http_actions_and_owner_permissions(repo, memory_app):
         assert client.delete(path + f"/{item['id']}", headers=headers).status_code == 404
 
 
+def test_retirement_source_seq_beyond_sql_range_is_rejected(memory_app):
+    from fastapi.testclient import TestClient
+
+    decision = {
+        "operation": "retire",
+        "effective_on": "2024-03-01",
+        "source_thread_id": "t1",
+        "source_message_seq": 2**31 - 1,
+        "source_quote": "Reports exclude tax",
+    }
+    path = "/api/projects/p1/memory/fact-1/lifecycle"
+    with TestClient(memory_app) as client:
+        at_limit = client.put(path, headers={"x-test-user": "u1"}, json=decision)
+        beyond = client.put(path, headers={"x-test-user": "u1"}, json={**decision, "source_message_seq": 2**31})
+
+    assert at_limit.status_code != 422
+    assert beyond.status_code == 422
+
+
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
 @pytest.mark.parametrize("existing", [False, True], ids=["excerpt", "working-fact"])
 def test_owner_can_rediscover_and_manage_a_retained_successor(repo, memory_app, monkeypatch, existing):

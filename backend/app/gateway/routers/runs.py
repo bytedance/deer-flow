@@ -102,14 +102,16 @@ async def _resolve_run(run_id: str, request: Request) -> dict:
     return record
 
 
+# `run_events.seq` maps to a 32-bit INTEGER on PostgreSQL, so cursor values
+# above 2**31 - 1 fail at the driver instead of returning an empty page.
 @router.get("/{run_id}/messages")
 @require_permission("runs", "read")
 async def run_messages(
     run_id: str,
     request: Request,
     limit: int = Query(default=50, le=200, ge=1),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=2**31 - 1),
+    after_seq: int | None = Query(default=None, ge=1, le=2**31 - 1),
 ) -> dict:
     """Return paginated messages for a run (cursor-based).
 

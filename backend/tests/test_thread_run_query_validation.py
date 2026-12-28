@@ -64,6 +64,26 @@ def test_read_endpoints_reject_non_positive_seq_cursors(path: str, cursor: str, 
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("path", "cursor"),
+    [
+        ("/api/threads/thread-1/messages", "before_seq"),
+        ("/api/threads/thread-1/messages", "after_seq"),
+        ("/api/threads/thread-1/messages/page", "before_seq"),
+        ("/api/threads/thread-1/runs/run-1/messages", "before_seq"),
+        ("/api/threads/thread-1/runs/run-1/messages", "after_seq"),
+        ("/api/threads/thread-1/runs/run-1/events", "after_seq"),
+    ],
+)
+def test_read_endpoints_reject_seq_cursors_beyond_sql_integer_range(path: str, cursor: str):
+    with TestClient(_make_app()) as client:
+        at_limit = client.get(path, params={cursor: 2**31 - 1})
+        beyond = client.get(path, params={cursor: 2**31})
+
+    assert at_limit.status_code == 200
+    assert beyond.status_code == 422
+
+
 def test_read_endpoints_accept_positive_limits_and_hit_store():
     app = _make_app()
     app.state.run_event_store.list_messages.return_value = [

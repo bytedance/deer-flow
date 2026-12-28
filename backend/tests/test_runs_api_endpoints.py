@@ -223,6 +223,21 @@ def test_run_messages_rejects_non_positive_seq_cursors(cursor: str, value: int):
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("cursor", ["before_seq", "after_seq"])
+def test_run_messages_rejects_seq_cursors_beyond_sql_integer_range(cursor: str):
+    run_record = {"run_id": "run-6", "thread_id": "thread-6"}
+    app = _make_app(
+        run_store=_make_run_store(run_record),
+        event_store=_make_event_store([]),
+    )
+    with TestClient(app) as client:
+        at_limit = client.get("/api/runs/run-6/messages", params={cursor: 2**31 - 1})
+        beyond = client.get("/api/runs/run-6/messages", params={cursor: 2**31})
+
+    assert at_limit.status_code == 200
+    assert beyond.status_code == 422
+
+
 def test_run_messages_empty_data():
     """Returns empty data list when no messages exist."""
     run_record = {"run_id": "run-6", "thread_id": "thread-6"}

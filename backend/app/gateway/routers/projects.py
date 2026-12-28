@@ -246,7 +246,8 @@ class ProjectRuleRetirement(BaseModel):
     operation: Literal["retire"]
     effective_on: date
     source_thread_id: ThreadId
-    source_message_seq: int = Field(gt=0, strict=True)
+    # run_events.seq is a 32-bit INTEGER on PostgreSQL; larger values fail in the store.
+    source_message_seq: int = Field(gt=0, le=2**31 - 1, strict=True)
     source_quote: str = Field(min_length=1, max_length=400)
     successor_fact_id: str | None = Field(default=None, min_length=1, max_length=128)
     successor_text: str | None = Field(default=None, min_length=1, max_length=MAX_FACT_LENGTH)
