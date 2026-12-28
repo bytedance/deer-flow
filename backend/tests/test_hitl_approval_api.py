@@ -11,13 +11,13 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _agent_e2e_helpers import FakeToolCallingModel
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from starlette.testclient import TestClient
 from support.str_replace import read_then_replace
 from test_runtime_lifecycle_e2e import (  # noqa: F401
-    _build_fake_setup_agent_model,
     _create_thread,
     _preserve_process_config_singletons,
     _register_user,
@@ -279,8 +279,8 @@ def _run_tool_result_call_ids(client, tid, run_id):
     return [row["content"]["tool_call_id"] for row in rows if row.get("event_type") == "llm.tool.result"]
 
 
-@pytest.mark.parametrize("decision", ["approve", "reject"])
-def test_bootstrap_save_waits_for_exact_setup_decision(isolated_app, isolated_deer_flow_home, decision):  # noqa: F811
+@pytest.mark.parametrize("decisions", [("approve",), ("reject",), ("approve", "reject"), ("reject", "approve"), ("reject", "edit")])
+def test_bootstrap_save_waits_for_exact_setup_decision(isolated_app, isolated_deer_flow_home, decisions):  # noqa: F811
     from deerflow.persistence.agents.file import FileAgentStore
 
     policy = get_app_config().hitl_approval
@@ -289,7 +289,8 @@ def test_bootstrap_save_waits_for_exact_setup_decision(isolated_app, isolated_de
     policy.tools = ["setup_agent"]
     name = "reviewed-agent"
     context = {"agent_name": name, "is_bootstrap": True}
-    model = _build_fake_setup_agent_model(name)()
+    calls = [{"name": "setup_agent", "args": {"soul": f"# Draft {i}", "description": f"Draft {i}"}, "id": f"setup_{i}"} for i in range(len(decisions))]
+    model = FakeToolCallingModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="Finished")])
     with (
         patch(_MODEL_PATCH, return_value=model),
         patch.object(FileAgentStore, "update", autospec=True, side_effect=FileAgentStore.update) as writes,
@@ -300,20 +301,31 @@ def test_bootstrap_save_waits_for_exact_setup_decision(isolated_app, isolated_de
         tid = _create_thread(client, csrf)
         proposal = _run(client, csrf, tid, _run_body(context=context))
         assert proposal.status_code == 200, proposal.text
+        assert _wait_run_status(client, tid, proposal.json()["run_id"], "waiting_for_input")["status"] == "waiting_for_input"
         state = _wait_for_approval(client, tid)
-        action = next(item["value"]["actions"][0] for group in state["interrupts"].values() for item in group)
-        assert action["tool_name"] == "setup_agent"
+        actions = {a["tool_call_id"]: a for group in state["interrupts"].values() for item in group for a in item["value"]["actions"]}
+        assert actions.keys() == {call["id"] for call in calls}
+        assert all(a["tool_name"] == "setup_agent" for a in actions.values())
         soul = isolated_deer_flow_home / "users" / owner / "agents" / name / "SOUL.md"
         assert not soul.exists()
         writes.assert_not_called()
-        _wait_run_status(client, tid, proposal.json()["run_id"], "waiting_for_input")
-        response = {"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": decision}
-        resumed = _run(client, csrf, tid, {"context": context, "command": {"resume": {"responses": [response]}}})
+        responses = []
+        expected_soul = None
+        for call, decision in zip(calls, decisions, strict=True):
+            action = actions[call["id"]]
+            response = {"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": decision}
+            if decision == "edit":
+                response["args"] = {**action["args"], "soul": "# Edited at review"}
+            if decision != "reject":
+                expected_soul = response.get("args", action["args"])["soul"]
+            responses.append(response)
+        resumed = _run(client, csrf, tid, {"context": context, "command": {"resume": {"responses": responses}}})
         assert resumed.status_code == 200, resumed.text
         assert _wait_run_terminal(client, tid, resumed.json()["run_id"])["status"] == "success"
-        if decision == "approve":
+        if expected_soul is not None:
             writes.assert_called_once()
-            assert soul.read_text(encoding="utf-8") == action["args"]["soul"]
+            assert soul.read_text(encoding="utf-8") == expected_soul
+            assert client.get(f"/api/agents/{name}").json()["name"] == name
         else:
             writes.assert_not_called()
             assert not soul.exists()

@@ -224,3 +224,25 @@ test("a reused provider id cannot complete a new pending setup attempt", () => {
   ] as Message[];
   expect(getToolResultStatus(messages, "setup_agent")).toBe("pending");
 });
+
+test("an explicit reviewed call never falls back to a name or an older turn", () => {
+  const messages = [
+    {
+      type: "ai",
+      content: "",
+      tool_calls: [{ name: "setup_agent", id: "old", args: {} }],
+    },
+    { type: "tool", content: "Agent saved", tool_call_id: "old" },
+    { type: "human", content: "new save" },
+    {
+      type: "tool",
+      name: "setup_agent",
+      tool_call_id: "other",
+      content: "Agent saved",
+    },
+  ] as Message[];
+  expect(getToolResultStatus(messages, "setup_agent", "old")).toBe("pending");
+  expect(getToolResultStatus(messages, "setup_agent", "unseen")).toBe(
+    "pending",
+  );
+});

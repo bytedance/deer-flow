@@ -98,6 +98,12 @@ export default function NewAgentPage() {
 
   // Each Save or later setup result supersedes earlier read-back callbacks.
   const saveAttempt = useRef(0);
+  // Set synchronously: a fast resume may finish before its promise settles.
+  const reviewedSave = useRef<{
+    requestId: string;
+    attempt: number;
+    approvedIds: string[];
+  } | null>(null);
   useEffect(
     () => () => {
       saveAttempt.current += 1;
@@ -149,11 +155,28 @@ export default function NewAgentPage() {
       is_bootstrap: true,
     },
     onFinish(state) {
-      if (agent || setupAgentStatus !== "requested") {
+      const review = reviewedSave.current;
+      if (
+        agent ||
+        (review
+          ? review.attempt !== saveAttempt.current
+          : setupAgentStatus !== "requested")
+      )
         return;
-      }
+
       const attempt = ++saveAttempt.current;
-      const resultStatus = getToolResultStatus(state.messages, "setup_agent");
+      const statuses = review
+        ? review.approvedIds.map((id) =>
+            getToolResultStatus(state.messages, "setup_agent", id),
+          )
+        : [getToolResultStatus(state.messages, "setup_agent")];
+      // One successful reviewed call can persist the agent even when a
+      // sibling fails. A rejection or a different call is never evidence.
+      const resultStatus = statuses.includes("success")
+        ? "success"
+        : statuses.length && statuses.every((status) => status === "error")
+          ? "error"
+          : "pending";
       if (!agentName || resultStatus === "pending") {
         setSetupAgentStatus("idle");
         return;
@@ -326,21 +349,37 @@ export default function NewAgentPage() {
 
   const handleSubmitApproval = useCallback(
     async (request: HitlApprovalRequest, responses: HitlApprovalResponse[]) => {
-      const saving = request.actions.some(
-        (action) =>
-          action.tool_name === "setup_agent" &&
+      const setupActions = request.actions.filter(
+        (action) => action.tool_name === "setup_agent",
+      );
+      if (!setupActions.length || request.transport === "live") {
+        return submitHitlApproval(threadId, request, responses);
+      }
+      if (reviewedSave.current?.requestId === request.request_id) return false;
+      const approvedIds = setupActions
+        .filter((action) =>
           responses.some(
             (response) =>
               response.tool_call_id === action.tool_call_id &&
               response.option_id !== "reject",
           ),
-      );
-      const attempt = saving ? ++saveAttempt.current : null;
-      if (saving) setSetupAgentStatus("requested");
+        )
+        .map((action) => action.tool_call_id);
+      const attempt = ++saveAttempt.current;
+      reviewedSave.current = {
+        requestId: request.request_id,
+        attempt,
+        approvedIds,
+      };
+      setSetupAgentStatus(approvedIds.length ? "requested" : "idle");
       const accepted = await submitHitlApproval(threadId, request, responses);
-      if (attempt !== null && attempt === saveAttempt.current) {
-        if (accepted) setAcceptedSave({ attempt, previousError: thread.error });
-        else setSetupAgentStatus("idle");
+      if (attempt === saveAttempt.current) {
+        if (!accepted) {
+          reviewedSave.current = null;
+          setSetupAgentStatus("idle");
+        } else if (approvedIds.length) {
+          setAcceptedSave({ attempt, previousError: thread.error });
+        }
       }
       return accepted;
     },
@@ -358,6 +397,7 @@ export default function NewAgentPage() {
       return;
     }
 
+    reviewedSave.current = null;
     const attempt = ++saveAttempt.current;
     setSetupAgentStatus("requested");
     setShowSaveHint(false);

@@ -309,20 +309,33 @@ export type ToolResultStatus = "pending" | "success" | "error";
 export function getToolResultStatus(
   messages: Message[],
   toolName: string,
+  reviewedCallId?: string,
 ): ToolResultStatus {
   let latestToolCallId: string | undefined;
   let latestToolCallIndex = -1;
   for (const [messageIndex, message] of messages.entries()) {
+    // Provider call IDs can repeat in another turn. A reviewed save belongs
+    // to this turn; never satisfy it from an older approval or a bare name.
+    if (reviewedCallId !== undefined && message.type === "human") {
+      latestToolCallId = undefined;
+      latestToolCallIndex = -1;
+    }
     if (message.type !== "ai") {
       continue;
     }
     for (const toolCall of getToolCalls(message)) {
-      if (toolCall.name === toolName && toolCall.id) {
+      if (
+        toolCall.name === toolName &&
+        toolCall.id &&
+        (reviewedCallId === undefined || toolCall.id === reviewedCallId)
+      ) {
         latestToolCallId = toolCall.id;
         latestToolCallIndex = messageIndex;
       }
     }
   }
+
+  if (reviewedCallId !== undefined && !latestToolCallId) return "pending";
 
   const results = latestToolCallId
     ? (indexToolResults(messages).get(latestToolCallIndex) ?? [])

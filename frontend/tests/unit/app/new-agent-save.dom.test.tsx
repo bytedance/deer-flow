@@ -19,6 +19,11 @@ const mocks = rs.hoisted(() => ({
   checkAgentName: rs.fn(),
   sendMessage: rs.fn(),
   pending: false,
+  request: {
+    request_id: "review-1",
+    actions: [{ tool_name: "setup_agent", tool_call_id: "setup-1" }],
+  },
+  decisions: [{ option_id: "approve", tool_call_id: "setup-1" }],
   streamError: null as Error | null,
   running: false,
   submitHitlApproval: rs.fn(),
@@ -51,7 +56,7 @@ rs.mock("@/core/threads/hooks", () => ({
       sendMessage: mocks.sendMessage,
       submitHitlApproval: mocks.submitHitlApproval,
       hasPendingApproval: mocks.pending,
-      approvalRequests: mocks.pending ? [pendingRequest] : [],
+      approvalRequests: mocks.pending ? [mocks.request] : [],
     };
   },
 }));
@@ -77,7 +82,7 @@ rs.mock("@/components/workspace/messages", () => ({
     approvalRequests.map((request) => (
       <button
         key={request.request_id}
-        onClick={() => void onSubmitApproval?.(request, approval)}
+        onClick={() => void onSubmitApproval?.(request, mocks.decisions)}
       >
         Review draft
       </button>
@@ -172,8 +177,10 @@ async function save() {
   });
 }
 
-async function finish(status: "success" | "error" | "pending") {
-  const id = `setup-${messages.length}`;
+async function finish(
+  status: "success" | "error" | "pending",
+  id = `setup-${messages.length}`,
+) {
   messages.push({
     type: "ai",
     content: "",
@@ -220,6 +227,8 @@ beforeEach(() => {
   mocks.toastSuccess.mockReset();
   mocks.onFinish = undefined;
   mocks.pending = false;
+  mocks.request = pendingRequest;
+  mocks.decisions = approval;
   mocks.running = false;
   mocks.streamError = null;
   mocks.submitHitlApproval.mockReset().mockResolvedValue(true);
@@ -246,7 +255,99 @@ describe("New-Agent Save read-back ownership", () => {
     );
     expect(mocks.sendMessage).toHaveBeenCalledTimes(initialSends);
     mocks.getAgent.mockResolvedValueOnce(savedAgent);
-    await finish("success");
+    await finish("success", "setup-1");
+    expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
+  });
+
+  it.each([
+    ["approve", "reject", "success", "error", true],
+    ["reject", "edit", "error", "success", true],
+    ["approve", "reject", "error", "success", false],
+    ["approve", "reject", "pending", "success", false],
+    ["reject", "reject", "error", "error", false],
+    ["approve", "approve", "success", "error", true],
+  ] as const)(
+    "matches only reviewed setup calls (%s/%s; results %s/%s)",
+    async (first, second, firstResult, secondResult, created) => {
+      mocks.pending = true;
+      const actions = ["setup-a", "setup-b"].map((id) => ({
+        tool_name: "setup_agent",
+        tool_call_id: id,
+      }));
+      mocks.request = { request_id: "mixed-review", actions };
+      mocks.decisions = [first, second].map((option_id, i) => ({
+        option_id,
+        tool_call_id: actions[i]!.tool_call_id,
+      }));
+      const view = await openSetup();
+      const sends = mocks.sendMessage.mock.calls.length;
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Review draft" }));
+      });
+      mocks.pending = false;
+      view.refresh();
+      mocks.getAgent.mockResolvedValue(savedAgent);
+      const batch: Message[] = [
+        {
+          type: "ai",
+          content: "",
+          tool_calls: actions.map((a) => ({
+            name: a.tool_name,
+            id: a.tool_call_id,
+            args: {},
+          })),
+        } as Message,
+        ...[firstResult, secondResult].flatMap((status, i) =>
+          status === "pending"
+            ? []
+            : [
+                {
+                  type: "tool",
+                  name: "setup_agent",
+                  tool_call_id: actions[i]!.tool_call_id,
+                  content: status,
+                  status,
+                } as Message,
+              ],
+        ),
+      ];
+      await act(async () => mocks.onFinish!({ messages: batch }));
+      expect(Boolean(screen.queryByText(enUS.agents.agentCreated))).toBe(
+        created,
+      );
+      expect(mocks.getAgent).toHaveBeenCalledTimes(created ? 1 : 0);
+      expect(mocks.sendMessage).toHaveBeenCalledTimes(sends);
+      expect(mocks.submitHitlApproval).toHaveBeenCalledTimes(1);
+      if (created) {
+        expect(mocks.toastError).not.toHaveBeenCalled();
+        expect(
+          screen
+            .getByRole("button", { name: enUS.agents.save })
+            .hasAttribute("disabled"),
+        ).toBe(true);
+      }
+    },
+  );
+
+  it("owns the approved call before its submission promise settles, and reads it back once", async () => {
+    mocks.pending = true;
+    const accepted = deferred<boolean>();
+    mocks.submitHitlApproval.mockReturnValueOnce(accepted.promise);
+    const view = await openSetup();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Review draft" }));
+      fireEvent.click(screen.getByRole("button", { name: "Review draft" }));
+    });
+    expect(mocks.submitHitlApproval).toHaveBeenCalledTimes(1);
+    mocks.pending = false;
+    view.refresh();
+    const read = deferred<Agent>();
+    mocks.getAgent.mockReturnValueOnce(read.promise);
+    await finish("success", "setup-1");
+    await act(async () => mocks.onFinish!({ messages }));
+    await act(async () => accepted.resolve(true));
+    expect(mocks.getAgent).toHaveBeenCalledTimes(1);
+    await act(async () => read.resolve(savedAgent));
     expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
   });
 
