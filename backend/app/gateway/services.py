@@ -2950,6 +2950,9 @@ async def start_run_reporting_reuse(
         await apply_checkpoint_to_run_config(config, body=body, thread_id=thread_id, request=request)
         if resume_checkpoint_id := getattr(validated_approval_request_ids, "resume_checkpoint_id", None):
             config["configurable"]["checkpoint_id"] = resume_checkpoint_id
+            # Reapply only the verified updates above the original interrupt.
+            if title := getattr(validated_approval_request_ids, "resume_title", None):
+                graph_input = Command(resume=graph_input.resume, update={"title": title})
 
         # Merge DeerFlow-specific context overrides into both ``configurable`` and ``context``.
         # The ``context`` field is a custom extension for the langgraph-compat layer

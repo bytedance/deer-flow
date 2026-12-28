@@ -25,6 +25,7 @@ class ApprovalRequestIds(dict):
 
     resume_map: dict | None = None
     resume_checkpoint_id: str | None = None
+    resume_title: str | None = None
 
 
 if TYPE_CHECKING:
@@ -129,12 +130,14 @@ def _preserves_worker_approval(head: Any, parent: Any) -> bool:
 async def worker_approval_checkpoint(saver: Any, thread_id: str, checkpoint_id: str) -> Any:
     """Find the original worker pause through title and history updates."""
     head = await saver.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
-    if head is None or head.checkpoint["id"] != checkpoint_id:
+    if head is None or not checkpoint_id:
         return None
-    return await _worker_pause_ancestor(saver, thread_id, head)
+    # A history read can append a cache update after the driver read state.
+    # Accept only a verified path that still contains that exact checkpoint.
+    return await _worker_pause_ancestor(saver, thread_id, head, required_id=checkpoint_id)
 
 
-async def _worker_pause_ancestor(saver: Any, thread_id: str, head: Any) -> Any:
+async def _worker_pause_ancestor(saver: Any, thread_id: str, head: Any, *, required_id: str | None = None) -> Any:
     """Follow only the asking run's pinned parents, never a chronological sibling."""
     from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
 
@@ -155,12 +158,15 @@ async def _worker_pause_ancestor(saver: Any, thread_id: str, head: Any) -> Any:
         if not _preserves_worker_approval(head, previous):
             return None
         head = previous
-    return head
+    return head if required_id is None or required_id in seen else None
 
 
 def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) -> bool:
-    # Consecutive approvals in one node can share a LangGraph interrupt id.
-    # Only an identified answer for a different action is safe to discount.
+    from langgraph._internal._constants import NULL_TASK_ID
+
+    # Consecutive questions in one node can share a LangGraph interrupt id.
+    # The graph records a text answer both globally and on the interrupted
+    # task. Only the task's own resume history can corroborate that scalar.
     payloads = hitl_approval_payloads(grouped)
     if not payloads or len(payloads) != sum(len(items) for items in grouped.values()):
         return False
@@ -168,6 +174,7 @@ def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) 
         expected = _approval_request_ids(combine_approval_payloads(payloads))
     except HTTPException:
         return False
+    prior_text = {value for write in writes if len(write) >= 3 and write[1] == "__resume__" and str(write[0]) in grouped and isinstance(write[2], (tuple, list)) for value in write[2] if isinstance(value, str) and value}
     for write in writes:
         # Postgres can keep the old control rows when the same task later
         # commits output. An interrupted task writes only interrupt/resume.
@@ -177,9 +184,14 @@ def _earlier_approval_replies(writes: list[Any], grouped: dict[str, list[Any]]) 
             continue
         # A missing or unidentifiable answer cannot prove a recoverable pause.
         values = write[2] if len(write) >= 3 else None
+        if write[0] == NULL_TASK_ID and isinstance(values, str) and values in prior_text:
+            continue
         if not isinstance(values, (tuple, list)) or not values:
             return False
         for value in values:
+            # Text cannot answer a tool approval, which requires responses.
+            if isinstance(value, str) and value and str(write[0]) in grouped:
+                continue
             prior = _responses_of({"resume": value})
             if not prior:
                 return False
@@ -518,6 +530,9 @@ async def validate_resume_request(*, request: Any, thread_id: str, accessor: Any
             if checkpoint is None or not matches_unconsumed_approval(checkpoint, body.command, None):
                 raise _error(409, "no_pending_approval", "Worker pause changed")
             expected_request_ids.resume_checkpoint_id = checkpoint.checkpoint["id"]
+            title = (getattr(snapshot, "values", None) or {}).get("title")
+            if isinstance(title, str) and title and not checkpoint.checkpoint["channel_values"].get("title"):
+                expected_request_ids.resume_title = title
         return expected_request_ids
 
     if not enabled:

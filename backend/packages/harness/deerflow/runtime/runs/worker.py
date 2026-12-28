@@ -2492,7 +2492,21 @@ async def run_agent(
                         # RunRecord lifetime in integer seconds, including admission
                         # delay. Persist zero for sub-second successful turns.
                         duration = max(0, int((updated - created).total_seconds()))
-                        await _persist_run_duration(checkpointer=checkpointer, thread_id=thread_id, run_id=run_id, duration_seconds=duration)
+                        # A recovered worker can resume below history backfills.
+                        # LangGraph drops mapping-valued config metadata, so merge
+                        # the pre-run cache into the normal run-owned final write.
+                        if rollback_point and selected_checkpoint_id and (record.metadata or {}).get(RUN_GRANT_METADATA) and _is_resume_command_input(graph_input):
+                            history = rollback_point.metadata
+                            durations = history.get("run_durations")
+                            attribution = history.get(RUN_MESSAGE_IDS_METADATA_KEY)
+                            await persist_run_history_metadata(
+                                checkpointer=checkpointer,
+                                thread_id=thread_id,
+                                durations={**(durations if isinstance(durations, dict) else {}), run_id: duration},
+                                message_run_ids=attribution if isinstance(attribution, dict) else None,
+                            )
+                        else:
+                            await _persist_run_duration(checkpointer=checkpointer, thread_id=thread_id, run_id=run_id, duration_seconds=duration)
                     except Exception:
                         logger.debug("Failed to persist run duration for thread %s run %s (non-fatal)", thread_id, run_id)
 
