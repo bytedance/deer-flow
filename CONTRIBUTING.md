@@ -438,6 +438,47 @@ local sandboxes, artifacts, and files. It is never run by the default backend
 test command or CI. Direct pytest invocations of `tests/test_client_live.py`
 must also set `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
+### Report-only backend test impact pilot
+
+PRs that change `backend/app/gateway/routers/suggestions.py` receive a
+separate **Backend Test Impact Report (Pilot)** job. This is the first
+phase of [#9211](https://github.com/bytedance/deer-flow/issues/9211):
+the normal Unit Tests workflow runs exactly as before (all eight
+shards when applicable). The report never controls test execution.
+
+Download `backend-test-impact-report` from the Actions run for the
+versioned `test-impact.json`, or read its Job Summary. It records the PR
+head, analyzed merge commit, changed paths, Grimp reverse import graph,
+candidate test files, historical test counts/timings and analysis duration.
+The ordinary `pull_request` workflow has read-only permissions, including
+for fork PRs; it does not post comments or run privileged workflows.
+
+For the same pilot paths (including the pilot tooling itself), the eight
+ordinary backend Unit Tests shards, when applicable, also upload
+`backend-unit-junit-<PR-head>-<tested-merge>-shard-<n>-attempt-<n>`
+artifacts containing JUnit XML with source paths and outcomes. The
+artifacts are retained for 30 days, even when pytest fails; upload failure
+is advisory. No captured stdout/stderr is requested. Other PRs and other
+workflows are unchanged. A missing/partial artifact, cancelled shard,
+different merge SHA or unmatched attempt is not a passing result.
+Later analysis can join these results with the impact JSON by exact PR
+head and tested merge commit to identify missed confirmed regressions;
+a fully green run alone cannot prove coverage.
+
+`pilot_candidate` means the changes fit the narrow experimental scope,
+not that the candidate set has been proven complete. Mixed/unvalidated
+paths, deleted or renamed pilot modules, unreadable test sources and
+affected conftest files produce `full_suite_fallback`; the report can still
+show the candidate set for comparison. A tooling-only PR without the pilot
+path yields `not_applicable`. All statuses leave CI unchanged.
+
+The graph includes conservative package initialization, test-helper
+imports and literal dotted references. Dynamic imports and implicit
+pytest fixture relationships require further validation. Estimates use
+the committed `backend/.test_durations` baseline, not actual GitHub runner
+minutes; missing candidate timings are explicitly listed. Evaluate these
+reports against full-suite failures before proposing selective execution.
+
 ### Auditing backend tests
 
 Review one behavior across all the suites that exercise it. Start from

@@ -30,6 +30,7 @@ jobs:
       backend: ${{ steps.scopes.outputs.backend }}
       frontend: ${{ steps.scopes.outputs.frontend }}
       docs_only: ${{ steps.scopes.outputs.docs_only }}
+      impact_pilot_junit: ${{ steps.impact-pilot.outputs.junit }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -40,6 +41,29 @@ jobs:
       - name: Detect changed scopes
         id: scopes
         run: python3 scripts/ci_changed_scopes.py --event "${{ github.event_name }}" >> "$GITHUB_OUTPUT"
+
+      # Only the report-only pilot collects paired evidence. Keep the same
+      # literal paths as backend-test-impact-report.yml, including its own tests.
+      - name: Detect test impact pilot evidence scope
+        id: impact-pilot
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          if git diff --quiet --no-renames HEAD^1 HEAD -- \
+            backend/app/gateway/routers/suggestions.py \
+            scripts/ci_test_impact_report.py \
+            backend/tests/test_ci_test_impact_report.py \
+            .github/workflows/backend-test-impact-report.yml; then
+            echo "junit=false" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [ "$status" -eq 1 ]; then
+              echo "junit=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Could not determine test impact pilot scope; leaving JUnit evidence disabled."
+              echo "junit=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
   default-install-collection:
     # The main job installs --extra postgres; this job proves the documented
@@ -159,4 +183,18 @@ jobs:
           # Exercise the bundled chart with its own PostgreSQL image and disposable volumes.
           DEERFLOW_TEST_HELM_POSTGRES: "1"
           TEST_SPLIT: ${{ inputs.file_shards && 'files' || 'cases' }}
+          # xunit1 includes the source file path; omit captured stdout/stderr.
+          TEST_JUNIT_PATH: ${{ needs.changes.outputs.impact_pilot_junit == 'true' && format('{0}/backend-unit-junit.xml', runner.temp) || '' }}
         run: make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}
+
+      # A failed test still produces its report. Evidence upload is advisory;
+      # it must neither turn a failed test green nor fail a passing shard.
+      - name: Upload test impact pilot JUnit evidence
+        if: always() && !cancelled() && needs.changes.outputs.impact_pilot_junit == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-junit-${{ github.event.pull_request.head.sha }}-${{ github.sha }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backend-unit-junit.xml
+          if-no-files-found: warn
+          retention-days: 30

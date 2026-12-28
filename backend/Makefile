@@ -45,6 +45,9 @@ test-blocking-io:
 SPLITS ?= 1
 GROUP ?= 1
 DURATIONS_FILE ?= .test_durations
+# Optional evidence for the test-impact pilot; never injected into nested pytest.
+TEST_JUNIT_PATH ?=
+JUNIT_REPORT_ARGS = $(if $(strip $(TEST_JUNIT_PATH)),--junitxml="$(TEST_JUNIT_PATH)" -o junit_family=xunit1 -o junit_logging=no -o junit_log_passing_tests=false)
 TEST_SPLIT ?= cases
 CORE_TESTS := -m "not live and not bundled_extension and not benchmark" --ignore=tests/blocking_io
 CASE_SHARD_ARGS = --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
@@ -59,7 +62,7 @@ endif
 test-shard:
 	@test -f "$(DURATIONS_FILE)" || \
 		(echo "error: $(DURATIONS_FILE) is missing; run 'make test-shard-durations' to regenerate the duration baseline" >&2; exit 1)
-	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest $(CORE_TESTS) $(SHARD_ARGS) --durations-path=$(DURATIONS_FILE) tests/ -q
+	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest $(CORE_TESTS) $(SHARD_ARGS) --durations-path=$(DURATIONS_FILE) $(JUNIT_REPORT_ARGS) tests/ -q
 
 # Collect once without splitting, then measure each group against the same input.
 # Use a separate output variable so nested make calls see the default DURATIONS_FILE.
