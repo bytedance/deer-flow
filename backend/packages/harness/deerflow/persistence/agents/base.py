@@ -56,13 +56,16 @@ def parse_agent_config(data: dict[str, Any], name: str) -> AgentConfig:
     try:
         return AgentConfig(**data)
     except ValidationError as exc:
-        if not any(error["loc"] == ("display_name",) for error in exc.errors()):
+        invalid_optional_fields = {field for field in ("display_name", "max_turns") if any(error["loc"] == (field,) for error in exc.errors())}
+        if not invalid_optional_fields:
             raise
-        # A cosmetic value in old/hand-edited storage must not make the agent
-        # inaccessible. Retry only without that field: other errors still fail.
-        data.pop("display_name", None)
+        # An invalid optional value in old or hand-edited storage must not
+        # make the agent inaccessible. Other validation errors still fail.
+        for field in sorted(invalid_optional_fields):
+            data.pop(field, None)
         config = AgentConfig(**data)
-        logger.warning("Ignoring invalid stored agent display_name for agent %r", name)
+        for field in sorted(invalid_optional_fields):
+            logger.warning("Ignoring invalid stored agent %s for agent %r", field, name)
         return config
 
 

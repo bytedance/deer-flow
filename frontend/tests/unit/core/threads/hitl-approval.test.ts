@@ -197,6 +197,7 @@ describe("HITL approval resume options", () => {
       config: { recursion_limit: THREAD_RUN_RECURSION_LIMIT },
       context: {
         thread_id: "thread-1",
+        recursion_limit_is_fallback: true,
         model_name: "model-for-paused-turn",
         conversation_references: ["referenced-thread"],
       },

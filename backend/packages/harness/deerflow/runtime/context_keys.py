@@ -7,6 +7,10 @@ MCP_BROWSER_USER_CONTEXT_KEY: Final[str] = "__deerflow_mcp_browser_user"
 
 CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: Final[str] = "__deerflow_pre_run_message_ids"
 
+# Top-level run config flag set by the Gateway for a fallback step budget.
+# The lead factory uses it during assembly and the worker removes it before streaming.
+RECURSION_LIMIT_FALLBACK_KEY: Final[str] = "__deerflow_recursion_limit_fallback"
+
 # Server-authored checkpoint metadata that binds materialized state to the
 # agent policy which produced it. The sentinel is intentionally not a valid
 # custom-agent name, so a missing/invalid legacy value cannot be confused with

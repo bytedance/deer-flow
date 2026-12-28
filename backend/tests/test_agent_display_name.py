@@ -31,7 +31,7 @@ def test_bootstrap_preserves_owner_display_name(tmp_path, monkeypatch, backend, 
         store = SqlAgentStore(url)
     monkeypatch.setattr("deerflow.tools.builtins.setup_agent_tool.get_agent_store", lambda: store)
     owner = "test-user-autouse"
-    store.create("reviewer", {"display_name": display_name}, "old soul", user_id=owner)
+    store.create("reviewer", {"display_name": display_name, "max_turns": 2}, "old soul", user_id=owner)
     store.create("reviewer", {"display_name": "Other owner"}, "other soul", user_id="other")
     result = setup_agent.func(
         soul="new soul",
@@ -42,6 +42,7 @@ def test_bootstrap_preserves_owner_display_name(tmp_path, monkeypatch, backend, 
     assert result.update["created_agent_name"] == "reviewer"
     config = store.get("reviewer", user_id=owner)
     assert config.display_name == display_name
+    assert config.max_turns == 2
     assert config.description == "rebootstrapped"
     assert config.skills == ["test-skill"]
     assert store.get_soul("reviewer", user_id=owner) == "new soul"
@@ -109,3 +110,14 @@ def test_invalid_stored_label_does_not_hide_or_break_agent(tmp_path, monkeypatch
 def test_stored_label_tolerance_does_not_mask_other_errors():
     with pytest.raises(ValidationError):
         parse_agent_config({"display_name": 123, "description": []}, "reviewer")
+
+
+@pytest.mark.parametrize("value", [0, "invalid", True])
+def test_stored_agent_ignores_invalid_max_turns(value):
+    config = parse_agent_config({"max_turns": value, "display_name": 123, "description": "healthy"}, "reviewer")
+
+    assert config.max_turns is None
+    assert config.description == "healthy"
+    assert parse_agent_config({"max_turns": 4}, "reviewer").max_turns == 4
+    with pytest.raises(ValidationError, match="description"):
+        parse_agent_config({"max_turns": value, "description": []}, "reviewer")

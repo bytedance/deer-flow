@@ -260,6 +260,11 @@ class AppConfig(BaseModel):
             ),
         ),
     )
+    max_turns: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional default turn budget for lead-agent runs, translated to a LangGraph recursion_limit from the assembled middleware chain and capped by max_recursion_limit.",
+    )
     recursion_limit: int = Field(
         default=100,
         ge=1,
@@ -271,7 +276,7 @@ class AppConfig(BaseModel):
         description="Hard server-side ceiling for configured defaults and client-supplied run recursion_limit values. Values above this are clamped; prevents runaway LangGraph super-steps (LLM cost / DoS).",
     )
 
-    @field_validator("recursion_limit", "max_recursion_limit", mode="before")
+    @field_validator("max_turns", "recursion_limit", "max_recursion_limit", mode="before")
     @classmethod
     def _reject_boolean_recursion_limits(cls, value: object, info: ValidationInfo) -> object:
         return reject_boolean(value, info, kind="an integer")

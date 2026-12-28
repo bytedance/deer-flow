@@ -245,6 +245,32 @@ class TestLeadAgentAssembly:
         assert assembly.effective_model == assembly.descriptor.effective_model
         assert assembly.descriptor.fingerprint
 
+    def test_graph_factory_reports_the_recursion_limit_used_by_langgraph(self, monkeypatch):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.extensions import bind_agent_build_extensions
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        monkeypatch.setattr(lead_agent_module, "create_agent", create_agent)
+        monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="done")]))
+        observed = []
+
+        class Observer:
+            def on_agent_assembled(self, app_store, descriptor):
+                observed.append(descriptor)
+
+        config = {"configurable": {"thread_id": "t-graph-only", "max_turns": 4}, "recursion_limit": 1}
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer(Observer())):
+            graph = lead_agent_module.make_lead_agent(config)
+        with pytest.raises(GraphRecursionError, match="Recursion limit of 1 reached"):
+            graph.invoke({"messages": [{"role": "user", "content": "Say hello"}]}, config=config)
+        assert len(observed) == 1
+        assert observed[0].effective_policies["recursion_limit"] == 1
+
     def test_descriptor_hashes_the_same_scoped_prompt_passed_to_the_graph(self, monkeypatch):
         from deerflow_extension_api import canonical_hash
 
@@ -307,6 +333,125 @@ class TestLeadAgentAssembly:
         assert subagent_policy["enabled"] is True
         assert subagent_policy["type_allowlist"] == ["general-purpose"]
         assert list(subagent_policy["runtime_limits"].keys()) == ["general-purpose"]
+
+    def test_assemble_lead_agent_translates_max_turns_from_middleware_chain(self, monkeypatch, caplog):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent({"configurable": {"thread_id": "t-turns", "max_turns": 10}})
+
+        middlewares = assembly.graph["middleware"]
+        expected = resolve_recursion_limit(10, middlewares)
+        assert expected > 100
+        assert assembly.recursion_limit == expected
+        assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+
+        with caplog.at_level("WARNING"):
+            clamped = assemble_lead_agent({"configurable": {"thread_id": "t-clamp", "max_turns": 500}})
+        assert clamped.recursion_limit == 1000
+        assert any("clamped to 1000" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_turns", [1, 2])
+    async def test_lead_graph_enforces_model_turn_budget(self, monkeypatch, max_turns):
+        from _agent_e2e_helpers import build_single_tool_call_model
+        from langchain.agents import create_agent
+        from langchain_core.tools import tool
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+
+        @tool
+        def ping() -> str:
+            """Return a test response."""
+            tool_calls.append("ping")
+            return "pong"
+
+        tool_calls = []
+        model = build_single_tool_call_model(tool_name="ping", tool_args={})
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.title.enabled = False
+        app_config.memory.enabled = app_config.memory.injection_enabled = False
+        monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [ping])
+        monkeypatch.setattr(lead_agent_module, "create_agent", create_agent)
+        monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+        config = {"configurable": {"thread_id": "turn-budget", "max_turns": max_turns}}
+        assembly = lead_agent_module.assemble_lead_agent(config, app_config=app_config)
+
+        inputs = {"messages": [{"role": "user", "content": "Call ping"}]}
+        config["recursion_limit"] = assembly.recursion_limit
+        if max_turns == 1:
+            with pytest.raises(GraphRecursionError, match="model-turn limit of 1"):
+                await assembly.graph.ainvoke(inputs, config=config)
+            assert model.i == 1
+        else:
+            result = await assembly.graph.ainvoke(inputs, config=config)
+            assert result["messages"][-1].content == "done"
+            # The fake model cycles to zero after consuming both responses.
+            assert model.i == 0
+        assert tool_calls == ["ping"]
+        assert assembly.turn_budget.max_turns == max_turns
+        assert assembly.turn_budget.remaining_turns == 0
+
+        # A continuation re-enters this graph. A new run on the same thread
+        # gets its own assembly and must not inherit the exhausted counter.
+        with pytest.raises(GraphRecursionError, match="model-turn limit"):
+            await assembly.graph.ainvoke(inputs, config=config)
+        assert tool_calls == ["ping"]
+        next_run = lead_agent_module.assemble_lead_agent({"configurable": {"thread_id": "turn-budget", "max_turns": max_turns}}, app_config=app_config)
+        assert next_run.turn_budget.remaining_turns == max_turns
+        assert assembly.turn_budget.remaining_turns == 0
+
+    def test_assemble_lead_agent_max_turns_precedence(self, monkeypatch):
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.agents_config import AgentConfig
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.max_turns = 15
+
+        # An explicit limit equal to the configured default still takes priority.
+        explicit = assemble_lead_agent({"configurable": {"thread_id": "t-explicit"}, "recursion_limit": 100}, app_config=app_config)
+        assert explicit.recursion_limit is None
+
+        defaulted = assemble_lead_agent({"configurable": {"thread_id": "t-default"}}, app_config=app_config)
+        assert defaulted.recursion_limit == resolve_recursion_limit(15, defaulted.graph["middleware"])
+
+        agent_config = AgentConfig(name="custom", max_turns=20)
+        monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+        by_agent = assemble_lead_agent({"configurable": {"thread_id": "t-agent", "agent_name": "custom"}}, app_config=app_config)
+        assert by_agent.recursion_limit == resolve_recursion_limit(20, by_agent.graph["middleware"])
+
+    @pytest.mark.parametrize("requested_turns", [None, 6], ids=["global-default", "request"])
+    def test_bootstrap_translates_max_turns_from_its_middleware_chain(self, monkeypatch, requested_turns):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.max_turns = 4
+        config = {"configurable": {"thread_id": "t-bootstrap-turns", "is_bootstrap": True}}
+        if requested_turns is not None:
+            config["context"] = {"max_turns": requested_turns}
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent(config, app_config=app_config)
+
+        expected = resolve_recursion_limit(requested_turns or 4, assembly.graph["middleware"])
+        assert assembly.recursion_limit == expected
+        assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+
+    def test_plan_mode_turn_budget_reports_jumping_middleware(self, monkeypatch, caplog):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-plan-turns", "is_plan_mode": True, "max_turns": 4}}, app_config=app_config)
+
+        assert assembly.recursion_limit is not None
+        assert any("turn budget is approximate" in record.message and "TodoMiddleware.after_model" in record.message for record in caplog.records)
 
     def test_observers_receive_the_descriptor(self, monkeypatch):
         from deerflow.agents.lead_agent.agent import assemble_lead_agent

@@ -853,11 +853,15 @@ def _explicit_submitter() -> AsyncMock:
 
 
 @pytest.mark.asyncio
-async def test_followup_captures_configurable_settings_with_context_precedence(monkeypatch):
+@pytest.mark.parametrize("turns", [None, 2])
+async def test_followup_captures_configurable_settings_with_context_precedence(monkeypatch, turns):
     _mock_subagent_catalog(monkeypatch)
     submitter = _explicit_submitter()
     monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
     runtime = _runtime(call_id="batch-call")
+    runtime.config["recursion_limit"] = 45
+    if turns is not None:
+        runtime.context["max_turns"] = turns
     runtime.config["configurable"].update(thinking_enabled=False, reasoning_effort="high", max_concurrent_subagents=2, max_total_subagents=4)
     runtime.context["reasoning_effort"] = "low"
     await tool_module.batch_task.coroutine(
@@ -868,7 +872,10 @@ async def test_followup_captures_configurable_settings_with_context_precedence(m
         runtime=runtime,
         tool_call_id="batch-call",
     )
-    captured = submitter.submit.call_args.args[0].continuation_context["context"]
+    followup = submitter.submit.call_args.args[0].continuation_context
+    captured = followup["context"]
+    assert captured.get("max_turns") == turns
+    assert followup["config"] == ({"recursion_limit": 45} if turns is None else {})
     assert {key: captured[key] for key in ("thinking_enabled", "reasoning_effort", "max_concurrent_subagents", "max_total_subagents")} == {
         "thinking_enabled": False,
         "reasoning_effort": "low",
