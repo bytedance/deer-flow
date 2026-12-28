@@ -43,6 +43,15 @@ class McpTaskConnectionUnavailableError(LookupError):
 
 
 class McpTaskToolCaller(Protocol):
+    """Callers may implement ``deployment_destination_digest(server_name: str) -> str``.
+
+    Derive a secret-safe digest solely from the caller's startup snapshot.
+    Keep it stable across restarts for the same destination and raise
+    ``McpTaskConnectionUnavailableError`` if the server cannot be resolved.
+    The driver saves and verifies it for deployment tasks without agent
+    credentials. Callers that omit the hook manage their own destination binding.
+    """
+
     async def call_tool(
         self,
         *,

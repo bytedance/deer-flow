@@ -108,7 +108,11 @@ class McpTaskToolCaller:
         server = self._configured_server(server_name)
         if server.type in ("http", "sse"):
             return http_destination_digest(server)
-        return normalized_connection_fingerprint(build_server_params(server_name, server))
+        try:
+            connection = build_server_params(server_name, server)
+        except ValueError:
+            raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} has invalid launch settings") from None
+        return normalized_connection_fingerprint(connection)
 
     async def call_tool(
         self,

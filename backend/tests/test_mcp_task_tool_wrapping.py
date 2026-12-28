@@ -233,7 +233,7 @@ async def test_stored_agent_reference_cannot_control_a_replacement_stdio_server(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["url", "transport", "rotate", "stdio", "implicit_stdio"])
+@pytest.mark.parametrize("change", ["url", "transport", "rotate", "stdio", "implicit_stdio", "missing_command"])
 async def test_recovered_tasks_only_control_the_original_destination(change, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
     from app.mcp_tasks import McpTaskService
     from deerflow.config.database_config import DatabaseConfig
@@ -287,6 +287,9 @@ async def test_recovered_tasks_only_control_the_original_destination(change, tmp
             server.type = "sse"
         elif change in ("stdio", "implicit_stdio"):
             server.args = ["replacement"]
+        elif change == "missing_command":
+            # A replacement without task toolsets skips task startup validation.
+            restarted.mcp_servers["tickets"] = McpServerConfig(type="stdio")
         else:
             server.headers = {"Authorization": "Bearer research-client-rotated"}
             server.tool_call_timeout = 90
