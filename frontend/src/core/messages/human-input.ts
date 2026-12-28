@@ -210,9 +210,10 @@ export function parseHitlApprovalRequest(
     }
     let key = action.tool_call_id;
     if (legacy) {
+      // Preserve even blank v1 IDs on the wire. Only the local key must be unique.
       if (
         key !== ids[actions.length] ||
-        (key !== null && !isNonEmptyString(key))
+        (key !== null && typeof key !== "string")
       )
         return null;
       legacyToolCallIds.push(key);

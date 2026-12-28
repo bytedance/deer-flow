@@ -55,7 +55,7 @@ async def has_any_pending_interrupt(accessor: Any, read_config: dict[str, Any]) 
     empty after a head-moving write. The newest resume/interrupt marker wins,
     so an answered pause cannot be resurrected by its older interrupt write.
     """
-    async for checkpoint in recent_checkpoint_history(accessor.checkpointer, read_config):
+    async for checkpoint in _current_turn_checkpoints(accessor.checkpointer, read_config):
         writes = list(getattr(checkpoint, "pending_writes", ()) or ())
         if any(len(write) >= 2 and write[1] == "__resume__" for write in writes):
             return False
@@ -93,6 +93,19 @@ async def _selected_checkpoint_ancestry(checkpointer: Any, read_config: dict[str
         current = getattr(checkpoint, "parent_config", None)
 
 
+async def _current_turn_checkpoints(checkpointer: Any, read_config: dict[str, Any], *, start_config: dict[str, Any] | None = None):
+    """Look through state updates, including the execution checkpoint they cover.
+
+    A fresh input can supersede an earlier pause without writing __resume__.
+    Inspect the newest execution checkpoint's own writes before stopping.
+    """
+    history = _selected_checkpoint_ancestry(checkpointer, read_config, start_config=start_config) if start_config is not None else recent_checkpoint_history(checkpointer, read_config)
+    async for checkpoint in history:
+        yield checkpoint
+        if (getattr(checkpoint, "metadata", None) or {}).get("source") in ("loop", "input"):
+            return
+
+
 def _interrupts_from_writes(writes: Sequence[Any]) -> dict[str, list[Any]] | None:
     """Return None only if this checkpoint has neither a pause nor a resume."""
     grouped: dict[str, list[Any]] = {}
@@ -108,8 +121,7 @@ def _interrupts_from_writes(writes: Sequence[Any]) -> dict[str, list[Any]] | Non
 async def _pending_interrupts_from_checkpoint_history(checkpointer: Any, read_config: dict[str, Any], *, start_config: dict[str, Any] | None = None) -> dict[str, list[Any]]:
     """Read pending interrupts without materializing a graph state snapshot."""
 
-    history = _selected_checkpoint_ancestry(checkpointer, read_config, start_config=start_config) if start_config is not None else recent_checkpoint_history(checkpointer, read_config)
-    async for checkpoint in history:
+    async for checkpoint in _current_turn_checkpoints(checkpointer, read_config, start_config=start_config):
         grouped = _interrupts_from_writes(getattr(checkpoint, "pending_writes", None) or [])
         if grouped is not None:
             return grouped
@@ -158,8 +170,7 @@ async def _interrupt_from_checkpoint_history(accessor: Any, read_config: dict[st
         return None
     if getattr(accessor, "checkpointer", None) is None:
         return None
-    history = _selected_checkpoint_ancestry(accessor.checkpointer, read_config, start_config=start_config) if start_config is not None else recent_checkpoint_history(accessor.checkpointer, read_config)
-    async for checkpoint in history:
+    async for checkpoint in _current_turn_checkpoints(accessor.checkpointer, read_config, start_config=start_config):
         writes = list(getattr(checkpoint, "pending_writes", ()) or ())
         if any(len(write) >= 2 and write[1] == "__resume__" for write in writes):
             return None

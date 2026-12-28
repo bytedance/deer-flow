@@ -1386,7 +1386,7 @@ async function renderWorker({
 }
 
 test("SDK resumes a persisted legacy approval from REST without pinning the history checkpoint", async () => {
-  const ids = [null, "same", "same"];
+  const ids = [null, "", "", " ", "same", "same"];
   const actions = ids.map((id) => ({
     ...request.actions[0],
     tool_call_id: id,

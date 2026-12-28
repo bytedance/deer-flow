@@ -378,8 +378,8 @@ def _legacy_rejections(state, ids):
 
 @pytest.mark.parametrize(
     ("ids", "checkpoint_only"),
-    [([None], False), (["duplicate", "duplicate"], False), ([None, "other"], True)],
-    ids=["null", "duplicate", "checkpoint-only-disabled"],
+    [([None], False), (["duplicate", "duplicate"], False), ([None, "other"], True), (["", ""], False), ([None, ""], False), ([" ", " "], False)],
+    ids=["null", "duplicate", "checkpoint-only-disabled", "empty-duplicate", "null-and-empty", "whitespace-duplicate"],
 )
 def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
     from _agent_e2e_helpers import FakeToolCallingModel
@@ -851,13 +851,17 @@ def test_stale_all_reject_cannot_dismiss_newer_pause(isolated_app):
 
 
 @pytest.mark.asyncio
-async def test_finished_loop_does_not_recover_a_legacy_pause_from_an_older_turn(monkeypatch):
+@pytest.mark.parametrize("mode", ["full", "delta"])
+async def test_finished_loop_does_not_recover_a_legacy_pause_from_an_older_turn(monkeypatch, mode):
     from fastapi import HTTPException
     from langgraph.checkpoint.memory import InMemorySaver
-    from langgraph.graph import MessagesState, StateGraph
+    from langgraph.graph import StateGraph
     from langgraph.types import interrupt
 
-    from app.gateway.hitl_approval import current_approval_request_ids, find_pending_interrupts, validate_resume_request
+    from app.gateway.hitl_approval import _interrupt_from_checkpoint_history, current_approval_request_ids, find_pending_interrupts, has_any_pending_interrupt, reject_new_run_when_approval_pending, validate_resume_request
+    from deerflow.agents.thread_state import get_thread_state_schema
+    from deerflow.runtime.checkpoint_mode import inject_checkpoint_mode
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 
     class EmptyRunStore:
         async def list_by_thread(self, thread_id, limit):
@@ -872,25 +876,40 @@ async def test_finished_loop_does_not_recover_a_legacy_pause_from_an_older_turn(
             interrupt(pause)
         return {"messages": [AIMessage(content="finished")]}
 
-    builder = StateGraph(MessagesState)
+    builder = StateGraph(get_thread_state_schema(mode))
     builder.add_node("answer", answer)
     builder.set_entry_point("answer")
     builder.set_finish_point("answer")
     saver = InMemorySaver()
     graph = builder.compile(checkpointer=saver)
     config = {"configurable": {"thread_id": "legacy-history"}}
+    inject_checkpoint_mode(config, mode)
     await graph.ainvoke({"messages": [HumanMessage(content="old")]}, config)
     assert (await graph.aget_state(config)).next
+    accessor = CheckpointStateAccessor.bind(graph, saver, mode=mode)
+    kwargs = dict(request=SimpleNamespace(), thread_id="legacy-history", accessor=accessor, read_config=config)
+    body = SimpleNamespace(command={"resume": {"responses": [{"tool_call_id": None, "request_id": action["request_id"], "option_id": "reject"}]}})
+    # State updates do not answer the current pause.
+    await graph.aupdate_state(config, {"messages": [AIMessage(content="metadata update")]}, as_node="answer")
+    assert await has_any_pending_interrupt(accessor, config)
+    assert await _interrupt_from_checkpoint_history(accessor, config, pause)
+    assert await find_pending_interrupts(**kwargs, state_read=await accessor.aget_with_pending_writes(config))
+    assert await validate_resume_request(**kwargs, enabled=True, body=body) is not None
     # A new graph input supersedes the old task without writing a resume marker.
     await graph.ainvoke({"messages": [HumanMessage(content="new")]}, config)
     assert not (await graph.aget_state(config)).next
-    kwargs = dict(request=SimpleNamespace(), thread_id="legacy-history", accessor=SimpleNamespace(aget=graph.aget_state, checkpointer=saver), read_config=config)
-    assert await find_pending_interrupts(**kwargs) == {}
-    assert await current_approval_request_ids(**kwargs) is None
-    body = SimpleNamespace(command={"resume": {"responses": [{"tool_call_id": None, "request_id": action["request_id"], "option_id": "reject"}]}})
-    with pytest.raises(HTTPException) as error:
-        await validate_resume_request(**kwargs, enabled=True, body=body)
-    assert error.value.status_code == 409
+    for index in range(3):
+        if index:
+            await graph.aupdate_state(config, {"messages": [AIMessage(content=f"update {index}")]}, as_node="answer")
+        assert await find_pending_interrupts(**kwargs) == {}
+        assert await find_pending_interrupts(**kwargs, state_read=await accessor.aget_with_pending_writes(config)) == {}
+        assert await current_approval_request_ids(**kwargs) is None
+        await reject_new_run_when_approval_pending(**kwargs)
+        with pytest.raises(HTTPException) as error:
+            await validate_resume_request(**kwargs, enabled=True, body=body)
+        assert error.value.status_code == 409
+        assert not await has_any_pending_interrupt(accessor, config)
+        assert await _interrupt_from_checkpoint_history(accessor, config, pause) is None
 
 
 @pytest.mark.asyncio

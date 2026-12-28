@@ -105,6 +105,23 @@ describe("HITL approval interrupt state", () => {
       [null, null],
     );
     expect(parseHitlApprovalRequest({ ...value, version: 2 })).toBeNull();
+    for (const id of ["", " ", 1, false]) {
+      const malformed = {
+        ...request,
+        actions: [{ ...request.actions[0], tool_call_id: id }],
+        pending_tool_call_ids: [id],
+      };
+      expect(parseHitlApprovalRequest(malformed)).toBeNull();
+      if (typeof id !== "string") {
+        expect(
+          parseHitlApprovalRequest({
+            ...malformed,
+            actions: [...malformed.actions, ...malformed.actions],
+            pending_tool_call_ids: [id, id],
+          }),
+        ).toBeNull();
+      }
+    }
     expect(
       parseHitlApprovalRequest({ ...value, transport: "live", run_id: "live" }),
     ).toBeNull();
