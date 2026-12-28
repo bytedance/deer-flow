@@ -21,12 +21,14 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
     DEFAULT_REPLICAS = DEFAULT_REPLICAS
     IDLE_CHECK_INTERVAL = IDLE_CHECK_INTERVAL
     _idle_checker_thread_name = "warm-pool-idle-checker"
+    _idle_checker_start_lock_guard = threading.Lock()
 
     _lock: threading.Lock
     _warm_pool: dict[str, tuple[WarmEntryT, float]]
     _config: dict[str, Any]
     _idle_checker_stop: threading.Event
     _idle_checker_thread: threading.Thread | None
+    _idle_checker_start_lock: threading.Lock
 
     def _active_count_locked(self) -> int:
         """Return active entry count while ``_lock`` is held."""
@@ -90,9 +92,27 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
         for sandbox_id, entry in expired:
             self._destroy_warm_entry(sandbox_id, entry, reason="idle_timeout")
 
+    def _get_idle_checker_start_lock(self) -> threading.Lock:
+        """Return this provider's dedicated idle-checker startup lock.
+
+        This lock must stay separate from ``self._lock``: a synchronous signal
+        handler may call ``shutdown()`` (which takes ``self._lock``) while this
+        thread is starting the checker, so reusing the provider lock would
+        deadlock instead of returning from the handler.
+        """
+        lock = getattr(self, "_idle_checker_start_lock", None)
+        if lock is not None:
+            return lock
+        with self._idle_checker_start_lock_guard:
+            lock = getattr(self, "_idle_checker_start_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._idle_checker_start_lock = lock
+        return lock
+
     def _start_idle_checker(self) -> None:
         """Start the daemon thread that periodically cleans idle warm entries."""
-        with self._lock:
+        with self._get_idle_checker_start_lock():
             if self._idle_checker_thread is not None and self._idle_checker_thread.is_alive():
                 return
 
