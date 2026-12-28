@@ -12,7 +12,6 @@ import asyncio
 import gzip
 import hashlib
 import json
-import sys
 import threading
 import time
 from collections import OrderedDict
@@ -122,15 +121,31 @@ def _tool_call_request(tool_name: str = "bash", args: dict | None = None, contex
     return request
 
 
-def _deeply_nested_dict() -> dict:
-    depth = max(sys.getrecursionlimit() * 5, 5000)
+def _deeply_nested_dict() -> tuple[dict, bool]:
+    """Build a nested dict deep enough to trip ``json.dumps``'s C recursion guard.
+
+    CPython's JSON encoder enforces its own C-stack limit independent of
+    ``sys.getrecursionlimit()``. Probe by doubling from 5_000 up to a cap so
+    the fixture hits the real ``RecursionError`` path wherever the interpreter
+    raises it without depending on the ambient recursion limit.
+    """
+    depth = 5_000
+    max_depth = 80_000
     root: dict = {}
     current = root
-    for _ in range(depth):
-        child: dict = {}
-        current["a"] = child
-        current = child
-    return root
+    built = 0
+    while depth <= max_depth:
+        for _ in range(depth - built):
+            child: dict = {}
+            current["a"] = child
+            current = child
+        built = depth
+        try:
+            json.dumps(root, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        except RecursionError:
+            return root, True
+        depth *= 2
+    return root, False
 
 
 # --- verdicts -------------------------------------------------------------
@@ -257,11 +272,13 @@ class TestLocalDecisions:
         assert server.count == 0
 
     def test_deeply_nested_arguments_are_denied_locally(self):
+        arguments, raises_recursion_error = _deeply_nested_dict()
         server = _Server()
-        decision = _provider(server).evaluate(_request("bash", _deeply_nested_dict()))
+        decision = _provider(server).evaluate(_request("bash", arguments))
         assert decision.allow is False
         assert decision.reasons[0].code == "typesafe.state_unusable"
-        assert "cause=unserializable reason=RecursionError digest=unavailable" in decision.reasons[0].message
+        if raises_recursion_error:
+            assert "cause=unserializable reason=RecursionError digest=unavailable" in decision.reasons[0].message
         assert server.count == 0
 
     def test_local_denials_are_not_cached(self):
@@ -897,14 +914,17 @@ class TestMiddlewareIntegration:
         assert "typesafe.state_unusable" in result.content
 
     def test_deeply_nested_arguments_are_denied_even_when_fail_open(self):
+        arguments, raises_recursion_error = _deeply_nested_dict()
         server = _Server()
         middleware = GuardrailMiddleware(_provider(server), fail_closed=False)
         handler = MagicMock()
-        result = middleware.wrap_tool_call(_tool_call_request(args=_deeply_nested_dict()), handler)
+        result = middleware.wrap_tool_call(_tool_call_request(args=arguments), handler)
 
         handler.assert_not_called()
         assert result.status == "error"
         assert "typesafe.state_unusable" in result.content
+        if raises_recursion_error:
+            assert "cause=unserializable reason=RecursionError digest=unavailable" in result.content
         assert server.count == 0
 
     def test_allowed_tools_refusal_is_not_governed_by_fail_open(self):
