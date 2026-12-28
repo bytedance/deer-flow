@@ -28,6 +28,7 @@ import logging
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 
 from langchain.agents import create_agent
@@ -89,6 +90,8 @@ from deerflow.tracing import build_tracing_callbacks
 logger = logging.getLogger(__name__)
 
 _BOOTSTRAP_SKILL_NAMES = {"bootstrap"}
+_WARNED_LEAD_BUDGETS: set[tuple[int, int, int]] = set()
+_LEAD_BUDGET_WARN_LOCK = Lock()
 
 # Channels whose inbound messages originate from untrusted external
 # commenters (anyone on a GitHub repo, etc.) and whose run context is
@@ -1134,6 +1137,20 @@ def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | 
     return max_turns
 
 
+def _warn_lead_budget_above_ceiling_once(max_turns: int, resolved: int, max_recursion_limit: int) -> None:
+    budget = (max_turns, resolved, max_recursion_limit)
+    with _LEAD_BUDGET_WARN_LOCK:
+        if budget in _WARNED_LEAD_BUDGETS:
+            return
+        _WARNED_LEAD_BUDGETS.add(budget)
+    logger.warning(
+        "Lead Agent max_turns=%d resolves to recursion_limit=%d for the assembled middleware chain, above max_recursion_limit=%d; honoring the turn budget (max_recursion_limit caps explicit recursion_limit values only)",
+        max_turns,
+        resolved,
+        max_recursion_limit,
+    )
+
+
 def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any], config: RunnableConfig) -> int | None:
     """Resolve the super-step budget the lead graph will actually run with.
 
@@ -1163,12 +1180,7 @@ def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any],
     resolved = resolve_recursion_limit(max_turns, middlewares)
     max_recursion_limit = getattr(app_config, "max_recursion_limit", None)
     if max_recursion_limit is not None and resolved > max_recursion_limit:
-        logger.warning(
-            "Lead Agent max_turns=%d resolves to recursion_limit=%d for the assembled middleware chain, above max_recursion_limit=%d; honoring the turn budget (max_recursion_limit caps explicit recursion_limit values only)",
-            max_turns,
-            resolved,
-            max_recursion_limit,
-        )
+        _warn_lead_budget_above_ceiling_once(max_turns, resolved, max_recursion_limit)
     return resolved
 
 

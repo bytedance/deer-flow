@@ -140,6 +140,20 @@ def _make_subagent_limit_middleware():
     return SubagentLimitMiddleware(max_concurrent=2, max_total=6)
 
 
+def _make_lead_agent_turn_limit_middleware(max_turns=50):
+    from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
+
+    return LeadAgentTurnLimitMiddleware(max_turns=max_turns)
+
+
+def test_lead_agent_turn_limit_changes_release_policy():
+    one = collect_release_policies([_make_lead_agent_turn_limit_middleware(1)])
+    fifty = collect_release_policies([_make_lead_agent_turn_limit_middleware(50)])
+
+    assert one == {"LeadAgentTurnLimitMiddleware": {"max_turns": 1}}
+    assert fifty == {"LeadAgentTurnLimitMiddleware": {"max_turns": 50}}
+
+
 def _make_terminal_response_middleware():
     from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 
@@ -260,6 +274,7 @@ def _make_harness_guard_middleware():
 _MIDDLEWARE_DECLARATIONS = [
     ("deerflow.agents.middlewares.loop_detection_middleware", "LoopDetectionMiddleware", _make_loop_detection_middleware),
     ("deerflow.agents.middlewares.subagent_limit_middleware", "SubagentLimitMiddleware", _make_subagent_limit_middleware),
+    ("deerflow.agents.middlewares.turn_budget_middleware", "LeadAgentTurnLimitMiddleware", _make_lead_agent_turn_limit_middleware),
     ("deerflow.agents.middlewares.terminal_response_middleware", "TerminalResponseMiddleware", _make_terminal_response_middleware),
     ("deerflow.agents.middlewares.llm_error_handling_middleware", "LLMErrorHandlingMiddleware", _make_llm_error_handling_middleware),
     ("deerflow.agents.middlewares.context_budget_middleware", "ContextBudgetMiddleware", _make_context_budget_middleware),

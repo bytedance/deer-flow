@@ -68,6 +68,9 @@ class LeadAgentTurnLimitMiddleware(AgentMiddleware[LeadAgentTurnLimitState]):
             raise ValueError("max_turns must be a positive integer")
         self.max_turns = max_turns
 
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {"max_turns": self.max_turns}
+
     def _turns_used(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> int:
         record = _turn_record(runtime)
         if record is not None:
@@ -88,11 +91,12 @@ class LeadAgentTurnLimitMiddleware(AgentMiddleware[LeadAgentTurnLimitState]):
         self._check_budget(state, runtime)
         return None
 
-    def after_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> dict[str, int]:
+    def after_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> dict[str, int] | None:
         record = _turn_record(runtime)
         if record is not None:
             record["used"] += 1
+            return None
         return {"lead_agent_turn_count": state.get("lead_agent_turn_count", 0) + 1}
 
-    async def aafter_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> dict[str, int]:
+    async def aafter_model(self, state: LeadAgentTurnLimitState, runtime: Runtime[Any]) -> dict[str, int] | None:
         return self.after_model(state, runtime)

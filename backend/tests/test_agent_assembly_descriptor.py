@@ -337,12 +337,18 @@ class TestLeadAgentAssembly:
 
         app_config = self._isolate_from_the_ambient_config(monkeypatch)
         app_config.max_recursion_limit = 10
+        monkeypatch.setattr("deerflow.agents.lead_agent.agent._WARNED_LEAD_BUDGETS", set())
 
         with caplog.at_level("WARNING", logger="deerflow.agents.lead_agent.agent"):
             assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-ceiling"}})
+            repeated = assemble_lead_agent({"configurable": {"thread_id": "t-budget-repeat"}})
+            app_config.max_recursion_limit = 11
+            changed = assemble_lead_agent({"configurable": {"thread_id": "t-budget-changed"}})
 
         assert assembly.recursion_limit is not None and assembly.recursion_limit > app_config.max_recursion_limit
-        assert "above max_recursion_limit=10" in caplog.text
+        assert repeated.recursion_limit == changed.recursion_limit == assembly.recursion_limit
+        assert caplog.text.count("above max_recursion_limit=10") == 1
+        assert caplog.text.count("above max_recursion_limit=11") == 1
 
     def test_assembly_records_resolved_budget_in_descriptor_for_each_max_turns(self, monkeypatch):
         from deerflow.agents.lead_agent.agent import assemble_lead_agent

@@ -34,13 +34,10 @@ from pathlib import Path
 try:
     from deerflow.env import load_selected_env_file
 
-    # Honor an explicit DEER_FLOW_ENV_FILE selection first: values loaded here
-    # keep precedence over anything app_config's import-time load discovers,
-    # matching the Gateway. Only with no selector do we load the checkout .env
-    # explicitly, so the probe does not depend on dotenv's frame-based discovery
-    # anchoring inside the harness package. Bonus: loading before the import
-    # below lets DEER_FLOW_PROJECT_ROOT in the checkout .env win over the
-    # setdefault, as it does for the Gateway.
+    # Match the Gateway by loading DEER_FLOW_ENV_FILE before importing app_config.
+    # Without a selector, load the checkout .env explicitly so dotenv does not
+    # start its search inside the harness package. This also lets a configured
+    # DEER_FLOW_PROJECT_ROOT take precedence over the setdefault below.
     if not load_selected_env_file():
         from dotenv import load_dotenv
 
@@ -68,11 +65,9 @@ except ValueError as exc:
     sys.exit(f'ERROR {exc}')
 sys.stdout.write(f'{config_path}\n')
 if config_path:
-    # Line 2 is the loader's verdict on whether the raw recursion limits are
-    # customized. The turn-budget migration must read quoted numbers and
-    # environment references exactly as the Gateway does, so the verdict is
-    # reached here, with the Gateway's env loaded and the loader's own
-    # normalization, rather than re-derived from the YAML text below.
+    # Line 2 reports whether the raw recursion limits are customized.
+    # Use the same environment and normalization as the Gateway so the
+    # migration interprets quoted numbers and variable references consistently.
     try:
         raw = yaml.safe_load(Path(config_path).read_text(encoding='utf-8')) or {}
         limits = 'custom' if AppConfig.has_custom_recursion_limits(raw) else 'default'

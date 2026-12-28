@@ -377,7 +377,7 @@ async def _run_with_turn_budget(
     saver: InMemorySaver,
     checkpoint_mode: CheckpointChannelMode,
     continuations: list | None,
-) -> Any:
+) -> list[dict[str, Any]]:
     """Run *record* through the worker with the real turn guard in the assembled chain.
 
     When *continuations* is a list, the Goal loop asks for exactly two continuations and collects them there; otherwise the real preparation runs.
@@ -398,8 +398,11 @@ async def _run_with_turn_budget(
         continuations.append(kwargs)
         return {"messages": [HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True})]}
 
+    values: list[dict[str, Any]] = []
+
     async def publish(run_id, event, data):
-        return None
+        if event == "values":
+            values.append(data)
 
     app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
     app_config.title.enabled = True
@@ -419,7 +422,7 @@ async def _run_with_turn_budget(
             config={"configurable": {"thread_id": record.thread_id}},
             stream_modes=["values"],
         )
-    return record
+    return values
 
 
 @pytest.mark.asyncio
@@ -431,7 +434,8 @@ async def test_turn_budget_is_shared_by_goal_continuations_and_resets_per_run(tm
     token = set_current_user(SimpleNamespace(id="turn-budget-user", role="admin"))
     try:
         continuations: list = []
-        first = await _run_with_turn_budget(tmp_path, await manager.create("turn-budget-thread", user_id="turn-budget-user"), manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=continuations)
+        first = await manager.create("turn-budget-thread", user_id="turn-budget-user")
+        first_values = await _run_with_turn_budget(tmp_path, first, manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=continuations)
 
         # A continuation is a new graph invocation on the same run. It must be
         # refused before its model call instead of starting over with a full budget.
@@ -439,11 +443,16 @@ async def test_turn_budget_is_shared_by_goal_continuations_and_resets_per_run(tm
         assert len(model.calls) == 1
         assert first.status == RunStatus.error
         assert first.stop_reason == "recursion_capped"
+        assert all("lead_agent_turn_count" not in frame for frame in first_values)
+        assert [len(frame["messages"]) for frame in first_values] == [1, 2, 3]
 
         # The next run on the same thread starts from a fresh budget.
-        second = await _run_with_turn_budget(tmp_path, await manager.create(first.thread_id, user_id="turn-budget-user"), manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=None)
+        second = await manager.create(first.thread_id, user_id="turn-budget-user")
+        second_values = await _run_with_turn_budget(tmp_path, second, manager=manager, model=model, saver=saver, checkpoint_mode=checkpoint_mode, continuations=None)
 
         assert len(model.calls) == 2
         assert second.status == RunStatus.success
+        assert all("lead_agent_turn_count" not in frame for frame in second_values)
+        assert [len(frame["messages"]) for frame in second_values] == [4, 5]
     finally:
         reset_current_user(token)
