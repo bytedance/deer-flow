@@ -1054,6 +1054,10 @@ You can register custom interceptors that run before every MCP tool call. This i
 
 Declare interceptors in `extensions_config.json` using the `mcpInterceptors` field:
 
+The shipped configuration leaves this list empty. Add a builder path only after
+installing the package that provides it; `my_package` below is a placeholder,
+not a bundled package.
+
 ```json
 {
   "mcpInterceptors": [
