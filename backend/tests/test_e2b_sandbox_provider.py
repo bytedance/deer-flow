@@ -37,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.lease import SandboxLeaseManager
 from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -5513,6 +5514,82 @@ class _SignallingExecutor(ThreadPoolExecutor):
             return fn(*args, **kwargs)
 
         return super().submit(run)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("shared_holder", [False, True], ids=["one-owner", "two-owners"])
+async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(monkeypatch, shared_holder):
+    """A waiting scope must not prevent the sole slot's owner from releasing it."""
+    provider = _make_provider(replicas=1, overflow_policy="wait", acquire_timeout=15)
+    _install_fake_sdk(monkeypatch, provider)
+    manager = SandboxLeaseManager(provider)
+    waiting = threading.Event()
+    wait = provider._capacity_cond.wait
+
+    def observe_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(provider._capacity_cond, "wait", observe_wait)
+    worker_busy = threading.Event()
+    tasks = []
+    resume_release = threading.Event()
+    try:
+        holder = await manager.acquire_ref_async("holder", "a", user_id="u")
+        if shared_holder:
+            other = await manager.acquire_ref_async("other-holder", "a", user_id="u")
+            assert other.sandbox is holder.sandbox
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("first", "b", user_id="u")))
+        assert await asyncio.to_thread(waiting.wait, 5)
+
+        # The second B caller occupies the only lock worker behind the first.
+        manager._serializer.executor.shutdown()
+        manager._serializer._executor = _SignallingExecutor(worker_busy)
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("second", "b", user_id="u")))
+        assert await asyncio.to_thread(worker_busy.wait, 5)
+
+        if shared_holder:
+            first_release_started = threading.Event()
+            release_command_scope = holder.sandbox.release_command_scope
+
+            def pause_first_release(owner_id):
+                if owner_id == "holder":
+                    first_release_started.set()
+                    assert resume_release.wait(10)
+                release_command_scope(owner_id)
+
+            monkeypatch.setattr(holder.sandbox, "release_command_scope", pause_first_release)
+        tasks.append(asyncio.create_task(manager.release_async("holder")))
+
+        if shared_holder:
+            # Make the second release request A's lock while the first holds it.
+            assert await asyncio.to_thread(first_release_started.wait, 5)
+            loop = asyncio.get_running_loop()
+            second_release_waiting = asyncio.Event()
+            checkout = manager._serializer._checkout
+
+            def observe_second_release(key):
+                if key == ("u", "a"):
+                    loop.call_soon_threadsafe(second_release_waiting.set)
+                return checkout(key)
+
+            monkeypatch.setattr(manager._serializer, "_checkout", observe_second_release)
+            tasks.append(asyncio.create_task(manager.release_async("other-holder")))
+            await asyncio.wait_for(second_release_waiting.wait(), timeout=5)
+            resume_release.set()
+
+        _, pending = await asyncio.wait(tasks, timeout=5)
+        assert not pending, "A's final release must make capacity available to both B callers"
+        results = await asyncio.gather(*tasks)
+        assert results[0].sandbox_id == results[1].sandbox_id
+        assert manager.binding_for("holder") is None
+        if shared_holder:
+            assert manager.binding_for("other-holder") is None
+    finally:
+        resume_release.set()
+        provider.shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        manager.close()
 
 
 @pytest.mark.anyio

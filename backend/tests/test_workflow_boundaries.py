@@ -36,23 +36,6 @@ def test_evidence_projects_actual_assembly_without_credentials():
     assert proof["version"] != changed["version"]
 
 
-def test_artifact_versions_are_append_only_and_owner_scoped(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/deerflow-extension-workflows"))
-    from deerflow_extension_workflows.store import Store
-
-    store = Store(tmp_path / "workflows.sqlite")
-    one = store.capture_artifact("alice", "workflow", "step", "report.pdf", b"original")
-    two = store.capture_artifact("alice", "workflow", "step2", "report.pdf", b"edited")
-    assert one["version"] != two["version"]
-    assert store.artifact("alice", "workflow", one["version"])[1] == b"original"
-    with pytest.raises(ValueError):
-        store.artifact("bob", "workflow", one["version"])
-    with pytest.raises(ValueError):
-        store.capture_artifact("alice", "workflow", "step", "report.pdf", b"overwrite")
-
-
 @pytest.mark.skipif(os.name == "nt", reason="output capture is POSIX-only (dir_fd and O_NOFOLLOW)")
 def test_host_output_capture_rejects_unsafe_files(tmp_path, monkeypatch):
     from types import SimpleNamespace

@@ -538,6 +538,7 @@ def test_subresource_reads_stay_owner_isolated_without_meta() -> None:
     with stranger:
         assert stranger.get(base + "/messages", headers=stranger_headers).status_code == 404
         assert stranger.get(base + "/events", headers=stranger_headers).status_code == 404
+        assert stranger.get(base + "/events", headers=stranger_headers, params={"dispatch_message_id": "msg-owner-run"}).status_code == 404
         assert stranger.get(base + "/workspace-changes", headers=stranger_headers).status_code == 404
         assert stranger.get(base + "/join", headers=stranger_headers).status_code == 404
 
@@ -885,6 +886,16 @@ def test_browser_session_run_events_keep_per_user_filter(db_event_store: DbRunEv
     run_store = _RecordingRunStore()
     _seed_run(run_store, RUN_OWNER, user_id=OWNER_RAW)
     _seed_owner_stamped_message(db_event_store, RUN_OWNER, "msg-owner", owner=OWNER_RAW)
+    _as_owner(
+        OWNER_RAW,
+        lambda: db_event_store.put(
+            thread_id=THREAD_ID,
+            run_id=RUN_OWNER,
+            event_type="subagent.step",
+            category="subagent",
+            metadata={"task_id": "call_0", "dispatch_message_id": "msg-owner"},
+        ),
+    )
 
     client = _make_app(
         user=_browser_user(),
@@ -897,11 +908,14 @@ def test_browser_session_run_events_keep_per_user_filter(db_event_store: DbRunEv
     with client:
         messages = client.get(base + "/messages")
         events = client.get(base + "/events")
+        steps = client.get(base + "/events", params={"task_id": "call_0", "dispatch_message_id": "msg-owner"})
 
     assert messages.status_code == 200
     assert messages.json()["data"] == []
     assert events.status_code == 200
     assert events.json() == []
+    assert steps.status_code == 200
+    assert steps.json() == []
 
 
 def test_regenerate_target_lookup_reads_raw_owner_stamped_events(db_event_store: DbRunEventStore) -> None:

@@ -2,12 +2,16 @@
 
 import json
 import logging
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
 
-from deerflow.community.infoquest import tools
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+from deerflow.community.infoquest import infoquest_client, tools
 from deerflow.community.infoquest.infoquest_client import InfoQuestClient
 
 
@@ -659,3 +663,120 @@ class TestInfoQuestMalformedSearchPayloads:
 
         assert result.startswith("Error: ")
         assert "unexpected response format" not in result
+
+
+_PUBLIC_URL = "https://example.com/article"
+_INFOQUEST_TOOLS = [
+    pytest.param(tools.web_search_tool, {"query": "test"}, id="web-search"),
+    pytest.param(tools.web_fetch_tool, {"url": _PUBLIC_URL}, id="web-fetch"),
+    pytest.param(tools.image_search_tool, {"query": "test"}, id="image-search"),
+]
+_ERROR_TEXT = "Error: HTTP 429"
+_SEARCH_RESULTS = {
+    "organic": [{"title": _ERROR_TEXT, "url": _PUBLIC_URL}],
+    "images_results": [{"title": _ERROR_TEXT, "original": "https://example.com/image.jpg"}],
+}
+
+
+@pytest.fixture
+def mock_infoquest_http(monkeypatch):
+    outcomes = []
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, httpx.RequestError):
+            outcome.request = request
+            raise outcome
+        return outcome
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(infoquest_client, "httpx", SimpleNamespace(AsyncClient=client))
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
+    monkeypatch.setenv("INFOQUEST_API_KEY", "synthetic-test-key")
+    yield outcomes, requests
+    assert not outcomes
+
+
+async def _call_infoquest_tool(tool, args) -> ToolMessage:
+    return await tool.ainvoke(ToolCall(name=tool.name, args=args, id="infoquest-test", type="tool_call"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("tool", "args"), _INFOQUEST_TOOLS)
+@pytest.mark.parametrize(
+    ("status_code", "category"),
+    [(401, "auth"), (403, "auth"), (404, "not_found"), (408, "transient"), (429, "rate_limited"), (500, "internal"), (502, "transient"), (503, "transient"), (504, "transient")],
+)
+async def test_infoquest_tool_reports_http_failure(mock_infoquest_http, tool, args, status_code, category):
+    outcomes, requests = mock_infoquest_http
+    outcomes.extend(httpx.Response(status_code, text="private provider body", headers={"X-Trace": "private header"}) for _ in range(2))
+
+    message = await _call_infoquest_tool(tool, args)
+    assert isinstance(message, ToolMessage)
+    assert type(message.content) is str
+    assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"], meta["source"]) == ("error", category, "tool_return")
+
+    assert set(tool.args) == set(args)
+    content = await tool.ainvoke(args)
+    assert type(content) is str
+    assert content == message.content
+    assert [request.headers["Authorization"] for request in requests] == ["Bearer synthetic-test-key"] * 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "args", "payload", "expected_text"),
+    [
+        pytest.param(tools.web_search_tool, {"query": "test"}, {"search_result": {"results": []}}, "[]", id="empty-web-search"),
+        pytest.param(tools.image_search_tool, {"query": "test"}, {"search_result": {"results": []}}, "[]", id="empty-image-search"),
+        pytest.param(tools.web_search_tool, {"query": "test"}, {"search_result": {"results": [{"content": {"results": _SEARCH_RESULTS}}]}}, _ERROR_TEXT, id="web-title"),
+        pytest.param(tools.image_search_tool, {"query": "test"}, {"search_result": {"results": [{"content": {"results": _SEARCH_RESULTS}}]}}, _ERROR_TEXT, id="image-title"),
+        pytest.param(tools.web_fetch_tool, {"url": _PUBLIC_URL}, {"reader_result": f"<html><body><p>{_ERROR_TEXT}</p></body></html>"}, _ERROR_TEXT, id="page-content"),
+    ],
+)
+async def test_infoquest_tool_success_has_no_status_artifact(mock_infoquest_http, tool, args, payload, expected_text):
+    outcomes, _ = mock_infoquest_http
+    outcomes.append(httpx.Response(200, json=payload))
+
+    message = await _call_infoquest_tool(tool, args)
+    assert expected_text in message.content
+    assert message.artifact is None
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("success", None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("tool", "args"), _INFOQUEST_TOOLS)
+@pytest.mark.parametrize("case", ["malformed-200", "redirect-without-location", "timeout", "connect-error"])
+async def test_infoquest_tool_other_failures_have_no_status_artifact(mock_infoquest_http, tool, args, case):
+    outcomes, _ = mock_infoquest_http
+    outcomes.append(
+        {
+            "malformed-200": httpx.Response(200, json=["malformed"]),
+            "redirect-without-location": httpx.Response(302),
+            "timeout": httpx.ReadTimeout("read timed out"),
+            "connect-error": httpx.ConnectError("connection refused"),
+        }[case]
+    )
+
+    message = await _call_infoquest_tool(tool, args)
+    assert message.artifact is None
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", [_PUBLIC_URL, "http://127.0.0.1/private"], ids=["empty-body", "private-url"])
+async def test_infoquest_fetch_local_failures_have_no_status_artifact(mock_infoquest_http, url):
+    outcomes, requests = mock_infoquest_http
+    if url == _PUBLIC_URL:
+        outcomes.append(httpx.Response(200))
+
+    message = await _call_infoquest_tool(tools.web_fetch_tool, {"url": url})
+    assert message.artifact is None
+    assert normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    assert len(requests) == (1 if url == _PUBLIC_URL else 0)

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -26,6 +26,7 @@ from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
 from deerflow.persistence.scheduled_task_runs.finalization import AGENT_STOP_LAST_ERROR_PREFIX
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
+from deerflow.scheduler import schedules
 
 
 @pytest.fixture(autouse=True)
@@ -106,7 +107,7 @@ class _Repo:
         self.created.append(item)
         return item
 
-    async def get(self, task_id: str, *, user_id: str):
+    async def get(self, task_id: str, *, user_id: str, for_schedule_change: bool = False):
         item = self.items.get(task_id)
         if item is None or item["user_id"] != user_id:
             return None
@@ -1568,6 +1569,190 @@ async def _exhaust(env, task_id="task-l", runs=2):
 
 def _when(body):
     return datetime.fromisoformat(body["next_run_at"].replace("Z", "+00:00"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_cron", "edit", "expected_hour"),
+    [
+        ("0 0 * * *", "unchanged", 0),
+        ("0  0 * * *", "unchanged", 0),
+        ("0 0 * * *", "clock", 1),
+        ("0  0 * * *", "clock", 1),
+        ("0 0 * * *", "zone", 15),
+        ("0  0 * * *", "zone", 15),
+        ("invalid", "clock", 1),
+    ],
+)
+async def test_cron_patch_before_due_poll(http, fixed_schedule_clock, stored_cron, edit, expected_hour):
+    due = datetime(2026, 10, 22, tzinfo=UTC)
+    await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": stored_cron}, next_run_at=due)
+    new_cron = "0 1 * * *" if edit == "clock" else "0 0 * * *"
+    body = {"title": "Renamed", "schedule_spec": {"cron": new_cron}, "timezone": "Asia/Tokyo" if edit == "zone" else "UTC"}
+
+    saved = await http.client.patch("/api/scheduled-tasks/task-l", json=body)
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) == due.replace(hour=expected_hour)
+    assert saved.json()["schedule_spec"]["cron"] == new_cron
+    claimed = await http.repo.claim_due_tasks(now=due, lease_owner="worker", lease_seconds=60, limit=1)
+    if edit == "unchanged":
+        assert [row["id"] for row in claimed] == ["task-l"]
+    else:
+        assert claimed == []
+
+
+@pytest.mark.asyncio
+async def test_fixed_cron_cursor_reads_cold_zone_off_event_loop(http, tmp_path, monkeypatch, run_lease_clock, set_launch_db_time):
+    from support.detectors.blocking_io_runtime import detect_blocking_io_strict
+
+    # Force a file read even if earlier validation warmed the ZoneInfo cache.
+    offset = tmp_path / "offset"
+    offset.write_text("8", encoding="ascii")
+
+    def load_zone(_name):
+        return timezone(timedelta(hours=int(offset.read_text(encoding="ascii"))))
+
+    monkeypatch.setattr(schedules, "ZoneInfo", load_zone)
+    for module in ("app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    due = datetime(2027, 7, 15, 1, 30, tzinfo=UTC)
+    run_lease_clock.current = due
+    with detect_blocking_io_strict():
+        await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": "30 9 * * *"}, timezone="Test/Cold", next_run_at=due)
+        assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-15T09:30:00+08:00"
+        await http.runs.create(run_record_id="expired", task_id="task-l", thread_id="thread", scheduled_for=due, trigger="scheduled", status="queued")
+        expired = await http.runs.expire_queued_runs(created_before=due, error="timeout", now=due)
+        assert len(expired) == 1
+        assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-16T09:30:00+08:00"
+        run_lease_clock.current = due + timedelta(days=1)
+        set_launch_db_time(run_lease_clock.current)
+        await http.app.state.scheduled_task_service.run_once(now=run_lease_clock.current)
+    assert len(http.launches) == 1
+    assert (await http.repo.get_internal("task-l"))["cron_cursor_local"] == "2027-07-17T09:30:00+08:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored_cron", "new_hour"), [("30 9 * * *", 9), ("30  9 * * *", 9), ("05 09 * * *", 9), ("30  9 * * *", 20)])
+async def test_cron_patch_before_due_poll_preserves_the_original_day(http, monkeypatch, run_lease_clock, set_launch_db_time, stored_cron, new_hour):
+    # The same instant is July 16 at +13 and July 15 at +00.
+    zone = timezone(timedelta(hours=13))
+    minute = int(stored_cron.split()[0])
+    local = datetime(2027, 7, 16, 9, minute, tzinfo=zone)
+    due = local.astimezone(UTC)
+    monkeypatch.setattr(schedules, "ZoneInfo", lambda _: zone)
+    for module in (scheduled_tasks.__name__, "app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    run_lease_clock.current = due - timedelta(minutes=5)
+    await _seed(http.repo, schedule_type="cron", schedule_spec={"cron": stored_cron}, timezone="Test/Shift", next_run_at=due)
+
+    zone = UTC
+    body = {"title": "Renamed", "schedule_spec": {"cron": f"{minute} {new_hour} * * *"}, "timezone": "Test/Shift"}
+    response = await http.client.patch("/api/scheduled-tasks/task-l", json=body)
+    assert response.status_code == 200, response.text
+    assert _when(response.json()) == due
+    assert response.json()["schedule_spec"] == body["schedule_spec"]
+    saved = await http.repo.get_internal("task-l")
+
+    service = http.app.state.scheduled_task_service
+    for now in (due, datetime(2027, 7, 16, 9, minute, tzinfo=UTC)):
+        run_lease_clock.current = now
+        set_launch_db_time(now)
+        await service.run_once(now=now)
+        if now == due:
+            first = (await http.runs.list_by_task("task-l"))[0]
+            assert await http.repo.complete_run("task-l", user_id=OWNER, task_run_id=first["id"], run_id=first["run_id"], status="success", error=None, finished_at=now)
+    row = await http.repo.get_internal("task-l")
+    assert len(http.launches) == row["run_count"] == 1
+    assert [run["status"] for run in await http.runs.list_by_task("task-l")] == ["success"]
+    assert await http.repo.automatic_runs_used_for(["task-l"]) == {"task-l": 1}
+    assert saved["cron_cursor_local"] == (local if new_hour == 9 else due).isoformat()
+    assert row["next_run_at"] == datetime(2027, 7, 17 if new_hour == 9 else 16, new_hour, minute, tzinfo=UTC).isoformat()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["paused-echo", "paused-overdue", "padded-hour", "renew", "renew-patch", "renew-two-steps", "renew-after-trial"])
+async def test_fixed_cron_edit_after_launch_keeps_the_next_day(http, monkeypatch, run_lease_clock, set_launch_db_time, edit):
+    # Moving the date line while paused can put the 15th ahead of us
+    # even after the old UTC instant for the 16th has passed.
+    overdue = edit == "paused-overdue"
+    zone = timezone(timedelta(hours=13 if overdue else 1))
+    new_zone = timezone(timedelta(hours=-12)) if overdue else UTC
+    monkeypatch.setattr(schedules, "ZoneInfo", lambda _: zone)
+    for module in (scheduled_tasks.__name__, "app.scheduler.service", "deerflow.persistence.scheduled_task_runs.sql", "deerflow.persistence.scheduled_tasks.sql"):
+        monkeypatch.setattr(f"{module}.datetime", run_lease_clock)
+    local = datetime(2027, 7, 15, 9, 30)
+    due = local.replace(tzinfo=zone).astimezone(UTC)
+    later = local.replace(tzinfo=new_zone).astimezone(UTC)
+    tomorrow = later + timedelta(days=1)
+
+    def clock(now):
+        run_lease_clock.current = now
+        set_launch_db_time(now)
+
+    clock(due - timedelta(minutes=5))
+    spec = {"cron": "30 9 * * *"}
+    renew = edit.startswith("renew")
+    await _seed(http.repo, schedule_type="cron", schedule_spec=spec, timezone="Test/Shift", next_run_at=due, max_runs=1 if renew else 2)
+    if not overdue:
+        zone = new_zone
+    url = "/api/scheduled-tasks/task-l"
+
+    async def poll(now):
+        clock(now)
+        await http.app.state.scheduled_task_service.run_once(now=now)
+        for run in await http.runs.list_by_task("task-l"):
+            if run["status"] == "running":
+                assert await http.repo.complete_run("task-l", user_id=OWNER, task_run_id=run["id"], run_id=run["run_id"], status="success", error=None, finished_at=now)
+
+    await poll(due)
+    first = (await http.client.get(url)).json()
+    assert first["status"] == ("completed" if renew else "enabled")
+    assert first["automatic_runs_used"] == len(http.launches) == 1
+    assert "cron_cursor_local" not in first and "cron_not_before" not in first
+    clock(due + timedelta(minutes=5))
+    if edit.startswith("paused"):
+        assert (await http.client.post(f"{url}/pause")).status_code == 200
+        if overdue:
+            zone = new_zone
+            clock(run_lease_clock.current + timedelta(days=1))
+        saved = await http.client.patch(url, json={"title": "Renamed", "schedule_spec": spec})
+        assert saved.status_code == 200 and saved.json()["status"] == "paused"
+        result = await http.client.post(f"{url}/resume")
+    elif edit == "padded-hour":
+        result = await http.client.patch(url, json={"schedule_spec": {"cron": "30 09 * * *"}})
+    elif edit == "renew-after-trial":
+        trial = await http.client.post(f"{url}/trigger")
+        assert trial.status_code == 200 and trial.json()["outcome"] == "launched"
+        await poll(run_lease_clock.current)
+        result = await http.client.post(f"{url}/resume", json={"max_runs": 2})
+    elif edit == "renew":
+        assert first["next_run_at"] is None
+        # The new cap must leave room for the next *eligible* occurrence.
+        too_soon = await http.client.post(f"{url}/resume", json={"max_runs": 2, "end_at": tomorrow.isoformat()})
+        coded(too_soon, 422, "end_at_before_first_run")
+        result = await http.client.post(f"{url}/resume", json={"max_runs": 2})
+    elif edit == "renew-two-steps":
+        raised = await http.client.patch(url, json={"max_runs": 2})
+        assert raised.status_code == 200 and raised.json()["status"] == "completed"
+        result = await http.client.post(f"{url}/resume")
+    else:
+        result = await http.client.patch(url, json={"schedule_spec": spec, "max_runs": 2})
+    assert result.status_code == 200, result.text
+    assert "cron_cursor_local" not in result.json() and "cron_not_before" not in result.json()
+    await poll(later)
+    task = (await http.client.get(url)).json()
+    trials = int(edit == "renew-after-trial")
+    assert len(http.launches) == task["run_count"] == 1 + trials
+    assert task["automatic_runs_used"] == 1
+    assert task["status"] == "enabled" and _when(task) == _when(result.json()) == tomorrow
+    await poll(tomorrow)
+    final = (await http.client.get(url)).json()
+    assert final["status"] == "completed" and final["next_run_at"] is None
+    assert len(http.launches) == final["run_count"] == 2 + trials
+    assert final["automatic_runs_used"] == 2
+    history = await http.runs.list_by_task("task-l")
+    assert len(history) == 2 + trials and all(row["status"] == "success" for row in history)
+    assert sorted(datetime.fromisoformat(row["scheduled_for"]) for row in history if row["trigger"] == "scheduled") == [due, tomorrow]
 
 
 _CREATE = {"title": "Checklist", "prompt": "Check release-checklist.md.\nList the unchecked items.", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC"}

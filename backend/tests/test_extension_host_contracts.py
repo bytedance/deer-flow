@@ -7,7 +7,6 @@ other side of that split: they assert what the host promises any extension
 belong to the core shards even when an example package is the payload.
 """
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -18,18 +17,20 @@ from deerflow.extensions.loader import ExtensionSpec, load_extensions
 
 
 @pytest.mark.parametrize("host_version", ["0.2.10", "0.2.11"])
-def test_extension_requiring_a_newer_host_api_is_rejected(tmp_path, monkeypatch, host_version):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/deerflow-extension-agent-teams"))
+def test_extension_requiring_a_newer_host_api_is_rejected(monkeypatch, host_version):
+    from extension_test_fixtures import demo_extensions
+
+    monkeypatch.setattr(demo_extensions.install_stamped, "__deerflow_api__", "0.2.11")
     monkeypatch.setattr("deerflow.extensions.loader.API_VERSION", host_version)
-    loaded, diagnostics = load_extensions([ExtensionSpec(use="deerflow_extension_agent_teams:install", config={"enabled": True, "storage_path": str(tmp_path / "teams.sqlite")})])
+    loaded, diagnostics = load_extensions([ExtensionSpec(use="extension_test_fixtures.demo_extensions:install_stamped")])
 
     if host_version == "0.2.10":
-        assert not loaded.plugins
+        assert not loaded.task_lifecycle
         assert len(diagnostics) == 1
         assert "requires extension-api 0.2.11, host provides 0.2.10" in diagnostics[0].message
     else:
         assert not diagnostics
-        assert len(loaded.plugins) == 1
+        assert len(loaded.task_lifecycle) == 1
 
 
 @pytest.mark.asyncio

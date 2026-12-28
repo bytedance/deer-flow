@@ -43,6 +43,10 @@ messages keep leading indentation and discard trailing whitespace. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
 
+DeerFlow exits with status `2` for empty or whitespace-only piped input.
+If reading or decoding the input fails, DeerFlow exits with status `1` before
+opening a session. `--json` also emits a single error record.
+
 `deerflow threads list` reuses the configured checkpointer and prints each
 thread's full id, latest checkpoint time, and title. Pass a returned id with
 `--resume=THREAD`; the `=` form also keeps ids that begin with `-` from being
@@ -53,6 +57,9 @@ that id and reports an error if it still cannot verify it. The leading `threads`
 word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
+
+Like `--print`, the plain-text `deerflow threads list` table replaces characters
+that stdout cannot encode with `?`.
 
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.

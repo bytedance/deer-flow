@@ -59,8 +59,8 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   the export, because the later entry would silently replace the earlier one.
 - **JSON export rejects MAPs whose key type fetchall() can merge.** The Python
   client builds a `dict`, so UNION keys that DuckDB keeps apart (a DECIMAL
-  `1.50` and a DOUBLE `1.5`) and TIMESTAMP_NS keys within a microsecond become
-  one entry before any check on the rows can see them. The check therefore reads
+  `1.50` and a DOUBLE `1.5`), TIMESTAMP_NS keys within a microsecond and TIMETZ
+  keys with the same UTC time can merge before row checks. The check reads
   the result column types and fails before the output file is opened; the error
   suggests `map_entries(<column>)` or a CAST of the keys.
 - **JSON export rejects duplicate column names** before it opens the output

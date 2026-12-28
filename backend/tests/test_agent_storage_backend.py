@@ -21,13 +21,14 @@ from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.extensions_config import reset_extensions_config
 from deerflow.persistence.agents import get_agent_store, make_agent_store
 from deerflow.persistence.agents.file import FileAgentStore
-from deerflow.persistence.agents.model import AgentRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.agents.sql import SqlAgentStore
 from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents.base import ManagedSubagentDefinition
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
 from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
 from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
+from deerflow.persistence.user.model import UserGroupRow, UserRow
 from deerflow.tools.builtins.update_agent_tool import update_agent
 
 
@@ -114,7 +115,7 @@ def _patch_importer(monkeypatch, cfg):
     # does, which also creates the sqlite directory).
     pathlib.Path(cfg.database.sqlite_dir).mkdir(parents=True, exist_ok=True)
     engine = create_engine(cfg.database.app_sync_sqlalchemy_url)
-    Base.metadata.create_all(engine, tables=[AgentRow.__table__, ManagedSubagentRow.__table__])
+    Base.metadata.create_all(engine, tables=[UserRow.__table__, UserGroupRow.__table__, AgentRow.__table__, AgentShareRow.__table__, ManagedSubagentRow.__table__])
     engine.dispose()
 
     monkeypatch.setattr(importer, "get_app_config", lambda: cfg)

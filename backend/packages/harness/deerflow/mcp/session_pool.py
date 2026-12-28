@@ -616,7 +616,21 @@ class MCPSessionPool:
                 close_evt = asyncio.Event()
                 task = current_loop.create_task(self._run_session(key, connection, ready, close_evt, expected_binding))
                 self._inflight[key] = (current_loop, ready, task, close_evt)
-                task.add_done_callback(lambda owner: self._discard_owner(key, owner))
+
+                def owner_done(owner: asyncio.Task[Any]) -> None:
+                    self._discard_owner(key, owner)
+                    # A same-loop close can cancel the task before _run_session
+                    # starts. The pool may already have detached this creation.
+                    if owner.cancelled() and not ready.done():
+                        if self._binding_is_current(expected_binding):
+                            ready.cancel()
+                        else:
+                            ready.set_exception(StaleMCPBindingError(server_name))
+                            # All waiters may have cancelled their shields. Observe the
+                            # error here without changing what remaining waiters receive.
+                            ready.exception()
+
+                task.add_done_callback(owner_done)
 
         for loop, ent_task, ent_close in evicted:
             if loop is not current_loop:

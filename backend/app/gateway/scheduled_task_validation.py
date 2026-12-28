@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from app.gateway.scheduled_task_errors import scheduler_error
 from deerflow.persistence.scheduled_task_runs.finalization import is_host_pause_marker
-from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
+from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, comparable_cron_spec, fixed_cron_time, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
 from deerflow.scheduler.stop_rule import MAX_STOP_CONDITION_CHARS, normalize_stop_condition
 from deerflow.utils.goal_objective import MAX_GOAL_OBJECTIVE_CHARS, normalize_goal_objective
 
@@ -302,7 +302,14 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             else:
                 upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
         else:
-            upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
+            same_cron = schedule_type == existing["schedule_type"] == "cron" and timezone == existing["timezone"] and comparable_cron_spec(schedule_spec) == comparable_cron_spec(previous_spec)
+            upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now, cron_not_before=existing.get("cron_not_before") if same_cron else None)
+            if same_cron and (pending := _as_datetime(existing.get("next_run_at"))) is not None:
+                # An enabled cursor may be awaiting its poll. A paused fixed
+                # time keeps a future occurrence, but never catches up on resume.
+                keep_paused = existing["status"] == "paused" and pending > now and fixed_cron_time(schedule_spec) is not None
+                if existing["status"] == "enabled" or keep_paused:
+                    upcoming = pending
     except (ValueError, OverflowError) as exc:
         raise scheduler_error(422, "invalid_schedule", str(exc)) from exc
     # An unchanged future instant already passed admission; editing other fields does not re-apply the creation-time minimum delay.
@@ -401,7 +408,7 @@ def prepare_resume_updates(existing: dict[str, Any], renewal: dict[str, Any], *,
     upcoming = _as_datetime(existing.get("next_run_at"))
     if upcoming is None or upcoming <= now:
         try:
-            upcoming = next_run_at(existing["schedule_type"], schedule_spec, existing["timezone"], now=now)
+            upcoming = next_run_at(existing["schedule_type"], schedule_spec, existing["timezone"], now=now, cron_not_before=existing.get("cron_not_before"))
         except (ValueError, OverflowError) as exc:
             raise scheduler_error(422, "invalid_schedule", str(exc)) from exc
     if upcoming is None:
