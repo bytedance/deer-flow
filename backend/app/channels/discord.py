@@ -46,7 +46,9 @@ _DISCORD_MAX_MESSAGE_LEN = 2000
 # CRLF and a lone CR into LF first, so each counts as one line break here.
 _CODE_FENCE = "```"
 _LINE_BREAK = r"(?:\r\n?|\n)"
-_CODE_BLOCK_RE = re.compile(rf"```(?:([a-z0-9_+\-.#]+?){_LINE_BREAK})?{_LINE_BREAK}*([^\r\n][\s\S]*?){_LINE_BREAK}*```", re.IGNORECASE)
+# Line breaks before the first code are taken once and never given back: a
+# pattern that can split a run of them in several ways stalls on blank lines.
+_CODE_BLOCK_RE = re.compile(rf"```(?:([a-z0-9_+\-.#]+?){_LINE_BREAK})?[\r\n]*+[^\r\n][\s\S]*?```", re.IGNORECASE)
 _CODE_LANGUAGE_RE = re.compile(rf"([a-z0-9_+\-.#]+?){_LINE_BREAK}", re.IGNORECASE)
 _FENCE_OR_ESCAPE_RE = re.compile(r"\\[^0-9A-Za-z\s]|```")
 _CODE_FENCE_RE = re.compile(_CODE_FENCE)

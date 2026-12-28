@@ -8363,6 +8363,36 @@ class TestDiscordChannel:
         assert all(chunk.startswith("```python\n    result_") for chunk in chunks[1:])
         assert chunks[-1].endswith("```\n\nRun it with python.")
 
+    def test_split_text_does_not_stall_on_blank_lines_in_a_code_block(self):
+        """Blank lines in a code block must not stall the event loop that sends the reply.
+
+        If the block pattern can read a CRLF as one line break or as two, every
+        blank line doubles the search time. The split runs in a child process so
+        that a regression fails instead of hanging the suite.
+        """
+        script = """
+from app.channels.discord import DiscordChannel
+
+for line_break in ("\\r\\n", "\\n", "\\r"):
+    blank = line_break * 900
+    for text in (
+        "```py" + blank,
+        "```py" + blank + "a = 1",
+        "```py" + line_break + "a = 1" + blank,
+        "```py" + line_break + "a = 1" + blank + "b = 2" + line_break + "```",
+        "```" + blank + "```",
+    ):
+        assert DiscordChannel._split_text(text) == [text]
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        assert result.returncode == 0, result.stderr
+
     # Discord's client renders a code block from three backticks to the next
     # three, with an optional language tag line; it is not CommonMark.
     _DISCORD_CODE_BLOCK_RE = re.compile(r"```(?:([a-z0-9_+\-.#]+?)\n)?\n*([^\n][\s\S]*?)\n*```", re.IGNORECASE)
