@@ -16,7 +16,7 @@ body:
         draft PR. The `extension` label alone is only a classification.
         After provisioning and initialization are reviewed and merged, coordinate
         PyPI Trusted Publishing with maintainers before the first real release.
-        See [Contribute and Publish Extensions](https://deerflow.tech/docs/harness/extensions/contributing)
+        See [Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)
         for the full lifecycle, including Registry admission.
 
   - type: input

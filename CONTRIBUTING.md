@@ -38,7 +38,7 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    the verified release appears in the Marketplace.
 
 For the full workflow and responsibilities, see
-[Contribute and Publish Extensions](https://deerflow.tech/docs/harness/extensions/contributing)
+[Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)
 ([Chinese](https://deerflow.tech/zh/docs/harness/extensions/contributing)).
 
 See the [Extension guide](examples/README.md) for the package contract, validation
