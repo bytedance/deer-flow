@@ -26,8 +26,13 @@ No human-anchor filter or successful "too long" placeholder can discard selected
 source. Recent-message retention and AI/Tool partition boundaries stay unchanged.
 
 State system messages, tagged dynamic-context reminders and the latest genuine
-user request remain outside compression. Summary source conversion uses message
-copies to include native document `text`/`content` plaintext, title and context
+user request remain outside compression. If you quote a passage in chat or
+attach context in a side chat, the reference stays with your current question
+even when the retention cutoff falls between them. Earlier tool exchanges can
+still be summarized. Once you ask a new question, the previous reference can
+be summarized with its turn.
+
+The summarizer copies native document `text`/`content` plaintext, title and context
 in their original block order, before redaction and chunking. Nonempty string
 titles and context are retained even when the source is opaque, absent or
 malformed; unsupported source bodies are not stringified. A `content` source
