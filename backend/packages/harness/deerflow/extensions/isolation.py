@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from types import TracebackType
 from typing import Any
 
@@ -63,6 +63,7 @@ _LIFECYCLE_HOOKS = (
     "after_agent",
     "aafter_agent",
 )
+_JUMP_DECLARATION_ATTR = "__can_jump_to__"
 
 
 def _implemented_hooks(inner: AgentMiddleware) -> frozenset[str]:
@@ -125,28 +126,65 @@ def _delegate_for(hook: str):
     return _make_async_lifecycle_delegate(hook) if hook in _ASYNC_HOOKS else _make_sync_lifecycle_delegate(hook)
 
 
-_subclass_cache: dict[frozenset[str], type[IsolatedMiddleware]] = {}
+def _hook_can_jump_to(inner: AgentMiddleware, hooks: frozenset[str]) -> tuple[tuple[str, tuple[Any, ...]], ...]:
+    """Read LangChain ``__can_jump_to__`` declarations off ``inner``'s overridden
+    lifecycle hooks so conditional jump edges (e.g. ``jump_to: "end"``) survive
+    wrapping."""
+    inner_type = type(inner)
+    declarations: list[tuple[str, tuple[Any, ...]]] = []
+    for hook in sorted(hooks):
+        if hook not in _LIFECYCLE_HOOKS:
+            continue
+        method = getattr(inner_type, hook, None)
+        raw = getattr(method, _JUMP_DECLARATION_ATTR, None)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            targets: tuple[Any, ...] = (raw,)
+        elif isinstance(raw, (set, frozenset)):
+            targets = tuple(sorted(raw))
+        elif isinstance(raw, Iterable):
+            targets = tuple(raw)
+        else:
+            continue
+        declarations.append((hook, targets))
+    return tuple(declarations)
+
+
+_SubclassCacheKey = tuple[frozenset[str], tuple[tuple[str, tuple[Any, ...]], ...]]
+_subclass_cache: dict[_SubclassCacheKey, type[IsolatedMiddleware]] = {}
 _subclass_cache_lock = threading.Lock()
 
 
-def _wrapper_subclass(hooks: frozenset[str]) -> type[IsolatedMiddleware]:
-    """A cached IsolatedMiddleware subclass defining ``hooks`` and required
-    wrap-hook pass-through counterparts.
+def _wrapper_subclass(
+    hooks: frozenset[str],
+    can_jump_to: tuple[tuple[str, tuple[Any, ...]], ...] = (),
+) -> type[IsolatedMiddleware]:
+    """A cached IsolatedMiddleware subclass defining ``hooks``, their
+    ``__can_jump_to__`` declarations, and required wrap-hook pass-through
+    counterparts.
 
-    Per hook set, not per middleware: every inner middleware with the same
-    implemented-hook combination shares one subclass.
+    Per ``(hooks, can_jump_to)`` signature, not per middleware: every inner
+    middleware with the same combination shares one subclass.
     """
+    cache_key: _SubclassCacheKey = (hooks, can_jump_to)
     with _subclass_cache_lock:
-        subclass = _subclass_cache.get(hooks)
+        subclass = _subclass_cache.get(cache_key)
         if subclass is None:
-            namespace = {hook: _delegate_for(hook) for hook in hooks}
+            jump_map = dict(can_jump_to)
+            namespace: dict[str, Any] = {}
+            for hook in hooks:
+                delegate = _delegate_for(hook)
+                if hook in jump_map:
+                    setattr(delegate, _JUMP_DECLARATION_ATTR, list(jump_map[hook]))
+                namespace[hook] = delegate
             for sync_hook, async_hook in _WRAP_HOOK_PAIRS:
                 if sync_hook in hooks and async_hook not in hooks:
                     namespace[async_hook] = _make_async_wrap_passthrough()
                 elif async_hook in hooks and sync_hook not in hooks:
                     namespace[sync_hook] = _make_sync_wrap_passthrough()
             subclass = type(IsolatedMiddleware.__name__, (IsolatedMiddleware,), namespace)
-            _subclass_cache[hooks] = subclass
+            _subclass_cache[cache_key] = subclass
         return subclass
 
 
@@ -154,13 +192,15 @@ class IsolatedMiddleware(AgentMiddleware):
     """Wrap one extension middleware so its failures cannot break the run.
 
     Instantiation returns a cached subclass that defines exactly the hooks the
-    inner middleware implements, so LangChain's class-level capability checks
-    see the same interface on the wrapper as on the inner middleware itself.
+    inner middleware implements (including any ``__can_jump_to__`` metadata),
+    so LangChain's class-level capability checks see the same interface on the
+    wrapper as on the inner middleware itself.
     """
 
     def __new__(cls, inner: AgentMiddleware, source: str, on_error: Callable[[Diagnostic], None], *, name: str | None = None):
         if cls is IsolatedMiddleware:
-            cls = _wrapper_subclass(_implemented_hooks(inner))
+            hooks = _implemented_hooks(inner)
+            cls = _wrapper_subclass(hooks, _hook_can_jump_to(inner, hooks))
         return super().__new__(cls)
 
     def __init__(

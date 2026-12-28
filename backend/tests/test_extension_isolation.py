@@ -728,3 +728,212 @@ def test_create_agent_runs_the_wrapped_hooks_and_registers_the_wrapped_tools():
     assert inner.before_model_calls > 0, "the wrapped before_model hook never entered the graph"
     assert tool_calls == ["hello"], "the wrapped middleware's tool was never registered"
     assert any(getattr(m, "content", "") == "echo:hello" for m in result["messages"])
+
+
+# --- can_jump_to metadata forwarding ----------------------------------------
+
+
+def test_can_jump_to_metadata_is_preserved_across_lifecycle_hooks():
+    from langchain.agents.middleware import hook_config
+
+    class _Jumping(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_agent(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end", "model"])
+        async def abefore_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        def after_model(self, state, runtime):
+            return None
+
+        def after_agent(self, state, runtime):
+            return None
+
+    wrapped = IsolatedMiddleware(_Jumping(), "jump:install", lambda d: None)
+
+    assert getattr(type(wrapped).before_agent, "__can_jump_to__", None) == ["end"]
+    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["end", "model"]
+    assert getattr(type(wrapped).after_model, "__can_jump_to__", None) == ["end"]
+    assert not hasattr(type(wrapped).after_agent, "__can_jump_to__")
+
+
+def test_can_jump_to_sync_without_metadata_falls_through_to_async_metadata():
+    """LangChain inspects sync hook before async via hasattr(__can_jump_to__).
+    An undecorated sync hook must not mask a decorated async counterpart."""
+    from langchain.agents.factory import _get_can_jump_to
+    from langchain.agents.middleware import hook_config
+
+    class _AsyncJumpOnly(AgentMiddleware):
+        def before_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return None
+
+    wrapped = IsolatedMiddleware(_AsyncJumpOnly(), "jump:install", lambda d: None)
+
+    assert not hasattr(type(wrapped).before_model, "__can_jump_to__")
+    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["end"]
+    assert _get_can_jump_to(wrapped, "before_model") == ["end"]
+
+
+def test_subclass_cache_separates_and_shares_by_can_jump_to_signature():
+    import copy
+
+    from langchain.agents.middleware import hook_config
+
+    class _JumpEndA(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return None
+
+    class _JumpEndB(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return None
+
+    class _NoJump(AgentMiddleware):
+        def before_model(self, state, runtime):
+            return None
+
+    w_jump_a = IsolatedMiddleware(_JumpEndA(), "a:install", lambda d: None)
+    w_jump_b = IsolatedMiddleware(_JumpEndB(), "b:install", lambda d: None)
+    w_no_jump = IsolatedMiddleware(_NoJump(), "c:install", lambda d: None)
+
+    assert type(w_jump_a) is type(w_jump_b)
+    assert type(w_jump_a) is not type(w_no_jump)
+    assert getattr(type(w_jump_a).before_model, "__can_jump_to__", None) == ["end"]
+    assert not hasattr(type(w_no_jump).before_model, "__can_jump_to__")
+
+    copied = copy.copy(w_jump_a)
+    assert getattr(type(copied).before_model, "__can_jump_to__", None) == ["end"]
+
+
+def test_find_jumping_hooks_detects_wrapped_extension_middleware():
+    from langchain.agents.middleware import hook_config
+
+    from deerflow.subagents.turn_budget import find_jumping_hooks
+
+    class _Jumping(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return None
+
+    wrapped = IsolatedMiddleware(_Jumping(), "jump:install", lambda d: None)
+
+    assert find_jumping_hooks([wrapped]) == [("IsolatedMiddleware", "before_model")]
+
+
+def test_create_agent_honors_jump_to_end_from_wrapped_extension_middleware():
+    """End-to-end through langchain.agents.create_agent: a wrapped extension
+    middleware declaring can_jump_to=['end'] must short-circuit the graph before
+    the model runs, for both sync/async class hooks and functional decorators."""
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import before_model, hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    class _SyncShortCircuit(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.called = 0
+
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            self.called += 1
+            return {
+                "messages": [AIMessage(content="stopped-sync")],
+                "jump_to": "end",
+            }
+
+    class _AsyncShortCircuit(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.called = 0
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            self.called += 1
+            return {
+                "messages": [AIMessage(content="stopped-async")],
+                "jump_to": "end",
+            }
+
+    @before_model(can_jump_to=["end"])
+    def _functional_short_circuit(state, runtime):
+        return {
+            "messages": [AIMessage(content="stopped-functional")],
+            "jump_to": "end",
+        }
+
+    # Sync class-based hook
+    sync_inner = _SyncShortCircuit()
+    sync_model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    sync_agent = create_agent(
+        model=sync_model,
+        tools=[],
+        middleware=[IsolatedMiddleware(sync_inner, "guard:install", lambda d: None)],
+    )
+    sync_result = sync_agent.invoke({"messages": [HumanMessage(content="hello")]})
+    assert sync_inner.called == 1
+    assert [m.content for m in sync_result["messages"]] == ["hello", "stopped-sync"]
+
+    # Async class-based hook
+    async_inner = _AsyncShortCircuit()
+    async_model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    async_agent = create_agent(
+        model=async_model,
+        tools=[],
+        middleware=[IsolatedMiddleware(async_inner, "guard:install", lambda d: None)],
+    )
+    async_result = asyncio.run(async_agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
+    assert async_inner.called == 1
+    assert [m.content for m in async_result["messages"]] == ["hello", "stopped-async"]
+
+    # Functional @before_model(can_jump_to=["end"]) decorator
+    func_model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    func_agent = create_agent(
+        model=func_model,
+        tools=[],
+        middleware=[IsolatedMiddleware(_functional_short_circuit, "guard:install", lambda d: None)],
+    )
+    func_result = func_agent.invoke({"messages": [HumanMessage(content="hello")]})
+    assert [m.content for m in func_result["messages"]] == ["hello", "stopped-functional"]
+
+
+def test_create_agent_failing_jumping_hook_fails_open_without_jumping():
+    """If a jump-declaring extension hook raises, isolation degrades to None
+    and the graph continues to the model instead of aborting or jumping."""
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import HumanMessage
+    from langchain_core.tools import tool
+
+    @tool
+    def ext_ping(text: str) -> str:
+        """Ping."""
+        return f"pong:{text}"
+
+    class _FailingJump(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            raise RuntimeError("guard crashed")
+
+    errors = []
+    model = build_single_tool_call_model(tool_name="ext_ping", tool_args={"text": "ok"})
+    agent = create_agent(
+        model=model,
+        tools=[ext_ping],
+        middleware=[IsolatedMiddleware(_FailingJump(), "guard:install", errors.append)],
+    )
+    result = agent.invoke({"messages": [HumanMessage(content="ping")]})
+
+    assert len(errors) == 2
+    assert all("before_model" in err.message for err in errors)
+    assert any(getattr(m, "content", "") == "pong:ok" for m in result["messages"])
+    assert result["messages"][-1].content == "done"
