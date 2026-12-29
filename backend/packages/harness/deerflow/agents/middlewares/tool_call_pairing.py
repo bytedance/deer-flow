@@ -673,7 +673,13 @@ def _assign_result_owners(
     while lock_unique_names() or close_completed_prefix():
         pass
 
-    for position, (result_index, result) in enumerate(results):
+    # Named results claim their compatible declarations before unnamed ones:
+    # an unnamed result can pair with any remaining call, so storage-order
+    # fallback can take the last slot a later named result needs.
+    for position, (result_index, result) in sorted(
+        enumerate(results),
+        key=lambda item: (_result_tool_name(item[1][1]) is None, item[0]),
+    ):
         if owners[position] is not None:
             continue
         eligible = [(declaration_position, declaration) for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed and declaration[0] < result_index]

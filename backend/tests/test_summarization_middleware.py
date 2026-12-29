@@ -1465,6 +1465,54 @@ def test_compaction_reopens_unique_name_matching_after_a_prefix_closes(first_nam
     assert prompt.index("delta") < prompt.index("OUT_D")
 
 
+def test_compaction_assigns_unnamed_result_without_dropping_named_output() -> None:
+    """An unnamed result must not consume a slot a later named result needs.
+
+    One turn declares ``search_files`` and two ``read_file`` calls under the
+    same reused ``call_0`` id. The results arrive as ``READ_A``, an unnamed
+    ``SEARCH_OUTPUT``, then ``READ_B``. Storage-order fallback gave
+    ``SEARCH_OUTPUT`` the last ``read_file`` declaration and dropped
+    ``READ_B`` from the summary source. Named results now claim compatible
+    declarations first, leaving ``search_files`` for the unnamed result.
+    """
+    from deerflow.agents.middlewares.tool_call_pairing import _assign_result_owners
+
+    declarations = [(0, "search_files"), (1, "read_file"), (2, "read_file")]
+    results = [
+        (3, ToolMessage(content="READ_A", tool_call_id="call_0", name="read_file")),
+        (4, ToolMessage(content="SEARCH_OUTPUT", tool_call_id="call_0", name=None)),
+        (5, ToolMessage(content="READ_B", tool_call_id="call_0", name="read_file")),
+    ]
+    owners = _assign_result_owners(declarations, results)
+    assert owners[1] == 0
+    assert {owners[0], owners[2]} == {1, 2}
+
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="searching", id="plan-search", tool_calls=[{"id": "call_0", "name": "search_files", "args": {"term": "alpha"}}]),
+        AIMessage(content="reading a", id="plan-a", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "a"}}]),
+        AIMessage(content="reading b", id="plan-b", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "b"}}]),
+        ToolMessage(content="READ_A", tool_call_id="call_0", name="read_file", id="result-a"),
+        ToolMessage(content="SEARCH_OUTPUT", tool_call_id="call_0", name=None, id="result-search"),
+        ToolMessage(content="READ_B", tool_call_id="call_0", name="read_file", id="result-b"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    note = "[Tool call was interrupted and did not return a result.]"
+    assert prompt.count("READ_A") == 1
+    assert prompt.count("SEARCH_OUTPUT") == 1
+    assert prompt.count("READ_B") == 1
+    assert note not in prompt
+    read_positions = sorted([prompt.index("READ_A"), prompt.index("READ_B")])
+    assert prompt.index("searching") < prompt.index("SEARCH_OUTPUT") < prompt.index("reading a")
+    assert prompt.index("reading a") < read_positions[0] < prompt.index("reading b") < read_positions[1]
+
+
 def test_compaction_keeps_late_outputs_with_distinct_owners() -> None:
     """Two late outputs must not both claim the latest reused turn.
 
