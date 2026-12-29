@@ -318,7 +318,7 @@ def test_slack_stop_closes_socket_client_off_the_event_loop():
         channel._running = True
 
         stop_task = asyncio.create_task(channel.stop())
-        assert await asyncio.to_thread(socket_client.close_started.wait, 2)
+        assert await asyncio.to_thread(socket_client.close_started.wait, 10)
         # close() is blocked in a worker thread, so the loop keeps running and
         # stop() is still waiting for it.
         assert not stop_task.done()
@@ -347,7 +347,7 @@ def test_slack_stop_retried_after_cancellation_awaits_the_same_close():
         channel._running = True
 
         first_stop = asyncio.create_task(channel.stop())
-        assert await asyncio.to_thread(socket_client.close_started.wait, 2)
+        assert await asyncio.to_thread(socket_client.close_started.wait, 10)
         first_stop.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first_stop

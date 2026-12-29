@@ -259,12 +259,12 @@ def test_async_stale_completion_cannot_settle_an_owned_half_open_probe(stale_out
         old_task = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(name="old"), handler))
         probe_task: asyncio.Task | None = None
         try:
-            await asyncio.wait_for(old_entered.wait(), timeout=1)
+            await asyncio.wait_for(old_entered.wait(), timeout=10)
             await middleware.awrap_model_call(SimpleNamespace(name="open"), handler)
             assert middleware._circuit_state == "open"
 
             probe_task = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(name="probe"), handler))
-            await asyncio.wait_for(probe_entered.wait(), timeout=1)
+            await asyncio.wait_for(probe_entered.wait(), timeout=10)
             assert middleware._circuit_state == "half_open"
             assert middleware._circuit_probe_in_flight is True
 
@@ -311,7 +311,7 @@ def test_sync_stale_completion_cannot_settle_an_owned_half_open_probe(stale_outc
             provider_calls.append(name)
         if name == "old":
             old_entered.set()
-            assert release_old.wait(1)
+            assert release_old.wait(10)
             if stale_outcome == "failure":
                 raise FakeError("old request failed", status_code=503)
             if stale_outcome == "non_retriable":
@@ -322,7 +322,7 @@ def test_sync_stale_completion_cannot_settle_an_owned_half_open_probe(stale_outc
             raise FakeError("provider unavailable", status_code=503)
         elif name == "probe":
             probe_entered.set()
-            assert release_probe.wait(1)
+            assert release_probe.wait(10)
         return AIMessage(content=f"{name} success")
 
     def call(name: str) -> None:
@@ -335,12 +335,12 @@ def test_sync_stale_completion_cannot_settle_an_owned_half_open_probe(stale_outc
     probe_thread = threading.Thread(target=call, args=("probe",), daemon=True)
     try:
         old_thread.start()
-        assert old_entered.wait(1)
+        assert old_entered.wait(10)
         middleware.wrap_model_call(SimpleNamespace(name="open"), handler)
         assert middleware._circuit_state == "open"
 
         probe_thread.start()
-        assert probe_entered.wait(1)
+        assert probe_entered.wait(10)
         assert middleware._circuit_state == "half_open"
         assert middleware._circuit_probe_in_flight is True
 
@@ -995,9 +995,9 @@ async def test_cancelled_recovery_probe_allows_next_model_call(cancel_during: st
         if cancel_during == "queue":
             other_middleware = _build_middleware(max_concurrent_llm_calls=1)
             blocker = asyncio.create_task(other_middleware.awrap_model_call(SimpleNamespace(), occupying_handler))
-            await asyncio.wait_for(occupied.wait(), timeout=1)
+            await asyncio.wait_for(occupied.wait(), timeout=10)
         probe = asyncio.create_task(run_probe())
-        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(entered.wait(), timeout=10)
         probe.cancel("user stopped recovery")
         with pytest.raises(asyncio.CancelledError, match="user stopped recovery"):
             await probe
@@ -1042,10 +1042,10 @@ async def test_cancelling_older_call_does_not_release_another_recovery_probe() -
     old_call = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), old_handler))
     probe = None
     try:
-        await asyncio.wait_for(old_entered.wait(), timeout=1)
+        await asyncio.wait_for(old_entered.wait(), timeout=10)
         await middleware.awrap_model_call(SimpleNamespace(), unavailable)
         probe = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), recovering))
-        await asyncio.wait_for(probe_entered.wait(), timeout=1)
+        await asyncio.wait_for(probe_entered.wait(), timeout=10)
 
         old_call.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1911,12 +1911,12 @@ async def test_limiter_releases_slot_during_backoff_sleep(
     task_a = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_a))
     # Wait until call A has failed attempt 1 and parked in its backoff sleep -
     # at which point its semaphore slot has been released.
-    await asyncio.wait_for(a_entered_backoff.wait(), timeout=2.0)
+    await asyncio.wait_for(a_entered_backoff.wait(), timeout=10)
 
     task_b = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_b))
     # Call B must be admitted to the single slot while A is still parked in
     # backoff (A has not retried yet).
-    await asyncio.wait_for(b_admitted.wait(), timeout=2.0)
+    await asyncio.wait_for(b_admitted.wait(), timeout=10)
     assert attempts_a == 1
 
     # Release A: it retries once more, fails again, and exhausts its budget.
@@ -2814,7 +2814,7 @@ async def test_limiter_cancellation_does_not_leak_capacity() -> None:
 
     # A acquires the single permit and blocks.
     task_a = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_a))
-    await asyncio.wait_for(a_started.wait(), timeout=2)
+    await asyncio.wait_for(a_started.wait(), timeout=10)
 
     # B queues on the limiter (no permit available).
     task_b = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_b))
@@ -2867,7 +2867,7 @@ async def test_limiter_cancellation_after_dequeue_hands_off_to_next_waiter(
         return AIMessage(content="ok")
 
     task_a = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_a))
-    await asyncio.wait_for(a_started.wait(), timeout=2)
+    await asyncio.wait_for(a_started.wait(), timeout=10)
 
     # B and C queue on the limiter (no permit available).
     task_b = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_ok))

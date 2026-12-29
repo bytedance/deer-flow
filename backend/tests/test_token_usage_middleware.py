@@ -462,6 +462,39 @@ class TestTokenUsageMiddleware:
 
         assert second_update is None
 
+    def test_deferred_subagent_usage_targets_dispatch_message_id_when_call_id_is_reused(self):
+        from deerflow.agents.middlewares.token_usage_middleware import attribute_deferred_subagent_usage
+
+        first_dispatch = AIMessage(
+            id="ai-1",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "first"}}],
+        )
+        second_dispatch = AIMessage(
+            id="ai-2",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "second"}}],
+        )
+        latest = AIMessage(id="ai-3", content="summary reply")
+        usage_first = {"input_tokens": 300, "output_tokens": 50, "total_tokens": 350}
+        usage_second = {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50}
+
+        messages = [
+            first_dispatch,
+            ToolMessage(content="pending", tool_call_id="call_0", name="task"),
+            HumanMessage(content="steer"),
+            second_dispatch,
+            ToolMessage(content="done", tool_call_id="call_0", name="task"),
+            latest,
+        ]
+        updates = attribute_deferred_subagent_usage(messages, [("call_0", usage_first, "ai-1"), ("call_0", usage_second, "ai-2")])
+        by_id = {message.id: message.usage_metadata for message in updates}
+        assert by_id == {"ai-1": usage_first, "ai-2": usage_second}
+
+        # If ai-1 was compacted away, fall back to the newest AIMessage rather than charging ai-2 as the dispatcher.
+        compacted_updates = attribute_deferred_subagent_usage(messages[2:], [("call_0", usage_first, "ai-1")])
+        assert [(message.id, message.usage_metadata) for message in compacted_updates] == [("ai-3", usage_first)]
+
 
 class TestBuildTodoActions:
     def test_duplicate_content_emits_todo_remove(self):

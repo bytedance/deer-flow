@@ -1644,3 +1644,74 @@ test("sends the Gateway session with every LangGraph request", async () => {
     expect(request.csrf).toBe(request.method === "GET" ? null : "csrf-session");
   }
 });
+
+function rejectOnAbort(init?: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    const abort = () =>
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    if (init?.signal?.aborted) abort();
+    init?.signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function failWithSlowBody(init?: RequestInit): Promise<Response> {
+  const body = new ReadableStream({
+    start(controller) {
+      init?.signal?.addEventListener("abort", () =>
+        controller.error(
+          new DOMException("The operation was aborted.", "AbortError"),
+        ),
+      );
+    },
+  });
+  return Promise.resolve(new Response(body, { status: 503 }));
+}
+
+test.each([
+  ["before an answer", rejectOnAbort],
+  ["while the SDK reads an error response", failWithSlowBody],
+])(
+  "a read aborted %s is not retried and frees its slot",
+  async (_when, answer) => {
+    const requests: string[] = [];
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage: makeSessionStorage(),
+    });
+    rs.stubGlobal(
+      "fetch",
+      rs.fn((url: string | URL, init?: RequestInit) => {
+        if (init?.signal?.aborted) return rejectOnAbort(init);
+        requests.push(new URL(url).pathname.replace("/mock/api/threads/", ""));
+        return init?.signal ? answer(init) : Promise.resolve(Response.json([]));
+      }),
+    );
+
+    const { threads } = getAPIClient(true);
+    const owner = new AbortController();
+    const left = Promise.allSettled(
+      ["t-1", "t-2", "t-3", "t-4", "t-queued"].map((threadId) =>
+        threads.getHistory(threadId, { signal: owner.signal }),
+      ),
+    );
+    await rs.waitFor(() => expect(requests).toHaveLength(4));
+    // Let the SDK pass the headers.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    owner.abort();
+    const next = threads.getHistory("t-next");
+    // Shorter than the first backoff of the SDK, which is at least one second.
+    await rs.waitFor(() => expect(requests).toContain("t-next/history"), {
+      timeout: 500,
+    });
+
+    await expect(next).resolves.toEqual([]);
+    expect(await left).toEqual(
+      Array(5).fill({
+        status: "rejected",
+        reason: expect.objectContaining({ name: "AbortError" }),
+      }),
+    );
+    expect(requests).not.toContain("t-queued/history");
+  },
+);

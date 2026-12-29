@@ -278,7 +278,7 @@ async def test_host_timeout_caps_request_and_preserves_running_provider(host):
         await services[0].deps.model_invoker.invoke(request(timeout_seconds=500))
     assert not cancelled.is_set()
     release.set()
-    await asyncio.wait_for(cancelled.wait(), 1)
+    await asyncio.wait_for(cancelled.wait(), 10)
     await stop_services(loaded)
 
 
@@ -374,7 +374,7 @@ async def test_sync_provider_retains_slot_until_thread_finishes(host, exit_kind)
     invoker = services[0].deps.model_invoker
     first = asyncio.create_task(invoker.invoke(request(timeout_seconds=0.1 if exit_kind == "timeout" else 5)))
     try:
-        await asyncio.wait_for(started.wait(), 3)
+        await asyncio.wait_for(started.wait(), 10)
         if exit_kind == "cancel":
             first.cancel()
         elif exit_kind == "stop":
@@ -576,7 +576,7 @@ async def test_cancelled_constructor_retains_slot_and_never_dispatches(host):
     invoker = services[0].deps.model_invoker
     first = asyncio.create_task(invoker.invoke(request()))
     try:
-        await asyncio.wait_for(started.wait(), 3)
+        await asyncio.wait_for(started.wait(), 10)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first

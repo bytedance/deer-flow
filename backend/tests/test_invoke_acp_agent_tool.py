@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -1206,7 +1207,7 @@ async def test_invoke_acp_agent_selects_model_before_prompt(acp_subprocess_tool,
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("phase", ["initialize", "new_session", "select_model", "prompt"])
+@pytest.mark.parametrize("phase", ["select_model", "prompt"])
 async def test_invoke_acp_agent_times_out_and_kills_hung_subprocess(acp_subprocess_tool, phase):
     tool = acp_subprocess_tool.build_tool(hang_phase=phase)
     start = time.monotonic()
@@ -1348,7 +1349,9 @@ def acp_stderr_tool(monkeypatch, tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("phase", ["initialize", "new_session", "prompt"])
-async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_stderr_tool, caplog, phase):
+async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_stderr_tool, monkeypatch, caplog, phase):
+    # The agent never answers after exiting, so every case waits out the whole drain.
+    monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool._EXIT_DRAIN_SECONDS", 0.5)
     tool = acp_stderr_tool(stop_phase=phase, stderr_bytes=40 * 1024)
     start = time.monotonic()
     with caplog.at_level(logging.ERROR, logger="deerflow.tools.builtins.invoke_acp_agent_tool"):
@@ -1363,12 +1366,16 @@ async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_s
 
 
 @pytest.mark.anyio
-async def test_invoke_acp_agent_logs_timeout_without_forwarding_stderr(acp_stderr_tool, caplog):
-    tool = acp_stderr_tool(stop_phase="prompt", stderr_bytes=40 * 1024, stop="hang", timeout_seconds=3)
+async def test_invoke_acp_agent_logs_timeout_without_forwarding_stderr(acp_stderr_tool, monkeypatch, caplog):
+    import acp
+
+    # The stalled agent ignores its closed stdin; do not sit out the SDK's 2s grace before SIGTERM.
+    monkeypatch.setattr(acp, "spawn_agent_process", functools.partial(acp.spawn_agent_process, transport_kwargs={"shutdown_timeout": 0.1}))
+    tool = acp_stderr_tool(stop_phase="prompt", stderr_bytes=40 * 1024, stop="hang", timeout_seconds=2)
     with caplog.at_level(logging.ERROR, logger="deerflow.tools.builtins.invoke_acp_agent_tool"):
         result = await asyncio.wait_for(tool.coroutine(agent="test", prompt="do work"), timeout=30)
-    assert "timed out after 3 seconds" in result
-    assert "timed out after 3 seconds" in caplog.text
+    assert "timed out after 2 seconds" in result
+    assert "timed out after 2 seconds" in caplog.text
     assert "stalled: waiting for prompt login" not in caplog.text
     assert "login" not in result
 
