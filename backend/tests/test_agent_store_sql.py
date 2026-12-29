@@ -188,6 +188,37 @@ def test_signature_changes_on_mutation(store):
     assert store.signature() != after_create
 
 
+def test_snapshot_returns_the_signature_and_agents_from_the_same_rows(store, monkeypatch):
+    """An update landing right after the digest is computed must not leak into the agents.
+
+    The inherited two-call snapshot (signature(), then list_all()) would return
+    the old binding's token paired with the updated agent; the single-query
+    snapshot keeps both on the rows it read before the update.
+    """
+    from deerflow.persistence.agents import sql as sql_module
+
+    store.create("x", {"name": "x", "description": "A"}, "soul", user_id="u1")
+    expected_signature = store.signature()
+    original_digest = sql_module._agents_digest
+    updated = False
+
+    def digest_then_update(rows):
+        nonlocal updated
+        digest = original_digest(rows)
+        if not updated:
+            updated = True
+            store.update("x", {"name": "x", "description": "B"}, None, user_id="u1")
+        return digest
+
+    monkeypatch.setattr(sql_module, "_agents_digest", digest_then_update)
+    signature, agents = store.snapshot()
+
+    assert updated
+    assert signature == expected_signature
+    assert [(user_id, agent.description) for user_id, agent in agents] == [("u1", "A")]
+    assert store.get("x", user_id="u1").description == "B"
+
+
 def test_signature_changes_when_update_reuses_timestamp(store, monkeypatch):
     store.create(
         "x",

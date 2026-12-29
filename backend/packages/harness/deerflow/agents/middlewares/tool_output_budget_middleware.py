@@ -102,6 +102,21 @@ class _BudgetedContent(NamedTuple):
     artifact: dict[str, Any] | None = None
 
 
+class _BudgetableSplit(NamedTuple):
+    text: str | None
+    retained: list[Any]
+    # Indices into ``retained`` of provider text blocks whose text joined the
+    # budget; the first one carries the replacement text, and later ones that
+    # hold provider metadata stay in place with empty text.
+    carriers: tuple[int, ...]
+
+
+# Provider text blocks whose ``text`` the model sees as text. ``text-plain``
+# is a document block (Anthropic renders it natively), ``output_text`` is a
+# Responses provider block that providers such as Codex flatten to text.
+_PROVIDER_TEXT_BLOCK_TYPES = frozenset({"text-plain", "output_text"})
+
+
 def _default_config() -> ToolOutputConfig:
     return ToolOutputConfig()
 
@@ -111,18 +126,29 @@ def _default_config() -> ToolOutputConfig:
 # ---------------------------------------------------------------------------
 
 
-def _split_budgetable_content(content: Any) -> tuple[str | None, list[Any]]:
+def _split_budgetable_content(content: Any, *, carrier_trigger: int | None = None) -> _BudgetableSplit:
     """Render text/JSON for budgeting, retaining other blocks for the provider.
 
-    JSON blocks count even when mixed with media. Legacy text/image results
-    without JSON keep their existing pass-through behavior.
+    Standard text/input_text blocks, JSON payloads and legacy untyped text
+    dicts are budgeted and consumed into the replacement text. Provider text
+    blocks (``text-plain`` documents and ``output_text``) render as text for
+    the model: a block whose own text exceeds *carrier_trigger* joins the
+    budget and stays in ``retained`` as its carrier (keeping its type and
+    metadata with the budgeted text), while a shorter one stays untouched.
+    With ``carrier_trigger`` omitted, every provider text block is treated as
+    a carrier. Media, reasoning and unknown blocks stay retained even when
+    they carry a ``text`` field. JSON blocks count even when mixed with media.
+    Legacy text/media results without JSON keep their existing pass-through
+    behavior.
     """
     if isinstance(content, str):
-        return content, []
+        return _BudgetableSplit(content, [], ())
     if isinstance(content, list):
         pieces: list[str] = []
         retained: list[Any] = []
+        carriers: list[int] = []
         has_json = False
+        has_opaque = False
         for part in content:
             if isinstance(part, str):
                 pieces.append(part)
@@ -133,19 +159,61 @@ def _split_budgetable_content(content: Any) -> tuple[str | None, list[Any]]:
                     pieces.append(json.dumps(part["json"], ensure_ascii=False))
                 except (TypeError, ValueError):
                     pieces.append(str(part["json"]))
-            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            elif isinstance(part, dict) and part.get("type") in (None, "text", "input_text") and isinstance(part.get("text"), str):
                 pieces.append(part["text"])
-            else:
+            elif isinstance(part, dict) and part.get("type") in _PROVIDER_TEXT_BLOCK_TYPES and isinstance(part.get("text"), str):
+                part_text = part["text"]
+                if carrier_trigger is None or len(part_text) > carrier_trigger:
+                    pieces.append(part_text)
+                    carriers.append(len(retained))
                 retained.append(part)
-        if retained and not has_json:
-            return None, retained
-        return ("\n".join(pieces) if pieces else None), retained
-    return None, []
+            else:
+                has_opaque = True
+                retained.append(part)
+        if has_opaque and not has_json:
+            return _BudgetableSplit(None, retained, ())
+        return _BudgetableSplit("\n".join(pieces) if pieces else None, retained, tuple(carriers))
+    return _BudgetableSplit(None, [], ())
+
+
+def _has_provider_metadata(block: Any) -> bool:
+    """Whether a provider text block carries keys beyond ``type`` and ``text``."""
+    return isinstance(block, dict) and any(key not in ("type", "text") for key in block)
+
+
+def _kept_provider_text_len(split: _BudgetableSplit) -> int:
+    """Total characters in provider text blocks left untouched in *split*."""
+    consumed = set(split.carriers)
+    return sum(len(block["text"]) for index, block in enumerate(split.retained) if index not in consumed and isinstance(block, dict) and block.get("type") in _PROVIDER_TEXT_BLOCK_TYPES and isinstance(block.get("text"), str))
+
+
+def _replace_budgeted_content(split: _BudgetableSplit, replacement: str) -> str | list[Any]:
+    """Build the model-bound content for *replacement* while keeping carriers.
+
+    Provider text carriers keep their block type and metadata; the first one
+    carries the budgeted replacement, and any later carrier carrying metadata
+    keeps that metadata with empty text. Other consumed text/JSON blocks are
+    replaced by it, and untouched retained blocks keep their relative order.
+    """
+    if not split.carriers:
+        return [{"type": "text", "text": replacement}, *split.retained] if split.retained else replacement
+    first_carrier, *extra_carriers = split.carriers
+    extra = set(extra_carriers)
+    rebuilt: list[Any] = []
+    for index, block in enumerate(split.retained):
+        if index == first_carrier:
+            rebuilt.append({**block, "text": replacement})
+        elif index in extra:
+            if _has_provider_metadata(block):
+                rebuilt.append({**block, "text": ""})
+        else:
+            rebuilt.append(block)
+    return rebuilt
 
 
 def _message_text(content: Any) -> str | None:
-    """Return the text/JSON representation eligible for output budgeting."""
-    return _split_budgetable_content(content)[0]
+    """Return the full text/JSON representation eligible for output budgeting."""
+    return _split_budgetable_content(content).text
 
 
 def _snap_to_line_boundary(text: str, pos: int) -> int:
@@ -832,10 +900,29 @@ def _patch_tool_message(
     if tool_name in config.exempt_tools:
         return msg
 
-    text, retained_blocks = _split_budgetable_content(msg.content)
-    if text is None:
+    trigger = _effective_trigger(tool_name, config)
+    split_all = _split_budgetable_content(msg.content)
+    if split_all.text is None:
         return msg
 
+    split = split_all
+    kept_len = 0
+    if trigger > 0 and split_all.carriers:
+        candidate = _split_budgetable_content(msg.content, carrier_trigger=trigger)
+        candidate_kept = _kept_provider_text_len(candidate)
+        if candidate_kept > 0 and candidate.text is not None:
+            externalize_threshold = config.tool_overrides.get(tool_name, config.externalize_min_chars)
+            fallback_threshold = config.fallback_max_chars
+            # Leave short provider blocks untouched only when the remaining text
+            # alone still crosses every active threshold crossed by the full
+            # output, and the kept blocks stay within the threshold themselves.
+            externalize_ok = externalize_threshold <= 0 or len(split_all.text) <= externalize_threshold or (len(candidate.text) > externalize_threshold and candidate_kept <= externalize_threshold)
+            fallback_ok = fallback_threshold <= 0 or len(split_all.text) <= fallback_threshold or (len(candidate.text) > fallback_threshold and candidate_kept < fallback_threshold)
+            if externalize_ok and fallback_ok:
+                split = candidate
+                kept_len = candidate_kept
+
+    text = split.text
     budgeted = _budget_content(
         text,
         tool_name=tool_name,
@@ -846,8 +933,23 @@ def _patch_tool_message(
         thread_id=thread_id,
         artifact=msg.artifact,
     )
+    # On inline fallback truncation (pure in-memory, no file written), verify
+    # the truncated text plus untouched provider blocks stays within the
+    # fallback limit; otherwise budget all blocks together.
+    if split is not split_all and budgeted is not None and budgeted.transform_kind == "truncated" and config.fallback_max_chars > 0 and len(budgeted.replacement) + kept_len > config.fallback_max_chars:
+        split = split_all
+        text = split.text
+        budgeted = _budget_content(
+            text,
+            tool_name=tool_name,
+            tool_call_id=msg.tool_call_id or "",
+            outputs_path=outputs_path,
+            config=config,
+            sandbox=sandbox,
+            thread_id=thread_id,
+            artifact=msg.artifact,
+        )
     update: dict[str, Any] = {}
-    trigger = _effective_trigger(tool_name, config)
     citation_result = None
     if budgeted is not None and budgeted.artifact is not None:
         update["artifact"] = budgeted.artifact
@@ -865,7 +967,7 @@ def _patch_tool_message(
         replacement, artifact = prune_sources(replacement, update.get("artifact", msg.artifact))
         if artifact is not msg.artifact or "artifact" in update:
             update["artifact"] = artifact
-    update["content"] = [{"type": "text", "text": replacement}, *retained_blocks] if retained_blocks else replacement
+    update["content"] = _replace_budgeted_content(split, replacement)
     if getattr(msg, "response_metadata", None):
         update["response_metadata"] = dict(msg.response_metadata)
     new_kwargs = dict(getattr(msg, "additional_kwargs", None) or {})

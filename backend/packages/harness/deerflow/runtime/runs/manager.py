@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import IntegrityError as SAIntegrityError
 
+from deerflow.approvals.protocol import ApprovalIdentity, legacy_rejection
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.run_origin import origin_kind_of
@@ -264,10 +265,12 @@ class TerminalCommitProof:
     goal_verdict: dict[str, Any] | None
 
 
-def _approval_request_ids(metadata: Mapping[str, Any]) -> dict[str, str] | None:
+def _approval_request_ids(metadata: Mapping[str, Any]) -> ApprovalIdentity | None:
     payload = metadata.get("hitl_approval")
     if not isinstance(payload, Mapping) or not isinstance(payload.get("actions"), list):
         return None
+    if legacy := legacy_rejection(payload):
+        return legacy
     request_ids: dict[str, str] = {}
     for action in payload["actions"]:
         if not isinstance(action, Mapping):
@@ -1325,6 +1328,7 @@ class RunManager:
         *,
         user_id: str | None = None,
         limit: int = 100,
+        status: str | None = None,
         before_created_at: str | None = None,
         before_run_id: str | None = None,
     ) -> list[RunRecord]:
@@ -1340,6 +1344,7 @@ class RunManager:
             thread_id: The thread ID to filter by.
             user_id: Optional user ID for permission filtering when hydrating from store.
             limit: Maximum number of runs to return.
+            status: Filter by status before applying the page limit.
             before_created_at: ISO timestamp of the last run on the previous page.
             before_run_id: Run id of the last run on the previous page.
         """
@@ -1355,6 +1360,9 @@ class RunManager:
                 raise ValueError("before_created_at must be an ISO-8601 timestamp") from None
 
         def _page(records: list[RunRecord]) -> list[RunRecord]:
+            # Apply the filter after merging so local state overrides stale store rows.
+            if status is not None:
+                records = [record for record in records if record.status == status]
             return sorted(records, key=lambda record: run_sort_key(record.created_at, record.run_id), reverse=True)[:limit]
 
         async with self._thread_registry_lock(thread_id):
@@ -1380,6 +1388,8 @@ class RunManager:
         # distinct row when that page is occupied by duplicate local records.
         store_limit = limit + len(memory_records)
         store_kwargs: dict[str, Any] = {"user_id": user_id, "limit": store_limit}
+        if status is not None:
+            store_kwargs["status"] = status
         if before_created_at is not None and before_run_id is not None:
             store_kwargs["before_created_at"] = before_created_at
             store_kwargs["before_run_id"] = before_run_id
@@ -1719,9 +1729,9 @@ class RunManager:
             )
         return persisted
 
-    async def mark_approval_answered(self, thread_id: str, *, expected_request_ids: dict[str, str] | None = None) -> ApprovalAnswerHandle | None:
+    async def mark_approval_answered(self, thread_id: str, *, expected_request_ids: ApprovalIdentity | None = None) -> ApprovalAnswerHandle | None:
         """Atomically answer the validated pause; return ``None`` for a stale response or another winner."""
-        records = await self.list_by_thread(thread_id, limit=5)
+        records = await self.list_by_thread(thread_id, status=RunStatus.waiting_for_input, limit=1)
         record = next((item for item in records if item.status == RunStatus.waiting_for_input), None)
         if record is None:
             return None
@@ -2658,7 +2668,7 @@ class RunManager:
                 await self._release_completed_thread_operations(thread_id)
             async with self._lock:
 
-                def reuse_idempotent_run(conflict: RunIdempotencyConflict) -> RunRecord:
+                def reuse_idempotent_run(row: dict[str, Any]) -> RunRecord:
                     # A locally held record for this key already returned above, so
                     # the conflicting row belongs to a peer or to a run this worker
                     # has cleaned up. Return a store-only handle without registering
@@ -2666,9 +2676,9 @@ class RunManager:
                     # registered copy would keep its admission-time status, reject
                     # later admissions for the thread, and shadow the durable row
                     # for get(), cancel(), and orphan reconciliation.
-                    existing = self._record_from_store(conflict.existing)
+                    existing = self._record_from_store(row)
                     if existing.thread_id != thread_id or existing.user_id != user_id:
-                        raise RunIdempotencyKeyMismatch("Run idempotency key resolved to a different thread or user") from conflict
+                        raise RunIdempotencyKeyMismatch("Run idempotency key resolved to a different thread or user")
                     existing.idempotency_reused = True
                     return existing
 
@@ -2682,22 +2692,34 @@ class RunManager:
                     or (r.finalizing and not (operation_kind == ThreadOperationKind.checkpoint_write and r.terminal_status_persisted and not self._awaits_terminal_commit(r)))
                 ]
 
+            if local_inflight:
+                # Replay before rejecting or replacing any local operation, just
+                # as for a cache hit. Hold only the thread gate during the read.
+                lookup = getattr(self._store, "find_idempotent_run", None)
+                if idempotency_key is not None and execution_fence is None and callable(lookup):
+                    row = await self._call_store_with_retry(
+                        "find_idempotent_run",
+                        run_id,
+                        lambda: lookup(idempotency_key, user_id=user_id),
+                    )
+                    if row is not None:
+                        return reuse_idempotent_run(row)
+
                 if any(r.scheduled_goal_cleanup_pending for r in local_inflight):
                     raise ConflictError(f"Thread {thread_id} has a scheduled goal awaiting finalization")
 
-                if multitask_strategy in ("interrupt", "rollback") and any(record.operation_kind != ThreadOperationKind.run for record in local_inflight):
-                    raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
-
-                if multitask_strategy == "reject" and local_inflight:
+                if multitask_strategy == "reject":
                     raise ConflictError(f"Thread {thread_id} already has an active run")
 
-                if multitask_strategy in ("interrupt", "rollback") and local_inflight:
-                    logger.info(
-                        "Preparing to cancel %d inflight run(s) on thread %s (strategy=%s)",
-                        len(local_inflight),
-                        thread_id,
-                        multitask_strategy,
-                    )
+                if any(r.operation_kind != ThreadOperationKind.run for r in local_inflight):
+                    raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
+
+                logger.info(
+                    "Preparing to cancel %d inflight run(s) on thread %s (strategy=%s)",
+                    len(local_inflight),
+                    thread_id,
+                    multitask_strategy,
+                )
 
             # 2) Persist with only the same-thread admission gate held. The
             #    store is the source of truth for cross-process atomicity.
@@ -2745,7 +2767,7 @@ class RunManager:
                             lambda: self._store.create_thread_operation_atomic(**create_kwargs),
                         )
                     except RunIdempotencyConflict as exc:
-                        return reuse_idempotent_run(exc)
+                        return reuse_idempotent_run(exc.existing)
                     except ConflictError:
                         raise
                     except Exception as exc:
@@ -2793,7 +2815,7 @@ class RunManager:
                             )
                             break
                         except RunIdempotencyConflict as exc:
-                            return reuse_idempotent_run(exc)
+                            return reuse_idempotent_run(exc.existing)
                         except Exception as exc:
                             is_unique = _is_unique_violation(exc)
                             if is_unique and attempt + 1 < max_retries:

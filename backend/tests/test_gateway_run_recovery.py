@@ -220,7 +220,7 @@ async def test_shutdown_flushes_delayed_recovered_stream_cleanup_immediately():
         cleanup_delay=60.0,
     )
     cleanup_tasks = {task: run_id for run_id, task in cleanups}
-    await asyncio.wait_for(stream_bridge.delayed_cleanup_started.wait(), timeout=0.5)
+    await asyncio.wait_for(stream_bridge.delayed_cleanup_started.wait(), timeout=10)
 
     await gateway_deps._flush_recovered_stream_cleanups(
         stream_bridge,

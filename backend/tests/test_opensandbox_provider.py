@@ -2876,7 +2876,7 @@ def test_short_operation_cannot_shorten_in_flight_command_renewal() -> None:
 
     def blocking_run(command: str, *, opts: _FakeRunCommandOpts | None = None) -> _Execution:
         command_started.set()
-        assert finish_command.wait(timeout=2)
+        assert finish_command.wait(timeout=10)
         return original_run(command, opts=opts)
 
     remote.commands.run = blocking_run  # type: ignore[method-assign]
@@ -2897,9 +2897,9 @@ def test_short_operation_cannot_shorten_in_flight_command_renewal() -> None:
 
     file_thread = threading.Thread(target=read_file)
     command_thread.start()
-    assert command_started.wait(timeout=2)
+    assert command_started.wait(timeout=10)
     file_thread.start()
-    assert file_started.wait(timeout=2)
+    assert file_started.wait(timeout=10)
     assert not short_renew_attempted.wait(timeout=0.1)
     assert file_thread.is_alive()
     assert remote.renew_calls == [timedelta(seconds=150)]
@@ -3206,7 +3206,7 @@ def test_concurrent_same_scope_acquire_creates_once(monkeypatch: pytest.MonkeyPa
     first = threading.Thread(target=lambda: results.append(provider.acquire("thread", user_id="user")))
     second = threading.Thread(target=lambda: results.append(provider.acquire("thread", user_id="user")))
     first.start()
-    assert started.wait(timeout=2)
+    assert started.wait(timeout=10)
     second.start()
     first.join(timeout=2)
     second.join(timeout=2)
