@@ -1879,7 +1879,7 @@ async def test_cancel_stuck_once_tasks_retries_a_task_whose_startup_repair_faile
 @pytest.mark.parametrize(
     ("schedule_type", "schedule_spec"),
     [
-        ("interval", {"seconds": 300}),
+        ("interval", {"every_seconds": 300}),
         ("cron", {"cron": "*/5 * * * *"}),
     ],
 )
