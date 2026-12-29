@@ -34,6 +34,7 @@ from deerflow.agents.middlewares.audit_context import (
     TOOL_PROGRESS_RECORDER_CONTEXT_KEY,
     TOOL_PROMOTION_RECORDER_CONTEXT_KEY,
 )
+from deerflow.agents.middlewares.tool_result_meta import reports_failure
 from deerflow.agents.thread_state import SandboxState, ThreadDataState, ThreadState
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.authz.provider import Principal
@@ -74,6 +75,7 @@ from deerflow.utils.messages import message_content_to_text
 
 if TYPE_CHECKING:
     from deerflow.models.reasoning import ResolvedReasoning
+    from deerflow.subagents.final_turn import RunEndMarkerMiddleware
 
     # Imported lazily at runtime inside _build_initial_state: importing
     # tool_search eagerly would run tools/builtins/__init__ -> task_tool ->
@@ -346,6 +348,10 @@ class SubagentResult:
             return True
 
 
+# What a result carries as its call ID when the call had none.
+_ABSENT_TOOL_CALL_IDS = frozenset({"None", "missing_tool_call_id"})
+
+
 def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) -> list[ToolMessage] | None:
     """Match a complete terminal direct-tool batch in call order.
 
@@ -365,26 +371,12 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) ->
             results: dict[str, list[ToolMessage]] = {}
             for item in messages[index + 1 :]:
                 if isinstance(item, ToolMessage):
-                    results.setdefault(item.tool_call_id, []).append(item)
-            if all(len(results.get(call_id, [])) == count for call_id, count in Counter(call["id"] for call in calls).items()):
-                return [results[call["id"]].pop(0) for call in calls]
+                    call_id = "" if item.tool_call_id in _ABSENT_TOOL_CALL_IDS else item.tool_call_id
+                    results.setdefault(call_id, []).append(item)
+            if all(len(results.get(call_id, [])) == count for call_id, count in Counter(call["id"] or "" for call in calls).items()):
+                return [results[call["id"] or ""].pop(0) for call in calls]
         return None
     return None
-
-
-def _have_distinct_call_ids(results: list[ToolMessage]) -> bool:
-    ids = [message.tool_call_id for message in results]
-    return all(ids) and len(set(ids)) == len(ids)
-
-
-def _ends_with_unread_follow_up(messages: list[Any]) -> bool:
-    """Whether a user instruction follows the last tool result or model reply."""
-    for message in reversed(messages):
-        if isinstance(message, (AIMessage, ToolMessage)):
-            return False
-        if isinstance(message, HumanMessage):
-            return True
-    return False
 
 
 def _extract_final_result(final_state: Any, *, trace_id: str, name: str, return_direct_tools: set[str] | None = None) -> str:
@@ -1200,6 +1192,7 @@ class SubagentExecutor:
         # cap reason.
         self._stop_reason_middlewares: list[Any] = []
         self._return_direct_tools: set[str] = set()
+        self._run_end_marker: RunEndMarkerMiddleware | None = None
         # The one skill-authorization context for this execution, resolved
         # lazily by ``_resolve_skill_authorization`` and shared by the Layer 1
         # filter and every runtime ``skill:activate`` check (activation
@@ -1426,6 +1419,15 @@ class SubagentExecutor:
         policy_names = ToolPolicyNameResolver()
         middlewares = apply_declared_tool_policy(middlewares, allowed=self.config.tools, disallowed=self.config.disallowed_tools, name_resolver=policy_names)
 
+        # Only a run that can end with a direct-return tool needs the marker.
+        available_tools = [*bound_tools, *(tool for m in middlewares for tool in getattr(m, "tools", None) or ())]
+        if any(getattr(tool, "return_direct", False) is True for tool in available_tools):
+            # Imported here because final_turn imports the middleware package.
+            from deerflow.subagents.final_turn import RunEndMarkerMiddleware
+
+            # ``after_agent`` hooks run in reverse, so the first middleware is last.
+            middlewares = [RunEndMarkerMiddleware(), *middlewares]
+
         from deerflow.subagents.checkpoints import checkpoint_runtime
 
         history_runtime = checkpoint_runtime()
@@ -1444,6 +1446,7 @@ class SubagentExecutor:
         # a list (not ``next(...)``) so every guard is checked and a later one
         # is picked up automatically.
         self._stop_reason_middlewares = [m for m in middlewares if hasattr(m, "consume_stop_reason")]
+        self._run_end_marker = next((m for m in middlewares if hasattr(m, "reached_end")), None)
         self._recursion_limit = self._resolve_recursion_limit(middlewares)
 
         # system_prompt is included in initial state messages (see _build_initial_state)
@@ -2047,11 +2050,11 @@ class SubagentExecutor:
                 return None
             return _harvest_tool_receipts(final_state, prefer_citing_turn=prefer_citing_turn)
 
-        def settle_direct_results(direct_results: list[ToolMessage], *, follow_up_pending: bool = False) -> None:
+        def settle_direct_results(direct_results: list[ToolMessage], *, unfinished: bool = False) -> None:
             """Publish a finished batch of direct-return tools as the outcome.
 
-            ``follow_up_pending`` means that the user added a requirement which
-            no turn is left to handle, so the outcome stays marked as capped.
+            ``unfinished`` means that the turn budget ended before the work did,
+            so the outcome is marked as capped.
             """
             final_result = _extract_final_result(
                 final_state,
@@ -2060,7 +2063,7 @@ class SubagentExecutor:
                 return_direct_tools=self._return_direct_tools,
             )
             records = collector.snapshot_records() if collector is not None else None
-            if any(message.status == "error" for message in direct_results):
+            if any(reports_failure(message) for message in direct_results):
                 result.try_set_terminal(
                     SubagentStatus.FAILED,
                     result=final_result,
@@ -2070,7 +2073,7 @@ class SubagentExecutor:
                 )
                 return
             stop_reason = self._consume_guard_stop_reason()
-            if follow_up_pending:
+            if unfinished:
                 stop_reason = stop_reason or "turn_capped"
             elif stop_reason in ("turn_capped", "time_capped"):
                 # The notice asked for an early report, but the tools delivered
@@ -2360,16 +2363,13 @@ class SubagentExecutor:
 
         except GraphRecursionError:
             direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
-            # An ambiguous batch is left to the capped handling below.
-            if direct_results is not None and _have_distinct_call_ids(direct_results):
-                # Direct-return tools that finish on the last turn end the run,
-                # but only after the last super-step the turn budget pays for.
-                # Nothing was cut off, unless a follow-up was accepted that the
-                # model never saw. It is either in the history already or still
-                # queued. Closing the gate keeps new ones from being accepted.
-                queued = self.input_gate is not None and self.input_gate.close()
-                unread = _ends_with_unread_follow_up((final_state or {}).get("messages", []))
-                settle_direct_results(direct_results, follow_up_pending=queued or unread)
+            if direct_results is not None:
+                # A last turn that ends with direct-return tools is one
+                # super-step longer than the budget, so this error alone does
+                # not mean that work was left. The marker tells whether the
+                # graph reached its end, or a follow-up or a middleware had
+                # asked for another model pass.
+                settle_direct_results(direct_results, unfinished=not (self._run_end_marker and self._run_end_marker.reached_end))
                 return result
 
             # ``recursion_limit`` on run_config is ``self.config.max_turns``

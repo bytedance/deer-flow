@@ -14,14 +14,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
+from deerflow.agents.middlewares import tool_error_handling_middleware as middleware_module
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+from deerflow.community.jina_ai import tools as jina_tools
+from deerflow.community.jina_ai.jina_client import JinaClient, JinaHTTPFailure
 from deerflow.config.app_config import AppConfig
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
@@ -435,6 +439,7 @@ async def test_a_direct_result_next_to_an_ordinary_tool_on_the_last_turn_is_stil
 
     result = await _run(executor_module, monkeypatch, model, max_turns=4, tools=[lookup, publish])
 
+    assert len(model.requests) == 4
     assert result.status == executor_module.SubagentStatus.FAILED
     assert result.stop_reason == "turn_capped"
 
@@ -469,7 +474,7 @@ async def test_a_follow_up_during_the_direct_tool_is_not_lost_silently(executor_
 @pytest.mark.asyncio
 async def test_a_follow_up_still_queued_at_the_turn_limit_is_not_lost_silently(executor_module, monkeypatch, tmp_path):
     # Every follow-up spends one step outside the turn budget, so the last one
-    # is never taken out of the gate.
+    # reaches the limit before the model reads it.
     gate = ChildInputGate()
     sent = []
 
@@ -489,7 +494,6 @@ async def test_a_follow_up_still_queued_at_the_turn_limit_is_not_lost_silently(e
     assert result.status == executor_module.SubagentStatus.COMPLETED
     assert result.result == f"fact-{len(sent)}"
     assert result.stop_reason == "turn_capped"
-    assert not gate.release("too late")
     assert await _claim_dependent(tmp_path, result) == []
 
 
@@ -511,7 +515,91 @@ async def test_a_failure_is_not_hidden_by_a_direct_result_with_the_same_call_id(
     result = await _run(executor_module, monkeypatch, SharedIds(items=1, requests=[]), max_turns=max_turns, tools=[publish, broken_publish])
 
     assert result.status == executor_module.SubagentStatus.FAILED
-    if max_turns > 1:
-        assert "publishing is offline" in result.error
-        assert "published: all" in result.error
+    assert "publishing is offline" in result.error
+    assert "published: all" in result.error
     assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.asyncio
+async def test_an_http_failure_of_a_direct_tool_is_a_failure(executor_module, monkeypatch, tmp_path, max_turns):
+    # The tool returns the failure as text, so ToolMessage.status stays "success".
+    async def unavailable(self, url, **kwargs):
+        return JinaHTTPFailure.with_status(503, "Jina API returned status 503")
+
+    monkeypatch.setattr(JinaClient, "crawl", unavailable)
+    monkeypatch.setattr(jina_tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda name: None))
+
+    class Fetch(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            call = {"name": "web_fetch", "args": {"url": "https://example.com"}, "id": "fetch"}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    direct_fetch = jina_tools.web_fetch_tool.model_copy(update={"return_direct": True})
+
+    result = await _run(executor_module, monkeypatch, Fetch(items=1, requests=[]), max_turns=max_turns, tools=[direct_fetch])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert "status 503" in result.error
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+class _AskForOneMorePass(AgentMiddleware):
+    def __init__(self):
+        super().__init__()
+        self.asked = False
+
+    @hook_config(can_jump_to=["model"])
+    async def aafter_agent(self, state, runtime):
+        if self.asked:
+            return None
+        self.asked = True
+        return {"jump_to": "model"}
+
+
+@pytest.mark.parametrize(("max_turns", "handled"), [(1, False), (3, True)])
+@pytest.mark.asyncio
+async def test_a_direct_result_is_capped_when_a_middleware_wanted_another_pass(executor_module, monkeypatch, tmp_path, max_turns, handled):
+    hook = _AskForOneMorePass()
+    build = middleware_module.build_subagent_runtime_middlewares
+    monkeypatch.setattr(middleware_module, "build_subagent_runtime_middlewares", lambda *args, **kwargs: [*build(*args, **kwargs), hook])
+    model = _ResearchModel(items=1, requests=[])
+    model_calls = 2 if handled else 1
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=max_turns, tools=[lookup.model_copy(update={"return_direct": True})])
+
+    assert hook.asked
+    assert len(model.requests) == model_calls
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    if handled:
+        assert result.result == "report: fact-1"
+        assert result.stop_reason is None
+    else:
+        assert result.result == "fact-1"
+        assert result.stop_reason == "turn_capped"
+        assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.asyncio
+async def test_a_finished_direct_result_is_complete_with_an_idle_after_agent_hook(executor_module, monkeypatch):
+    # The configured hook adds a node behind the tools but asks for nothing.
+    hook = _AskForOneMorePass()
+    hook.asked = True
+    build = middleware_module.build_subagent_runtime_middlewares
+    monkeypatch.setattr(middleware_module, "build_subagent_runtime_middlewares", lambda *args, **kwargs: [*build(*args, **kwargs), hook])
+
+    result = await _run(executor_module, monkeypatch, _ResearchModel(items=1, requests=[]), max_turns=1, tools=[lookup.model_copy(update={"return_direct": True})])
+
+    assert result.result == "fact-1"
+    assert result.stop_reason is None
+
+
+@pytest.mark.asyncio
+async def test_a_direct_result_on_the_last_turn_is_complete_with_delta_history(executor_module, monkeypatch):
+    # Delta history runs the graph with copies of the middlewares.
+    monkeypatch.setattr("deerflow.subagents.checkpoints.checkpoint_runtime", lambda: SimpleNamespace(mode="delta"))
+
+    result = await _run(executor_module, monkeypatch, _ResearchModel(items=1, requests=[]), max_turns=1, tools=[lookup.model_copy(update={"return_direct": True})])
+
+    assert result.result == "fact-1"
+    assert result.stop_reason is None
