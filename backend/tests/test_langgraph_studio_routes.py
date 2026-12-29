@@ -298,6 +298,65 @@ def studio_client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[httpx.Cl
         yield client
 
 
+_LEGACY_THREAD_ID = str(uuid4())
+_LEGACY_ASSISTANT_IDS = [str(uuid4()) for _ in range(4)]
+
+
+@pytest.fixture(scope="module")
+def upgraded_client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[httpx.Client]:
+    """Restart into the current auth shim over state written by the legacy one.
+
+    Both upgrade tests read disjoint rows of one store, so they share the restart.
+    """
+    runtime_dir = tmp_path_factory.mktemp("langgraph-studio-upgrade")
+    with _running_studio_server(
+        runtime_dir,
+        auth_source=_LEGACY_AUTH_SHIM,
+    ) as legacy_client:
+        response = legacy_client.post(
+            "/threads",
+            json={"thread_id": _LEGACY_THREAD_ID, "metadata": {"legacy": True}},
+        )
+        assert response.status_code == 200, response.text
+        assert "thread_incarnation" not in response.json()["metadata"]
+
+        for assistant_id in _LEGACY_ASSISTANT_IDS:
+            response = legacy_client.post(
+                "/assistants",
+                json={
+                    "assistant_id": assistant_id,
+                    "graph_id": "test_graph",
+                    "metadata": {
+                        "created_by": "system",
+                        "legacy": assistant_id,
+                    },
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["metadata"]["created_by"] == "system"
+
+            response = legacy_client.patch(
+                f"/assistants/{assistant_id}",
+                json={
+                    "metadata": {
+                        "created_by": "system",
+                        "legacy": assistant_id,
+                        "revision": 2,
+                    }
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["version"] == 2
+
+    assert (runtime_dir / ".langgraph_api" / ".langgraph_ops.pckl").is_file()
+
+    with _running_studio_server(
+        runtime_dir,
+        auth_source=_CURRENT_AUTH_SHIM,
+    ) as current_client:
+        yield current_client
+
+
 @pytest.mark.parametrize("requested_created_by", [None, "system"])
 def test_studio_create_then_get_and_search_assistant(
     studio_client: httpx.Client,
@@ -373,21 +432,19 @@ def test_studio_registered_graph_supplies_server_owned_mcp_incarnation(
         thread_id=thread_id,
         thread_incarnation=incarnation,
     )
-    assert (
-        _run_scope(
-            studio_client,
-            thread_id,
-            context={
-                "thread_incarnation": "attacker",
-                "__deerflow_thread_incarnation_metadata_guard": False,
-                "user_id": "attacker",
-                "thread_id": "attacker",
-                "run_id": "attacker",
-            },
-        )
-        == expected_scope
-    )
-    assert _run_scope(studio_client, thread_id) == expected_scope
+    contexts = [
+        {
+            "thread_incarnation": "attacker",
+            "__deerflow_thread_incarnation_metadata_guard": False,
+            "user_id": "attacker",
+            "thread_id": "attacker",
+            "run_id": "attacker",
+        },
+        None,
+    ]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        scopes = list(executor.map(lambda context: _run_scope(studio_client, thread_id, context=context), contexts))
+    assert scopes == [expected_scope, expected_scope]
 
     response = studio_client.patch(
         f"/threads/{thread_id}",
@@ -606,8 +663,8 @@ def test_studio_stateless_runs_get_distinct_mcp_scopes(
     first_run_id = str(uuid4())
     second_run_id = str(uuid4())
 
-    first_scope = _run_stateless_scope(studio_client, first_run_id)
-    second_scope = _run_stateless_scope(studio_client, second_run_id)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_scope, second_scope = executor.map(lambda run_id: _run_stateless_scope(studio_client, run_id), (first_run_id, second_run_id))
 
     assert first_scope != second_scope
     assert mcp_session_scope_key(
@@ -618,42 +675,27 @@ def test_studio_stateless_runs_get_distinct_mcp_scopes(
 
 
 def test_studio_legacy_thread_uses_explicit_legacy_scope_without_backfill(
-    tmp_path: Path,
+    upgraded_client: httpx.Client,
 ):
-    thread_id = str(uuid4())
-    with _running_studio_server(
-        tmp_path,
-        auth_source=_LEGACY_AUTH_SHIM,
-    ) as legacy_client:
-        response = legacy_client.post(
-            "/threads",
-            json={"thread_id": thread_id, "metadata": {"legacy": True}},
-        )
-        assert response.status_code == 200, response.text
-        assert "thread_incarnation" not in response.json()["metadata"]
-
-    with _running_studio_server(
-        tmp_path,
-        auth_source=_CURRENT_AUTH_SHIM,
-    ) as current_client:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            scopes = list(
-                executor.map(
-                    lambda _index: _run_scope(current_client, thread_id),
-                    range(2),
-                )
+    thread_id = _LEGACY_THREAD_ID
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        scopes = list(
+            executor.map(
+                lambda _index: _run_scope(upgraded_client, thread_id),
+                range(2),
             )
-        assert len(set(scopes)) == 1
-        scope = scopes[0]
-        response = current_client.get(f"/threads/{thread_id}")
-        assert response.status_code == 200, response.text
-        assert "thread_incarnation" not in response.json()["metadata"]
-        assert scope == mcp_session_scope_key(
-            user_id="langgraph-studio-user",
-            thread_id=thread_id,
-            thread_incarnation=None,
         )
-        assert _run_scope(current_client, thread_id) == scope
+    assert len(set(scopes)) == 1
+    scope = scopes[0]
+    response = upgraded_client.get(f"/threads/{thread_id}")
+    assert response.status_code == 200, response.text
+    assert "thread_incarnation" not in response.json()["metadata"]
+    assert scope == mcp_session_scope_key(
+        user_id="langgraph-studio-user",
+        thread_id=thread_id,
+        thread_incarnation=None,
+    )
+    assert _run_scope(upgraded_client, thread_id) == scope
 
 
 def test_studio_update_cannot_forge_system_provenance(
@@ -734,78 +776,38 @@ def test_non_studio_auth_disabled_principal_can_select_older_and_newer_versions(
 
 
 def test_persisted_legacy_assistants_survive_cross_version_restart(
-    tmp_path: Path,
+    upgraded_client: httpx.Client,
 ):
     """Old forged rows are repaired before the locked runtime can purge them."""
-    assistant_ids = [str(uuid4()) for _ in range(4)]
+    for assistant_id in _LEGACY_ASSISTANT_IDS:
+        response = upgraded_client.get(f"/assistants/{assistant_id}")
+        assert response.status_code == 200, response.text
+        assert response.json()["metadata"] == {
+            "created_by": "user",
+            "legacy": assistant_id,
+            "revision": 2,
+            "user_id": "langgraph-studio-user",
+        }
 
-    with _running_studio_server(
-        tmp_path,
-        auth_source=_LEGACY_AUTH_SHIM,
-    ) as legacy_client:
-        for assistant_id in assistant_ids:
-            response = legacy_client.post(
-                "/assistants",
-                json={
-                    "assistant_id": assistant_id,
-                    "graph_id": "test_graph",
-                    "metadata": {
-                        "created_by": "system",
-                        "legacy": assistant_id,
-                    },
-                },
-            )
-            assert response.status_code == 200, response.text
-            assert response.json()["metadata"]["created_by"] == "system"
+        response = upgraded_client.post(
+            f"/assistants/{assistant_id}/versions",
+            json={"limit": 10},
+        )
+        assert response.status_code == 200, response.text
+        versions = response.json()
+        assert {item["version"] for item in versions} == {1, 2}
+        assert all(item["metadata"]["created_by"] == "user" for item in versions)
 
-            response = legacy_client.patch(
-                f"/assistants/{assistant_id}",
-                json={
-                    "metadata": {
-                        "created_by": "system",
-                        "legacy": assistant_id,
-                        "revision": 2,
-                    }
-                },
-            )
-            assert response.status_code == 200, response.text
-            assert response.json()["version"] == 2
+        response = upgraded_client.post(
+            f"/assistants/{assistant_id}/latest",
+            json={"version": 1},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["metadata"]["created_by"] == "user"
 
-    assert (tmp_path / ".langgraph_api" / ".langgraph_ops.pckl").is_file()
-
-    with _running_studio_server(
-        tmp_path,
-        auth_source=_CURRENT_AUTH_SHIM,
-    ) as repaired_client:
-        for assistant_id in assistant_ids:
-            response = repaired_client.get(f"/assistants/{assistant_id}")
-            assert response.status_code == 200, response.text
-            assert response.json()["metadata"] == {
-                "created_by": "user",
-                "legacy": assistant_id,
-                "revision": 2,
-                "user_id": "langgraph-studio-user",
-            }
-
-            response = repaired_client.post(
-                f"/assistants/{assistant_id}/versions",
-                json={"limit": 10},
-            )
-            assert response.status_code == 200, response.text
-            versions = response.json()
-            assert {item["version"] for item in versions} == {1, 2}
-            assert all(item["metadata"]["created_by"] == "user" for item in versions)
-
-            response = repaired_client.post(
-                f"/assistants/{assistant_id}/latest",
-                json={"version": 1},
-            )
-            assert response.status_code == 200, response.text
-            assert response.json()["metadata"]["created_by"] == "user"
-
-            response = repaired_client.post(
-                f"/assistants/{assistant_id}/latest",
-                json={"version": 2},
-            )
-            assert response.status_code == 200, response.text
-            assert response.json()["metadata"]["created_by"] == "user"
+        response = upgraded_client.post(
+            f"/assistants/{assistant_id}/latest",
+            json={"version": 2},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["metadata"]["created_by"] == "user"

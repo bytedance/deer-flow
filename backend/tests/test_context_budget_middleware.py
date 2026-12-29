@@ -13,6 +13,7 @@ from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.context_window import trim_messages_for_overflow
+from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.subagents.final_turn import FINAL_TURN_NOTICE, FinalTurnMiddleware
 
 
@@ -984,3 +985,21 @@ def test_overflow_retry_drops_the_final_turn_notice_before_the_evidence(detail: 
     assert trimmed == evidence
     # The retry applies the target as its budget and must reach the same request.
     assert _final_turn_request(evidence, target) == evidence
+
+
+@pytest.mark.parametrize("opening", [[HumanMessage(content="s" * 200, name="durable_context_data", additional_kwargs={"hide_from_ui": True})], []], ids=["request-compacted", "no-human-message"])
+def test_subagent_limit_notice_does_not_displace_the_collected_results(opening: list) -> None:
+    messages = [*opening, *_tool_pair(size=400), AIMessage(content="[SUBAGENT LIMIT REACHED]")]
+    limit = SubagentLimitMiddleware()
+    runtime = SimpleNamespace(context={"run_id": "run"})
+    dropped = AIMessage(content="", tool_calls=[{"id": "call-2", "name": "task", "args": {}}])
+    delegations = [{"id": str(index), "run_id": "run"} for index in range(limit.max_total)]
+    limit.after_model({"messages": [dropped], "delegations": delegations}, runtime)
+    budget = ContextBudgetMiddleware(count_tokens_approximately(messages) + 20 + 1024, output_reserve_tokens=1024)
+    delivered: list = []
+    request = ModelRequest(model=None, messages=messages, state={"messages": messages}, runtime=runtime)
+
+    limit.wrap_model_call(request, lambda inner: budget.wrap_model_call(inner, lambda final: delivered.extend(final.messages)))
+
+    assert delivered[:-1] == messages
+    assert delivered[-1].name == "subagent_limit_notice"

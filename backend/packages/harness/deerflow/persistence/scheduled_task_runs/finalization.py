@@ -11,8 +11,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, advance_schedule, can_project, finish_schedule, once_run_still_scheduled, pause_unschedulable
+from deerflow.scheduler.schedules import should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -44,13 +44,6 @@ AUTO_PAUSE_LAST_ERROR = "paused after 3 unmet scheduled goal runs"
 
 def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def cron_cursor_already_advanced(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRow) -> bool:
-    """A scheduled cron was due by admission. A later cursor belongs to a subsequent run."""
-    # Queue expiry can advance the cursor before a late launch is recorded.
-    # Compare with admission time, since the gateway clock can lag behind it.
-    return task.schedule_type == "cron" and occurrence.trigger == "scheduled" and task.next_run_at is not None and utc(task.next_run_at) > utc(occurrence.scheduled_for)
 
 
 # Goal-check failures: the host could not judge the run, so it neither counts
@@ -172,8 +165,8 @@ async def finalize_occurrence(
         task.last_thread_id = occurrence.thread_id
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence; only scheduled runs and once-task boundary logic advance it.
-        if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger) and not cron_cursor_already_advanced(task, occurrence):
-            task.next_run_at, schedule_error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=launched_at, consumed_at=task.next_run_at)
+        if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
+            schedule_error = await advance_schedule(task, occurrence, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         if task.schedule_type != "once" and task.status == "running":
@@ -194,7 +187,7 @@ async def finalize_occurrence(
                 events += ("task_finished",)
     elif await end_condition_reached(session, task, now=finished_at):
         task.status = "completed"
-        task.next_run_at = None
+        finish_schedule(task)
         if previous_status in LIVE_TASK_STATUSES:
             events += ("task_finished",)
     elif occurrence.stop_requested_run_id is not None and occurrence.stop_requested_run_id == run_id:
@@ -239,7 +232,7 @@ async def finish_task_at_end_condition(
 
     previous_status = task.status
     task.status = "completed"
-    task.next_run_at = None
+    finish_schedule(task)
     task.lease_owner = None
     task.lease_expires_at = None
     task.updated_at = now

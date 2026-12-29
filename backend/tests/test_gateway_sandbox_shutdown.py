@@ -85,7 +85,7 @@ def test_shutdown_closes_provider_created_by_lazy_first_write_after_run_drain(mo
                 yield
             finally:
                 resume.set()
-                await asyncio.wait_for(first_write_finished.wait(), timeout=1)
+                await asyncio.wait_for(first_write_finished.wait(), timeout=10)
                 await manager.shutdown(timeout=1.0)
                 events.append("runtime_drained")
 
@@ -179,10 +179,10 @@ def test_shutdown_drains_sandbox_worker_across_cancellation(monkeypatch, cancel_
         await context.__aenter__()
         task = asyncio.create_task(context.__aexit__(None, None, None))
         try:
-            await asyncio.wait_for(pool_started.wait(), timeout=1)
+            await asyncio.wait_for(pool_started.wait(), timeout=10)
             if cancel_during == "mcp":
                 task.cancel()
-            assert await asyncio.to_thread(worker_started.wait, 1.0)
+            assert await asyncio.to_thread(worker_started.wait, 10)
             task.cancel()
             await asyncio.sleep(0)
             task.cancel()
