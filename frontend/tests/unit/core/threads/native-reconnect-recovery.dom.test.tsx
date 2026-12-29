@@ -554,6 +554,7 @@ function mockGateway() {
     failures: 0,
     down: false,
     stateFailures: 0,
+    stateStatus: 503,
     readRun: () => Promise.resolve(Response.json(run())),
     fail: (): Response => {
       throw new TypeError("Failed to fetch");
@@ -628,7 +629,7 @@ function mockGateway() {
     if (pathname.endsWith("/state")) {
       if (gateway.stateFailures > 0) {
         gateway.stateFailures -= 1;
-        return new Response("", { status: 503 });
+        return new Response("", { status: gateway.stateStatus });
       }
       return Response.json({ values: { messages: gateway.saved } });
     }
@@ -833,6 +834,34 @@ test.each(["data: ", "{}]", "\nid: ", "\nid: 2", "\nid: 2-0\n"])(
 );
 
 describe.each(["sent", "reopened"])("a %s question", (opened) => {
+  test.each([401, 404])("stops once when it gets a %d", async (status) => {
+    const gateway = mockGateway();
+    if (opened === "reopened") {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") await send(result, "Count");
+    const refuse = () => new Response("", { status });
+    const { readRun } = gateway;
+    gateway.fail = refuse;
+    gateway.failures = 1;
+    gateway.readRun = async () => {
+      gateway.readRun = readRun;
+      return refuse();
+    };
+    gateway.stateStatus = status;
+    gateway.stateFailures = 1;
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "1"]);
+    expect(gateway.requests.slice(1)).toEqual(["1-0"]);
+    expect(toastMockState.error).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+    unmount();
+  });
+
   test.each([
     ["409", "success", 0],
     ["409", "running", 0],

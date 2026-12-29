@@ -462,7 +462,7 @@ async function loadSavedReply(
     };
   } catch (error) {
     if (isDisconnectError(error)) return undefined;
-    throw new StreamDisconnectedError(error);
+    return { finished: false, error };
   }
 }
 
@@ -521,7 +521,7 @@ async function* recoverStreamReplayGaps({
         !threadId ||
         !runId ||
         !lastEventId ||
-        // A gap has just loaded the saved reply.
+        // A gap has just loaded the saved state.
         (!disconnectError && isInactiveRunStreamError(error))
       ) {
         throw error;
@@ -545,7 +545,7 @@ async function* recoverStreamReplayGaps({
           // The SDK would join a run it remembers from the start.
           clearReconnectRun(threadId, runId);
           // Drop the unfinished part, or it would hide the saved reply.
-          yield { event: "values", data: saved.values };
+          if (saved.values) yield { event: "values", data: saved.values };
           if (saved.finished) return;
           throw new StreamDisconnectedError(saved.error ?? disconnectError);
         }
