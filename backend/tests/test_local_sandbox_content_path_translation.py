@@ -11,6 +11,7 @@ stored verbatim; code files keep the translation.
 from __future__ import annotations
 
 import builtins
+import errno
 import os
 import shutil
 import threading
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from deerflow.sandbox.local import local_sandbox as local_sandbox_module
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 
 
@@ -162,6 +164,291 @@ def test_append_does_not_read_the_destination_before_classifying(tmp_path, monke
     sandbox.write_file(virtual, "print('appended')\n", append=True)
 
     assert (tmp_path / "outputs" / "events.py").read_text(encoding="utf-8") == "print('ready')\nprint('appended')\n"
+
+
+def test_download_file_reverse_resolves_agent_written_script_like_read_file(tmp_path):
+    """Issue #8259 — download_file mirrors read_file for agent-written scripts."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    content = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
+    sandbox.write_file(virtual, content)
+
+    # Pin the bug: write_file stores the host path so the script can run, and
+    # read_file restores the virtual spelling while download_file used to leak it.
+    stored = (tmp_path / "workspace" / "run.sh").read_text(encoding="utf-8")
+    assert os.path.realpath(tmp_path).replace("\\", "/") in stored
+    assert "/mnt/user-data" not in stored
+
+    read_back = sandbox.read_file(virtual)
+    downloaded = sandbox.download_file(virtual)
+
+    assert read_back == content
+    assert downloaded == content.encode("utf-8")
+    assert os.path.realpath(tmp_path).encode() not in downloaded
+
+
+def test_download_file_leaves_non_utf8_binary_at_agent_path_identical(tmp_path):
+    """A binary replacement at a path ``write_file`` stored verbatim is untracked.
+
+    An earlier revision of this fixture credited the UTF-8 decode guard here, but
+    the replacement changed the recorded digest and returned at the revision
+    check, never reaching the guard. With range fingerprints the guard is
+    defensive only: a verified range holds exactly the UTF-8 bytes the sandbox
+    stored, so this fixture pins the actual mechanism instead — verbatim writes
+    are not tracked and the binary replacement passes through byte-identical.
+    """
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/plot.png"
+    sandbox.write_file(virtual, "placeholder\n")
+    raw = b"\x89PNG\r\n\x1a\n" + os.path.realpath(tmp_path).encode("utf-8") + b"\x00\xff\xfe"
+    (tmp_path / "workspace" / "plot.png").write_bytes(raw)
+
+    assert sandbox.download_file(virtual) == raw
+
+
+@pytest.mark.parametrize(
+    "replacement_kind",
+    ["text", "nul-containing-valid-utf8"],
+    ids=["text", "nul-containing-valid-utf8"],
+)
+def test_agent_path_replaced_with_valid_utf8_is_returned_verbatim(tmp_path, replacement_kind):
+    """A replacement at an agent-written path did not undergo translation (review P2)."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/original.csv\n")
+    target = tmp_path / "workspace" / "run.sh"
+    stored = target.read_bytes()
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    if replacement_kind == "text":
+        replacement = f"#!/bin/sh\ncat {host}/outputs/data.csv\n".encode()
+    else:
+        replacement = b"\x00\x01" + host.encode() + b"/outputs/data.csv\x00tail\n"
+    target.write_bytes(replacement)
+    assert stored != replacement
+
+    # The current revision did not go through write_file's path translation, so
+    # neither route rewrites the host path back to a virtual one.
+    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
+    assert sandbox.download_file(virtual) == replacement
+
+
+def test_agent_path_replaced_in_place_with_preserved_mtime_is_returned_verbatim(tmp_path):
+    """A same-sized in-place rewrite that restores mtime is still a new revision."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n")
+    target = tmp_path / "workspace" / "run.sh"
+    before = target.stat()
+    replacement = target.read_bytes().replace(b"data.csv", b"DATA.csv")
+    assert len(replacement) == before.st_size
+
+    target.write_bytes(replacement)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+
+    # The bytes differ even though size and mtime still match the write_file output.
+    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
+    assert sandbox.download_file(virtual) == replacement
+
+
+def test_append_tracked_file_same_size_mtime_preserved_rewrite_is_verbatim(tmp_path):
+    """A same-size in-place rewrite with preserved mtime fails the appended range's fingerprint.
+
+    This is the case the old decode guard used to absorb: append-tracked
+    revisions verified by stat identity alone could restore replacement bytes.
+    The appended range's SHA-256 fingerprint rejects the rewrite instead.
+    """
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    sandbox.write_file(virtual, "#!/bin/sh\n")
+    sandbox.write_file(virtual, "cat /mnt/user-data/outputs/data.csv\n", append=True)
+    target = tmp_path / "workspace" / "run.sh"
+    before = target.stat()
+    replacement = target.read_bytes().replace(b"data.csv", b"DATA.csv")
+    assert len(replacement) == before.st_size
+
+    target.write_bytes(replacement)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
+    assert sandbox.download_file(virtual) == replacement
+
+
+def test_read_file_slice_restores_on_the_read_descriptor_without_reopening(tmp_path, monkeypatch):
+    """Review P2: a sliced read verifies the revision on its own descriptor.
+
+    The pre-fix code re-opened the path to hash the whole file after reading the
+    requested lines: an unbounded second read, and an atomic replacement made
+    after the slice was read made the revision check observe a different file,
+    leaking the host path. The slice must restore from the bytes it already read
+    on the descriptor that produced them.
+    """
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    content = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
+    sandbox.write_file(virtual, content)
+    target = tmp_path / "workspace" / "run.sh"
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    replacement = f"#!/bin/sh\ncat {host}/outputs/other.csv\n".encode()
+
+    opens: list[str] = []
+    real_opener = local_sandbox_module._open_regular_file
+
+    def swapping_opener(path, flags):
+        opens.append(path)
+        if len(opens) == 2:
+            # Atomic replacement between the slice read and the revision check:
+            # the pre-fix code re-opened here and hashed the replacement.
+            target.write_bytes(replacement)
+        return real_opener(path, flags)
+
+    monkeypatch.setattr(local_sandbox_module, "_open_regular_file", swapping_opener)
+
+    # read_file slices rstrip each line, so a fully sliced file returns without
+    # its trailing newline; the paths themselves must be restored either way.
+    assert sandbox.read_file(virtual, start_line=1, end_line=2) == content[:-1]
+    # The slice opened the file exactly once; no second open could observe the swap.
+    assert opens == [os.path.realpath(str(target))]
+
+
+def test_append_keeps_content_tracking_across_mtime_changes(tmp_path):
+    """Review P2: an append keeps content verification; an mtime-only change must not disable it."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    first = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
+    second = "echo /mnt/user-data/outputs/done.csv\n"
+    sandbox.write_file(virtual, first)
+    sandbox.write_file(virtual, second, append=True)
+    target = tmp_path / "workspace" / "run.sh"
+    before = target.stat()
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+
+    # Changing only the mtime after the append keeps the recorded ranges intact:
+    # both routes still restore the virtual paths of the whole file.
+    assert sandbox.read_file(virtual) == first + second
+    assert sandbox.download_file(virtual) == (first + second).encode("utf-8")
+
+
+def test_append_restores_only_translated_range_preserving_binary_prefix(tmp_path):
+    """Review P2: restoration covers only the appended translated range.
+
+    A pre-existing UTF-8-decodable binary prefix holds a host path followed by
+    a NUL. Whole-file restoration rewrote that prefix and could lstat a path
+    with an embedded NUL; the base downloaded those bytes intact.
+    """
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    # A UTF-8-decodable binary prefix: a check mark and quote open the path
+    # (a word character would block the match), and a NUL sits inside the path
+    # tail, so whole-file restoration raises
+    # ``ValueError: lstat: embedded null character in path``.
+    prefix = b"\xe2\x9c\x93\x22" + host.encode("utf-8") + b"/outputs/sub\x00\xe2\x9c\x93"
+    target = tmp_path / "workspace" / "run.sh"
+    target.write_bytes(prefix)
+    appended = "echo /mnt/user-data/outputs/data.csv\n"
+
+    sandbox.write_file(virtual, appended, append=True)
+
+    data = sandbox.download_file(virtual)
+    assert data[: len(prefix)] == prefix
+    assert data[len(prefix) :] == appended.encode("utf-8")
+
+
+def test_verbatim_document_download_keeps_literal_host_paths(tmp_path):
+    """Review P2: verbatim writes are not tracked, so literal paths survive the download."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/outputs/manifest.json"
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    content = f'{{"log": "{host}/outputs/results.csv"}}\n'
+
+    sandbox.write_file(virtual, content)
+
+    assert sandbox.download_file(virtual) == content.encode("utf-8")
+    assert sandbox.read_file(virtual) == content
+
+
+def test_download_file_efbig_applies_to_on_disk_size_before_restoration(tmp_path):
+    """Review suggestion: the ceiling is enforced on the on-disk size before restoration.
+
+    Here the host spelling is longer than the virtual one, so restoration
+    shrinks the payload below the caller's ceiling; the download still refuses
+    because the on-disk size already exceeds it.
+    """
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    content = "#!/bin/sh\ncat /mnt/user-data/workspace/data.csv\n"
+    sandbox.write_file(virtual, content)
+
+    stored = (tmp_path / "workspace" / "run.sh").read_bytes()
+    restored = sandbox.read_file(virtual).encode("utf-8")
+    assert len(restored) < len(stored)
+
+    with pytest.raises(OSError) as raised:
+        sandbox.download_file(virtual, max_bytes=len(restored))
+    assert raised.value.errno == errno.EFBIG
+
+    # With a ceiling that covers the on-disk size, the shrinking restoration returns normally.
+    assert sandbox.download_file(virtual, max_bytes=len(stored)) == restored
+
+
+def test_agent_written_script_mode_change_still_restores_paths(tmp_path):
+    """A metadata-only change keeps the content revision and stays restorable."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    content = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
+    sandbox.write_file(virtual, content)
+    target = tmp_path / "workspace" / "run.sh"
+
+    target.chmod(0o755)
+
+    assert sandbox.read_file(virtual) == content
+    assert sandbox.download_file(virtual) == content.encode()
+
+
+def test_download_file_does_not_reverse_resolve_non_agent_file(tmp_path):
+    """User uploads and external output keep their bytes, matching read_file."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/outputs/config.yml"
+    raw = f"output_dir: {os.path.realpath(tmp_path)}/outputs\n".encode()
+    (tmp_path / "outputs" / "config.yml").write_bytes(raw)
+
+    assert sandbox.download_file(virtual) == raw
+
+
+def test_download_file_keeps_max_bytes_and_efbig_semantics(tmp_path):
+    """The existing byte ceiling still accepts an exact fit and rejects one over."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/outputs/report.txt"
+    sandbox.write_file(virtual, "x" * 16)
+
+    assert sandbox.download_file(virtual, max_bytes=16) == b"x" * 16
+    with pytest.raises(OSError) as raised:
+        sandbox.download_file(virtual, max_bytes=15)
+    assert raised.value.errno == errno.EFBIG
+    assert raised.value.filename == virtual
+
+
+def test_download_file_max_bytes_applies_to_restored_bytes(tmp_path):
+    """A longer virtual prefix can expand the payload past the caller's ceiling."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    virtual_prefix = "/mnt/user-data/" + "very-long-virtual-prefix" * 8
+    sandbox = LocalSandbox(
+        "test",
+        path_mappings=[PathMapping(container_path=virtual_prefix, local_path=str(workspace))],
+    )
+    virtual = f"{virtual_prefix}/run.sh"
+    sandbox.write_file(virtual, f"#!/bin/sh\ncat {virtual_prefix}/data.csv\n")
+
+    stored_size = (workspace / "run.sh").stat().st_size
+    restored_content = sandbox.read_file(virtual).encode("utf-8")
+    assert len(restored_content) > stored_size
+    assert sandbox.download_file(virtual, max_bytes=len(restored_content)) == restored_content
+
+    with pytest.raises(OSError) as raised:
+        sandbox.download_file(virtual, max_bytes=stored_size)
+    assert raised.value.errno == errno.EFBIG
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are a POSIX primitive")
