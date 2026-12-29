@@ -191,7 +191,9 @@ HTTP 422, while `facts: []` explicitly clears the selected fact bucket.
 A concurrent write during import still returns HTTP 409 so the caller can reload
 and retry.
 
-Legacy facts in `memory.json` migrate automatically into the reserved `__default__` Markdown bucket on the user's first normal memory read. Operators who prefer to audit or complete the migration before serving traffic can run the optional idempotent CLI from `backend/`:
+DeerMem migrates legacy facts in the user's `memory.json` into the reserved `__default__` Markdown bucket before migrating an individual agent's facts. This also applies when the first request after an upgrade edits or deletes a single fact, even if the requested ID is missing.
+
+Operators can audit or complete the migration before serving traffic with the optional idempotent CLI from `backend/`.
 
 ```bash
 PYTHONPATH=. python scripts/migrate_memory_markdown.py --all-users --dry-run

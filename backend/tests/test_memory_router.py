@@ -690,6 +690,11 @@ def test_settings_fact_crud_without_agent_name_uses_default_agent(tmp_path) -> N
         patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
         TestClient(app) as client,
     ):
+        # A metadata-only edit looks up one fact before any full memory read.
+        edited = client.patch("/api/memory/facts/fact_legacy", json={"confidence": 0.7})
+        assert edited.status_code == 200
+        assert edited.json()["facts"][0]["confidence"] == 0.7
+
         fetched = client.get("/api/memory")
         assert fetched.status_code == 200
         assert [fact["content"] for fact in fetched.json()["facts"]] == ["Legacy global fact"]
