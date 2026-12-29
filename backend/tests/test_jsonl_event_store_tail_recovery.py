@@ -122,6 +122,14 @@ async def test_batch_stat_failure_preserves_original_file(tmp_path, monkeypatch,
             raise OSError("cannot stat the run file")
         return stat(target, *args, **kwargs)
 
+    def exists(self):
+        # Windows' native os.path.exists bypasses the patched os.stat.
+        try:
+            self.stat()
+        except OSError:
+            return False
+        return True
+
     def fail_after_append(path, records):
         nonlocal fail_stat
         append(path, records)
@@ -131,7 +139,7 @@ async def test_batch_stat_failure_preserves_original_file(tmp_path, monkeypatch,
     with monkeypatch.context() as patch:
         patch.setattr(os, "stat", unavailable_stat)
         # Match Python 3.14, where Path.exists() returns False for any OS error.
-        patch.setattr(Path, "exists", os.path.exists)
+        patch.setattr(Path, "exists", exists)
         patch.setattr(store, "_append_records", fail_after_append)
         with pytest.raises(RunEventStoreNotCommittedError, match="cannot stat" if existing_file else "append failed"):
             await store.put_batch([_event()])

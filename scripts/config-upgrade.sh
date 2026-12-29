@@ -8,6 +8,10 @@
 
 set -e
 
+# Bash reads the resolver's path from a pipe. Native Windows Python otherwise
+# uses the local code page for redirected output, corrupting non-ASCII paths.
+export PYTHONIOENCODING=utf-8
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EXAMPLE="$REPO_ROOT/config.example.yaml"
 

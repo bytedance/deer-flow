@@ -131,7 +131,7 @@ def _run_deploy_build(
         cwd=worktree,
         env=env,
         check=check,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
     )
     observed = {}
@@ -301,7 +301,7 @@ def _renders_stub_project(command: list[str]) -> bool:
             [*command, "-f", "-", "config"],
             input="services:\n  probe:\n    image: scratch\n",
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=60,
             check=False,
         )
@@ -338,7 +338,7 @@ def _resolved_by(real_docker: str, dotenv: Path, key: str) -> str:
         [real_docker, "compose", "--env-file", str(dotenv), "-f", "-", "config"],
         input=f"services:\n  probe:\n    image: scratch\n    environment:\n      DEER_FLOW_PROBE_VALUE: ${{{key}}}\n",
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
     ).stdout
     return re.search(r"^\s*DEER_FLOW_PROBE_VALUE: (.*)$", rendered, re.M).group(1)

@@ -102,6 +102,11 @@ def test_smoke_check_only_signs_in_to_existing_accounts(tmp_path, auth_status, l
     scratch.mkdir()
     env = {key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "ENV", "SMOKE_TEST_EMAIL", "SMOKE_TEST_PASSWORD"}}
     env.update(BASE_URL="http://fixture.invalid", DOC_PATH="/en/docs", TMPDIR=f"./{scratch.name}", FAKE_AUTH_STATUS=auth_status, FAKE_LOGIN_STATUS=login_status)
+    if os.name == "nt":
+        # DOC_PATH is a URL suffix, not a filesystem path for Git Bash to convert.
+        exclusions = env.get("MSYS2_ENV_CONV_EXCL", "").split(";")
+        if "*" not in exclusions and "DOC_PATH=" not in exclusions:
+            env["MSYS2_ENV_CONV_EXCL"] = ";".join(filter(None, [*exclusions, "DOC_PATH="]))
     if credentials:
         env.update(SMOKE_TEST_EMAIL="tester@example.invalid", SMOKE_TEST_PASSWORD="fixture only: q+%")
     result = subprocess.run([bash, "-c", _PRELUDE, "smoke-check-test", bash], cwd=tmp_path, env=env, capture_output=True, encoding="utf-8", check=False, timeout=20)
