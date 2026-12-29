@@ -930,6 +930,10 @@ Once DingTalk responds, a client cleanup error cannot change the result.
 If the robot accepts a message but its acknowledgement is lost, the outbox
 may send the message again when it retries.
 
+Gateway workers recheck the delivery time before claiming a notice.
+During a rolling upgrade, older workers can still retry a notice early.
+Parking a notice preserves its retry budget.
+
 When shutdown cancels a notification batch, the worker tries to return
 unstarted notices to the queue for the next poll without using a retry.
 The interrupted notice may already have reached the recipient. It stays

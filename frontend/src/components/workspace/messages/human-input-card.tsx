@@ -741,6 +741,38 @@ export function ToolApprovalCard({
       ),
     );
 
+  if (request.legacyToolCallIds) {
+    return (
+      <section
+        aria-labelledby={titleId}
+        className="border-border bg-card/70 text-card-foreground space-y-3 rounded-lg border p-4 shadow-xs"
+        data-testid="tool-approval-card"
+      >
+        <h2 id={titleId} className="text-sm font-medium">
+          {copy.title}
+        </h2>
+        <p className="text-muted-foreground text-sm">{copy.legacyRecovery}</p>
+        <ul className="list-inside list-disc text-sm">
+          {request.actions.map((action) => (
+            <li key={action.tool_call_id}>{action.tool_name}</li>
+          ))}
+        </ul>
+        {error ? (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
+        ) : null}
+        <Button
+          disabled={isDisabled}
+          onClick={() => void submitAll("reject")}
+          type="button"
+          variant="outline"
+        >
+          {copy.rejectAll}
+        </Button>
+      </section>
+    );
+  }
   return (
     <section
       aria-labelledby={titleId}

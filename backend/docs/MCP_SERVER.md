@@ -586,6 +586,19 @@ the task alive and recognize its ID after DeerFlow reconnects. Status and cancel
 must therefore persist its own tasks; multi-instance deployments should
 normally use an independently running HTTP/SSE service.
 
+For deployment servers, DeerFlow saves a destination fingerprint with each
+task. HTTP and SSE use the transport and exact URL. Stdio uses the configured
+command, arguments, working directory and environment, before adding the
+thread workspace. Changing an HTTP credential or a timeout alone preserves
+the binding. Keep the same remote task namespace behind that destination.
+DeerFlow cannot detect a different backend or tenant behind an unchanged URL.
+
+If the destination changes or cannot be verified, polling and cancellation
+mark the local task as failed without contacting the replacement. The original
+remote job may still be running. Before upgrading, finish or cancel outstanding
+deployment tasks created without a destination fingerprint. Personal server
+names and agent credential references already bind their destinations.
+
 A task-enabled server that fails or times out during tool discovery is skipped
 like any other MCP server: its submit tool is absent, other servers keep their
 tools, and the server returns on the next MCP tool reload. After the server
