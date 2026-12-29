@@ -350,7 +350,7 @@ def _assemble_from_features(
                             agent_name=name,
                             memory_config=memory_cfg,
                             pii_redaction_config=pii_redaction_config,
-                            extensions=bound_extensions,
+                            **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                         )
                     )
             else:
@@ -363,7 +363,7 @@ def _assemble_from_features(
                         agent_name=name,
                         memory_config=memory_cfg,
                         pii_redaction_config=pii_redaction_config,
-                        extensions=bound_extensions,
+                        **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                     )
                 )
 

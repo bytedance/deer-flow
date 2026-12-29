@@ -562,9 +562,10 @@ def build_middlewares(
         List of middleware instances.
     """
     resolved_app_config = app_config or get_app_config()
-    from deerflow.extensions import get_agent_build_extensions, resolve_run_extensions
+    from deerflow.extensions import get_bound_agent_build_extensions, get_loaded_extensions, resolve_run_extensions
 
-    resolved_extensions = extensions if extensions is not None else (resolve_run_extensions((config or {}).get("context")) or get_agent_build_extensions())
+    bound_extensions = extensions if extensions is not None else (resolve_run_extensions((config or {}).get("context")) or get_bound_agent_build_extensions())
+    resolved_extensions = bound_extensions if bound_extensions is not None else get_loaded_extensions()
     runtime_middleware_kwargs = {
         "app_config": resolved_app_config,
         "lazy_init": True,
@@ -606,7 +607,7 @@ def build_middlewares(
             agent_name=agent_name,
             app_config=resolved_app_config,
             memory_enabled=memory_enabled,
-            extensions=resolved_extensions,
+            **({"extensions": bound_extensions} if bound_extensions is not None else {}),
         )
     )
 
@@ -696,7 +697,7 @@ def build_middlewares(
                         agent_name=agent_name,
                         memory_config=resolved_app_config.memory,
                         pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
-                        extensions=resolved_extensions,
+                        **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                     )
                 )
         else:
@@ -707,7 +708,7 @@ def build_middlewares(
                     agent_name=agent_name,
                     memory_config=resolved_app_config.memory,
                     pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
-                    extensions=resolved_extensions,
+                    **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                 )
             )
 
@@ -1455,10 +1456,11 @@ def _assemble_lead_agent(
         if memory_enabled and should_use_memory_tools(resolved_app_config.memory):
             from deerflow.extensions import get_bound_agent_build_extensions, resolve_run_extensions
 
-            _append_memory_tools_without_name_conflicts(
-                authorization_candidates,
-                extensions=resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions(),
-            )
+            memory_tool_extensions = resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions()
+            if memory_tool_extensions is not None:
+                _append_memory_tools_without_name_conflicts(authorization_candidates, extensions=memory_tool_extensions)
+            else:
+                _append_memory_tools_without_name_conflicts(authorization_candidates)
         _append_project_document_tools_if_pinned(authorization_candidates, cfg)
         append_task_continuity_tools(authorization_candidates, resolved_app_config)
         configured_tool_ids = {id(tool) for tool in configured_tools}
@@ -1643,10 +1645,11 @@ def _assemble_lead_agent(
     if memory_enabled and should_use_memory_tools(resolved_app_config.memory):
         from deerflow.extensions import get_bound_agent_build_extensions, resolve_run_extensions
 
-        _append_memory_tools_without_name_conflicts(
-            authorization_candidates,
-            extensions=resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions(),
-        )
+        memory_tool_extensions = resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions()
+        if memory_tool_extensions is not None:
+            _append_memory_tools_without_name_conflicts(authorization_candidates, extensions=memory_tool_extensions)
+        else:
+            _append_memory_tools_without_name_conflicts(authorization_candidates)
     _append_project_document_tools_if_pinned(authorization_candidates, cfg)
     append_task_continuity_tools(authorization_candidates, resolved_app_config)
     configured_tool_ids = {id(tool) for tool in configured_tools}
