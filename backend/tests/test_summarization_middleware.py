@@ -174,13 +174,14 @@ async def test_compaction_skips_a_fully_rescued_partition(asynchronous: bool) ->
     middleware = _middleware(before_summarization=[captured.append])
     messages = [
         SystemMessage(content="subagent instructions", id="prompt"),
+        HumanMessage(content="quoted price", id="quote", additional_kwargs={"hide_from_ui": True, "conversation_quote_context": True, "untrusted_input": True}),
         HumanMessage(content="current request", id="current"),
         AIMessage(content="searching", tool_calls=[{"name": "search", "id": "call", "args": {}}], id="assistant"),
         ToolMessage(content="search result", tool_call_id="call", id="tool"),
     ]
     state = {"messages": messages, "summary_text": "previous summary"}
 
-    # The trigger is met, but rescuing the prompt and request leaves no history
+    # The trigger is met, but rescuing the prompt, quote and question leaves no history
     # to compress. Repeated checks must not invoke the summary model or hooks.
     for _ in range(2):
         result = await middleware.acompact_state(state, _runtime()) if asynchronous else middleware.compact_state(state, _runtime())
@@ -2297,6 +2298,38 @@ def test_current_request_survives_and_stale_peer_compresses() -> None:
     assert any("metric A" in c for c in summarized_contents)
     # Compression is non-empty (guards the no-op regression).
     assert len(ev.messages_to_summarize) > 0
+
+
+@pytest.mark.parametrize("marker", ["conversation_quote_context", "sidecar_context"])
+@pytest.mark.parametrize("keep", [5, 2], ids=["question-in-tail", "question-before-tail"])
+def test_compaction_keeps_reference_with_current_question(marker: str, keep: int) -> None:
+    from app.gateway.services import normalize_input
+
+    def with_reference(limit: str, question: str) -> list:
+        return normalize_input(
+            {
+                "messages": [
+                    {"role": "user", "content": limit, "additional_kwargs": {"hide_from_ui": True, marker: True}},
+                    {"role": "user", "content": question},
+                ]
+            }
+        )["messages"]
+
+    previous = with_reference("USD 245", "Compare last year's offers")
+    reference, question = with_reference("USD 137", "Which offers exceed this cap?")
+    reminder = _dynamic_context_reminder()
+    tools = []
+    for region in ("east", "west"):
+        tools.append(AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": f"{region}.csv"}, "id": region}]))
+        tools.append(ToolMessage(content="offer,price", tool_call_id=region))
+
+    # A date reminder can sit between the hidden reference and the question.
+    messages = [*previous, reference, reminder, question, *tools]
+    result = _middleware(keep=("messages", keep)).compact_state({"messages": messages}, _runtime())
+
+    assert result is not None
+    assert result.preserved_messages == (reference, reminder, question, *tools[-keep:])
+    assert result.messages_to_summarize == (*previous, *tools[:-keep])
 
 
 def test_human_input_card_reply_survives_as_current_request() -> None:

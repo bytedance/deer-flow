@@ -23,9 +23,9 @@ class SchedulerConfig(BaseModel):
         ge=1,
         description=(
             "LangGraph recursion_limit for scheduler-launched runs. Read at dispatch "
-            "time (not captured into ScheduledTaskService). The default matches the "
-            "web UI's interactive budget (1000) so scheduled and interactive runs "
-            "behave identically out of the box. Values above "
+            "time (not captured into ScheduledTaskService). Passed as an explicit "
+            "request value, so it overrides lead_agent.max_turns, the turn budget "
+            "interactive runs use by default. Values above "
             "AppConfig.max_recursion_limit are clamped."
         ),
     )

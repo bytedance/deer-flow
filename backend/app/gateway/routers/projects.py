@@ -14,6 +14,7 @@ from app.gateway.persistent_writes import run_drained_write
 from app.gateway.project_rules import ProjectRuleSources, can_read_rule_sources, visible_rule_quotes
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.projects_config import ProjectsConfig
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.persistence.projects import ProjectInstructionsConflictError
 from deerflow.projects.memory import MAX_FACT_LENGTH, MAX_FACTS, get_project_memory_repository
 from deerflow.projects.rules import RULE_PROPOSALS, RULE_VERSIONS, ordinary_project_facts
@@ -246,7 +247,8 @@ class ProjectRuleRetirement(BaseModel):
     operation: Literal["retire"]
     effective_on: date
     source_thread_id: ThreadId
-    source_message_seq: int = Field(gt=0, strict=True)
+    # run_events.seq is a 32-bit INTEGER on PostgreSQL; larger values fail in the store.
+    source_message_seq: int = Field(gt=0, le=MAX_EVENT_SEQ, strict=True)
     source_quote: str = Field(min_length=1, max_length=400)
     successor_fact_id: str | None = Field(default=None, min_length=1, max_length=128)
     successor_text: str | None = Field(default=None, min_length=1, max_length=MAX_FACT_LENGTH)

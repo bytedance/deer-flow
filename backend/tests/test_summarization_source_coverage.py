@@ -236,15 +236,24 @@ def _artifact_history():
     return durable, state, emit
 
 
-_DURABLE_FIELDS = ("goal", "summary", "delegations", "skills", "artifacts", "task_notes")
+_DURABLE_FIELDS = ("goal", "summary", "delegations", "delegation_excerpts", "skills", "artifacts", "task_notes")
 
 
 def _durable_field_change(field: str, revision: int) -> dict:
     label = f"{field}-{revision}"
+    if field in {"delegations", "delegation_excerpts"}:
+        # Only the longer excerpt shows the middle of the result brief.
+        short = f"task-{revision if field == 'delegations' else 0}"
+        brief = "a" * 120 + str(revision if field == "delegation_excerpts" else 0) + "b" * 120
+        return {
+            "delegations": [
+                {"id": "task", "description": short, "subagent_type": "general-purpose", "status": "completed", "result_brief": short},
+                {"id": "long", "description": "Report", "subagent_type": "general-purpose", "status": "completed", "result_ref": "old-result", "result_brief": brief},
+            ]
+        }
     return {
         "goal": {"goal": {"status": "active", "objective": label}},
         "summary": {"summary_text": label},
-        "delegations": {"delegations": [{"id": "task", "description": label, "subagent_type": "general-purpose", "status": "completed", "result_brief": label}]},
         "skills": {"skill_context": [{"name": label, "path": f"/mnt/skills/{label}/SKILL.md"}]},
         "artifacts": {"tool_artifacts": [{"handle": f"art_{revision:08x}", "display_name": label}]},
         "task_notes": {"task_notes": {"report": {"content": label, "source_ids": []}}},
@@ -266,6 +275,7 @@ async def test_compaction_follows_each_durable_renderer(monkeypatch, field, rena
         owner, attribute = {
             "summary": (durable_context_middleware, "_SUMMARY_HEADING"),
             "delegations": (delegation_ledger, "DELEGATION_LEDGER_HEADING"),
+            "delegation_excerpts": (delegation_ledger, "DELEGATION_EXCERPTS_HEADING"),
             "skills": (skill_context, "SKILL_CONTEXT_HEADING"),
             "artifacts": (artifact_registry, "ARTIFACT_REGISTRY_HEADING"),
             "task_notes": (durable_context_middleware, "_TASK_NOTES_HEADING"),
@@ -427,7 +437,7 @@ async def test_compaction_rejects_a_summary_mislabeled_as_the_goal(asynchronous)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("boundary_kind", ["user", "system", "dynamic-reminder"])
+@pytest.mark.parametrize("boundary_kind", ["user", "system", "dynamic-reminder", "conversation_quote_context", "sidecar_context"])
 @pytest.mark.parametrize("full_refresh", [False, True], ids=["update", "full-refresh"])
 async def test_compaction_respects_separately_rescued_context_boundaries(asynchronous, boundary_kind, full_refresh):
     _, state, emit = _artifact_history()
@@ -438,7 +448,11 @@ async def test_compaction_respects_separately_rescued_context_boundaries(asynchr
         boundary = HumanMessage(content="Use the handle above", id="boundary")
         if boundary_kind == "dynamic-reminder":
             boundary.additional_kwargs.update(hide_from_ui=True, dynamic_context_reminder=True)
-    messages.insert(next(index for index, message in enumerate(messages) if message.id == "latest"), boundary)
+    latest = next(index for index, message in enumerate(messages) if message.id == "latest")
+    if boundary_kind in {"conversation_quote_context", "sidecar_context"}:
+        boundary.additional_kwargs.update({"hide_from_ui": True, boundary_kind: True})
+        messages.insert(latest + 1, HumanMessage(content="Which file is referenced?", id="current"))
+    messages.insert(latest, boundary)
     if full_refresh:
         emit("refresh", tool_artifacts=[])
     messages.extend([AIMessage(content="Recent work", id="recent"), AIMessage(content="Final work", id="answer")])

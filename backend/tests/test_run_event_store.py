@@ -2088,3 +2088,112 @@ class TestStampMessagesWithSeq:
         messages = [{"type": "human", "id": "u1", "content": "hi"}]
 
         assert await stamp_messages_with_seq(_Broken(), "t1", messages) == messages
+
+
+# -- sequence allocation range --
+
+
+async def _make_store_at_seq_watermark(backend: str, tmp_path, watermark: int):
+    """Build a store whose next allocation starts at ``watermark + 1``."""
+    if backend == "memory":
+        event_store = MemoryRunEventStore()
+        event_store._seq_counters["t1"] = watermark
+        return event_store
+    if backend == "jsonl":
+        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
+
+        event_store = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
+        path = tmp_path / "jsonl" / "threads" / "t1" / "runs" / ".seq-watermark"
+        path.parent.mkdir(parents=True)
+        path.write_text(str(watermark), encoding="utf-8")
+        return event_store
+    from deerflow.persistence.engine import get_session_factory, init_engine
+    from deerflow.persistence.models.run_event import RunEventThreadSeqRow
+    from deerflow.runtime.events.store.db import DbRunEventStore
+
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'test.db'}", sqlite_dir=str(tmp_path))
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        session.add(RunEventThreadSeqRow(thread_id="t1", seq=watermark))
+        await session.commit()
+    return DbRunEventStore(session_factory)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
+@pytest.mark.parametrize("overflow_path", ["put", "put_batch", "put_if_absent"])
+async def test_stores_reject_seq_allocation_past_max_event_seq(tmp_path, backend, overflow_path):
+    from deerflow.constants import MAX_EVENT_SEQ
+    from deerflow.runtime.events.store.base import RunEventSequenceExhaustedError
+
+    event_store = await _make_store_at_seq_watermark(backend, tmp_path, MAX_EVENT_SEQ - 1)
+    try:
+        at_limit = await event_store.put(
+            thread_id="t1",
+            run_id="r1",
+            event_type="human_message",
+            category="message",
+            content="at-limit",
+        )
+        assert at_limit["seq"] == MAX_EVENT_SEQ
+
+        overflow = {
+            "thread_id": "t1",
+            "run_id": "r1",
+            "event_type": "ai_message",
+            "category": "message",
+            "content": "overflow",
+        }
+        with pytest.raises(RunEventSequenceExhaustedError):
+            if overflow_path == "put":
+                await event_store.put(**overflow)
+            elif overflow_path == "put_batch":
+                await event_store.put_batch([overflow, {**overflow, "content": "overflow-2"}])
+            else:
+                await event_store.put_if_absent(**overflow)
+
+        messages = await event_store.list_messages("t1", user_id=None)
+        assert [message["seq"] for message in messages] == [MAX_EVENT_SEQ]
+    finally:
+        if backend == "db":
+            from deerflow.persistence.engine import close_engine
+
+            await close_engine()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
+async def test_stores_reject_batch_that_would_overrun_the_last_seq_slot(tmp_path, backend):
+    from deerflow.constants import MAX_EVENT_SEQ
+    from deerflow.runtime.events.store.base import RunEventSequenceExhaustedError
+
+    event_store = await _make_store_at_seq_watermark(backend, tmp_path, MAX_EVENT_SEQ - 1)
+    try:
+        events = [
+            {
+                "thread_id": "t1",
+                "run_id": "r1",
+                "event_type": "ai_message",
+                "category": "message",
+                "content": f"batch-{index}",
+            }
+            for index in range(2)
+        ]
+        with pytest.raises(RunEventSequenceExhaustedError):
+            await event_store.put_batch(events)
+
+        assert await event_store.list_messages("t1", user_id=None) == []
+
+        at_limit = await event_store.put(
+            thread_id="t1",
+            run_id="r1",
+            event_type="human_message",
+            category="message",
+            content="at-limit",
+        )
+        assert at_limit["seq"] == MAX_EVENT_SEQ
+    finally:
+        if backend == "db":
+            from deerflow.persistence.engine import close_engine
+
+            await close_engine()
