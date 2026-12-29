@@ -1,9 +1,12 @@
 """Tests for the durable subagent delegation ledger."""
 
+import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger, render_delegation_sections
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.thread_state import TERMINAL_STATUSES, merge_delegations
+from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
@@ -506,6 +509,49 @@ class TestRenderDelegationLedger:
         assert "task 0" not in out
         assert "omitted from this model view" in out
 
+    @pytest.mark.parametrize("position", ["head-cut", "tail-cut"])
+    def test_render_delegation_ledger_redacts_result_brief_before_truncation(self, position):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email = "alex.smith@example.com"
+        if position == "head-cut":
+            brief = "x" * (80 - len("alex.smith@example") - 1) + " " + email + " " + "y" * 100
+        else:
+            brief = "x" * 120 + " " + email + " " + "y" * (35 - len("@example.com") - 1)
+        entry = {
+            **_entry("call_pii", "completed", description="research"),
+            "result_brief": brief,
+            "result_sha256": "x" * 64,
+            "result_ref": "tm_pii",
+        }
+
+        rendered = render_delegation_sections([entry], active_result_refs=None, pii_redaction_config=policy)["delegations"]
+
+        assert rendered == render_delegation_ledger([entry], pii_redaction_config=policy)
+        assert "alex.smith" not in rendered
+        assert "example.com" not in rendered
+        redacted = redact_text(brief, policy)
+        expected_head = redacted[:80].strip()
+        expected_tail = redacted[-35:].strip()
+        assert expected_head in rendered or expected_tail in rendered
+
+    def test_render_delegation_ledger_redacts_description_in_ledger_and_excerpts(self):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email = "desc.owner@example.com"
+        entry = {
+            **_entry("call_desc", "completed", description=f"audit {email} account"),
+            "result_brief": "x" * 200,
+            "result_sha256": "x" * 64,
+            "result_ref": "tm_desc",
+        }
+
+        sections = render_delegation_sections([entry], active_result_refs=set(), pii_redaction_config=policy)
+
+        assert sections["delegations"] == render_delegation_ledger([entry], pii_redaction_config=policy)
+        assert "desc.owner" not in sections["delegations"] and "example.com" not in sections["delegations"]
+        assert "desc.owner" not in sections["delegation_excerpts"] and "example.com" not in sections["delegation_excerpts"]
+        assert redact_text(email, policy) in sections["delegations"]
+        assert redact_text(email, policy) in sections["delegation_excerpts"]
+
 
 def _verdict(*, resolved=("r1",), failed=(), unknown=(), no_claims=False):
     return {
@@ -632,3 +678,28 @@ class TestAcceptanceVerdictRendering:
 
         assert "write report" in rendered
         assert "acceptance:" not in rendered
+
+    def test_acceptance_gaps_redact_criterion_and_detail_before_truncation(self):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email_c = "crit.owner@example.com"
+        email_d = "det.owner@example.com"
+        criterion = "x" * (106 - len("crit.owner@example") - 1) + " " + email_c + " " + "y" * 100
+        detail = "x" * (80 - len("det.owner@example") - 1) + " " + email_d + " " + "y" * 100
+        entry = {
+            **_entry("c_pii", "completed", description="verify"),
+            "acceptance_verdict": {
+                "source": "acceptance_checklist",
+                "requirement": "delegation_acceptance_criteria",
+                "leaves": [
+                    {"criterion": criterion, "family": "tests_passed", "checked": True, "holds": False, "detail": detail},
+                ],
+                "unchecked": [],
+                "all_hold": False,
+            },
+        }
+
+        rendered = render_delegation_sections([entry], active_result_refs=None, pii_redaction_config=policy)["delegations"]
+
+        assert "crit.owner" not in rendered
+        assert "det.owner" not in rendered
+        assert "example.com" not in rendered

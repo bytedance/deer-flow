@@ -66,6 +66,43 @@ def test_compacted_task_redacts_email_before_excerpt_cut(count):
     assert result["delegations"][-1]["result_brief"] == brief
 
 
+@pytest.mark.parametrize("case", ["result-head", "result-tail", "acceptance-gap"])
+def test_delegation_ledger_redacts_pii_before_compact_and_acceptance_cuts(case):
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    email = "alex.smith@example.com"
+    entry = {"id": "call-pii", "description": "research", "subagent_type": "general-purpose", "status": "completed", "result_ref": "result-pii"}
+    if case == "result-head":
+        raw_value = "x" * (80 - len("alex.smith@example") - 1) + " " + email + " " + "y" * 100
+        entry["result_brief"] = raw_value
+    elif case == "result-tail":
+        raw_value = "x" * 120 + " " + email + " " + "y" * (35 - len("@example.com") - 1)
+        entry["result_brief"] = raw_value
+    else:
+        criterion = "x" * (106 - len("alex.smith@example") - 1) + " " + email + " " + "y" * 100
+        detail = "x" * (80 - len("alex.smith@example") - 1) + " " + email + " " + "y" * 100
+        entry["acceptance_verdict"] = {
+            "source": "acceptance_checklist",
+            "requirement": "delegation_acceptance_criteria",
+            "leaves": [{"criterion": criterion, "family": "tests_passed", "checked": True, "holds": False, "detail": detail}],
+            "unchecked": [],
+            "all_hold": False,
+        }
+
+    model = RecordingModel(responses=[AIMessage(content="ok")])
+    agent = create_agent(model=model, tools=[], middleware=[PiiRedactionMiddleware(policy), DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState)
+    result = agent.invoke({"messages": [HumanMessage(content="continue")], "summary_text": "earlier work", "delegations": [entry]})
+
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    snapshot = result["durable_context_snapshot"]["content"]
+    assert "alex.smith" not in visible and "example.com" not in visible
+    assert "alex.smith" not in snapshot and "example.com" not in snapshot
+    if case in ("result-head", "result-tail"):
+        assert result["delegations"][-1]["result_brief"] == raw_value
+    else:
+        assert result["delegations"][-1]["acceptance_verdict"]["leaves"][0]["criterion"] == criterion
+        assert result["delegations"][-1]["acceptance_verdict"]["leaves"][0]["detail"] == detail
+
+
 @pytest.mark.parametrize("async_call", [False, True], ids=["sync", "async"])
 def test_valid_snapshot_response_survives_the_error_handling_wrapper(async_call):
     model = RecordingModel(responses=[AIMessage(content="valid model reply")] * 3)
