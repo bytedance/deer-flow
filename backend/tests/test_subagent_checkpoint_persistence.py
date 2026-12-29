@@ -116,6 +116,8 @@ def native_task_tool(native_executor, monkeypatch, isolated_extensions_config):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    # The offline child finishes at once; do not wait out the 5s poll cadence.
+    monkeypatch.setattr(module, "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
     # The child can cache the temporary YAML process-wide. Standalone MCP
     # callers use the presence of that cache to decide whether to load YAML.
     reset_app_config()

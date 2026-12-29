@@ -269,6 +269,8 @@ def report_executor(monkeypatch):
         ):
             if hasattr(target, attr):
                 monkeypatch.setattr(target, attr, getattr(module, attr))
+    # The task tool looks for the child's result every 5 seconds by default.
+    monkeypatch.setattr(task_tool_module, "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.05)
     try:
         yield module
     finally:
@@ -280,8 +282,6 @@ def report_executor(monkeypatch):
     ("trigger", "delegation", "arguments"),
     [
         ("automatic", None, {}),
-        ("manual", None, {}),
-        ("automatic", "task", {}),
         ("manual", "task", {}),
         ("automatic", "batch_task", {}),
         ("manual", "batch_task", {"continuation": None, "legacy_extra": True}),

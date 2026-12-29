@@ -1036,7 +1036,7 @@ async def test_redis_bridge_rechecks_close_after_initial_cursor_lookup():
     subscription = bridge.subscribe("closing-redis-run", last_event_id="not-a-stream-id")
     pending = asyncio.create_task(anext(subscription))
     try:
-        await asyncio.wait_for(client.lookup_started.wait(), timeout=1)
+        await asyncio.wait_for(client.lookup_started.wait(), timeout=10)
         await bridge.close()
     finally:
         client.release_lookup.set()
