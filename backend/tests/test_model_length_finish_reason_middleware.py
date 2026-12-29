@@ -89,6 +89,108 @@ def test_default_middleware_leaves_ollama_done_reason_to_compaction():
     assert middleware.after_model({"messages": [message]}, runtime) is None
     assert "stop_reason" not in runtime.context
     assert middleware.consume_stop_reason("run-1") is None
+    assert middleware.after_model({"messages": [AIMessage(content="Partial text", response_metadata={"done_reason": "length"})]}, runtime) is None
+
+
+def test_default_middleware_handles_empty_or_thinking_only_ollama_length_caps(monkeypatch):
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.tools import tool
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+
+    for capped_reply in (
+        AIMessage(content="", response_metadata={"done_reason": "length"}),
+        AIMessage(content=[{"type": "thinking", "thinking": "Long reasoning..."}], response_metadata={"done_reason": "length"}),
+    ):
+        calls = 0
+
+        class ScriptedOllamaModel(GenericFakeChatModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                nonlocal calls
+                calls += 1
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        primary = ScriptedOllamaModel(messages=iter([capped_reply]))
+        backup_calls = 0
+
+        class BackupModel(GenericFakeChatModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                nonlocal backup_calls
+                backup_calls += 1
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        backup = BackupModel(messages=iter([AIMessage(content="backup")]))
+        error_mw = LLMErrorHandlingMiddleware(
+            app_config=AppConfig(sandbox=SandboxConfig(use="test")),
+            primary_model_name="ollama-primary",
+            fallback_models=(ModelFallback(name="backup", model=backup),),
+        )
+        length_mw = ModelLengthFinishReasonMiddleware()
+        context = {"thread_id": "ollama-first-turn", "run_id": "ollama-run"}
+        graph = create_agent(
+            primary,
+            [],
+            middleware=[error_mw, TerminalResponseMiddleware(), length_mw, SafetyFinishReasonMiddleware()],
+        )
+        result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
+
+        assert calls == 1
+        assert backup_calls == 0
+        assert context["stop_reason"] == MODEL_LENGTH_CAPPED_STOP_REASON
+        assert length_mw.consume_stop_reason("ollama-run") == MODEL_LENGTH_CAPPED_STOP_REASON
+        last = result["messages"][-1]
+        assert "deerflow_error_fallback" not in last.additional_kwargs
+        assert last.additional_kwargs["model_length_termination"]["detector"] == "ollama_length"
+        assert "output limit" in last.text
+
+    # Tool-call replies with done_reason="length" must still execute normally.
+    executed: list[str] = []
+
+    @tool
+    def read_note(path: str) -> str:
+        """Read a note."""
+        executed.append(path)
+        return "note contents"
+
+    class ToolCapableOllamaModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    tool_model = ToolCapableOllamaModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "read_note", "args": {"path": "notes.txt"}, "id": "call-ollama"}],
+                    response_metadata={"done_reason": "length"},
+                ),
+                AIMessage(content="Done reading.", response_metadata={"done_reason": "stop"}),
+            ]
+        )
+    )
+    tool_context = {"thread_id": "ollama-tool-turn", "run_id": "ollama-tool-run"}
+    tool_graph = create_agent(
+        tool_model,
+        [read_note],
+        middleware=[
+            LLMErrorHandlingMiddleware(app_config=AppConfig(sandbox=SandboxConfig(use="test"))),
+            TerminalResponseMiddleware(),
+            ModelLengthFinishReasonMiddleware(),
+            SafetyFinishReasonMiddleware(),
+        ],
+    )
+    tool_result = tool_graph.invoke({"messages": [HumanMessage("Read notes.txt")]}, context=tool_context)
+    assert executed == ["notes.txt"]
+    assert "stop_reason" not in tool_context
+    assert tool_result["messages"][-1].text == "Done reading."
 
 
 def test_gemini_max_tokens_finish_reason_records_stop_reason():

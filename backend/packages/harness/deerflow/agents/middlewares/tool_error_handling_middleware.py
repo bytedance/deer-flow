@@ -695,6 +695,8 @@ def build_subagent_runtime_middlewares(
     extensions=None,
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
+    max_turns: int | None = None,
+    report_at: float | None = None,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by subagent runtime before subagent-only middlewares.
 
@@ -836,6 +838,14 @@ def build_subagent_runtime_middlewares(
 
     middlewares.extend(load_configured_extension_middlewares(app_config, scope="subagent"))
 
+    # Terminal fallback after model-boundary empty-response recovery and after
+    # the registered length/safety termination guards run in reverse after_model
+    # order, so post-tool empties and unhandled non-stop empty replies mark the
+    # subagent failed instead of completing silently.
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+
+    middlewares.append(TerminalResponseMiddleware())
+
     # Same provider output-length guard the lead agent uses. A subagent answer
     # cut off at the model's output limit would otherwise reach the lead as a
     # clean ``completed``, and a tool call truncated at that boundary would
@@ -954,6 +964,16 @@ def build_subagent_runtime_middlewares(
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
 
     middlewares.append(SubagentDateContextMiddleware())
+
+    # Spend the last of ``max_turns``, or of the time limit, on the report. After
+    # every middleware that adds to the message list, so the notice ends the
+    # request, and after the guards above, whose stop reasons take precedence.
+    # Before ContextBudget and extension observers, which must see the request as
+    # it is sent.
+    if max_turns is not None:
+        from deerflow.subagents.final_turn import FinalTurnMiddleware
+
+        middlewares.append(FinalTurnMiddleware(max_turns, report_at=report_at))
 
     # SystemMessageCoalescingMiddleware (#4040, #4781) — DurableContextMiddleware
     # above can insert ``SystemMessage(authority_contract)``, and the date-only

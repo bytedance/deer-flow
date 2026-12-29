@@ -231,7 +231,7 @@ async def test_stateless_wait_early_return_serializes_error_consistently(monkeyp
     app.include_router(runs.router)
     app.state.stream_bridge = SimpleNamespace(supports_cross_process=True)
     app.state.run_manager = SimpleNamespace()
-    monkeypatch.setattr(runs, "start_run_reporting_reuse", AsyncMock(return_value=SimpleNamespace(record=record, created=True)))
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", AsyncMock(return_value=SimpleNamespace(record=record, created=True, reused=False)))
     monkeypatch.setattr(runs, "wait_for_run_completion", AsyncMock(return_value=False))
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -242,3 +242,126 @@ async def test_stateless_wait_early_return_serializes_error_consistently(monkeyp
     assert payload["status"] == "error"
     assert isinstance(payload["error"], str) and payload["error"].strip()
     assert payload["__error__"]["message"] == payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_stateless_wait_blocks_for_cross_worker_run_and_returns_refreshed_status(monkeypatch):
+    from app.gateway.routers import runs
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    await store.put("peer-run", thread_id="thread-1", user_id="user-1", status="running")
+    peer_manager = RunManager(store=store)
+    record = await peer_manager.get("peer-run")
+    assert record is not None and record.store_only and record.task is None
+
+    bridge = MemoryStreamBridge()
+    bridge.supports_cross_process = True
+    app = make_authed_test_app()
+    app.include_router(runs.router)
+    app.state.stream_bridge = bridge
+    app.state.run_manager = peer_manager
+
+    wait_entered = asyncio.Event()
+    real_wait = runs.wait_for_run_completion
+
+    async def tracked_wait(*args, **kwargs):
+        wait_entered.set()
+        return await real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", AsyncMock(return_value=services.RunStart(record, created=False, reused=True)))
+    monkeypatch.setattr(runs, "wait_for_run_completion", tracked_wait)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        request_task = asyncio.create_task(
+            client.post(
+                "/api/runs/wait",
+                json={"assistant_id": "lead_agent", "input": {"messages": []}, "config": {"configurable": {"thread_id": "thread-1"}}},
+            )
+        )
+        entered_task = asyncio.create_task(wait_entered.wait())
+        try:
+            await asyncio.wait_for(asyncio.wait({request_task, entered_task}, return_when=asyncio.FIRST_COMPLETED), timeout=5)
+            assert not request_task.done(), "stateless /wait returned before the cross-worker run finished"
+        finally:
+            entered_task.cancel()
+            await asyncio.gather(entered_task, return_exceptions=True)
+            if not request_task.done():
+                await store.update_status("peer-run", "error", error="Peer worker failed")
+                await bridge.publish_end("peer-run")
+            response = await asyncio.wait_for(request_task, timeout=5)
+
+    response.raise_for_status()
+    payload = response.json()
+    assert payload["status"] == "error"
+    assert payload["error"] == "Peer worker failed"
+    assert payload["__error__"] == {"error": "RunError", "message": "Peer worker failed"}
+
+
+@pytest.mark.asyncio
+async def test_stateless_wait_unobservable_store_backed_run_returns_refreshed_status(monkeypatch):
+    from app.gateway.routers import runs
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    await store.put("peer-run", thread_id="thread-1", user_id="user-1", status="running")
+    peer_manager = RunManager(store=store)
+    record = await peer_manager.get("peer-run")
+    assert record is not None and record.store_only
+    await store.update_status("peer-run", "error", error="Persisted peer failure")
+
+    bridge = MemoryStreamBridge()
+    app = make_authed_test_app()
+    app.include_router(runs.router)
+    app.state.stream_bridge = bridge
+    app.state.run_manager = peer_manager
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", AsyncMock(return_value=services.RunStart(record, created=False, reused=True)))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/runs/wait",
+            json={"assistant_id": "lead_agent", "input": {"messages": []}, "config": {"configurable": {"thread_id": "thread-1"}}},
+        )
+
+    response.raise_for_status()
+    payload = response.json()
+    assert payload["status"] == "error"
+    assert payload["error"] == "Persisted peer failure"
+    assert payload["__error__"]["message"] == "Persisted peer failure"
+
+
+@pytest.mark.asyncio
+async def test_stateless_wait_reused_completed_run_returns_status_not_checkpoint_values(monkeypatch):
+    from app.gateway.routers import runs
+
+    record = RunRecord(
+        run_id="reused-run",
+        thread_id="thread-1",
+        assistant_id="lead_agent",
+        status=RunStatus.success,
+        on_disconnect=DisconnectMode.continue_,
+        final_checkpoint_id="run-checkpoint",
+    )
+    snapshot = SimpleNamespace(
+        config={"configurable": {"checkpoint_id": "run-checkpoint"}},
+        values={"messages": [{"type": "ai", "content": "Later run's answer"}]},
+    )
+    accessor = SimpleNamespace(aget=AsyncMock(return_value=snapshot))
+    app = make_authed_test_app()
+    app.include_router(runs.router)
+    app.state.stream_bridge = MemoryStreamBridge()
+    app.state.run_manager = SimpleNamespace()
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", AsyncMock(return_value=services.RunStart(record, created=False, reused=True)))
+    monkeypatch.setattr(services, "abuild_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {})))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/runs/wait",
+            json={"assistant_id": "lead_agent", "input": {"messages": []}, "config": {"configurable": {"thread_id": "thread-1"}}},
+        )
+
+    response.raise_for_status()
+    assert response.json() == {"status": "success", "error": None}
+    accessor.aget.assert_not_awaited()

@@ -28,6 +28,7 @@ import logging
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 
 from langchain.agents import create_agent
@@ -44,7 +45,7 @@ from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
 from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
-from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware, SubagentLimitWrapUpMiddleware
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, create_summarization_middleware
 from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 from deerflow.agents.middlewares.title_middleware import TitleMiddleware
@@ -59,14 +60,16 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
-from deerflow.config.agents_config import load_agent_config, validate_agent_name
+from deerflow.config.agents_config import load_agent_definition, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.computer_use_config import ComputerUseConfig
+from deerflow.config.lead_agent_config import positive_recursion_limit
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
     effective_subagent_concurrency,
     effective_total_subagents_per_run,
 )
+from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
 from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, AgentMcpAuthority
 from deerflow.models import create_chat_model
 from deerflow.models.fallbacks import resolve_model_fallbacks
@@ -88,6 +91,8 @@ from deerflow.tracing import build_tracing_callbacks
 logger = logging.getLogger(__name__)
 
 _BOOTSTRAP_SKILL_NAMES = {"bootstrap"}
+_WARNED_LEAD_BUDGETS: set[tuple[int, int, int]] = set()
+_LEAD_BUDGET_WARN_LOCK = Lock()
 
 # Channels whose inbound messages originate from untrusted external
 # commenters (anyone on a GitHub repo, etc.) and whose run context is
@@ -110,6 +115,14 @@ class LeadAgentAssembly:
     graph: Any
     descriptor: Any
     effective_model: str | None = None
+    # Super-step budget resolved from ``lead_agent.max_turns`` against the
+    # actually assembled middleware chain. ``None`` when the turn budget is
+    # disabled (``lead_agent.max_turns: null``) or a bare graph has no chain.
+    recursion_limit: int | None = None
+    # Turn budget the assembled chain enforces at the model boundary. ``None``
+    # when the budget is disabled or an explicit request ``recursion_limit``
+    # replaced it.
+    max_turns: int | None = None
 
 
 def unwrap_agent_graph(agent_result: Any) -> Any:
@@ -862,6 +875,18 @@ def build_middlewares(
 
         middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
 
+    # Enforce the operator-facing turn budget at the model boundary. The
+    # before_model check stops a looping model from borrowing the after_agent
+    # steps reserved in recursion_limit to start one more model call, and
+    # after_model counts each completed model call. No middleware is added
+    # when the turn budget is disabled (max_turns: null) or when the request
+    # carries an explicit recursion_limit raw-step override.
+    max_turns = _enforced_max_turns(resolved_app_config, config)
+    if max_turns is not None:
+        from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
+
+        middlewares.append(LeadAgentTurnLimitMiddleware(max_turns))
+
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
 
@@ -871,6 +896,11 @@ def build_middlewares(
         # after_agent runs in reverse order: decide whether to continue before
         # sandbox and other terminal cleanup hooks execute.
         middlewares.append(RunInputMiddleware())
+
+    if subagent_enabled:
+        # after_agent runs in reverse order: continue before RunInputMiddleware
+        # stops accepting input and before cleanup hooks execute.
+        middlewares.append(SubagentLimitWrapUpMiddleware())
 
     # Extension contributions are merged only here, once the full stack exists.
     # Doing it inside build_lead_runtime_middlewares() would place
@@ -1037,12 +1067,17 @@ def _complete_assembly(
     deferred_names: frozenset[str],
     enabled_skills: list[object],
     effective_policies: dict[str, object],
+    recursion_limit: int | None = None,
+    max_turns: int | None = None,
 ) -> LeadAgentAssembly:
     """Describe the finished graph and hand the description to observers.
 
-    The recursion limit is folded in here rather than at either call site: it
-    is a per-invocation budget the Gateway clamps, so it belongs to the
-    assembly even though nothing inside the factory chose it.
+    ``recursion_limit`` carries the super-step budget the graph will actually
+    run with (explicit override, resolved ``lead_agent.max_turns`` budget, or
+    raw fallback; ``None`` only when neither source defines one). The
+    descriptor records the same value so assembly evidence matches the
+    runnable config. ``max_turns`` is the turn budget the assembled chain
+    enforces at the model boundary, when one is in force.
 
     Building the descriptor hashes every tool's description and JSON schema
     and probes every middleware — real work on every assembly. Skipped
@@ -1055,16 +1090,19 @@ def _complete_assembly(
     from deerflow.runtime.assembly_evidence import capture_requested
 
     if not resolved_extensions.has_agent_assembly_observers and not capture_requested():
-        return LeadAgentAssembly(graph=graph, descriptor=None, effective_model=effective_model)
+        return LeadAgentAssembly(graph=graph, descriptor=None, effective_model=effective_model, recursion_limit=recursion_limit, max_turns=max_turns)
 
     from deerflow.agents.assembly_descriptor import build_assembly_descriptor
     from deerflow.extensions.notify import notify_agent_assembled
 
     resolved_policies = dict(effective_policies)
-    resolved_policies.setdefault(
-        "recursion_limit",
-        config.get("recursion_limit", "framework-default"),
-    )
+    if recursion_limit is not None:
+        resolved_policies["recursion_limit"] = recursion_limit
+    else:
+        resolved_policies.setdefault(
+            "recursion_limit",
+            config.get("recursion_limit", "framework-default"),
+        )
     descriptor = build_assembly_descriptor(
         namespace=namespace,
         agent_name=agent_name,
@@ -1082,7 +1120,65 @@ def _complete_assembly(
         effective_policies=resolved_policies,
     )
     notify_agent_assembled(descriptor, resolved_extensions)
-    return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model)
+    return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit, max_turns=max_turns)
+
+
+def _enforced_max_turns(app_config: AppConfig, config: RunnableConfig) -> int | None:
+    """The ``lead_agent.max_turns`` budget the chain enforces at the model boundary.
+
+    ``None`` when the turn budget is disabled or the request carries an
+    explicit ``recursion_limit`` raw-step override. The middleware chain and
+    the assembly both read this one decision, so they cannot disagree about
+    whether a turn budget is in force.
+    """
+    max_turns = getattr(getattr(app_config, "lead_agent", None), "max_turns", None)
+    if config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, True) and positive_recursion_limit(config.get("recursion_limit")) is not None:
+        return None
+    if not isinstance(max_turns, int) or isinstance(max_turns, bool):
+        return None
+    return max_turns
+
+
+def _warn_lead_budget_above_ceiling_once(max_turns: int, resolved: int, max_recursion_limit: int) -> None:
+    budget = (max_turns, resolved, max_recursion_limit)
+    with _LEAD_BUDGET_WARN_LOCK:
+        if budget in _WARNED_LEAD_BUDGETS:
+            return
+        _WARNED_LEAD_BUDGETS.add(budget)
+    logger.warning(
+        "Lead Agent max_turns=%d resolves to recursion_limit=%d for the assembled middleware chain, above max_recursion_limit=%d; honoring the turn budget (max_recursion_limit caps explicit recursion_limit values only)",
+        max_turns,
+        resolved,
+        max_recursion_limit,
+    )
+
+
+def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any], config: RunnableConfig) -> int | None:
+    """Resolve the super-step budget the lead graph will actually run with.
+
+    Precedence:
+      1. an explicit request ``recursion_limit`` (the admission marker, or a
+         direct caller that supplies ``recursion_limit`` without the marker)
+         stays a raw super-step override;
+      2. otherwise ``lead_agent.max_turns`` is converted using the middleware
+         chain that was actually assembled — the only reliable source of the
+         per-turn multiplier, because ``create_agent`` compiles one graph node
+         per implemented middleware hook;
+      3. otherwise the raw ``recursion_limit`` fallback in *config* applies
+         (``lead_agent.max_turns: null`` or a non-lead config).
+
+    ``None`` means neither source supplies a positive budget.
+    """
+    max_turns = _enforced_max_turns(app_config, config)
+    if max_turns is None:
+        return positive_recursion_limit(config.get("recursion_limit"))
+    from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+    resolved = resolve_recursion_limit(max_turns, middlewares)
+    max_recursion_limit = getattr(app_config, "max_recursion_limit", None)
+    if max_recursion_limit is not None and resolved > max_recursion_limit:
+        _warn_lead_budget_above_ceiling_once(max_turns, resolved, max_recursion_limit)
+    return resolved
 
 
 def _assemble_lead_agent(
@@ -1148,8 +1244,12 @@ def _assemble_lead_agent(
         agent_config = agent_authority.agent_config()
         if agent_authority.user_id != owner or agent_config is None or agent_config.name != agent_name:
             raise ValueError("Admitted MCP agent definition does not match this run")
+        agent_soul = agent_authority.soul
     else:
-        agent_config = load_agent_config(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        # Take tools and prompt from one definition: a share can change while the run is assembled.
+        agent_definition = load_agent_definition(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        agent_config = agent_definition.config if agent_definition is not None else None
+        agent_soul = (agent_definition.soul or "") if agent_definition is not None else None
     memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
     # Keep compatibility with lightweight AgentConfig-shaped objects used by
     # integrations that predate caller-level subagent restrictions.
@@ -1426,6 +1526,7 @@ def _assemble_lead_agent(
         )
         bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
+        lead_recursion_limit = _resolve_lead_recursion_limit(resolved_app_config, bound_middlewares, config)
         graph = create_agent(
             model=chat_model,
             tools=final_tools,
@@ -1448,6 +1549,8 @@ def _assemble_lead_agent(
             tools=final_tools,
             middlewares=middlewares,
             deferred_names=setup.deferred_names,
+            recursion_limit=lead_recursion_limit,
+            max_turns=_enforced_max_turns(resolved_app_config, config),
             enabled_skills=bootstrap_skills,
             effective_policies={
                 "bootstrap": True,
@@ -1584,7 +1687,7 @@ def _assemble_lead_agent(
         max_concurrent_subagents=max_concurrent_subagents,
         max_total_subagents=max_total_subagents,
         agent_name=agent_name,
-        agent_soul=agent_authority.soul if pinned_agent else None,
+        agent_soul=agent_soul,
         available_skills=available_skills,
         app_config=resolved_app_config,
         skill_storage=skill_storage,
@@ -1602,6 +1705,7 @@ def _assemble_lead_agent(
     )
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
     verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
+    lead_recursion_limit = _resolve_lead_recursion_limit(resolved_app_config, bound_middlewares, config)
     graph = create_agent(
         model=chat_model,
         tools=final_tools,
@@ -1625,6 +1729,8 @@ def _assemble_lead_agent(
         tools=final_tools,
         middlewares=middlewares,
         deferred_names=setup.deferred_names,
+        recursion_limit=lead_recursion_limit,
+        max_turns=_enforced_max_turns(resolved_app_config, config),
         enabled_skills=enabled_skills,
         effective_policies={
             "bootstrap": False,

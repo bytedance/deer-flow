@@ -208,6 +208,12 @@ def test_min_available_helper_normalizes_named_numbers_before_string_functions()
     assert re.search(r"printf .*\(got %v\).*\$raw", helper), "the hint still shows the raw value the operator supplied"
 
 
+def test_provisioner_role_grants_only_the_required_metadata_patch_permissions() -> None:
+    role = _by_kind(_render_chart("provisioner.enabled=true"), "Role", "-provisioner")
+    patched = {(group, resource) for rule in role["rules"] if "patch" in rule["verbs"] for group in rule["apiGroups"] for resource in rule["resources"]}
+    assert patched == {("", "pods")}
+
+
 def test_operator_notes_document_the_provisioner_replicas() -> None:
     values = VALUES.read_text(encoding="utf-8")
     readme = README.read_text(encoding="utf-8")
@@ -260,6 +266,32 @@ def test_rendered_default_matches_the_previous_single_replica_deployment() -> No
     assert deployment["spec"]["replicas"] == 1
     assert deployment["spec"]["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
     assert not any(document.get("kind") == "PodDisruptionBudget" for document in documents)
+
+
+@pytest.mark.parametrize(
+    ("settings", "delay", "period"),
+    [
+        ((), "5", "5"),
+        (("initialDelaySeconds=0",), "0", "5"),
+        (("periodSeconds=2",), "5", "2"),
+        (("initialDelaySeconds=1", "periodSeconds=1"), "1", "1"),
+    ],
+)
+def test_rendered_sandbox_readiness(settings, delay, period) -> None:
+    documents = _render_chart(*(f"provisioner.sandboxReadinessProbe.{setting}" for setting in settings))
+    deployment = _by_kind(documents, "Deployment", "-provisioner")
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    assert env["SANDBOX_READINESS_INITIAL_DELAY_SECONDS"] == delay
+    assert env["SANDBOX_READINESS_PERIOD_SECONDS"] == period
+    assert container["readinessProbe"]["initialDelaySeconds"] == 5
+    assert container["readinessProbe"]["periodSeconds"] == 10
+
+
+@pytest.mark.parametrize("setting", ["initialDelaySeconds=-1", "periodSeconds=0", "periodSeconds=1.5", "initialDelaySeconds=true", "periodSeconds=2147483648", "unknown=1"])
+def test_invalid_sandbox_readiness_fails_schema_validation(setting: str) -> None:
+    error = _render_failure("--set", f"provisioner.sandboxReadinessProbe.{setting}")
+    assert "sandboxReadinessProbe" in error
 
 
 def test_rendered_provisioner_passes_sandbox_resources_as_strings() -> None:

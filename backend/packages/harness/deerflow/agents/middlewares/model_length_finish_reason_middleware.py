@@ -43,6 +43,7 @@ from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.model_length_termination_detectors import (
     ModelLengthTermination,
     ModelLengthTerminationDetector,
+    OllamaLengthDetector,
     StreamTruncatedToolCallDetector,
     default_detectors,
 )
@@ -102,7 +103,7 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
 
     def __init__(self, detectors: list[ModelLengthTerminationDetector] | None = None) -> None:
         super().__init__()
-        self._detectors: list[ModelLengthTerminationDetector] = list(detectors) if detectors else [*default_detectors(), StreamTruncatedToolCallDetector()]
+        self._detectors: list[ModelLengthTerminationDetector] = list(detectors) if detectors else [*default_detectors(), OllamaLengthDetector(only_empty=True), StreamTruncatedToolCallDetector()]
         # Consumed by the subagent executor after the run returns; bounded
         # because the lead chain's shared instance never consumes it.
         self._lock = threading.Lock()
