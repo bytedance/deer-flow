@@ -5,12 +5,15 @@ import threading
 import time
 from collections.abc import Hashable
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.subagents.builtins import BUILTIN_SUBAGENTS
 from deerflow.subagents.config import SubagentConfig
+
+if TYPE_CHECKING:
+    from deerflow.config.subagents_config import SubagentsAppConfig
 
 logger = logging.getLogger(__name__)
 _MANAGED_SIGNATURE_TTL_SECONDS = 1.0
@@ -197,6 +200,21 @@ def get_subagent_config(name: str, *, app_config: Any | None = None) -> Subagent
         config = replace(config, **overrides)
 
     return config
+
+
+def get_task_mcp_plugins(name: str, settings: "SubagentsAppConfig") -> list[str] | None:
+    """Resolve direct task selection separately from the serialized batch config."""
+    if not settings.independent_mcp_enabled:
+        return None
+
+    override = settings.agents.get(name)
+    selected = override.mcp_plugins if override is not None else None
+    if name in BUILTIN_SUBAGENTS:
+        return selected
+    custom = settings.custom_agents.get(name)
+    if custom is None:  # Managed definitions keep inheriting.
+        return None
+    return selected if selected is not None else custom.mcp_plugins
 
 
 def list_subagents(*, app_config: Any | None = None, allowed_subagents: list[str] | None = None) -> list[SubagentConfig]:

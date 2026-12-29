@@ -114,6 +114,7 @@ class SubagentOverrideConfig(BaseModel):
         default=None,
         description="Reasoning effort accepted or mapped by the selected model (None = use its default)",
     )
+    mcp_plugins: list[str] | None = Field(default=None, description="Direct task MCP installation IDs when independent selection is enabled. An empty list selects none.")
     skills: list[str] | None = Field(
         default=None,
         description="Skill names whitelist for this subagent (None = inherit all enabled skills, [] = no skills)",
@@ -146,6 +147,7 @@ class CustomSubagentConfig(BaseModel):
         default_factory=lambda: ["task", "ask_clarification", "present_files"],
         description="Tool names to deny",
     )
+    mcp_plugins: list[str] | None = Field(default=None, description="Direct task MCP installation IDs when independent selection is enabled. An empty list selects none.")
     skills: list[str] | None = Field(
         default=None,
         description="Skill names whitelist (None = inherit all enabled skills, [] = no skills)",
@@ -181,6 +183,8 @@ class CustomSubagentConfig(BaseModel):
 
 class SubagentsAppConfig(BaseModel):
     """Configuration for the subagent system."""
+
+    independent_mcp_enabled: bool = Field(default=False, description="Allow direct tasks to select MCP installations independently of the lead agent.")
 
     timeout_seconds: int = Field(
         default=1800,

@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
 from deerflow.sandbox.skill_view import (
     SHARED_THREAD_SKILL_VIEW_KEY,
@@ -1879,7 +1880,7 @@ def test_task_tool_runtime_none_passes_groups_none(monkeypatch):
     monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
     monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
     monkeypatch.setattr("deerflow.tools.get_available_tools", get_available_tools)
-    fallback_app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")])
+    fallback_app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")], subagents=SubagentsAppConfig())
     monkeypatch.setattr(task_tool_module, "get_app_config", lambda: fallback_app_config)
 
     output = _run_task_tool(
@@ -1947,7 +1948,7 @@ def test_task_tool_inherit_model_resolves_app_config_off_loop(monkeypatch):
 
     def record_get_app_config():
         caller_threads.append(threading.get_ident())
-        return SimpleNamespace(models=[SimpleNamespace(name="default-model")])
+        return SimpleNamespace(models=[SimpleNamespace(name="default-model")], subagents=SubagentsAppConfig())
 
     class DummyExecutor:
         def __init__(self, **kwargs):

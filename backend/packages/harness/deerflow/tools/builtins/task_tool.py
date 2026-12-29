@@ -3,14 +3,18 @@
 import asyncio
 import concurrent.futures
 import logging
+import os
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from types import FunctionType
+from typing import TYPE_CHECKING, Annotated, Any, Literal
+from weakref import WeakKeyDictionary
 
 from langchain.tools import InjectedToolCallId, tool
 from langchain_core.callbacks import BaseCallbackManager
@@ -24,6 +28,7 @@ from deerflow.agents.middlewares.receipt_verification import verify_receipt_cita
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.community.ragflow.sources import cited_source_artifact
 from deerflow.config import get_app_config
+from deerflow.config.app_config import AppConfig, peek_loaded_app_config
 from deerflow.extensions import resolve_run_extensions
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -48,6 +53,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.registry import get_task_mcp_plugins
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.status_contract import (
     SubagentStatusValue,
@@ -64,7 +70,6 @@ from deerflow.utils.file_io import await_drained, run_file_io
 from deerflow.utils.messages import find_tool_dispatch_message_id
 
 if TYPE_CHECKING:
-    from deerflow.config.app_config import AppConfig
     from deerflow.skills.projection import ThreadSkillViewPin
 
 logger = logging.getLogger(__name__)
@@ -99,10 +104,6 @@ _STATUS_UNREADABLE = object()
 
 _explicit_execution_capacity: ContextVar[SubagentExecutionCapacity | None] = ContextVar(
     "deerflow_explicit_subagent_execution_capacity",
-    default=None,
-)
-_explicit_app_config: ContextVar[Any | None] = ContextVar(
-    "deerflow_explicit_subagent_app_config",
     default=None,
 )
 
@@ -647,42 +648,49 @@ def _log_cleanup_failure(cleanup_task: asyncio.Task[None] | concurrent.futures.F
 _deferred_cleanup_tasks: set[asyncio.Task[None] | concurrent.futures.Future] = set()
 
 
+# A schema-only copy (e.g. a selected child model) retains the same callables.
+# Keep the pair only while its sync adapter is alive. The coroutine does not
+# reference the adapter, so a retired graph releases its configuration.
+_bound_tasks: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def is_host_task_tool(tool: Any) -> bool:
+    """Recognize the actual host implementations on both execution paths."""
+    func = getattr(tool, "func", None)
+    coroutine = getattr(tool, "coroutine", None)
+    if type(tool) is not type(task_tool) or coroutine is None:
+        return False
+    if coroutine is task_tool.coroutine:
+        return func is None or func is task_tool.func
+    binding = _bound_tasks.get(func) if isinstance(func, FunctionType) else None
+    return binding is not None and binding[0] is coroutine
+
+
 def bind_task_tool(
-    execution_capacity: SubagentExecutionCapacity,
+    execution_capacity: SubagentExecutionCapacity | None = None,
     *,
     app_config: "AppConfig | None" = None,
 ):
-    """Return a task tool bound to one explicit SDK runtime capacity.
+    """Bind a task tool to a host configuration or explicit SDK capacity.
 
-    The copied tool keeps the original name, description, and argument schema;
-    its coroutine and sync func are wrapped around the bound coroutine.
-    ``ContextVar`` keeps concurrent direct factories isolated while the
-    resolved capacity is passed into the executor before work crosses to the
-    persistent subagent event loop.
+    The copy retains the original name, description, and argument schema.
+    Both call paths use the same dispatch. Only capacity is shared with
+    nested tasks. A tool in the worker may invoke a separate SDK graph
+    with its own configuration.
     """
 
-    original_coroutine = task_tool.coroutine
-    if original_coroutine is None:  # pragma: no cover - task_tool is async by contract
-        raise RuntimeError("task tool has no async implementation")
-
     async def bound_coroutine(**kwargs):
-        capacity_token = _explicit_execution_capacity.set(execution_capacity)
-        config_token = _explicit_app_config.set(app_config)
+        # A config-only wrapper inside a worker still shares the SDK slot pool.
+        capacity_token = _explicit_execution_capacity.set(execution_capacity or _explicit_execution_capacity.get())
         try:
-            return await original_coroutine(**kwargs)
+            return await _run_task(app_config=app_config, **kwargs)
         finally:
-            _explicit_app_config.reset(config_token)
             _explicit_execution_capacity.reset(capacity_token)
 
-    # The source tool may carry a sync func around the unbound coroutine (set
-    # in place by _ensure_sync_invocable_tool) or none at all; either way the
-    # copy's sync path must go through the bound coroutine.
-    return task_tool.model_copy(
-        update={
-            "coroutine": bound_coroutine,
-            "func": make_sync_tool_wrapper(bound_coroutine, task_tool.name),
-        }
-    )
+    # Both invocations of the copy must use its bound coroutine.
+    sync = make_sync_tool_wrapper(bound_coroutine, task_tool.name)
+    _bound_tasks[sync] = (bound_coroutine, app_config)
+    return task_tool.model_copy(update={"coroutine": bound_coroutine, "func": sync})
 
 
 def _schedule_deferred_subagent_cleanup(
@@ -850,16 +858,41 @@ def _supervise_terminal_usage_tail(
     )
 
 
-def _get_runtime_app_config(runtime: Any) -> "AppConfig | None":
-    explicit = _explicit_app_config.get()
-    if explicit is not None:
-        return cast("AppConfig", explicit)
+def task_context(runtime: Any) -> dict[str, Any]:
+    """Read SDK mappings the same way for approval and direct execution."""
     context = getattr(runtime, "context", None)
     if isinstance(context, dict):
-        app_config = context.get("app_config")
-        if app_config is not None:
-            return cast("AppConfig", app_config)
-    return None
+        return context
+    return dict(context) if isinstance(context, Mapping) else {}
+
+
+async def resolve_task_app_config(context: dict[str, Any], *, tool: Any = None) -> AppConfig | None:
+    """Resolve the same host snapshot before approval and at native dispatch."""
+    if tool is not None and isinstance(getattr(tool, "func", None), FunctionType):
+        binding = _bound_tasks.get(tool.func)
+        if binding is not None and binding[1] is not None:
+            return binding[1]
+    runtime_app_config = context.get("app_config")
+    if runtime_app_config is None and not context.get("is_subagent"):
+        # Direct SDK graphs can inject the unbound tool. Resolve once for
+        # registry lookup, MCP selection, model resolution and child execution.
+        try:
+            runtime_app_config = await run_assembly(get_app_config)
+        except FileNotFoundError:
+            # Config-less hosts can still perform registry preflight. Tool
+            # assembly retains its normal requirement for a usable config.
+            if peek_loaded_app_config() is not None or os.getenv("DEER_FLOW_CONFIG_PATH") or os.getenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH"):
+                raise
+    return runtime_app_config
+
+
+def task_mcp_selection(name: str, app_config: AppConfig | None, context: dict, metadata: dict) -> tuple[list[str] | None, bool]:
+    """Return the effective installation IDs and whether the worker selected them independently."""
+    if not context.get("is_subagent") and isinstance(app_config, AppConfig):
+        selection = get_task_mcp_plugins(name, app_config.subagents)
+        if selection is not None:
+            return selection, True
+    return metadata.get("mcp_plugins"), False
 
 
 def _acceptance_criteria_bounds_error(acceptance_criteria: list[str] | None) -> str | None:
@@ -1069,11 +1102,20 @@ async def task_tool(
             keep the subagent's configured/inherited model. Does not change the
             parent conversation or the saved subagent configuration.
     """
+    return await _run_task(runtime, prompt=prompt, subagent_type=subagent_type, tool_call_id=tool_call_id, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
+
+
+# The SDK factory also exposes this tool directly, bypassing tool assembly.
+if task_tool.coroutine is not None:
+    task_tool.func = make_sync_tool_wrapper(task_tool.coroutine, task_tool.name)
+
+
+async def _run_task(runtime: Runtime, *, app_config: AppConfig | None = None, **kwargs: Any) -> str | Command:
     # Standalone ToolNodes do not go through the SDK's per-step binding.
     # Scope assembly and the context copied to the child loop together.
     owner = resolve_runtime_owner(runtime)
     with bind_embedded_user(get_current_user(), owner, get_authenticated_user_id()):
-        return await _delegate_task(runtime, prompt, subagent_type, tool_call_id, user_id=owner, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
+        return await _delegate_task(runtime, user_id=owner, app_config=app_config, **kwargs)
 
 
 async def _delegate_task(
@@ -1083,10 +1125,11 @@ async def _delegate_task(
     tool_call_id: str,
     *,
     user_id: str | None,
-    acceptance_criteria: list[str] | None,
-    description: str,
-    context_mode: Literal["isolated", "snapshot"],
-    model_name: str | None,
+    app_config: AppConfig | None,
+    acceptance_criteria: list[str] | None = None,
+    description: str = "",
+    context_mode: Literal["isolated", "snapshot"] = "isolated",
+    model_name: str | None = None,
 ) -> str | Command:
     from deerflow.runtime.runs.input_control import run_input_control
 
@@ -1103,14 +1146,14 @@ async def _delegate_task(
     if dispatch_message_id is not None:
         event_identity["dispatch_message_id"] = dispatch_message_id
 
-    parent_context = getattr(runtime, "context", None)
-    parent_context = parent_context if isinstance(parent_context, dict) else {}
+    parent_context = task_context(runtime)
     input_control = run_input_control(parent_context)
     input_gate = input_control.child(tool_call_id) if input_control is not None else None
     result_command = partial(_task_result_command, message_id=input_gate.result_id) if input_gate is not None else _task_result_command
-    runtime_app_config = _get_runtime_app_config(runtime)
+    runtime_app_config = app_config if app_config is not None else await resolve_task_app_config(parent_context)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
     allowed_subagents = metadata.get("allowed_subagents")
+    mcp_plugins, independent_mcp = task_mcp_selection(subagent_type, runtime_app_config, parent_context, metadata)
 
     # Preflight: read-only checks with zero side effects. Complete every
     # precondition check in one pass before any side-effecting delegation work
@@ -1170,7 +1213,7 @@ async def _delegate_task(
             # crosses to the isolated event loop.
             uploaded_files = parent_uploaded_files
             upload_state_available = True
-        thread_id = runtime.context.get("thread_id") if runtime.context else None
+        thread_id = parent_context.get("thread_id")
         if thread_id is None:
             thread_id = runtime.config.get("configurable", {}).get("thread_id")
 
@@ -1265,8 +1308,11 @@ async def _delegate_task(
         "include_upload_tool": upload_state_available,
         "mcp_user_id": user_id,
     }
-    if metadata.get("mcp_plugins") is not None:
-        available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]
+    if mcp_plugins is not None:
+        available_tools_kwargs["mcp_plugins"] = mcp_plugins
+    if independent_mcp and mcp_plugins:
+        # The lead cannot retry failed discovery for a server only the worker selects.
+        available_tools_kwargs["retry_missing_mcp"] = True
     if resolved_app_config is not None:
         available_tools_kwargs["app_config"] = resolved_app_config
     # Assemble off-loop: tool assembly may block on MCP cache initialization,
