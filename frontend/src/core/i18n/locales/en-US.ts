@@ -2307,6 +2307,8 @@ export const enUS: Translations = {
       reject: "Reject",
       approveAll: "Approve all",
       rejectAll: "Reject all and finish",
+      legacyRecovery:
+        "This older request has missing or duplicate tool call IDs. Reject all calls to continue this conversation. None of these calls will run.",
       submitDecisions: "Submit decisions",
       reasonLabel: "Rejection reason (optional)",
       reasonPlaceholder: "Tell the agent why it should not run these tools...",

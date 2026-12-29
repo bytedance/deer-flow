@@ -17,6 +17,7 @@ from langgraph.func import task
 from langgraph.types import interrupt
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.approvals.policy import action_fingerprint, canonical_json, digest, effective_outcome, is_routine_tool, permits_thread_grant, resolve_mode, tool_descriptor
 from deerflow.approvals.reviewer import REVIEW_POLICY_VERSION, review_operation
@@ -64,6 +65,36 @@ def denial(request, reason: str, *, execution_uncertain: bool = False, feedback:
     )
 
 
+def _discard_tool_calls(last: AIMessage, note: str):
+    content = [*last.content, {"type": "text", "text": note}] if isinstance(last.content, list) else f"{last.content}\n\n{note}" if last.content else note
+    cleaned = clone_ai_message_with_tool_calls(last, [], content=content)
+    # Replay the rejection instead of chaining to the provider's unanswered calls.
+    return {"messages": [without_response_chain_id(cleaned)]}
+
+
+class HitlApprovalMiddleware(AgentMiddleware):
+    """Resume the retired v1 after_model node once, before any tools can run."""
+
+    def __init__(self):
+        self._pending = True
+
+    def after_model(self, state, runtime):
+        if not self._pending:
+            return None
+        last = state["messages"][-1]
+        if not isinstance(last, AIMessage):
+            raise ValueError("Expected the paused assistant message")
+        # A shared or missing ID makes even a denial ToolMessage ambiguous.
+        note = "The user rejected this legacy approval. No tools were executed. Do not retry without new authorization."
+        clean = last.model_copy(update={"invalid_tool_calls": []})
+        result = _discard_tool_calls(clean, note)
+        self._pending = False
+        return result
+
+    async def aafter_model(self, state, runtime):
+        return self.after_model(state, runtime)
+
+
 class ToolApprovalMiddleware(AgentMiddleware):
     """Ask, Auto and Full share exact operation binding and mandatory inner guards.
 
@@ -103,8 +134,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         # Drop the whole group, including ordinary calls sharing an approval id,
         # and synchronize every provider surface before any tool can execute.
         note = "Approval could not be requested because this tool call has no usable id (missing, empty, or duplicated). The tool was not executed. Do not retry unless the user explicitly asks."
-        content = [*last.content, {"type": "text", "text": note}] if isinstance(last.content, list) else f"{last.content}\n\n{note}" if last.content else note
-        return {"messages": [clone_ai_message_with_tool_calls(last, [], content=content)]}
+        return _discard_tool_calls(last, note)
 
     async def aafter_model(self, state, runtime):
         return self.after_model(state, runtime)
