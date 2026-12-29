@@ -502,6 +502,10 @@ class _QuotedSearch:
     phrases: frozenset[str]
 
     def matches(self, other: _QuotedSearch) -> bool:
+        # An earlier search may have quoted only a qualifier such as "docs".
+        # With no phrase left, only the full normalized query can establish a retry.
+        if not self.phrases or not other.phrases:
+            return self.text == other.text
         # Moving quotes shouldn't create a new target. Match whole words so
         # "1.2.1" doesn't match "1.2.14".
         return all(f" {p} " in other.text for p in self.phrases) or all(f" {p} " in self.text for p in other.phrases)
@@ -510,7 +514,7 @@ class _QuotedSearch:
 def _quoted_search(call: dict) -> _QuotedSearch | None:
     args, _ = _normalize_tool_call_args(call.get("args", {}))
     query = str(args.get("query") or "")
-    if '"' not in query or '\\"' in query or _CJK_SEARCH_RE.search(query):
+    if '\\"' in query or _CJK_SEARCH_RE.search(query):
         return None
     parts = query.casefold().split('"')
     if len(parts) % 2 == 0:  # Unbalanced quotes are not reliable evidence of a new target.
@@ -522,8 +526,6 @@ def _quoted_search(call: dict) -> _QuotedSearch | None:
 
     normalized = [words(part) for part in parts]
     phrases = frozenset(filter(None, normalized[1::2]))
-    if not phrases:
-        return None
     return _QuotedSearch(" " + " ".join(filter(None, normalized)) + " ", phrases)
 
 
@@ -1303,7 +1305,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         if all(entry.call_hash == current.call_hash for entry in similar_settled):
             return None, None
 
-        if current.quoted_search is not None:
+        if current.quoted_search is not None and current.quoted_search.phrases:
             # Give a new phrase its first attempt. Once it returns an outcome,
             # count that outcome across similar searches as before. Otherwise
             # rotating five phrases can outlive the 20-call window indefinitely.
@@ -1311,7 +1313,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             for entry in similar_settled:
                 if not entry.is_error and entry.quoted_search is not None and current.quoted_search.matches(entry.quoted_search):
                     seen_results.add(entry.raw_result_hash)
-            similar_settled = [entry for entry in similar_settled if entry.is_error or entry.quoted_search is None or entry.raw_result_hash in seen_results]
+            similar_settled = [entry for entry in similar_settled if entry.is_error or entry.quoted_search is None or not entry.quoted_search.phrases or entry.raw_result_hash in seen_results]
 
         # Cluster stagnant outcomes: either same error signature or identical unchanged non-error result.
         # For non-search tools (bash, grep, glob, web_fetch), require a matching normalized target

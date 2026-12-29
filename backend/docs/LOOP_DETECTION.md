@@ -139,6 +139,9 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    similar searches again. This prevents rotating the same few phrases from
    resetting the limit. Moving the quotes, changing case or whitespace, or
    adding common qualifiers such as `tips` and `docs` can still count as retries.
+   If an earlier search had no quotes or quoted only a qualifier, a later
+   quoted search can reuse its result for loop detection when the full
+   normalized queries match.
    Unbalanced or escaped quotes fall back to the usual similarity check.
 
    Successful searches containing Han, Kana or Hangul also have to agree on

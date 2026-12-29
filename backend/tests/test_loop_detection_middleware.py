@@ -2242,6 +2242,7 @@ class TestStagnationCycleAndJitterDetection:
             pytest.param([f'"deerflow prompt cache guide{suffix}"' for suffix in ("", " tips", " docs", " overview", " reference")], id="quoted-qualifiers"),
             pytest.param([f'"deerflow prompt cache guide{mark}"' for mark in ("", "?", "!", "...", "?!")], id="quoted-punctuation"),
             pytest.param([f'"bump langgraph from 1.2.9 to 1.2.{v}"' for v in (10, 11, 10, 11, 10)], id="quoted-alternating"),
+            pytest.param([f'"docs" bump langgraph from 1.2.9 to 1.2.{v}' for v in range(10, 15)], id="quoted-qualifier-only"),
             pytest.param(
                 [
                     '"deerflow" prompt cache guide',
@@ -3052,6 +3053,28 @@ class TestStagnationCycleAndJitterDetection:
         assert mw.consume_stop_reason("quoted-r") is None
         assert len(model.seen_messages) == len(queries) + 1
         assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
+
+    @pytest.mark.parametrize("prefix", ['"docs"', "docs"])
+    @pytest.mark.parametrize(("version", "stop"), [(13, "loop_capped"), (14, None)])
+    def test_moving_quotes_from_a_qualifier_only_stops_the_same_target(self, prefix, version, stop):
+        queries = [f'"bump langgraph from 1.2.9 to 1.2.{v}"' for v in (10, 11, 12)]
+        queries.extend([f"{prefix} bump langgraph from 1.2.9 to 1.2.13", f'docs "bump langgraph from 1.2.9 to 1.2.{version}"'])
+        ran = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "[]"
+
+        calls = [{"id": f"q{i}", "name": "web_search", "args": {"query": q}} for i, q in enumerate(queries)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Check the upgrades")]}, context={"thread_id": "mixed-t", "run_id": "mixed-r"})
+
+        assert ran == (queries[:4] if stop else queries)
+        assert mw.consume_stop_reason("mixed-r") == stop
 
     @pytest.mark.parametrize("mark", ["", "!"])
     def test_quoted_retries_only_count_results_seen_for_that_target(self, mark):
