@@ -166,7 +166,8 @@ lead_agent:
 #   summarization triggers (`summarization.trigger: [{type: fraction, ...}]`)
 #   resolve their thresholds from. Third-party OpenAI-compatible models carry no
 #   built-in profile, so without `context_window` a fraction trigger degrades
-#   (dropped with a warning) instead of crashing the agent build.
+#   (to 32000 tokens or the triggers beside it, with a warning) instead of crashing
+#   the agent build.
 # Leave `context_window` unset if the provider limit is unknown; the percentage
 # will not render. Verify configured values against the provider's model docs.
 #
@@ -2628,7 +2629,10 @@ summarization:
     #   value: 50
 
   # Upper limit in tokens for the fraction trigger. Every model call sends the whole
-  # history again, so a very large window need not be filled. null = no limit.
+  # history again, so a very large window need not be filled. With a limit, the fraction
+  # also leaves out the tokens reserved for the answer (the model's `max_tokens`, or 10%
+  # of the window), because the request guard drops history beyond that; this does not
+  # push the trigger below 32000. null = no limit, and only the whole window counts.
   max_trigger_tokens: 160000
 
   # Context retention policy after summarization

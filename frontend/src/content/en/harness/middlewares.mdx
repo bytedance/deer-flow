@@ -212,7 +212,9 @@ summarization:
     # - type: messages  # trigger when there are more than N messages
     #   value: 50
 
-  # Upper limit in tokens for the fraction trigger (null = no limit)
+  # Upper limit in tokens for the fraction trigger. With a limit, the fraction also
+  # leaves out the tokens reserved for the answer, but not below 32000
+  # (null = no limit, only the whole window counts)
   max_trigger_tokens: 160000
 
   # How much recent history to keep after summarization

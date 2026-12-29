@@ -200,7 +200,8 @@ summarization:
     # - type: messages  # 当消息数超过 N 时触发
     #   value: 50
 
-  # fraction 触发条件的 token 上限（null = 不限制）
+  # fraction 触发条件的 token 上限。设置上限后，计算比例时还会先扣除为回答预留的 token，
+  # 但不会因此低于 32000（null = 不限制，只按整个窗口计算）
   max_trigger_tokens: 160000
 
   # 摘要后保留多少最近历史

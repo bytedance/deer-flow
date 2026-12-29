@@ -282,16 +282,18 @@ MIGRATIONS[72] = {
 def migrate_max_trigger_tokens(data):
     # v73 adds summarization.max_trigger_tokens (160000 in config.example.yaml).
     # A fraction trigger that an operator chose before has no upper limit, and
-    # the merge below must not give it one.
+    # the merge below must not give it one. A type given as $VAR can be a
+    # fraction, now or later; null has no effect on the other types.
     summarization = data.get('summarization')
     if not isinstance(summarization, dict) or 'max_trigger_tokens' in summarization:
         return []
     trigger = summarization.get('trigger')
     clauses = trigger if isinstance(trigger, list) else [trigger]
-    if not any(isinstance(clause, dict) and clause.get('type') == 'fraction' for clause in clauses):
+    types = [str(clause.get('type')) for clause in clauses if isinstance(clause, dict)]
+    if not any(kind == 'fraction' or kind.startswith('$') for kind in types):
         return []
     summarization['max_trigger_tokens'] = None
-    return ['summarization.max_trigger_tokens set to null (keeps the existing fraction trigger; set a number of tokens to limit it)']
+    return ['summarization.max_trigger_tokens set to null (keeps the existing trigger; set a number of tokens to limit a fraction)']
 
 
 MIGRATIONS[73] = {

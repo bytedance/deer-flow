@@ -32,7 +32,7 @@ from deerflow.agents.middlewares.model_length_termination_detectors import Ollam
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
-from deerflow.config.summarization_config import DEFAULT_KEEP, UNKNOWN_WINDOW_TRIGGER_TOKENS
+from deerflow.config.summarization_config import DEFAULT_KEEP, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
@@ -1383,11 +1383,17 @@ def _resolve_fraction_clauses(
     trigger: Any,
     keep: tuple[str, int | float],
     max_trigger_tokens: int | None,
+    input_budget: int | None,
 ) -> tuple[Any, tuple[str, int | float]]:
     """Fit fraction clauses to the run model's context window, or replace them when it is unknown.
 
     With a known window, ``max_trigger_tokens`` joins the fraction triggers as one more
-    clause; clauses are alternatives, so whichever is reached first fires.
+    clause; clauses are alternatives, so whichever is reached first fires. The fraction of
+    ``input_budget`` lowers that clause, but not below ``SMALL_WINDOW_TRIGGER_TOKENS``:
+    ``ContextBudgetMiddleware`` drops history from a request above the budget. The guard
+    also counts the system prompt and the tools, which the trigger may not see, so a
+    trigger at the budget itself would come too late. Without ``max_trigger_tokens`` the
+    fraction of the whole window alone decides.
 
     LangChain's parent constructor raises ``ValueError`` for a fraction clause when
     ``profile["max_input_tokens"]`` is unavailable, which on a third-party
@@ -1403,14 +1409,18 @@ def _resolve_fraction_clauses(
     if not fractions and keep[0] != "fraction":
         return trigger, keep
     if _anchor_profile_max_input_tokens(profile_model) is not None:
-        if fractions and max_trigger_tokens is not None:
-            return [*clauses, ("tokens", max_trigger_tokens)], keep
-        return trigger, keep
+        if not fractions or max_trigger_tokens is None:
+            return trigger, keep
+        limit = max_trigger_tokens
+        if input_budget is not None:
+            share = min(value for _, value in fractions)
+            limit = min(limit, max(int(input_budget * share), SMALL_WINDOW_TRIGGER_TOKENS))
+        return [*clauses, ("tokens", limit)], keep
 
     if fractions:
         clauses = [clause for clause in clauses if clause[0] != "fraction"]
         if not clauses:
-            clauses = [("tokens", min(UNKNOWN_WINDOW_TRIGGER_TOKENS, max_trigger_tokens or UNKNOWN_WINDOW_TRIGGER_TOKENS))]
+            clauses = [("tokens", min(SMALL_WINDOW_TRIGGER_TOKENS, max_trigger_tokens or SMALL_WINDOW_TRIGGER_TOKENS))]
         logger.warning(
             "Summarization fraction trigger(s) %s are unusable without the run model's context window; using %s. Declare `context_window` on the run model in config.yaml to use them.",
             fractions,
@@ -1509,7 +1519,16 @@ def create_summarization_middleware(
     # Resolve those clauses first. The factory attaches a profile from a declared
     # ``context_window``, so the fallbacks are reached only when the model's capacity
     # is genuinely unknown.
-    trigger, keep_tuple = _resolve_fraction_clauses(anchor_model, trigger, keep or config.keep.to_tuple(), config.max_trigger_tokens)
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    anchor_config = resolved_app_config.get_model_config(anchor_name) if anchor_name is not None else None
+    trigger, keep_tuple = _resolve_fraction_clauses(
+        anchor_model,
+        trigger,
+        keep or config.keep.to_tuple(),
+        config.max_trigger_tokens,
+        ContextBudgetMiddleware.from_model_config(anchor_config).input_budget(anchor_model),
+    )
     kwargs: dict[str, Any] = {
         "model": anchor_model,
         "trigger": trigger,

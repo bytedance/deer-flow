@@ -234,6 +234,19 @@ trigger:
 - **Default**: `null` (`config.example.yaml` ships `160000`)
 - **Description**: Upper limit in tokens for fraction triggers. Every model call sends the whole history again, so a model with a window of a million tokens would otherwise resend up to 800,000 of them per call. Triggers in `tokens` or `messages` do not use it.
 
+With a limit, the trigger also leaves out the part of the window that is reserved for the
+answer: `max_tokens` of the model entry, or without it 10% of the window (at least 1,024
+tokens). The [request guard](#token-limit-errors) drops old messages from a request that
+is larger than the rest, so the summary should come first. For example, `0.8` with a
+window of 128,000 and `max_tokens: 32768` triggers at 80% of 95,232, which is 76,185
+tokens. The reserve does not push the trigger below 32000 tokens, because the system
+prompt, the tool schemas and the messages in `keep` nearly fill that already. On a model
+with less room, the guard can therefore still drop messages before they are summarized.
+So it can when the system prompt and the tool schemas are larger than the rest of the
+budget, here 20% of 95,232, above all when the provider reports no token usage.
+
+With `null`, the fraction of the whole window alone decides.
+
 #### `keep`
 - **Type**: `ContextSize` object
 - **Default**: `{type: messages, value: 20}`
