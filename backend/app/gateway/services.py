@@ -403,8 +403,12 @@ async def _cleanup_expired_stream_producer(
         return False
 
 
-async def _terminal_record_stream_missing(bridge: StreamBridge, record: RunRecord) -> bool:
-    """True when a terminal run has no retained stream on bridges that can tell."""
+async def _terminal_record_stream_missing(bridge: StreamBridge, record: RunRecord) -> bool | None:
+    """True only when a terminal run's retained stream is confirmed missing.
+
+    ``None`` means a probe or producer cleanup was inconclusive. Callers must
+    retry rather than treating that result as proof that the stream remains.
+    """
     if not _run_is_terminal(record):
         return False
     if not getattr(record, "terminal_status_persisted", True):
@@ -420,7 +424,7 @@ async def _terminal_record_stream_missing(bridge: StreamBridge, record: RunRecor
             sanitize_log_param(record.run_id),
             exc_info=True,
         )
-        return False
+        return None
     if not missing:
         return False
     if getattr(bridge, "producer_lease_recovery_enabled", False) is not True:
@@ -440,12 +444,16 @@ async def _terminal_record_stream_missing(bridge: StreamBridge, record: RunRecor
             sanitize_log_param(record.run_id),
             exc_info=True,
         )
-        return False
+        return None
     if not still_missing:
         return False
-    return await _cleanup_expired_stream_producer(
-        bridge,
-        record.run_id,
+    return (
+        True
+        if await _cleanup_expired_stream_producer(
+            bridge,
+            record.run_id,
+        )
+        else None
     )
 
 
@@ -532,8 +540,11 @@ async def _orphan_recovery_observed_after_heartbeat(
     bridge: StreamBridge,
     *,
     check_missing_stream: bool = False,
-) -> str | None:
+) -> str | tuple[str, RunRecord] | None:
     """Return why durable state proves that the stream producer is gone.
+
+    Terminal results also carry the detached snapshot that established them, so
+    ``/wait`` can serialize that exact outcome without another store read.
 
     A normal terminal status is not sufficient: the producer persists status
     before publishing its final error/data frames and END. Orphan recovery is
@@ -552,8 +563,11 @@ async def _orphan_recovery_observed_after_heartbeat(
         # A peer's admission snapshot can still say running after the owner
         # finished and cleaned up. Reuse this heartbeat's owner-scoped read.
         current = _observer_durable_current(record, refreshed)
-        if await _terminal_record_stream_missing(bridge, current):
-            return _TERMINAL_STREAM_MISSING
+        stream_missing = await _terminal_record_stream_missing(bridge, current)
+        if stream_missing is None:
+            return None
+        if stream_missing:
+            return _TERMINAL_STREAM_MISSING, current
     if refreshed is None or not _run_is_terminal(refreshed):
         return None
     if not check_missing_stream:
@@ -602,15 +616,15 @@ async def _orphan_recovery_observed_after_heartbeat(
                     )
                     return None
             if state == StreamProducerLeaseState.expired:
-                return _TERMINAL_STREAM_PRODUCER_EXPIRED
-        return _TERMINAL_STREAM_RECOVERED
+                return _TERMINAL_STREAM_PRODUCER_EXPIRED, refreshed
+        return _TERMINAL_STREAM_RECOVERED, refreshed
     if not getattr(refreshed, "terminal_status_persisted", True):
         return None
     if getattr(bridge, "producer_lease_recovery_enabled", False) is not True:
         return None
     state = await _stream_producer_lease_state(bridge, record.run_id)
     if state == StreamProducerLeaseState.expired:
-        return _TERMINAL_STREAM_PRODUCER_EXPIRED
+        return _TERMINAL_STREAM_PRODUCER_EXPIRED, refreshed
     return None
 
 
@@ -4046,6 +4060,7 @@ async def sse_consumer(
     terminal_emitted = False
     disconnect_observed = False
     expired_heartbeat_seen = False
+    recovered_heartbeat_seen = False
     stream_entry_seen = False
     try:
         async for entry in bridge.subscribe(record.run_id, last_event_id=last_event_id):
@@ -4073,16 +4088,25 @@ async def sse_consumer(
                 # the first read. The bridge then idles as if the producer had not
                 # published yet, so recheck once the subscription goes quiet.
                 # Keep this first-entry guard in sync with _consume_until_terminal.
-                completion_reason = await _orphan_recovery_observed_after_heartbeat(
+                completion_observation = await _orphan_recovery_observed_after_heartbeat(
                     record,
                     run_mgr,
                     bridge,
                     check_missing_stream=not stream_entry_seen,
                 )
+                # Keep compatibility with simple monkeypatched string results.
+                completion_reason = completion_observation[0] if isinstance(completion_observation, tuple) else completion_observation
                 if completion_reason == _TERMINAL_STREAM_MISSING:
                     terminal_emitted = True
                     yield missing_stream_frame()
                     return
+                if completion_reason == _TERMINAL_STREAM_RECOVERED and not recovered_heartbeat_seen:
+                    # Give the bridge one cursor-based retained snapshot before
+                    # synthesizing END. It will drain any tail, emit a replay
+                    # gap, or return another heartbeat if nothing is retained.
+                    recovered_heartbeat_seen = True
+                    yield ": heartbeat\n\n"
+                    continue
                 if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                     if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
                         bridge,
@@ -4095,11 +4119,13 @@ async def sse_consumer(
                     yield format_sse("end", None)
                     return
                 expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
+                recovered_heartbeat_seen = False
                 yield ": heartbeat\n\n"
                 continue
 
             stream_entry_seen = True
             expired_heartbeat_seen = False
+            recovered_heartbeat_seen = False
             if entry is END_SENTINEL:
                 terminal_emitted = True
                 yield format_sse("end", None, event_id=entry.id or None)
@@ -4243,8 +4269,8 @@ async def _stop_helper_tasks(*tasks: asyncio.Future) -> None:
         raise caller_cancelled
 
 
-async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_mgr: RunManager) -> bool:
-    """Consume the run's bridge until it reaches a terminal state; return True.
+async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_mgr: RunManager) -> bool | RunRecord:
+    """Consume until terminal, returning a confirmed durable snapshot when used.
 
     Raises:
         RuntimeError: The bridge subscription ended without a terminal event.
@@ -4256,7 +4282,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
     if not record.store_only and (record.ownership_lost or not getattr(record, "terminal_status_persisted", True)):
         initial_current = _observer_durable_current(record, await _observer_refreshed_record(record, run_mgr))
     if await _terminal_record_stream_missing(bridge, initial_current):
-        return True
+        return initial_current if initial_current is not record else True
 
     resume_from_event_id: str | None = None
     expired_heartbeat_seen = False
@@ -4276,19 +4302,23 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                         refreshed = await _observer_refreshed_record(record, run_mgr)
                         current = _observer_durable_current(record, refreshed)
                         if await _terminal_record_stream_missing(bridge, current):
-                            return True
+                            return current if current is not record else True
                     resume_from_event_id = entry.latest_available_event_id
                     gap_seen = True
                     break
                 if entry is HEARTBEAT_SENTINEL:
                     # As in sse_consumer, Redis can lose the stream between EXISTS
                     # and the first read. Each resubscription has its own window.
-                    completion_reason = await _orphan_recovery_observed_after_heartbeat(
+                    completion_observation = await _orphan_recovery_observed_after_heartbeat(
                         record,
                         run_mgr,
                         bridge,
                         check_missing_stream=not stream_entry_seen,
                     )
+                    if isinstance(completion_observation, tuple):
+                        completion_reason, completion_record = completion_observation
+                    else:
+                        completion_reason, completion_record = completion_observation, None
                     if completion_reason in (_TERMINAL_STREAM_MISSING, _TERMINAL_STREAM_RECOVERED) or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                         if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
                             bridge,
@@ -4296,7 +4326,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                         ):
                             expired_heartbeat_seen = False
                             continue
-                        return True
+                        return completion_record if completion_record is not None else True
                     expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
                 else:
                     stream_entry_seen = True
@@ -4319,7 +4349,7 @@ async def wait_for_run_completion(
     run_mgr: RunManager,
     *,
     apply_on_disconnect: bool,
-) -> bool:
+) -> bool | RunRecord:
     """Wait for run completion, honouring on_disconnect.
 
     *apply_on_disconnect* is the caller's statement that this request created
@@ -4354,15 +4384,17 @@ async def wait_for_run_completion(
 
     Returns:
         ``True`` when the run completed, even if its stream was already
-        cleaned up, ``False`` when the client disconnected first.  Callers must
-        skip checkpoint serialization on ``False`` so a partial checkpoint
-        is not returned as a normal response.
+        cleaned up, ``False`` when the client disconnected first. When a
+        detached durable snapshot established completion, return that snapshot
+        instead of ``True`` so response serialization need not read it again.
+        Callers must skip checkpoint serialization on ``False`` so a partial
+        checkpoint is not returned as a normal response.
 
     Raises:
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
-    completed = False
+    completed: bool | RunRecord = False
     disconnect_observed = False
     stop_watching = asyncio.Event()
     consumer = asyncio.ensure_future(_consume_until_terminal(bridge, record, run_mgr))

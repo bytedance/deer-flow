@@ -13,6 +13,7 @@ from app.gateway.routers import thread_runs
 from deerflow.runtime import (
     ORPHAN_RECOVERY_STOP_REASON,
     RunManager,
+    RunRecord,
     RunStatus,
     StreamEvent,
     StreamGap,
@@ -126,6 +127,34 @@ class _MissingThenTailBridge(_TailAfterExpiredHeartbeatBridge):
         yield StreamEvent(id="2-0", event="values", data={"tail": True})
         self.tail_consumed.set()
         yield END_SENTINEL
+
+
+class _DelayedEmptyBlockingReadRedis:
+    def __init__(self, redis) -> None:
+        self._delegate = redis
+        self.empty_read_captured = asyncio.Event()
+        self.release_empty_read = asyncio.Event()
+        self.fail_next_exists = False
+        self.injected_exists_failures = 0
+        self._delayed_once = False
+
+    def __getattr__(self, name):
+        return getattr(self._delegate, name)
+
+    async def xread(self, streams, count=None, block=None):
+        response = await self._delegate.xread(streams, count=count, block=block)
+        if block is not None and not response and not self._delayed_once:
+            self._delayed_once = True
+            self.empty_read_captured.set()
+            await self.release_empty_read.wait()
+        return response
+
+    async def exists(self, *args):
+        if self.fail_next_exists:
+            self.fail_next_exists = False
+            self.injected_exists_failures += 1
+            raise TimeoutError("injected reconnect EXISTS timeout")
+        return await self._delegate.exists(*args)
 
 
 @pytest.fixture
@@ -1086,19 +1115,36 @@ async def test_fenced_worker_observes_peer_recovery_after_cleanup(cleanup_bridge
         if observer != "heartbeat":
             await cleanup_bridge.publish_end(run_id)
             await cleanup_bridge.cleanup(run_id)
+        if observer == "wait":
+            get_store_record = owner.get_store_record
+            store_reads = 0
+
+            async def fail_second_store_read(*args, **kwargs):
+                nonlocal store_reads
+                store_reads += 1
+                if store_reads == 2:
+                    raise TimeoutError("injected wait response refresh timeout")
+                return await get_store_record(*args, **kwargs)
+
+            owner.get_store_record = fail_second_store_read
 
         with anyio.fail_after(3):
             if observer == "heartbeat":
                 assert (await anext(stream)).startswith("event: gap\n")
             elif observer == "wait":
-                assert await wait_for_run_completion(
+                completed = await wait_for_run_completion(
                     cleanup_bridge,
                     record,
                     _ConnectedRequest(),
                     owner,
                     apply_on_disconnect=False,
                 )
-                result = await thread_runs._refresh_store_backed_run(owner, record)
+                assert completed
+                if isinstance(completed, RunRecord):
+                    result = completed
+                else:
+                    result = await thread_runs._refresh_store_backed_run(owner, record)
+                assert store_reads == (1 if isinstance(completed, RunRecord) else 2)
                 assert result is not record
                 assert result.error == "peer recovered"
                 assert result.stop_reason == ORPHAN_RECOVERY_STOP_REASON
@@ -1326,6 +1372,126 @@ async def test_established_subscriber_rechecks_stream_after_untracked_orphan_lea
         await peer_bridge.cleanup(run_id)
         await subscriber_bridge.close()
         await peer_bridge.close()
+        await owner.shutdown()
+        await peer.shutdown()
+
+
+@pytest.mark.anyio
+async def test_fenced_worker_reconnect_drains_retained_tail_after_peer_recovery():
+    """Durable orphan recovery must not skip an unread tail that Redis still retains."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    delayed_redis = _DelayedEmptyBlockingReadRedis(_FakeRedis())
+    bridge = RedisStreamBridge(
+        redis_url="redis://fake",
+        key_prefix="test-recovered-retained-tail",
+        heartbeat_interval=0.01,
+        client=delayed_redis,
+    )
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="old")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread")
+    run_id = record.run_id
+    stream = None
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await bridge.publish(run_id, "values", {"step": 1})
+        helper = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(helper)).id
+        finally:
+            await helper.aclose()
+
+        assert await owner._mark_ownership_lost(record, reason="lost lease")
+        request = _ConnectedRequest()
+        request.headers = {"Last-Event-ID": cursor}
+        stream = sse_consumer(bridge, record, request, owner, apply_on_disconnect=False)
+        with anyio.fail_after(3):
+            next_frame_task = asyncio.create_task(anext(stream))
+            await delayed_redis.empty_read_captured.wait()
+            await bridge.publish(run_id, "values", {"step": 2})
+            recovered = await peer.reconcile_orphaned_inflight_runs(
+                error="peer recovered",
+                stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+            )
+            assert [run.run_id for run in recovered] == [run_id]
+            await bridge.publish_end(run_id)
+            delayed_redis.release_empty_read.set()
+            frames = [await next_frame_task]
+            frames.extend([frame async for frame in stream])
+
+        assert [json.loads(line.removeprefix("data: "))["step"] for frame in frames if frame.startswith("event: values\n") for line in frame.splitlines() if line.startswith("data: ")] == [2]
+        assert frames[-1].startswith("event: end\n"), frames
+        assert not any(frame.startswith("event: gap\n") for frame in frames), frames
+        assert await owner.get(run_id) is record
+        assert record.error == "lost lease"
+    finally:
+        delayed_redis.release_empty_read.set()
+        if stream is not None:
+            await stream.aclose()
+        await bridge.cleanup(run_id)
+        await bridge.close()
+        await owner.shutdown()
+        await peer.shutdown()
+
+
+@pytest.mark.anyio
+async def test_fenced_worker_reconnect_retries_inconclusive_stream_probe():
+    """A failed reconnect EXISTS is not proof that the retained stream is still present."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    redis = _DelayedEmptyBlockingReadRedis(_FakeRedis())
+    bridge = RedisStreamBridge(
+        redis_url="redis://fake",
+        key_prefix="test-inconclusive-reconnect-probe",
+        heartbeat_interval=0.01,
+        client=redis,
+    )
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="old")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread")
+    run_id = record.run_id
+    stream = None
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await bridge.publish(run_id, "values", {"step": 1})
+        helper = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(helper)).id
+        finally:
+            await helper.aclose()
+
+        assert await owner._mark_ownership_lost(record, reason="lost lease")
+        request = _ConnectedRequest()
+        request.headers = {"Last-Event-ID": cursor}
+        stream = sse_consumer(bridge, record, request, owner, apply_on_disconnect=False)
+        with anyio.fail_after(3):
+            next_frame_task = asyncio.create_task(anext(stream))
+            await redis.empty_read_captured.wait()
+            recovered = await peer.reconcile_orphaned_inflight_runs(
+                error="peer recovered",
+                stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+            )
+            assert [run.run_id for run in recovered] == [run_id]
+            await bridge.publish_end(run_id)
+            await bridge.cleanup(run_id)
+            redis.fail_next_exists = True
+            redis.release_empty_read.set()
+            frames = [await next_frame_task]
+            frames.extend([frame async for frame in stream])
+
+        assert redis.injected_exists_failures == 1
+        assert [line for frame in frames for line in frame.splitlines() if line.startswith("event: ")] == ["event: gap"]
+        assert json.loads(next(line.removeprefix("data: ") for line in frames[-1].splitlines() if line.startswith("data: ")))["requested_event_id"] == cursor
+    finally:
+        if stream is not None:
+            await stream.aclose()
+        await bridge.cleanup(run_id)
+        await bridge.close()
         await owner.shutdown()
         await peer.shutdown()
 
