@@ -54,7 +54,7 @@ from langgraph.types import Command
 
 from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_sections
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
-from deerflow.agents.middlewares.pii_redaction_middleware import redact_content, redact_text
+from deerflow.agents.middlewares.pii_redaction_middleware import active_pii_detectors, redact_content, redact_text
 from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context, render_skill_context_entry
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, without_response_chain_id
 from deerflow.agents.task_continuity.state import normalize_task_history, normalize_task_notes
@@ -71,6 +71,13 @@ _DURABLE_CONTEXT_DATA_KEY = "durable_context_data"
 # message's record, so a compaction that drops the earlier messages re-triggers
 # a full refresh instead of silently losing the updates they carried.
 _DURABLE_CONTEXT_SECTIONS_KEY = "durable_context_sections"
+_DURABLE_CONTEXT_DELEGATION_REDACTION_KEY = "durable_context_delegation_redaction"
+_SNAPSHOT_DELEGATION_REDACTION_KEY = "delegation_redaction"
+_DELEGATION_SECTION_NAMES = frozenset({"delegations", "delegation_excerpts"})
+_DELEGATION_SECTION_HEADINGS = (
+    "## Work already delegated",
+    "## Additional task excerpts (numbered from newest in Work already delegated)",
+)
 # Consolidation budget for the update tail: every update since the last full
 # refresh is rescued from every compaction, so past this many updates (or this
 # many accumulated bytes) the next emission restates everything still in effect
@@ -258,17 +265,26 @@ def _project_rendered_text(
     digests: dict[str, str],
     hidden_sections: frozenset[str],
     visible_skill_entries: dict[str, str] | None,
+    *,
+    fail_closed_sections: frozenset[str] = frozenset(),
 ) -> str:
-    if not hidden_sections.intersection(digests) and (visible_skill_entries is None or "skills" not in digests):
+    needs_fail_closed = bool(
+        fail_closed_sections
+        and (
+            fail_closed_sections.intersection(digests)
+            or (not digests and any(heading in text for heading in _DELEGATION_SECTION_HEADINGS))
+        )
+    )
+    if not hidden_sections.intersection(digests) and (visible_skill_entries is None or "skills" not in digests) and not needs_fail_closed:
         return text
     opening, _, content = text.partition("\n")
     close = {_DATA_BLOCK_OPEN: _DATA_BLOCK_CLOSE, _UPDATE_BLOCK_OPEN: _UPDATE_BLOCK_CLOSE}.get(opening)
     body, _, closing = content.rpartition("\n")
     if not body or closing != close:
-        return text
+        return _render_data_block({}, replace=opening == _DATA_BLOCK_OPEN) if needs_fail_closed else text
     sections = _read_rendered_sections(body, digests)
     if sections is None:
-        return text
+        return _render_data_block({}, replace=opening == _DATA_BLOCK_OPEN) if needs_fail_closed else text
     for name in hidden_sections:
         sections.pop(name, None)
     if visible_skill_entries is not None and "skills" in sections:
@@ -311,6 +327,31 @@ def _recorded_section_digests(message: object) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     return {str(name): str(digest) for name, digest in raw.items()}
+
+
+def _normalize_detector_names(raw: object) -> frozenset[str] | None:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        return None
+    return frozenset(raw)
+
+
+def _recorded_delegation_redaction(message: object) -> frozenset[str] | None:
+    if not isinstance(message, HumanMessage):
+        return None
+    return _normalize_detector_names(message.additional_kwargs.get(_DURABLE_CONTEXT_DELEGATION_REDACTION_KEY))
+
+
+def _recorded_snapshot_delegation_redaction(snapshot: object) -> frozenset[str] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    return _normalize_detector_names(snapshot.get(_SNAPSHOT_DELEGATION_REDACTION_KEY))
+
+
+def _covers_delegation_redaction(message: object, active_detectors: Collection[str]) -> bool:
+    if not active_detectors:
+        return True
+    recorded = _recorded_delegation_redaction(message)
+    return recorded is not None and frozenset(active_detectors) <= recorded
 
 
 def is_durable_context_data(message: object) -> bool:
@@ -782,6 +823,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         """
         sections = self._durable_sections(state, runtime, messages)
         digests = {name: _section_digest(text) for name, text in sections.items()}
+        active_detectors = tuple(detector.name for detector in active_pii_detectors(self._pii_redaction_config))
         snapshot = state.get("durable_context_snapshot")
         anchor_write: dict | None = None
         if (
@@ -790,22 +832,36 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             or not isinstance(snapshot.get("sections"), dict)
             or not all(isinstance(name, str) and isinstance(digest, str) for name, digest in snapshot["sections"].items())
         ):
-            snapshot = {"content": _render_data_block(sections, replace=True) if sections else "", "sections": digests}
+            snapshot = {
+                "content": _render_data_block(sections, replace=True) if sections else "",
+                "sections": digests,
+                _SNAPSHOT_DELEGATION_REDACTION_KEY: list(active_detectors),
+            }
             anchor_write = snapshot
         anchor_message = None
         if snapshot.get("content"):
+            anchor_kwargs = {
+                "hide_from_ui": True,
+                _DURABLE_CONTEXT_DATA_KEY: True,
+                _DURABLE_CONTEXT_SECTIONS_KEY: dict(snapshot.get("sections") or {}),
+                **provenance_kwargs(ContentKind.DURABLE_CONTEXT, "durable_context_data"),
+            }
+            recorded_redaction = _recorded_snapshot_delegation_redaction(snapshot)
+            if recorded_redaction is not None:
+                anchor_kwargs[_DURABLE_CONTEXT_DELEGATION_REDACTION_KEY] = sorted(recorded_redaction)
             anchor_message = HumanMessage(
                 content=snapshot["content"],
-                additional_kwargs={
-                    "hide_from_ui": True,
-                    _DURABLE_CONTEXT_DATA_KEY: True,
-                    _DURABLE_CONTEXT_SECTIONS_KEY: dict(snapshot.get("sections") or {}),
-                    **provenance_kwargs(ContentKind.DURABLE_CONTEXT, "durable_context_data"),
-                },
+                additional_kwargs=anchor_kwargs,
             )
         last_data = _last_durable_data_message(messages)
         visible = _recorded_section_digests(last_data) if last_data is not None else dict(snapshot.get("sections") or {})
-        changed = [name for name in sections if digests[name] != visible.get(name)]
+        visible_source = last_data if last_data is not None else anchor_message
+        stale_visible_delegations = bool(active_detectors) and visible_source is not None and not _covers_delegation_redaction(visible_source, active_detectors)
+        changed = [
+            name
+            for name in sections
+            if digests[name] != visible.get(name) or (stale_visible_delegations and name in _DELEGATION_SECTION_NAMES)
+        ]
         removed = [name for name in visible if name not in sections]
         pending: list[AnyMessage] = []
         if (changed or removed) and (sections or removed):
@@ -828,6 +884,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
                     "hide_from_ui": True,
                     _DURABLE_CONTEXT_DATA_KEY: True,
                     _DURABLE_CONTEXT_SECTIONS_KEY: digests,
+                    _DURABLE_CONTEXT_DELEGATION_REDACTION_KEY: list(active_detectors),
                     **provenance_kwargs(ContentKind.DURABLE_CONTEXT, "durable_context_data"),
                 },
             )
@@ -882,9 +939,23 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         if self._skill_entry_decisions(request.runtime) is not None:
             visible_skill_entries = {posixpath.normpath(entry["path"]): render_skill_context_entry(entry, single_line=False) for entry in self._renderable_skills(request.runtime, state.get("skill_context") or [])}
 
+        active_detectors = tuple(detector.name for detector in active_pii_detectors(self._pii_redaction_config))
+
         def project(message: HumanMessage) -> HumanMessage:
             digests = _recorded_section_digests(message)
-            content = _project_content_text(message.content, lambda text: _project_rendered_text(text, digests, hidden_sections, visible_skill_entries))
+            stale_delegations = bool(active_detectors) and not _covers_delegation_redaction(message, active_detectors)
+            message_hidden = hidden_sections | _DELEGATION_SECTION_NAMES if stale_delegations else hidden_sections
+            fail_closed = _DELEGATION_SECTION_NAMES if stale_delegations else frozenset()
+            content = _project_content_text(
+                message.content,
+                lambda text: _project_rendered_text(
+                    text,
+                    digests,
+                    message_hidden,
+                    visible_skill_entries,
+                    fail_closed_sections=fail_closed,
+                ),
+            )
             content = redact_content(content, self._pii_redaction_config)
             return message.model_copy(update={"content": content}) if content != message.content else message
 

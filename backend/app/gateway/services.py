@@ -207,6 +207,7 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             # Framework-written durable projections are not caller-owned metadata.
             "durable_context_data",
             "durable_context_sections",
+            "durable_context_delegation_redaction",
             _DYNAMIC_CONTEXT_REMINDER_KEY,
             _REMINDER_DATE_KEY,
             _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,

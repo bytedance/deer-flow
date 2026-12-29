@@ -9,7 +9,7 @@ from typing import Any
 
 from langchain_core.messages import AnyMessage
 
-from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_text, redact_text_excerpts
 from deerflow.agents.middlewares.receipt_verification import render_citation_verdict, validate_receipt_verdict
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 from deerflow.agents.thread_state import DelegationEntry
@@ -117,7 +117,7 @@ def extract_delegations(messages: list[AnyMessage]) -> list[DelegationEntry]:
         args = occurrence.args
         entry: DelegationEntry = {
             "id": tool_call_id,
-            "description": str(args.get("description") or args.get("prompt") or "")[:_DESCRIPTION_CAP],
+            "description": str(args.get("description") or args.get("prompt") or ""),
             "subagent_type": str(args.get("subagent_type") or ""),
             "status": "in_progress",
             "created_at": now,
@@ -183,9 +183,20 @@ def _render_acceptance_gaps(verdict: AcceptanceVerdict, *, pii_redaction_config:
     return "; ".join(rendered)
 
 
+def _render_description(description: str, pii_redaction_config: PiiRedactionConfig | None = None) -> str:
+    """Redact the full description before bounding it to ``_DESCRIPTION_CAP``."""
+    if not description:
+        return ""
+    if pii_redaction_config is not None and pii_redaction_config.enabled:
+        bounded = redact_text_excerpts(description, [(0, min(len(description), _DESCRIPTION_CAP))], pii_redaction_config)[0]
+    else:
+        bounded = description[:_DESCRIPTION_CAP]
+    return _escape_context_text(bounded)
+
+
 def _render_entry_line(entry: DelegationEntry, *, pii_redaction_config: PiiRedactionConfig | None = None) -> str:
     status = _escape_context_text(entry["status"])
-    description = _escape_context_text(redact_text(entry["description"], pii_redaction_config))
+    description = _render_description(entry["description"], pii_redaction_config)
     subagent_type = _escape_context_text(entry["subagent_type"])
     acceptance_verdict = validate_acceptance_verdict(entry.get("acceptance_verdict"))
     if entry["status"] == "cancelled" and entry.get("approval_denied") is True:
@@ -275,7 +286,7 @@ def render_delegation_sections(entries: list[DelegationEntry], *, active_result_
     remaining = max_chars - len(ledger) - len("\n\n") - len(header)
     lines = [header]
     for index, (number, entry, brief) in enumerate(candidates):
-        prefix = f"- #{number} {_escape_context_text(redact_text(entry['description'], pii_redaction_config))} -> "
+        prefix = f"- #{number} {_render_description(entry['description'], pii_redaction_config)} -> "
         share = remaining // (len(candidates) - index)
         budget = share - len(prefix) - 1  # newline
         if budget <= _LEDGER_ENTRY_RESULT_RENDER_CAP:

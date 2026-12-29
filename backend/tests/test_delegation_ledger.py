@@ -534,6 +534,41 @@ class TestRenderDelegationLedger:
         expected_tail = redacted[-35:].strip()
         assert expected_head in rendered or expected_tail in rendered
 
+    @pytest.mark.parametrize("field", ["description", "prompt"])
+    def test_extract_keeps_full_description_and_render_redacts_before_200_char_cut(self, field):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email = "sample.owner@example.com"
+        raw_text = "x" * (200 - len("sample.owner@example") - 1) + " " + email + " trailing-after-cut"
+        args = {"subagent_type": "general-purpose", "prompt": raw_text} if field == "prompt" else {"description": raw_text, "prompt": "do task", "subagent_type": "general-purpose"}
+        messages = [
+            AIMessage(content="", tool_calls=[{"name": "task", "args": args, "id": "call_long_desc", "type": "tool_call"}]),
+            ToolMessage(
+                content="Task Succeeded. Result: done",
+                tool_call_id="call_long_desc",
+                id="tm_long_desc",
+                additional_kwargs={"subagent_status": "completed", "subagent_result_brief": "z" * 200, "subagent_result_sha256": "a" * 64},
+            ),
+        ]
+
+        entries = extract_delegations(messages)
+
+        assert entries[0]["description"] == raw_text
+
+        sections = render_delegation_sections(entries, active_result_refs=set(), pii_redaction_config=policy)
+        placeholder = redact_text(email, policy)
+        assert sections["delegations"] == render_delegation_ledger(entries, pii_redaction_config=policy)
+        for block in (sections["delegations"], sections["delegation_excerpts"]):
+            assert "sample.owner" not in block
+            assert "@example" not in block
+            assert "example.com" not in block
+            assert "trailing-after-cut" not in block
+            assert placeholder in block
+
+        # Re-rendering after a later policy change still sees the full source.
+        email_off = PiiRedactionConfig(enabled=True, redact_email=False, token_secret="synthetic-redaction-test-key")
+        assert "sample.owner@example" in render_delegation_ledger(entries, pii_redaction_config=email_off)
+        assert placeholder in render_delegation_ledger(entries, pii_redaction_config=policy)
+
     def test_render_delegation_ledger_redacts_description_in_ledger_and_excerpts(self):
         policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
         email = "desc.owner@example.com"
