@@ -319,8 +319,34 @@ def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):
         summary = analysis["action_summary"](con, "report", table_map)
         assert "Error computing stats" not in summary
         assert "  mean    : 15.0000" in summary
+        assert "non-finite" not in summary
         assert "  unique  : 2" in summary
         assert "    Alice: 2 (66.7%)" in summary
+
+
+def test_summary_counts_non_finite_values_separately_from_nulls(analysis, tmp_path):
+    path = tmp_path / "sales.csv"
+    path.write_text(
+        "amount,other\n10,NaN\n20,Infinity\nNaN,-Infinity\nInfinity,\n-Infinity,\n,NaN\n",
+        encoding="utf-8",
+    )
+    with duckdb.connect() as con:
+        tables, _ = analysis["load_files"](con, [str(path)])
+        summary = analysis["action_summary"](con, "sales", tables)
+
+    assert "Error computing stats" not in summary
+    amount, other = summary.split("--- other (DOUBLE) ---")
+    assert "Total rows: 6" in amount
+    assert "count   : 2" in amount
+    assert "mean    : 15.0000" in amount
+    assert "std     : 7.0711" in amount
+    assert "50%     : 15.0000" in amount
+    assert "nulls   : 1" in amount
+    assert "non-finite: 3" in amount
+    assert "count   : 0" in other
+    assert "mean    : None" in other
+    assert "nulls   : 2" in other
+    assert "non-finite: 4" in other
 
 
 @pytest.mark.parametrize("fallback", [False, True])

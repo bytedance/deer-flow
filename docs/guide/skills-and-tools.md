@@ -94,6 +94,11 @@ and `\n` in table and column names, sample rows (`inspect`), query results
 (`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
 
+For numeric columns, `summary` computes `count` and descriptive statistics from
+finite values. If a column contains `NaN`, `Infinity` or `-Infinity`, the
+`non-finite` line shows how many values were excluded. The `nulls` line counts
+missing values separately.
+
 When stdout uses a limited encoding, such as a Windows code page in a pipe,
 the CLI escapes only characters it cannot print (for example, `茶` as `\u8336`).
 Exported files keep the original Unicode text.

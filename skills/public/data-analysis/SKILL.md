@@ -116,7 +116,9 @@ python /mnt/skills/public/data-analysis/scripts/analyze.py \
   --table Sheet1
 ```
 
-This returns for each numeric column: count, mean, std, min, 25%, 50%, 75%, max, null_count.
+Numeric summaries use finite values for `count`, mean, standard deviation, min,
+quartiles and max. The report counts missing values under `nulls` and adds a
+`non-finite` count when it excludes `NaN`, `Infinity` or `-Infinity`.
 For string columns: count, unique, top value, frequency, null_count.
 
 #### Export Results

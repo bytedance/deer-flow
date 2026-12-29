@@ -1149,19 +1149,28 @@ def action_summary(
         base_type = re.sub(r"\(.*\)", "", col_type).strip()
 
         if base_type in numeric_types:
+            # STDDEV fails on NaN and infinities. Keep the original value for
+            # null accounting and use the same finite sample for every statistic.
+            sample = quoted_col
+            if base_type in {"FLOAT", "DOUBLE", "REAL"}:
+                sample = f"CASE WHEN isfinite({quoted_col}) THEN {quoted_col} END"
             try:
-                stats = con.execute(f"""
+                *stats, non_finite = con.execute(f"""
                     SELECT
-                        COUNT({quoted_col}) as count,
-                        AVG({quoted_col})::DOUBLE as mean,
-                        STDDEV({quoted_col})::DOUBLE as std,
-                        MIN({quoted_col}) as min,
-                        QUANTILE_CONT({quoted_col}, 0.25) as q25,
-                        MEDIAN({quoted_col}) as median,
-                        QUANTILE_CONT({quoted_col}, 0.75) as q75,
-                        MAX({quoted_col}) as max,
-                        COUNT(*) - COUNT({quoted_col}) as null_count
-                    FROM {resolved}
+                        COUNT(finite_value) as count,
+                        AVG(finite_value)::DOUBLE as mean,
+                        STDDEV(finite_value)::DOUBLE as std,
+                        MIN(finite_value) as min,
+                        QUANTILE_CONT(finite_value, 0.25) as q25,
+                        MEDIAN(finite_value) as median,
+                        QUANTILE_CONT(finite_value, 0.75) as q75,
+                        MAX(finite_value) as max,
+                        COUNT(*) - COUNT(raw_value) as null_count,
+                        COUNT(raw_value) - COUNT(finite_value) as non_finite_count
+                    FROM (
+                        SELECT {quoted_col} AS raw_value, {sample} AS finite_value
+                        FROM {resolved}
+                    )
                 """).fetchone()
                 labels = [
                     "count",
@@ -1179,6 +1188,8 @@ def action_summary(
                         output_parts.append(f"  {label:<8}: {val:,.4f}")
                     else:
                         output_parts.append(f"  {label:<8}: {val}")
+                if non_finite:
+                    output_parts.append(f"  non-finite: {non_finite}")
             except Exception as e:
                 output_parts.append(f"  Error computing stats: {e}")
         else:
