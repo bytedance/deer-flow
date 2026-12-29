@@ -1485,6 +1485,43 @@ def get_deployment_catalog(
     return config, tools
 
 
+def reconcile_user_stdio_servers(config: "ExtensionsConfig", names: set[str], user_id: str) -> set[str]:
+    """Only launch per-user discovery against the deployment epochs in the local pool."""
+    from deerflow.mcp.session_pool import current_session_pool
+    from deerflow.mcp.user_scoped_auth import server_config_for_user
+
+    generations = effective_tokens(config, parse_mcp_lifecycle(config.model_extra))
+    with _init_condition:
+        # Unlike shared tools, per-user tools have no publication to refresh.
+        # A peer can reinstall one after the shared cache read. Reconcile from
+        # disk under the same lock as other readers, never from our older copy.
+        plan = _plan_mcp_reconciliation_locked()
+        if plan is not None:
+            if plan.kind != _RECONCILE_SELECTIVE:
+                # Leave a full reset to the next lookup. It would retire the
+                # independent personal bindings already collected this turn.
+                return set()
+            _apply_mcp_reconciliation_locked(plan)
+        applied = _applied_mcp_revision
+        if applied is None:
+            # Without a baseline only fresh bindings are safe. A retained
+            # session for an unrelated server cannot be reused by these names.
+            pool = current_session_pool()
+            return names.difference(pool.retained_server_names(domain="deployment")) if pool else names
+
+    if applied.interceptors != _interceptors_snapshot(config):
+        return set()
+    active = names.intersection(applied.stdio_connections)
+    changed = lifecycle_delta(applied.lifecycle_tokens, generations, active)
+    verified = set()
+    for name in active - changed:
+        installed = json.loads(applied.server_snapshots[name])
+        observed = normalize_mcp_server_config(config.mcp_servers[name])
+        if server_config_for_user(installed, user_id) == server_config_for_user(observed, user_id):
+            verified.add(name)
+    return verified
+
+
 def stale_stdio_servers(bindings: tuple["ServerBinding", ...]) -> set[str]:
     """A local pool reset can retire wrappers without changing the on-disk ledger."""
     from deerflow.mcp.session_pool import current_session_pool

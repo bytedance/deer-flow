@@ -358,6 +358,19 @@ def _fingerprint(servers: dict, name: str) -> str:
     return normalized_connection_fingerprint(build_servers_config(ExtensionsConfig.model_validate({"mcpServers": servers}))[name])
 
 
+def test_user_stdio_without_applied_generation_only_allows_fresh_deployment_bindings(discovery_cache):
+    from deerflow.mcp.lifecycle import _stdio_fingerprints
+
+    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}
+    config = _config({name: _stdio(name, user_auth=auth) for name in ("A", "B")})
+    pool = session_pool_module.get_session_pool()
+    fingerprints = _stdio_fingerprints(config)
+    # No publication or on-disk baseline. Only A has an old deployment binding.
+    pool.ensure_binding("A", fingerprints["A"], domain="deployment")
+    pool.ensure_binding("B", fingerprints["B"], domain="personal")
+    assert cache_module.reconcile_user_stdio_servers(config, {"A", "B"}, "alice") == {"B"}
+
+
 def test_invalid_lifecycle_keeps_resolved_values_out_of_assembly_logs(discovery_cache, monkeypatch, caplog):
     from types import SimpleNamespace
 

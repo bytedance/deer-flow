@@ -57,6 +57,15 @@ def _credential_generation(server_name: str, user_id: str, env_var: str, credent
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
+def server_config_for_user(snapshot: dict[str, Any], user_id: str | None) -> dict[str, Any]:
+    """Compare normalized server settings with only the caller's credential mapping."""
+    auth = snapshot.get("user_auth")
+    if not auth:
+        return snapshot
+    users = {user_id: auth["users"].get(user_id, "")} if user_id else {}
+    return {**snapshot, "user_auth": {**auth, "users": users}}
+
+
 def deployment_catalog_revision(config: ExtensionsConfig, user_id: str | None, selected: frozenset[str] | None) -> str:
     """Bind a reusable graph to the selected servers, including their runtime names."""
     from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, normalize_mcp_server_config
@@ -69,9 +78,7 @@ def deployment_catalog_revision(config: ExtensionsConfig, user_id: str | None, s
     generations = catalog_lifecycle_tokens(config) if servers else {}
     entries = []
     for name, server in servers.items():
-        snapshot = normalize_mcp_server_config(server)
-        if server.user_auth:
-            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")} if user_id else {}
+        snapshot = server_config_for_user(normalize_mcp_server_config(server), user_id)
         entries.append((name, snapshot, generations.get(name)))
     interceptors = normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors")) if entries else []
     material = json.dumps([entries, interceptors], sort_keys=True, separators=(",", ":")).encode()

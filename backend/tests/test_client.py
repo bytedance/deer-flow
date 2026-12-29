@@ -1701,7 +1701,8 @@ class TestClientMcpSelection:
         assert turn(client) is current
 
     @pytest.mark.no_auto_user
-    def test_partial_personal_discovery_excludes_retired_stdio_tools(self, offline_client, discovery_session, monkeypatch):
+    @pytest.mark.parametrize("report_status", [True, False], ids=["embedded", "gateway"])
+    def test_partial_personal_discovery_excludes_retired_stdio_tools(self, offline_client, discovery_session, monkeypatch, report_status):
         from langchain_mcp_adapters import sessions
 
         from deerflow.mcp.cache import reset_mcp_tools_cache
@@ -1726,9 +1727,11 @@ class TestClientMcpSelection:
             return connect(server, **kwargs)
 
         def catalog():
-            status = {"complete": True}
-            tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", mcp_discovery_status=status)
-            assert not status["complete"]
+            status = {}
+            options = {"mcp_discovery_status": status} if report_status else {}
+            tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", **options)
+            if report_status:
+                assert not status["complete"]
             return {tool.name for tool in tools} & {name, "work_search"}
 
         with patch.object(sessions, "sse_client", side_effect=OSError("offline")) as offline:
@@ -1737,6 +1740,78 @@ class TestClientMcpSelection:
             assert catalog() == {name, "work_search"}
         assert offline.call_count == 2
         assert discovery_session.stdio_tokens == [None, "fixture-alice"] * 2
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("edit", ["reinstall", "alice", "bob"])
+    def test_user_stdio_rechecks_only_the_callers_generation_and_mapping(self, offline_client, discovery_session, edit):
+        from deerflow.mcp import cache
+        from deerflow.tools.tools import get_available_tools
+
+        client, deployment = offline_client
+        peer = DeerFlowClient(model_name="offline")
+        users = {"alice": "fixture-work", "bob": "fixture-bob"}
+        work = {"type": "stdio", "command": "fixture", "user_auth": {"env_var": "SERVICE_TOKEN", "users": users}}
+        other = {**work, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-other"}}}
+        servers = {"work": work, "other": other}
+        deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        read = cache._read_assembly_config
+
+        def edit_after_snapshot():
+            snapshot = read()
+            if observed.call_count == 1:
+                if edit == "reinstall":
+                    peer.update_mcp_config({"other": other})
+                else:
+                    users[edit] = "fixture-rotated"
+                peer.update_mcp_config(servers)
+            return snapshot
+
+        def catalog():
+            status = {}
+            tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", mcp_discovery_status=status)
+            return {tool.name for tool in tools} & {"work_search", "other_search"}, status["complete"]
+
+        both = {"work_search", "other_search"}
+        with patch.object(cache, "_read_assembly_config", side_effect=edit_after_snapshot) as observed:
+            assert catalog() == ((both, True) if edit == "bob" else ({"other_search"}, False))
+        assert discovery_session.stdio_tokens == (["fixture-work", "fixture-other"] if edit == "bob" else ["fixture-other"])
+        assert catalog() == (both, True)
+        assert discovery_session.stdio_tokens[-2:] == [users["alice"], "fixture-other"]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("report_status", [True, False], ids=["embedded", "gateway"])
+    def test_retired_stdio_does_not_hide_same_name_browser_tool(self, offline_client, discovery_session, agent_mcp_transport, monkeypatch, report_status):
+        import httpx
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp import browser_oauth
+        from deerflow.tools.mcp_metadata import get_mcp_source
+        from deerflow.tools.tools import get_available_tools
+
+        client, deployment = offline_client
+        peer = DeerFlowClient(model_name="offline")
+        work = {"type": "stdio", "command": "fixture", "capability": {"id": "work"}, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}}
+        deployment.write_text(json.dumps({"mcpServers": {"work": work}}), encoding="utf-8", newline="\n")
+        browser = {
+            "type": "http",
+            "url": "https://mcp.example",
+            "capability": {"id": "work"},
+            "user_oauth": {"issuer": "https://id.example", "client_id": "deerflow", "redirect_uri": "https://host.example/api/mcp/user-oauth/callback"},
+        }
+        monkeypatch.setattr(browser_oauth, "get_call_token", AsyncMock(return_value=("offline-grant", 1)))
+        monkeypatch.setattr(browser_oauth, "mcp_client_factory", lambda server: lambda **kwargs: httpx.AsyncClient(**kwargs))
+        connect = sessions.stdio_client
+
+        def switch_to_browser(server, **kwargs):
+            peer.update_mcp_config({"work": browser})
+            return connect(server, **kwargs)
+
+        options = {"mcp_discovery_status": {}} if report_status else {}
+        with patch.object(sessions, "stdio_client", switch_to_browser):
+            tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", mcp_browser_user="alice", mcp_plugins=["work"], **options)
+        assert discovery_session.stdio_tokens == ["fixture-alice"]
+        assert len(agent_mcp_transport.discoveries) == 1
+        assert [get_mcp_source(tool) for tool in tools if tool.name == "work_search"] == [{"server_name": "work", "transport": "http"}]
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("assembly", ["embedded", "standalone"])
@@ -1853,8 +1928,9 @@ class TestClientMcpSelection:
         assert graph is not None and turn(chosen, companion=current) is graph
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("reinstall", [True, False], ids=["with-reinstall", "personal-only"])
     @pytest.mark.parametrize("during", ["personal", "user-stdio"])
-    def test_reinstall_rechecks_installation_ids_before_using_user_tools(self, offline_client, discovery_session, during):
+    def test_reinstall_rechecks_installation_ids_before_using_user_tools(self, offline_client, discovery_session, during, reinstall):
         from langchain_mcp_adapters import sessions
 
         from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
@@ -1874,20 +1950,59 @@ class TestClientMcpSelection:
         transport = "sse_client" if during == "personal" else "stdio_client"
         connect = getattr(sessions, transport)
 
-        def reinstall_and_duplicate(target, *args, **kwargs):
+        def add_duplicate(target, *args, **kwargs):
             if during == "personal" or target.command == "work":
-                peer.update_mcp_config({"work": work})
-                peer.update_mcp_config(servers)
+                if reinstall:
+                    peer.update_mcp_config({"work": work})
+                    peer.update_mcp_config(servers)
                 duplicate = {**notes, "enabled": False, "capability": {"id": "work"}}
                 path.write_text(json.dumps({"mcpServers": {"notes": notes, "duplicate": duplicate}}), encoding="utf-8", newline="\n")
             return connect(target, *args, **kwargs)
 
         status = {"complete": True}
-        with patch.object(sessions, transport, reinstall_and_duplicate):
+        with patch.object(sessions, transport, add_duplicate):
             tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", mcp_plugins=["shared", "work", "mine"], mcp_discovery_status=status)
-        assert discovery_session.stdio_tokens == ([None, None] if during == "personal" else [None, "fixture-alice", None])
+        expected = [None] if during == "personal" else [None, "fixture-alice"]
+        assert discovery_session.stdio_tokens == expected + ([None] if reinstall else [])
         assert {tool.name for tool in tools} & {name, "shared_search", "work_search"} == {name, "shared_search"}
         assert status["complete"]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("during", ["personal", "user-stdio"])
+    @pytest.mark.parametrize("report_status", [True, False], ids=["embedded", "gateway"])
+    def test_failed_personal_recheck_cannot_expand_installation_selection(self, offline_client, discovery_session, during, report_status):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.user_config import user_mcp_config_path
+        from deerflow.tools.tools import get_available_tools
+
+        client, deployment = offline_client
+        shared = {"type": "stdio", "command": "shared", "capability": {"id": "shared"}}
+        work = {"type": "stdio", "command": "work", "capability": {"id": "work"}, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}}
+        deployment.write_text(json.dumps({"mcpServers": {"shared": shared, "work": work}}), encoding="utf-8", newline="\n")
+        notes = {"type": "sse", "url": "https://notes.example", "personal_public_network": True, "capability": {"id": "mine"}}
+        blocked = "work" if during == "personal" else "shared"
+        duplicate = {**notes, "enabled": False, "capability": {"id": blocked}}
+        path = user_mcp_config_path("alice")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": {"notes": notes, "duplicate": duplicate}}), encoding="utf-8", newline="\n")
+        transport = "sse_client" if during == "personal" else "stdio_client"
+        connect = getattr(sessions, transport)
+
+        def break_personal_config(target, *args, **kwargs):
+            if during == "personal" or target.command == "work":
+                path.write_text("{", encoding="utf-8", newline="\n")
+            return connect(target, *args, **kwargs)
+
+        status = {}
+        options = {"mcp_discovery_status": status} if report_status else {}
+        with patch.object(sessions, transport, break_personal_config):
+            tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", mcp_plugins=["mine", "work", "shared"], **options)
+        assert path.read_text(encoding="utf-8") == "{"
+        assert discovery_session.stdio_tokens == ([None] if during == "personal" else [None, "fixture-alice"])
+        assert {tool.name for tool in tools} & {"shared_search", "work_search"} == ({"shared_search", "work_search"} - {f"{blocked}_search"})
+        if report_status:
+            assert not status["complete"]
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("edit", ["excluded", "selected", "ambiguous"])
@@ -1912,6 +2027,8 @@ class TestClientMcpSelection:
 
         def edit_after_read(owner):
             snapshot = load(owner)
+            if read.call_count > 1:
+                return snapshot
             if edit == "ambiguous":
                 servers["extra"].update(enabled=False, capability={"id": "main"})
             else:
@@ -1921,7 +2038,8 @@ class TestClientMcpSelection:
 
         with patch.object(user_tools, "load_user_mcp_config", side_effect=edit_after_read) as read:
             first = turn(expected() if edit == "excluded" else None)
-            read.assert_called_once_with("alice")
+            # Initial selection and post-discovery validation use the same owner.
+            assert [call.args for call in read.call_args_list] == [("alice",), ("alice",)]
         if edit == "excluded":
             assert first is not None
         else:

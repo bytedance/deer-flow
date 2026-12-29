@@ -166,20 +166,30 @@ must be unique across deployment and personal entries, including disabled ones.
 A deployment server takes precedence over a personal server with the same runtime name.
 
 Before reusing a graph, the client rechecks explicit installation IDs even
-for anonymous callers. During personal discovery, it checks the selection
-again against the latest personal configuration. Editing an excluded
-connection leaves discovery and reuse unaffected unless it changes the
-selection. A duplicate discovered on the second read also removes an
-ambiguous deployment tool from that turn. The client pairs deployment
-tools with their published configuration and refreshes a cached graph when
-a selected deployment endpoint changes, even under the same name. Removing
-and re-adding a selected stdio server through the Gateway or another
-`DeerFlowClient` also refreshes the graph on the next turn, even if the
-connection settings are identical. This includes servers that default
-to stdio because `type` is empty or omitted and `transport` is unset.
-The client also checks the actual stdio bindings before reuse. A local
-session pool reset can retire a shared, per-user or personal connection
-without changing any settings.
+for anonymous callers. The client and Gateway recheck explicit IDs after
+personal discovery and after per-user stdio discovery, even when only the
+personal file changed. A duplicate found before per-user discovery prevents
+the affected process from starting. A duplicate found during discovery
+excludes the ambiguous tool from that turn. If the personal file cannot be
+read again, the selection cannot expand and the graph stays uncached.
+Editing an excluded connection leaves discovery and reuse unaffected
+unless it changes the selection.
+
+The client pairs deployment tools with their published configuration and
+refreshes a cached graph when a selected deployment endpoint changes,
+even under the same name. Removing and re-adding a selected stdio server
+through the Gateway or another `DeerFlowClient` also refreshes the graph
+on the next turn, even if the connection settings are identical. This
+includes servers that default to stdio because `type` is empty or omitted
+and `transport` is unset.
+
+Before per-user stdio discovery, the client and Gateway reconcile the local
+pool with the deployment generation. Reinstalling a server in another worker
+therefore replaces its old session even if the shared tools are unchanged.
+Only the caller's credential mapping affects that check. Both callers check
+stdio bindings before returning tools. The client checks again before graph
+reuse. A local pool reset can retire a shared, per-user or personal
+connection without changing any settings.
 
 If a shared server's configuration or stdio generation changes between
 successful discovery and graph assembly, the client tries once to rediscover

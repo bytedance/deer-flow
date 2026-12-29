@@ -4,10 +4,12 @@ import json
 import logging
 from types import SimpleNamespace
 
+from support.mcp_cache import reconciler as reconciler
+
 from deerflow.tools.tools import get_available_tools
 
 
-def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_private(monkeypatch):
+def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_private(monkeypatch, reconciler):
     from langchain_core.tools import StructuredTool
 
     from deerflow.config.extensions_config import ExtensionsConfig
