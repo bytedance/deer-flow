@@ -91,7 +91,9 @@ DeerFlow 工作区是一个基于浏览器的对话界面，你可以在其中�
 - 下载文件到本地机器。
 - 复制文件内容。
 
-产出物会持久保存在线程的用户数据目录中（`.deer-flow/threads/{thread_id}/user-data/outputs/`）。
+Agent 将产出物写入沙箱内的 `/mnt/user-data/outputs/`。在宿主机上，已登录用户的产出物保存在运行时根目录（`DEER_FLOW_HOME`）下的 `users/{user_id}/threads/{thread_directory}/user-data/outputs/`。线程 ID 含大写字母时，目录名的编码规则见[线程数据目录](/docs/application/agents-and-threads#线程数据目录)。
+
+省略 `user_id` 时，产出物保存在旧路径 `threads/{thread_id}/user-data/outputs/`。
 
 ## 管理线程
 

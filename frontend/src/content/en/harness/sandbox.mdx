@@ -175,14 +175,14 @@ The provisioner service is included in `docker/docker-compose-dev.yaml` and mana
 
 ## Path mappings
 
-The sandbox uses path mappings to bridge the host filesystem and the container's virtual filesystem. Two key mappings are always configured:
+The host path for uploads, outputs, and working files is relative to the runtime home. The table shows the mapping for a signed-in user's thread.
 
-| Host path                                   | Container path                               | Access     |
-| ------------------------------------------- | -------------------------------------------- | ---------- |
-| `skills/` (from `skills.path`)              | `/mnt/skills` (from `skills.container_path`) | Read-only  |
-| `.deer-flow/threads/{thread_id}/user-data/` | `/mnt/user-data/`                            | Read-write |
+| Host path                                               | Container path                               | Access     |
+| ------------------------------------------------------- | -------------------------------------------- | ---------- |
+| `skills/` (from `skills.path`)                          | `/mnt/skills` (from `skills.container_path`) | Read-only  |
+| `users/{user_id}/threads/{thread_directory}/user-data/` | `/mnt/user-data/`                            | Read-write |
 
-The skills directory is always mounted read-only. Threads write their working data (uploads, outputs, intermediate files) to `/mnt/user-data/`.
+When `user_id` is omitted, the legacy host path `threads/{thread_id}/user-data/` maps to the same `/mnt/user-data/` mount. See [Thread data storage](/docs/application/agents-and-threads#thread-data-storage) for how to find `{thread_directory}` when a thread ID contains uppercase letters.
 
 ### Custom mounts
 
