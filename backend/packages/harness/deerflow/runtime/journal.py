@@ -457,6 +457,7 @@ class RunJournal(BaseCallbackHandler):
         self._first_human_message_captured = False
         self._captured_run_inputs: set[str] = set()
         self._terminal_task_results: set[str] = set()
+        self._terminal_task_result_ids: set[str] = set()
         self._msg_count = 0
         self._had_llm_error_fallback = False
         self._llm_error_fallback_message: str | None = None
@@ -1018,6 +1019,7 @@ class RunJournal(BaseCallbackHandler):
         # Tool callbacks run before the graph reducer assigns missing ids.
         # Assign on the returned object so the feed and checkpoint share the
         # same result identity even when a provider reuses its tool_call_id.
+        explicit_id = message.id if isinstance(message, ToolMessage) and isinstance(message.id, str) and message.id else None
         if isinstance(message, ToolMessage) and not message.id:
             message.id = str(uuid4())
         if isinstance(message, ToolMessage) and message.name == "task":
@@ -1025,6 +1027,8 @@ class RunJournal(BaseCallbackHandler):
 
             if read_subagent_result_metadata(message.additional_kwargs) is not None:
                 self._terminal_task_results.add(message.tool_call_id)
+                if explicit_id is not None:
+                    self._terminal_task_result_ids.add(explicit_id)
         self._put(
             event_type=LLM_TOOL_RESULT_EVENT.event_type,
             category=LLM_TOOL_RESULT_EVENT.category,
@@ -1043,7 +1047,11 @@ class RunJournal(BaseCallbackHandler):
         A real on_tool_end result wins over a cancellation/failure fallback.
         This never rewrites the model's earlier pending ToolMessage.
         """
-        if not self._closed and self._current_run_tool_call_names.get(message.tool_call_id) == "task" and message.tool_call_id not in self._terminal_task_results:
+        if self._closed or self._current_run_tool_call_names.get(message.tool_call_id) != "task":
+            return
+        message_id = message.id if isinstance(message.id, str) and message.id else None
+        already_recorded = message_id in self._terminal_task_result_ids if message_id is not None else message.tool_call_id in self._terminal_task_results
+        if not already_recorded:
             self._persist_tool_result_message(message)
 
     def record_steered_response(self, message: AIMessage) -> None:
