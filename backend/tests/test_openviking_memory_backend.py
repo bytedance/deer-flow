@@ -14,7 +14,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -969,6 +969,18 @@ def test_pending_commit_is_retried_without_resubmitting_messages(
     session_id = _session_id("alice", "research", "thread-1")
     assert manager._recorder.flushes == [(session_id, "research")]
     assert len(manager._recorder.calls) == 1
+
+
+def test_search_skips_non_positive_top_k(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    openviking_http_transport: tuple[str, list[dict[str, Any]]],
+) -> None:
+    base_url, requests = openviking_http_transport
+    with closing(_manager(tmp_path, monkeypatch, base_url=base_url)) as manager:
+        assert manager.search("answer style", top_k=0, user_id="alice") == []
+        assert manager.search("answer style", top_k=-1, user_id="alice") == []
+        assert requests == []
 
 
 def test_search_maps_documents_without_custom_http_models(

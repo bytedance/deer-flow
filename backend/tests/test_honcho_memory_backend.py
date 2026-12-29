@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import closing
 from types import SimpleNamespace
 
 import httpx
@@ -622,6 +623,12 @@ class TestHonchoManagerRead:
         mgr, _ = _manager()
         results = mgr.search("deploy", top_k=3, user_id="u1")
         assert results[0]["content"] == "found"
+
+    def test_search_skips_non_positive_top_k(self, monkeypatch):
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *_: pytest.fail("Unexpected Honcho request"))
+        with closing(HonchoMemoryManager.from_config({"base_url": "http://honcho.test"})) as mgr:
+            assert mgr.search("deploy", top_k=0, user_id="u1") == []
+            assert mgr.search("deploy", top_k=-1, user_id="u1") == []
 
     def test_search_category_scopes_the_wire_request(self):
         """Regression: ``category`` used to be dropped from the request entirely
