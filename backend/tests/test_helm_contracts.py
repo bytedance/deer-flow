@@ -230,7 +230,8 @@ def helm_claim_api(tmp_path: Path):
     config = tmp_path / "kubeconfig"
     config.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8", newline="\n")
     with HTTPServer(("127.0.0.1", 0), Api) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        # shutdown() waits for the next poll, which defaults to half a second.
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             connection = ("--kubeconfig", str(config), "--kube-apiserver", f"http://127.0.0.1:{server.server_port}")

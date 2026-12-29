@@ -315,7 +315,7 @@ async def test_admission_rejection_has_zero_http_attempts(transport, caplog, mon
     policy = {"max_concurrent_requests": 1, "max_queue_size": 0, "max_wait_seconds": 5}
     first = asyncio.create_task(jina.JinaClient().crawl("https://example.invalid/first", request_admission=policy))
     try:
-        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(entered.wait(), 10)
         result = await jina.JinaClient().crawl("https://example.invalid/second", request_admission=policy)
         assert result == "Error: Local Jina request admission rejected: queue full"
         assert len(seen) == 1

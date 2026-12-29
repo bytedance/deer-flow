@@ -90,29 +90,30 @@ async def _finish(repo, task, *, covered_input_seq=None, outcome=TaskStatus.SUCC
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, "worker-error"])
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_channel_completion_obeys_preference_at_settlement(repo, outcome, enabled):
+async def test_channel_completion_obeys_preference_at_settlement(repo, outcome):
     workers = CoordinationWorkerRepository(repo._sessions)
     preferences = ImNotificationPreferencesRepository(repo._sessions)
-    task = await workers.create("alice", request_id="feishu", objective="Review", coordinator=True, channel_origin=_FEISHU_ORIGIN)
-    task_id = task["id"]
-    await preferences.patch("alice", {"feishu": enabled})
-    if outcome == "worker-error":
-        _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
-        assert await workers.settle("alice", task_id, execution["id"], None, "error", [])
-        outcome = TaskStatus.FAILED
-    elif outcome == TaskStatus.CANCELLED:
-        cancelling = await workers.request_cancel("alice", task_id, expected_revision=task["revision"])
-        await workers.confirm_cancel("alice", task_id, execution_epoch=cancelling["execution_epoch"])
-    else:
-        running = await workers.start("alice", task_id, expected_revision=task["revision"])
-        await _finish(workers, running, outcome=outcome)
-    await preferences.patch("alice", {"feishu": True})
+    expected = TaskStatus.FAILED if outcome == "worker-error" else outcome
+    # Opted out first: enabling notifications later must not announce that task.
+    for enabled in (False, True):
+        task = await workers.create("alice", request_id=f"feishu-{enabled}", objective="Review", coordinator=True, channel_origin=_FEISHU_ORIGIN)
+        task_id = task["id"]
+        await preferences.patch("alice", {"feishu": enabled})
+        if outcome == "worker-error":
+            _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
+            assert await workers.settle("alice", task_id, execution["id"], None, "error", [])
+        elif outcome == TaskStatus.CANCELLED:
+            cancelling = await workers.request_cancel("alice", task_id, expected_revision=task["revision"])
+            await workers.confirm_cancel("alice", task_id, execution_epoch=cancelling["execution_epoch"])
+        else:
+            running = await workers.start("alice", task_id, expected_revision=task["revision"])
+            await _finish(workers, running, outcome=outcome)
+        await preferences.patch("alice", {"feishu": True})
 
-    assert (await workers.get("alice", task_id))["status"] == outcome
-    async with repo._sessions() as session:
-        rows = (await session.scalars(select(NotificationDeliveryRow))).all()
-    assert [(row.source_key, row.event, row.status) for row in rows] == ([(task_id, outcome, "pending")] if enabled else [])
+        assert (await workers.get("alice", task_id))["status"] == expected
+        async with repo._sessions() as session:
+            rows = (await session.scalars(select(NotificationDeliveryRow))).all()
+        assert [(row.source_key, row.event, row.status) for row in rows] == ([(task_id, expected, "pending")] if enabled else [])
 
 
 @pytest.mark.asyncio

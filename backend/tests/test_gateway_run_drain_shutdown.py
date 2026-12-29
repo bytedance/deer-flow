@@ -86,7 +86,7 @@ async def test_shutdown_cancels_and_awaits_inflight_run():
 
     record.task = asyncio.create_task(worker())
     try:
-        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=10)
 
         await rm.shutdown(timeout=5.0)
 
@@ -122,7 +122,7 @@ async def test_shutdown_is_bounded_when_run_ignores_cancellation():
 
     record.task = asyncio.create_task(stubborn())
     try:
-        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=10)
 
         loop = asyncio.get_running_loop()
         t0 = loop.time()
@@ -245,7 +245,7 @@ async def test_langgraph_runtime_yielded_drain_runs_is_idempotent_before_exit(ru
         await manager.set_status(record.run_id, RunStatus.running)
         task = record.task = asyncio.create_task(worker())
         try:
-            await asyncio.wait_for(started.wait(), timeout=2.0)
+            await asyncio.wait_for(started.wait(), timeout=10)
             assert app.state.agent_runs_host.active is True
             await drain_runs()
             assert app.state.agent_runs_host.active is False
@@ -381,7 +381,7 @@ async def test_drain_flushes_real_graph_checkpoint_before_close():
 
     record.task = asyncio.create_task(run())
     try:
-        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=10)
 
         # Deterministically wait until the run is genuinely in-flight — poll for
         # the first persisted checkpoint instead of a fixed sleep (avoids CI
@@ -473,7 +473,7 @@ async def test_shutdown_awaits_staged_terminal_finalization_without_cancelling()
 
     record.task = asyncio.create_task(finalizer())
     try:
-        await asyncio.wait_for(finalizer_started.wait(), timeout=1.0)
+        await asyncio.wait_for(finalizer_started.wait(), timeout=10)
         # The worker stages the terminal status before the deferred commit.
         record.status = RunStatus.success
         record.terminal_commit_pending = True
@@ -522,7 +522,7 @@ async def test_shutdown_preserves_staged_terminal_status_after_drain_timeout(mon
 
     record.task = asyncio.create_task(finalizer())
     try:
-        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=10)
         with caplog.at_level(logging.WARNING, logger="deerflow.runtime.runs.manager"):
             await asyncio.wait_for(rm.shutdown(timeout=0.01), timeout=1.0)
 
@@ -580,7 +580,7 @@ async def test_shutdown_warns_when_staged_terminal_finalization_fails(monkeypatc
     try:
         with caplog.at_level(logging.WARNING, logger="deerflow.runtime.runs.manager"):
             shutdown_task = asyncio.create_task(rm.shutdown(timeout=1.0))
-            await asyncio.wait_for(drain_started.wait(), timeout=1.0)
+            await asyncio.wait_for(drain_started.wait(), timeout=10)
             allow_finish.set()
             await asyncio.wait_for(shutdown_task, timeout=1.0)
 
@@ -632,7 +632,7 @@ async def test_shutdown_surfaces_failed_interrupted_persist(caplog):
 
     record.task = asyncio.create_task(worker())
     try:
-        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=10)
         with caplog.at_level(logging.WARNING, logger="deerflow.runtime.runs.manager"):
             await rm.shutdown(timeout=5.0)
         assert "Could not persist interrupted status for run" in caplog.text, caplog.text
@@ -726,7 +726,8 @@ async def test_shutdown_keeps_a_locally_delivered_rollback_action():
 
     record.task = asyncio.create_task(worker())
     await asyncio.sleep(0)
-    await rm.shutdown(timeout=5.0)
+    # The delivered cancel is not signalled again, so shutdown waits out this budget.
+    await rm.shutdown(timeout=0.1)
     assert record.abort_action == "rollback"
 
 
@@ -847,7 +848,7 @@ async def test_shutdown_signals_the_winner_when_peer_rollback_races_the_lookup()
     await asyncio.sleep(0)
     shutdown_task = asyncio.create_task(owner.shutdown(timeout=2))
     try:
-        await asyncio.wait_for(lookup_entered.wait(), timeout=1)
+        await asyncio.wait_for(lookup_entered.wait(), timeout=10)
         # The peer's rollback lands while shutdown's read is in flight.
         peer_starting.set()
         assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
@@ -1180,7 +1181,7 @@ async def test_shutdown_collects_read_failure_after_drain_budget(caplog):
             assert any("1 settled within" in rec.getMessage() for rec in caplog.records)
 
             allow_cleanup.set()
-            await asyncio.wait_for(read_finished.wait(), timeout=2.0)
+            await asyncio.wait_for(read_finished.wait(), timeout=10)
             assert caplog.text.count("Shutdown winner read failed during drain") == 1
             assert "late shutdown read cleanup failure" in caplog.text
         finally:

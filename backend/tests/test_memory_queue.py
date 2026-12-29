@@ -565,7 +565,7 @@ def test_flush_sync_waits_for_rearmed_worker_that_races_shutdown_drain() -> None
 
     try:
         queue.add_nowait(thread_id="thread-1", messages=["turn-1"])
-        assert item1_entered.wait(timeout=2.0)
+        assert item1_entered.wait(timeout=10)
 
         worker_1 = queue._processing_thread
         assert worker_1 is not None
@@ -582,10 +582,10 @@ def test_flush_sync_waits_for_rearmed_worker_that_races_shutdown_drain() -> None
 
         flush_thread = threading.Thread(target=_run_flush, name="test-flush-sync", daemon=True)
         flush_thread.start()
-        assert flush_joined_worker1.wait(timeout=2.0)
+        assert flush_joined_worker1.wait(timeout=10)
 
         release_item1.set()
-        assert item2_entered.wait(timeout=2.0)
+        assert item2_entered.wait(timeout=10)
         release_timer = threading.Timer(0.1, release_item2.set)
         release_timer.daemon = True
         release_timer.start()

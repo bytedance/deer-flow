@@ -1958,6 +1958,7 @@ export interface Translations {
       reject: string;
       approveAll: string;
       rejectAll: string;
+      legacyRecovery: string;
       submitDecisions: string;
       reasonLabel: string;
       reasonPlaceholder: string;

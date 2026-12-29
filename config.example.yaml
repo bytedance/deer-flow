@@ -3430,7 +3430,9 @@ run_ownership:
 #   type: redis                  # recommended for Docker / multi-worker gateway
 #   redis_url: redis://redis:6379/0
 #   queue_maxsize: 256           # data events retained per run (Redis MAXLEN, min: 1).
-#                                # Older valid cursors receive SSE `gap`.
+#                                # Older valid cursors receive SSE `gap`. Also bounds
+#                                # the per-run queue of message frames awaiting a
+#                                # batched Redis write (backpressure when full).
 #   heartbeat_interval_seconds: 15  # idle interval (max: 86400) between
 #                                   # heartbeats sent to SSE, wait, and internal
 #                                   # stream consumers.

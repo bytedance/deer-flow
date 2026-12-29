@@ -1052,13 +1052,16 @@ class RunJournal(BaseCallbackHandler):
             self._put(event_type=LLM_AI_RESPONSE_EVENT.event_type, category=LLM_AI_RESPONSE_EVENT.category, content=message.model_dump(), metadata={"caller": "lead_agent", "adjusted_by_input": True})
             self._record_message_summary(message, caller="lead_agent")
 
-    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage]) -> int:
+    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage], *, failed: bool = False) -> int:
         """Persist visible streamed text that never reached ``on_llm_end``.
 
         The worker calls this only after its agent stream has closed and the run
-        has resolved to ``interrupted``. Completed callback responses win the
-        cancellation race by message identity, and repeated finalization is a
-        no-op. These feed events intentionally do not enter checkpoint state.
+        has resolved to ``interrupted``, or to ``error`` after an unexpected
+        cancellation (``failed=True``: the text was already shown to the user,
+        so it stays in the journal, tagged as a failed partial instead of an
+        interrupted one). Completed callback responses win the cancellation
+        race by message identity, and repeated finalization is a no-op. These
+        feed events intentionally do not enter checkpoint state.
         """
         recorded = 0
         for message in messages:
@@ -1075,7 +1078,8 @@ class RunJournal(BaseCallbackHandler):
                 content=message.model_dump(),
                 metadata={
                     "caller": "lead_agent",
-                    "interrupted": True,
+                    "interrupted": not failed,
+                    **({"failed": True} if failed else {}),
                     "latency_ms": None,
                     "llm_call_index": max(1, self._llm_call_index),
                     "partial": True,
