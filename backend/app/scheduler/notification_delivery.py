@@ -18,9 +18,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.channels.base import ChannelUnavailable
+from app.channels.base import ChannelUnavailable, InvalidNotificationTarget
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
-from app.channels.connection_identity import feishu_private_binding
+from app.channels.connection_identity import feishu_private_binding, is_dingtalk_private_binding
 from app.channels.notification_groups import is_notification_group
 from app.scheduler.notification_text import DEFAULT_NOTIFICATION_LOCALE, redact_egress_text, render_notification_text, wants_result_summary
 from deerflow.persistence.coordination.model import TASK_NOTIFICATION_SOURCE
@@ -148,19 +148,30 @@ class NotificationDeliveryWorker:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size)
         else:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size, exclude_providers=excluded)
-        for row in rows:
-            try:
-                await self._deliver(row)
-            except Exception:
-                # One poisoned row must not abort the loop and strand the
-                # rest of the claimed batch in "sending". Best-effort
-                # mark_failed; if even that raises, the stale reset above
-                # reclaims the row on a later poll.
-                logger.exception("Notification delivery %s crashed; isolating from the rest of the batch", row.get("id"))
+        remaining = iter(rows)
+        try:
+            for row in remaining:
+                await self._deliver_isolated(row)
+        except asyncio.CancelledError:
+            # The interrupted send may already have reached the provider. Only return untouched claims.
+            unstarted = [(row["id"], row["claim_token"]) for row in remaining if row.get("claim_token")]
+            if unstarted:
                 try:
-                    await self._delivery_repo.mark_failed(row["id"], claim_token=row.get("claim_token"), error="delivery crashed before completion")
+                    async with asyncio.timeout(1):
+                        await self._delivery_repo.release_unstarted_deliveries(unstarted)
                 except Exception:
-                    logger.warning("Could not mark crashed delivery %s as failed; stale reset will recover it", row.get("id"), exc_info=True)
+                    logger.warning("Could not release unstarted deliveries; stale reset will recover them", exc_info=True)
+            raise
+
+    async def _deliver_isolated(self, row: dict[str, Any]) -> None:
+        try:
+            await self._deliver(row)
+        except Exception:
+            logger.exception("Notification delivery %s crashed; isolating from the rest of the batch", row.get("id"))
+            try:
+                await self._delivery_repo.mark_failed(row["id"], claim_token=row.get("claim_token"), error="delivery crashed before completion")
+            except Exception:
+                logger.warning("Could not mark crashed delivery %s as failed; stale reset will recover it", row.get("id"), exc_info=True)
 
     def _current_exclusions(self) -> frozenset[str] | None:
         """Providers to leave to the instance holding their transport (read fresh every poll)."""
@@ -274,13 +285,17 @@ class NotificationDeliveryWorker:
                     return True
                 continue
             if connection.get("provider") == provider and connection.get("external_account_id") == target and connection.get("status") == "connected":
+                if provider == "dingtalk" and (row_owner != owner_user_id or not is_dingtalk_private_binding(workspace_id=connection.get("workspace_id"), metadata=connection.get("metadata"))):
+                    continue
                 return True
         return False
 
     async def _check_notification_preference(self, delivery: dict[str, Any]) -> bool:
-        if self._resolve_notification_preferences is None:
-            return True
         try:
+            if self._resolve_notification_preferences is None:
+                if delivery.get("provider") != "dingtalk":
+                    return True
+                raise ValueError("Cannot verify DingTalk opt-in")
             preferences = self._resolve_notification_preferences(delivery.get("owner_user_id") or "")
             if inspect.isawaitable(preferences):
                 preferences = await preferences
@@ -296,9 +311,11 @@ class NotificationDeliveryWorker:
         source_kind = delivery.get("source_kind") or (delivery.get("payload") or {}).get("source_kind")
         event = delivery.get("event")
         if source_kind in RUNTIME_NOTIFICATION_SOURCE_KINDS and isinstance(event, str) and event in IM_RUNTIME_NOTIFICATION_EVENTS:
-            if self._resolve_notification_event_preferences is not None:
+            resolve_events = self._resolve_notification_event_preferences
+            if resolve_events is not None or delivery["provider"] == "dingtalk":
                 try:
-                    event_prefs = self._resolve_notification_event_preferences(delivery.get("owner_user_id") or "")
+                    # A combined resolver must also provide an explicit opt-in for DingTalk.
+                    event_prefs = resolve_events(delivery.get("owner_user_id") or "") if resolve_events is not None else preferences
                     if inspect.isawaitable(event_prefs):
                         event_prefs = await event_prefs
                     if not isinstance(event_prefs, dict):
@@ -380,7 +397,7 @@ class NotificationDeliveryWorker:
             )
             return
         is_coordination = delivery.get("source_kind") == TASK_NOTIFICATION_SOURCE
-        if self._resolve_connections is not None or target_type == "group" or is_coordination:
+        if self._resolve_connections is not None or target_type == "group" or is_coordination or provider == "dingtalk":
             if not await self._check_target(delivery):
                 return
         if not await self._check_notification_preference(delivery):
@@ -421,11 +438,16 @@ class NotificationDeliveryWorker:
                     return
             else:
                 send = channel.send_group_notification_for_owner if target_type == "group" else channel.send_notification_for_owner
+                extra = {"binding": (delivery.get("payload") or {}).get("binding")} if provider == "dingtalk" else {}
                 await send(
                     owner_user_id=delivery.get("owner_user_id") or "",
                     target=delivery.get("target") or "",
                     text_markdown=render_notification_text(enriched, default_locale=self._default_locale),
+                    **extra,
                 )
+        except InvalidNotificationTarget as exc:
+            await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error=str(exc), terminal=True)
+            return
         except ChannelUnavailable as exc:
             await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error=str(exc), count_attempt=False)
             return

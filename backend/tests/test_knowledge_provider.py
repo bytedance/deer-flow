@@ -193,6 +193,35 @@ async def test_generic_tool_uses_run_snapshot_and_validates_source_artifact(monk
 
 
 @pytest.mark.asyncio
+async def test_knowledge_proof_requires_a_matching_caller():
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.knowledge.tools import knowledge_search_tool
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id
+
+    provider = install_provider({"search"})
+    config = AppConfig(
+        tools=[ToolConfig(name="knowledge_search", group="knowledge", use=GENERIC_KNOWLEDGE_TOOL, provider="test")],
+        sandbox={"use": "example.remote:Sandbox"},
+    )
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([knowledge_search_tool], handle_tool_errors=False))
+    graph.add_edge(START, "tools")
+    compiled = graph.compile()
+    message = AIMessage(content="", tool_calls=[{"name": "knowledge_search", "args": {"query": "lookup"}, "id": "lookup", "type": "tool_call"}])
+    with bind_authenticated_user("default"):
+        for owner in ("default", None, "alice"):
+            await compiled.ainvoke({"messages": [message]}, context={"app_config": config, "user_id": owner})
+            assert get_authenticated_user_id() == "default"
+    contexts = [call.kwargs["context"] for call in provider.search_scoped.await_args_list]
+    assert [(ctx.user_id, ctx.authenticated_user_id) for ctx in contexts] == [("default", "default"), ("default", None), ("alice", None)]
+
+
+@pytest.mark.asyncio
 async def test_generic_tool_keeps_run_config_and_authenticated_identity(monkeypatch):
     from deerflow.config.app_config import AppConfig
     from deerflow.config.sandbox_config import SandboxConfig

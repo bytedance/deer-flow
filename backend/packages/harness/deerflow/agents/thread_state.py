@@ -5,6 +5,7 @@ from functools import cache
 from typing import Annotated, Any, NotRequired, TypedDict, cast, get_type_hints
 
 from langchain.agents import AgentState
+from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import (
     AnyMessage,
     BaseMessageChunk,
@@ -94,6 +95,8 @@ class ViewedImageData(TypedDict):
     size: int
     actual_path: str
     sha256: str
+    # Last successful read, scoped to the genuine user message; older checkpoints omit it.
+    viewed_turn_id: NotRequired[str]
     source_sandbox_id: NotRequired[str]
     blob_ref: NotRequired[BlobRefData]
 
@@ -243,6 +246,7 @@ class DelegationEntry(TypedDict):
     # turn_capped / loop_capped. The status stays completed/failed; this field
     # is the additive signal that distinguishes a capped run from a clean one.
     stop_reason: NotRequired[str]
+    approval_denied: NotRequired[bool]
     # RFC #4651 PR2: parent-side citation-check verdict (advisory execution
     # evidence), stamped at task write-back; absent on legacy history.
     receipt_verdict: NotRequired[dict]
@@ -506,6 +510,8 @@ class ThreadState(AgentState):
     # A stable policy preserves the prompt prefix (#7320). Later changes ride
     # as appended hidden messages; see durable_context_middleware.
     durable_context_snapshot: NotRequired[dict | None]
+    # Response id -> request-only context digest; invalidates Responses continuation on managed changes.
+    dynamic_context_response_fingerprints: NotRequired[Annotated[dict[str, str], PrivateStateAttr]]
     background_tasks: NotRequired[list[BackgroundTaskState]]
     # Server-owned: see ``deerflow.utils.messages.IMPORTED_HISTORY_CHANNEL``.
     imported_history: NotRequired[str | None]

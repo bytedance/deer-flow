@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
@@ -57,6 +58,41 @@ def isolated_cli_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return config_path
 
 
+def _openviking_post_result(path: str) -> dict[str, Any] | None:
+    if path in {"/api/v1/search/find", "/api/v1/search/search"}:
+        return {"memories": [{"uri": "viking://user/alice/memories/style.md", "category": "preferences", "overview": "Prefers concise answers.", "score": 0.9}]}
+    if path.endswith("/messages/batch"):
+        return {"pending_tokens": 2}
+    if path.endswith("/commit"):
+        return {"status": "committed"}
+    return None
+
+
+@pytest.fixture
+def openviking_http_transport(monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[dict[str, Any]]]:
+    """Capture requests after the SDK applies its URL, headers and JSON encoding."""
+    base_url = "https://openviking.test"
+    requests: list[dict[str, Any]] = []
+
+    async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if str(request.url) != base_url + path:
+            pytest.fail("OpenViking request did not use the configured endpoint")
+        record = {"path": path, "headers": dict(request.headers)}
+        requests.append(record)
+        if request.method == "GET" and path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.method == "POST":
+            record["payload"] = json.loads(await request.aread())
+            result = _openviking_post_result(path)
+            if result is not None:
+                return httpx.Response(200, json={"status": "success", "result": result})
+        pytest.fail(f"Unexpected OpenViking request: {request.method} {path}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    return base_url, requests
+
+
 @pytest.fixture
 def openviking_http_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, list[dict[str, Any]]]]:
     # This fixture exercises a direct loopback transport, not host proxy routing.
@@ -72,13 +108,8 @@ def openviking_http_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[st
         def do_POST(self) -> None:
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append({"path": self.path, "headers": {key.lower(): value for key, value in self.headers.items()}, "payload": payload})
-            if self.path in {"/api/v1/search/find", "/api/v1/search/search"}:
-                result = {"memories": [{"uri": "viking://user/alice/memories/style.md", "category": "preferences", "overview": "Prefers concise answers.", "score": 0.9}]}
-            elif self.path.endswith("/messages/batch"):
-                result = {"pending_tokens": 2}
-            elif self.path.endswith("/commit"):
-                result = {"status": "committed"}
-            else:
+            result = _openviking_post_result(self.path)
+            if result is None:
                 self.send_error(404)
                 return
             self._respond({"status": "success", "result": result})
@@ -521,7 +552,7 @@ def test_user_key_connection_uses_owner_key_without_ambient_authorization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     isolated_cli_config: Path,
-    openviking_http_server: tuple[str, list[dict[str, Any]]],
+    openviking_http_transport: tuple[str, list[dict[str, Any]]],
     cli_profile: str,
 ) -> None:
     if cli_profile == "missing":
@@ -533,8 +564,8 @@ def test_user_key_connection_uses_owner_key_without_ambient_authorization(
         monkeypatch.setenv("OPENVIKING_OIDC_TOKEN", "foreign-token")
         monkeypatch.setenv("OPENVIKING_USERNAME", "foreign-user")
         monkeypatch.setenv("OPENVIKING_PASSWORD", "foreign-password")
-    base_url, requests = openviking_http_server
-    manager = _manager(tmp_path, monkeypatch, base_url=base_url, timeout_seconds=1, failure_policy={"read": "raise"})
+    base_url, requests = openviking_http_transport
+    manager = _manager(tmp_path, monkeypatch, base_url=base_url, failure_policy={"read": "raise"})
     try:
         assert manager.warm() is True
         facts = manager.search("response style", top_k=2, user_id="alice")
