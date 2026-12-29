@@ -348,9 +348,10 @@ class _RunOutcome:
     is still the run's output, but a script calling ``deerflow --print`` needs a
     non-zero exit status to tell it apart from a real answer.
 
-    A turn that ends with ``ask_clarification`` ends with a ``tool`` message
-    carrying the formatted question instead of AI text; that question is the
-    run's output.
+    A turn that ends with ``ask_clarification`` ends with one or more ``tool``
+    messages carrying the formatted questions instead of AI text; those
+    questions are the run's output, joined in order and deduplicated by message
+    id.
     """
 
     def __init__(self) -> None:
@@ -359,7 +360,8 @@ class _RunOutcome:
 
         self._messages = _AIMessageAccumulator()
         self._errors: dict[str, dict] = {}
-        self._clarification = ""
+        self._clarifications: list[str] = []
+        self._clarification_ids: set[str] = set()
         self._clarification_tool_name = ASK_CLARIFICATION_TOOL_NAME
 
     def observe(self, event: StreamEvent) -> None:
@@ -369,7 +371,12 @@ class _RunOutcome:
         data = event.data
         if data.get("type") == "tool":
             if data.get("name") == self._clarification_tool_name and isinstance(content := data.get("content"), str):
-                self._clarification = content
+                msg_id = data.get("id") or data.get("tool_call_id") or ""
+                if msg_id and msg_id in self._clarification_ids:
+                    return
+                if msg_id:
+                    self._clarification_ids.add(msg_id)
+                self._clarifications.append(content)
             return
         if data.get("type") != "ai":
             return
@@ -379,7 +386,7 @@ class _RunOutcome:
             self._errors[msg_id] = additional_kwargs
 
     def answer(self) -> str:
-        return self._clarification or self._messages.answer()
+        return "\n".join(self._clarifications) or self._messages.answer()
 
     def error_text(self) -> str | None:
         """One-line description when the final AI message is an error fallback."""

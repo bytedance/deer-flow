@@ -423,6 +423,27 @@ def test_print_clarification_question_supersedes_earlier_ai_text(run_headless, c
     assert capsys.readouterr().out == "❓ Which city?\n"
 
 
+def test_print_joins_multiple_clarification_questions_in_order(run_headless, capsys):
+    events = [
+        _ai("m1", ""),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_deduplicates_repeated_clarification_message_ids(run_headless, capsys):
+    events = [
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
 def test_print_ignores_other_tool_results(run_headless, capsys):
     assert run_headless(["--print", "hello"], [_tool("bash", "command output")]) == 0
     assert capsys.readouterr().out == "\n"
