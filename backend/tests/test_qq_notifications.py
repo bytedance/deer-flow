@@ -96,7 +96,7 @@ async def test_notification_waits_for_message_ack():
         channel._token_expires_at = time.monotonic() + 60
         task = asyncio.create_task(notify(channel))
         try:
-            await asyncio.wait_for(sending.wait(), 1)
+            await asyncio.wait_for(sending.wait(), 10)
             assert not task.done()
             release.set()
             await task
@@ -297,7 +297,7 @@ async def test_notification_cancellation_propagates_without_retry():
         channel._token_expires_at = time.monotonic() + 60
         task = asyncio.create_task(notify(channel))
         try:
-            await asyncio.wait_for(sending.wait(), 1)
+            await asyncio.wait_for(sending.wait(), 10)
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

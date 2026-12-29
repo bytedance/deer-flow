@@ -319,6 +319,36 @@ namespace can still grant namespace-local capabilities: `unshare -Urn` enables
 raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
 namespace call `chroot`.
 
+## Kubernetes sandbox readiness
+
+To start checking the sandbox after one second and repeat every second, set
+these Helm values and use a Provisioner image that supports the settings.
+
+```yaml
+provisioner:
+  sandboxReadinessProbe:
+    initialDelaySeconds: 1
+    periodSeconds: 1
+```
+
+Each field defaults to 5 seconds. For a standalone Provisioner, set the
+corresponding environment variables on the Provisioner process.
+
+| Helm field under `provisioner.sandboxReadinessProbe` | Provisioner environment variable | Allowed integer seconds |
+| --- | --- | --- |
+| `initialDelaySeconds` | `SANDBOX_READINESS_INITIAL_DELAY_SECONDS` | 0 to 2147483647 |
+| `periodSeconds` | `SANDBOX_READINESS_PERIOD_SECONDS` | 1 to 2147483647 |
+
+The Gateway waits up to 60 seconds for the sandbox to become reachable,
+regardless of these settings. Leave enough time within that window for the
+container to start, the readiness probe to succeed, and the Kubernetes Service
+to begin routing traffic. If the wait times out, the Gateway initiates cleanup
+of the sandbox.
+
+Only new AIO sandbox Pods created by the updated Provisioner use these timings.
+The readiness probe still checks `/v1/sandbox` on the sandbox port. Existing Pods,
+liveness probes and the Provisioner's own health checks stay unchanged.
+
 ## Redis Cluster for shared sandbox ownership
 
 Gateways sharing AIO containers or E2B VMs can store ownership leases in Redis
@@ -566,7 +596,11 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
-`write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+`write_file` and `str_replace` reject a standalone elision placeholder as new content. The built-in `str_replace` rejects a placeholder in `new_str` before reading the target file. When read-before-write is enabled, the gate records the refusal as a blocked write so it can elide oversized arguments from later model requests. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+
+For a single `str_replace` edit, use `read_file` on the current version first when read-before-write is enabled. After validating the arguments and path, the built-in tool takes the file lock, reads the file once, checks the read mark, and computes the replacement. If the read mark is missing or stale, read the current version before retrying, even if the old text still matches. The lock serializes writes that share the same sandbox and resolved path in one process. Shell commands, external writers and other processes can still change the file concurrently.
+
+With HarnessGuard syntax blocking enabled, a single edit to a valid Python or JSON file is checked against the complete candidate before writing. Single edits can repair files with existing syntax errors and can clear a JSON file. A single edit can proceed if parsing the original Python or JSON file reaches the parser's recursion limit, or if parsing a Python candidate reaches that limit. If the original JSON passes the syntax check and the candidate reaches the recursion limit, HarnessGuard blocks the edit.
 
 Use one `str_replace` call with `edits` to make several changes to an existing file.
 
@@ -584,7 +618,7 @@ Each anchor must occur exactly once in the original file. Adjacent anchors are a
 
 When read-before-write is enabled, first use `read_file` to inspect the anchors. The tool checks the read mark against the file it opens for editing. Re-read and rebuild the batch if the file changes, including while approval is pending. Approval covers the whole batch. With HarnessGuard syntax blocking enabled, the guard checks the combined result for Python and JSON files whose original syntax is valid. Invalid arguments, a failed read or version check, rejected approval, and failed anchor or syntax checks all stop before writing. A successful batch makes one provider write and follows the provider's existing guarantees for I/O failures and concurrent external writers.
 
-An enabled batch check must match the tool call before it can write. A mismatch stops the batch and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.
+An enabled version or syntax check must match the tool call ID and requested path. A mismatch stops the edit before reading the file and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.
 
 An invalid parameter edit keeps the approval pending so you can correct it in the same card. To delete text, use an empty string for `new_str`. With syntax blocking enabled, a batch that would empty a valid JSON document is blocked. A single replacement can still empty the file.
 
@@ -613,6 +647,8 @@ Concurrent reads and writes to the same file share a gate across synchronous and
 
 The built-in `grep` tool searches either one text file or all matching text files below a directory, so an agent can search an uploaded document directly without first broadening the request to the entire uploads directory.
 On the local sandbox, `grep(literal=True)` also searches long lines in minified text or single-line JSON, within the existing file-size limit. Case-insensitive literal matching avoids repeated-prefix rescans while preserving Unicode case behavior. Regex searches retain their long-line safety guard. Matched lines show `/mnt/...` virtual paths where `write_file` stored host paths in a code file, spelled as stored and before the line is shortened; the pattern still matches the stored text.
+
+Local regex searches in uploads and workspaces report skipped lines over 2,000 characters, even when shorter lines match. Narrow truncated searches first. For a plain keyword, retry with `literal=True` in the same turn, keeping the path, file filter and case setting. If the retry includes long lines and finishes without truncation or skipped files, it confirms coverage for that search only. Zero matches also show the file and line counts. For a regex, search for a fixed term and verify the original condition on the candidate lines.
 
 Across sandbox providers, returned previews show only the beginning of each matched line (200 characters by default), so a match later in a long line may not appear in the preview. Use the reported path and line number to inspect the source. The `truncated` flag concerns match-count limits, not preview length.
 E2B's `glob` filter preserves spaces, quotes, and dollar signs in filename patterns, while wildcard matching and root-relative directory scoping remain unchanged.

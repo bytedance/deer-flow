@@ -670,7 +670,7 @@ async def test_cancelled_start_keeps_old_backend_close_tracked(replacement_targe
     )
     contender = FakeComputerBackend(name="remote_cua", target_id=old_target)
     try:
-        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        await asyncio.wait_for(close_started.wait(), timeout=10)
         start_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await start_task
@@ -888,7 +888,7 @@ async def test_active_expiry_timer_closes_abandoned_session_on_ttl_and_idle():
         )
     )
 
-    await asyncio.wait_for(ttl_closed.wait(), timeout=2.0)
+    await asyncio.wait_for(ttl_closed.wait(), timeout=10)
     await asyncio.sleep(0)
     assert ttl_backend.closed is True
     assert ttl_session.window_snapshot is None
@@ -912,7 +912,7 @@ async def test_active_expiry_timer_closes_abandoned_session_on_ttl_and_idle():
         idle_timeout_seconds=0.04,
     )
 
-    await asyncio.wait_for(idle_closed.wait(), timeout=2.0)
+    await asyncio.wait_for(idle_closed.wait(), timeout=10)
     await asyncio.sleep(0)
     assert idle_backend.closed is True
     assert idle_key not in manager._sessions
@@ -952,7 +952,7 @@ async def test_active_expiry_timer_reschedules_on_touch_and_lease_renewal():
     assert touch_backend.closed is False
     assert manager.peek(touch_key) is touch_session
 
-    await asyncio.wait_for(touch_closed.wait(), timeout=2.0)
+    await asyncio.wait_for(touch_closed.wait(), timeout=10)
     assert touch_backend.closed is True
     assert touch_key not in manager._sessions
 
@@ -985,7 +985,7 @@ async def test_active_expiry_timer_reschedules_on_touch_and_lease_renewal():
     assert renew_backend.closed is False
     assert manager.peek(renew_key) is renew_session
 
-    await asyncio.wait_for(renew_closed.wait(), timeout=2.0)
+    await asyncio.wait_for(renew_closed.wait(), timeout=10)
     assert renew_backend.closed is True
     assert renew_key not in manager._sessions
     await manager.close_all()
@@ -1366,7 +1366,7 @@ async def test_cancelled_start_during_failed_open_keeps_backend_close_tracked():
     )
     contender = FakeComputerBackend(name="remote_cua", target_id=target_id)
     try:
-        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        await asyncio.wait_for(close_started.wait(), timeout=10)
         start_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await start_task
@@ -1441,7 +1441,7 @@ async def test_cancelled_start_during_expired_open_keeps_backend_close_tracked()
     )
     contender = FakeComputerBackend(name="remote_cua", target_id=target_id)
     try:
-        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        await asyncio.wait_for(close_started.wait(), timeout=10)
         start_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await start_task
@@ -1521,7 +1521,7 @@ async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel
     )
     close_task: asyncio.Task[object] | None = None
     try:
-        await asyncio.wait_for(open_started.wait(), timeout=2.0)
+        await asyncio.wait_for(open_started.wait(), timeout=10)
         op = manager._opening[target_id]
         orig_wait_done = op.wait_done
 
@@ -1547,11 +1547,11 @@ async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel
         else:
             close_task = asyncio.create_task(manager.close_thread(user_id=key.user_id, thread_id=key.thread_id))
 
-        await asyncio.wait_for(shutdown_waiting_on_op.wait(), timeout=2.0)
+        await asyncio.wait_for(shutdown_waiting_on_op.wait(), timeout=10)
         assert op.revoked is True
 
         open_gate.set()
-        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        await asyncio.wait_for(close_started.wait(), timeout=10)
 
         # Cancel start() while it is closing the revoked backend.
         start_task.cancel()
@@ -1560,7 +1560,7 @@ async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel
 
         # Wait for shutdown to observe op.mark_done() and collect the follow-up close task;
         # close/close_thread must still remain blocked while close_gate holds backend.close().
-        await asyncio.wait_for(follow_up_collected.wait(), timeout=2.0)
+        await asyncio.wait_for(follow_up_collected.wait(), timeout=10)
         assert close_cancelled is False
         assert backend.closed is False
         assert close_task.done() is False

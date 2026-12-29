@@ -19,6 +19,7 @@ import {
   useSubtaskContext,
   useUpdateSubtask,
 } from "@/core/tasks/context";
+import { liveSubtaskKey } from "@/core/tasks/lifecycle";
 import {
   collectRenderedSubtasks,
   getSubtaskKey,
@@ -99,16 +100,24 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
           name: "task",
           tool_call_id: "task-1",
           content: "",
-          additional_kwargs: { subagent_status: status },
+          additional_kwargs: {
+            subagent_status: status,
+            subagent_result_brief: "Signed report",
+            subagent_token_usage: {
+              input_tokens: 90,
+              output_tokens: 10,
+              total_tokens: 100,
+            },
+          },
         });
       publish = update;
       readTask = () =>
         resolveRenderedSubtask(
-          tasksRef.current["task-1"],
+          tasksRef.current[liveSubtaskKey("task-1")],
           tasksRef.current[key],
         )!;
       completeArguments = () => {
-        update({ id: "task-1", modelName: "test-model" });
+        update({ id: liveSubtaskKey("task-1"), modelName: "test-model" });
         setArgs({
           description: "Research the topic",
           prompt: "Find and compare reliable sources",
@@ -118,9 +127,11 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
     return (
       <SubtaskCard
         taskId="task-1"
-        allowLive={allowLive && !ambiguous}
+        allowLegacyLive={allowLive && !ambiguous}
+        dispatchMessageId="message-1"
+        allowLegacySteps={!ambiguous}
         threadId={history ? "thread-1" : undefined}
-        runId={history && !ambiguous ? runId : undefined}
+        runId={history ? runId : undefined}
         isLoading={!result && !rejoining}
         fallbackTask={rendered.byGroup.get(0)!.get("task-1")!.task}
         resultMessage={result}
@@ -151,7 +162,8 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
     changeRun: (run: string) => changeRun(run),
     finishTask: (status: "completed" | "failed") => finishTask(status),
     complete: () => completeArguments!(),
-    publish: (task: Partial<Subtask> & { id: string }) => publish!(task),
+    publish: (task: Partial<Subtask> & { id: string }) =>
+      publish!({ ...task, id: liveSubtaskKey(task.id) }),
     read: () => readTask!(),
   };
 }
@@ -187,9 +199,30 @@ describe("SubtaskCard message synchronization", () => {
       "thread-1",
       "run-2",
       "task-1",
+      { dispatchMessageId: "message-1", allowLegacy: true },
     );
     expect(screen.getByText("write_file")).toBeTruthy();
     expect(screen.queryByText("read_file")).toBeNull();
+  });
+
+  it("ignores the dispatch run's late page after approval moves execution", async () => {
+    const latePage = pendingBackfill();
+    rs.mocked(fetchSubtaskSteps).mockResolvedValueOnce([write]);
+    const view = setup(true);
+    const button = screen.getByRole("button");
+    fireEvent.click(button);
+    await act(async () => {
+      view.changeRun("run-2");
+      view.finishTask("completed");
+    });
+    await screen.findByText("write_file");
+    await act(async () => latePage([read]));
+    expect(screen.queryByText("read_file")).toBeNull();
+    expect(screen.getByText("write_file")).toBeTruthy();
+    expect(screen.getByText("Signed report")).toBeTruthy();
+    fireEvent.click(button);
+    expect(button.textContent).toContain("Subtask completed");
+    expect(button.textContent).toContain("100 Tokens");
   });
 
   it("refreshes partial history once when a reused task ID finishes", async () => {
@@ -213,6 +246,7 @@ describe("SubtaskCard message synchronization", () => {
       "thread-1",
       "run-1",
       "task-1",
+      { dispatchMessageId: "message-1", allowLegacy: true },
     );
   });
 
@@ -234,6 +268,7 @@ describe("SubtaskCard message synchronization", () => {
 
   it("drops raw events and a pending backfill when another dispatch reuses the ID", async () => {
     const finish = pendingBackfill();
+    rs.mocked(fetchSubtaskSteps).mockResolvedValueOnce([]);
     const view = setup(true);
     const button = screen.getByRole("button");
     fireEvent.click(button);
@@ -246,8 +281,18 @@ describe("SubtaskCard message synchronization", () => {
       finish([{ kind: "ai", message_index: 1, text: "ambiguous" }]),
     );
     expect(view.read().steps).toBeUndefined();
+    await act(async () => view.finishTask("completed"));
+    expect(button.textContent).toContain("100 Tokens");
     fireEvent.click(button);
-    expect(fetchSubtaskSteps).toHaveBeenCalledTimes(1);
+    await screen.findByText("Step history unavailable");
+    expect(fetchSubtaskSteps).toHaveBeenCalledTimes(2);
+    expect(fetchSubtaskSteps).toHaveBeenLastCalledWith(
+      "thread-1",
+      "run-1",
+      "task-1",
+      { dispatchMessageId: "message-1", allowLegacy: false },
+    );
+    expect(screen.getByText("Signed report")).toBeTruthy();
     expect(view.container.textContent).not.toContain("ambiguous");
   });
 
@@ -416,6 +461,7 @@ describe("SubtaskCard message synchronization", () => {
       "thread-1",
       "run-1",
       "task-1",
+      { dispatchMessageId: "message-1", allowLegacy: true },
     );
     const live = {
       kind: "tool" as const,
@@ -454,6 +500,7 @@ describe("SubtaskCard message synchronization", () => {
       "thread-1",
       "run-1",
       "task-1",
+      { dispatchMessageId: "message-1", allowLegacy: true },
     );
     const historical = {
       kind: "tool" as const,

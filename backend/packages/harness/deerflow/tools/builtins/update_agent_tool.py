@@ -34,7 +34,7 @@ from langchain_core.tools import tool
 from langgraph.types import Command
 from pydantic import BaseModel, BeforeValidator
 
-from deerflow.config.agents_config import AgentConfig, preserve_non_managed_fields, validate_agent_name
+from deerflow.config.agents_config import AgentConfig, preserve_non_managed_fields, shared_agent_owner, validate_agent_name
 from deerflow.config.app_config import get_app_config
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents import get_agent_store
@@ -141,6 +141,9 @@ def update_agent(
         return _err("soul content is empty; refusing to update agent with an empty SOUL.md. Omit the soul field if you do not want to change it.")
 
     try:
+        # update_agent only edits the agent already bound to this chat. Keep
+        # the name check permissive so a legacy reserved name stays editable;
+        # the store rejects a reserved name only when the upsert would create.
         agent_name = validate_agent_name(agent_name_raw)
     except ValueError as e:
         return _err(str(e))
@@ -163,6 +166,11 @@ def update_agent(
     if model is not None and get_app_config().get_model_config(model) is None:
         return _err(f"Unknown model '{model}'. Pass a model name that exists in config.yaml's models section.")
 
+    def _not_owned() -> Command:
+        if shared_agent_owner(agent_name, user_id=user_id) is not None:
+            return _err(f"Agent '{agent_name}' is shared with the current user by an administrator and can only be changed by its owner.")
+        return _err(f"Agent '{agent_name}' does not exist for the current user. Use setup_agent to create a new agent first.")
+
     # SQL definitions are already owner-scoped; the importer leaves their
     # file-backed sources in place for rollback (#6743).
     store = get_agent_store()
@@ -178,7 +186,7 @@ def update_agent(
     updated_fields: list[str] = []
 
     def build_config(existing_cfg: AgentConfig | None) -> dict | None:
-        assert existing_cfg is not None  # require_existing=True
+        assert existing_cfg is not None  # must_exist=True
         # Force the saved name to match the destination even if it had drifted.
         config_data: dict[str, Any] = {"name": agent_name}
         for key, value in (("description", description), ("model", model), ("tool_groups", tool_groups), ("skills", skills)):
@@ -208,9 +216,9 @@ def update_agent(
         return config_data
 
     try:
-        store.update(agent_name, build_config, soul, user_id=user_id, require_existing=True)
+        store.update(agent_name, build_config, soul, user_id=user_id, must_exist=True)
     except FileNotFoundError:
-        return _err(f"Agent '{agent_name}' does not exist for the current user. Use setup_agent to create a new agent first.")
+        return _not_owned()
     except ValueError as e:
         return _err(f"Agent '{agent_name}' has an unreadable config: {e}")
     except Exception as e:
@@ -219,7 +227,6 @@ def update_agent(
 
     if soul is not None:
         updated_fields.append("soul")
-
     if not updated_fields:
         return Command(update={"messages": [ToolMessage(content=f"No changes applied to agent '{agent_name}'. The provided values matched the existing config.", tool_call_id=tool_call_id)]})
 

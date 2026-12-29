@@ -1,0 +1,372 @@
+"""A subagent that runs out of turns or time still reports what it gathered.
+
+These cases run the real executor with its full middleware chain; only the model
+is scripted.
+"""
+
+import asyncio
+import importlib.util
+import re
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import tool
+
+from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+from deerflow.config.app_config import AppConfig
+from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+from deerflow.persistence.subagent_batches import SubagentBatchRepository
+from deerflow.subagents import final_turn
+from deerflow.subagents.config import SubagentConfig
+from deerflow.subagents.final_turn import FINAL_TURN_NOTICE, TIME_LIMIT_NOTICE, report_start_time
+
+
+@pytest.fixture
+def executor_module(monkeypatch, tmp_path):
+    # Use the real module despite conftest's circular-import stub.
+    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_final_turn_executor", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    yield module
+    module._shutdown_isolated_subagent_loop()
+
+
+@tool
+def lookup(item: int) -> str:
+    """Look up one item."""
+    return f"fact-{item}"
+
+
+class _ResearchModel(BaseChatModel):
+    """Looks up one item per turn, and reports when done or when told to stop."""
+
+    items: int
+    obeys_notice: bool = True
+    narration: str = ""
+    fail_on_request: int | None = None
+    publishes_when_told: bool = False
+    usage: dict | None = None
+    requests: list = []
+    tools: list = []
+
+    @property
+    def _llm_type(self) -> str:
+        return "research"
+
+    def bind_tools(self, tools, **kwargs):
+        self.tools[:] = tools
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        self.requests.append(messages)
+        if len(self.requests) == self.fail_on_request:
+            raise TimeoutError("request timed out")
+        facts = [re.search(r"fact-\d+", message.content).group() for message in messages if isinstance(message, ToolMessage)]
+        if self.publishes_when_told and self.was_told()[-1]:
+            message = AIMessage(content="", tool_calls=[{"name": "publish", "args": {"facts": " ".join(facts)}, "id": "publish"}])
+        elif len(facts) >= self.items or (self.obeys_notice and self.was_told()[-1]):
+            message = AIMessage(content=f"report: {' '.join(facts)}", usage_metadata=self.usage)
+        else:
+            item = len(facts) + 1
+            message = AIMessage(content=self.narration, usage_metadata=self.usage, tool_calls=[{"name": "lookup", "args": {"item": item}, "id": f"call-{item}"}])
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    def was_told(self) -> list[bool]:
+        """For each request, whether it ended with a request for the report."""
+        return [request[-1].content in (FINAL_TURN_NOTICE, TIME_LIMIT_NOTICE) for request in self.requests]
+
+
+async def _run(executor_module, monkeypatch, model, *, max_turns, token_budget=None, input_budget=None, timeout_seconds=None, tools=None):
+    monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
+    window = {"context_window": input_budget + 1000, "max_tokens": 1000} if input_budget else {}
+    app_config = AppConfig.model_validate(
+        {
+            "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", **window}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "summarization": {"enabled": False},
+            "llm_call": {"retry_base_delay_ms": 0},
+            "subagents": {"token_budget": token_budget} if token_budget else {},
+        }
+    )
+    executor = executor_module.SubagentExecutor(
+        config=SubagentConfig(name="researcher", description="d", system_prompt="s", max_turns=max_turns, timeout_seconds=timeout_seconds or 900),
+        tools=tools or [lookup],
+        app_config=app_config,
+        parent_model="offline",
+        thread_id="thread",
+        run_id="run",
+        user_id="user",
+    )
+    if timeout_seconds is None:
+        return await executor._aexecute("Research every item")
+    # The background entry point applies the timeout.
+    execution_id = executor.execute_async("Research every item")
+    execution = executor_module.get_background_task_result(execution_id)
+    assert await asyncio.to_thread(execution.execution_done_event.wait, timeout_seconds + 10)
+    return execution
+
+
+class _Clock:
+    """Advances only when a tool runs, and leaves the real timers alone."""
+
+    def __init__(self, monkeypatch, executor_module):
+        self.elapsed = 0.0
+        real = time.monotonic
+        clock = SimpleNamespace(monotonic=lambda: real() + self.elapsed)
+        monkeypatch.setattr(executor_module, "time", clock)
+        monkeypatch.setattr(final_turn, "time", clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("narration", ["", "Let me look up the next item."])
+async def test_last_turn_is_spent_on_the_report(executor_module, monkeypatch, narration):
+    model = _ResearchModel(items=10, narration=narration, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4)
+
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == "report: fact-1 fact-2 fact-3"
+    assert result.stop_reason == "turn_capped"
+    # The report takes the fourth turn instead of adding a fifth, and only that
+    # turn carries the notice.
+    assert model.was_told() == [False, False, False, True]
+
+
+def test_notice_is_added_after_the_guards_and_before_the_final_request_is_checked():
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+
+    names = [type(middleware).__name__ for middleware in build_subagent_runtime_middlewares(app_config=app_config, max_turns=4)]
+
+    final_turn = names.index("FinalTurnMiddleware")
+    assert max(names.index(name) for name in ("LoopDetectionMiddleware", "TokenBudgetMiddleware", "SafetyFinishReasonMiddleware", "SubagentDateContextMiddleware")) < final_turn
+    assert final_turn < names.index("ContextBudgetMiddleware")
+
+
+@pytest.mark.asyncio
+async def test_finishing_early_is_not_marked_as_capped(executor_module, monkeypatch):
+    model = _ResearchModel(items=2, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4)
+
+    assert result.result == "report: fact-1 fact-2"
+    assert result.stop_reason is None
+    assert model.was_told() == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_request_does_not_use_up_a_turn(executor_module, monkeypatch):
+    model = _ResearchModel(items=10, fail_on_request=2, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4)
+
+    assert result.result == "report: fact-1 fact-2 fact-3"
+    assert model.was_told() == [False, False, False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_calling_tools_on_the_last_turn_still_ends_the_run(executor_module, monkeypatch):
+    model = _ResearchModel(items=10, obeys_notice=False, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4)
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert result.error == "Reached max_turns=4"
+    assert result.stop_reason == "turn_capped"
+    assert len(model.requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_single_turn_agent_gets_no_notice(executor_module, monkeypatch):
+    model = _ResearchModel(items=0, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=1)
+
+    assert result.result == "report: "
+    assert result.stop_reason is None
+    assert model.was_told() == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("items", "result", "stop_reason"), [(1, "report: fact-1", None), (10, None, "turn_capped")])
+async def test_a_last_turn_without_room_for_the_notice_is_only_capped_when_it_runs_out(executor_module, monkeypatch, items, result, stop_reason):
+    roomy = _ResearchModel(items=items, requests=[], tools=[])
+    assert (await _run(executor_module, monkeypatch, roomy, max_turns=2)).stop_reason == "turn_capped"
+    assert roomy.was_told() == [False, True]
+
+    model = _ResearchModel(items=items, requests=[], tools=[])
+    tokens = count_tokens_approximately(roomy.requests[-1]) + count_tokens_approximately([], tools=roomy.tools)
+    outcome = await _run(executor_module, monkeypatch, model, max_turns=2, input_budget=tokens - 10)
+
+    assert model.was_told() == [False, False]
+    assert outcome.result == result
+    assert outcome.stop_reason == stop_reason
+
+
+@pytest.mark.asyncio
+async def test_a_guard_that_fires_on_the_last_turn_keeps_its_reason(executor_module, monkeypatch):
+    usage = {"input_tokens": 300, "output_tokens": 0, "total_tokens": 300}
+    model = _ResearchModel(items=10, obeys_notice=False, usage=usage, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=4, token_budget={"enabled": True, "max_tokens": 1000})
+
+    assert model.was_told() == [False, False, False, True]
+    assert result.stop_reason == "token_capped"
+
+
+def _slow_lookup(clock, seconds):
+    @tool("lookup")
+    def slow_lookup(item: int) -> str:
+        """Look up one item."""
+        clock.elapsed += seconds
+        return f"fact-{item}"
+
+    return slow_lookup
+
+
+@pytest.mark.asyncio
+async def test_time_that_is_almost_up_is_spent_on_the_report(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=100, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27)])
+
+    # Lookups end at 27, 54 and 81 seconds, and the report is due from 80.
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == "report: fact-1 fact-2 fact-3"
+    assert result.stop_reason == "time_capped"
+    assert model.was_told() == [False, False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_finishing_in_time_is_not_marked_as_capped(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=2, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27)])
+
+    assert result.result == "report: fact-1 fact-2"
+    assert result.stop_reason is None
+    assert model.was_told() == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_ignoring_the_notice_still_times_out(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=4, obeys_notice=False, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27)])
+
+    assert result.status == executor_module.SubagentStatus.TIMED_OUT
+    assert result.result is None
+    assert result.stop_reason is None
+
+
+@pytest.mark.asyncio
+async def test_the_last_turn_is_marked_turn_capped_when_time_is_also_almost_up(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=100, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=2, timeout_seconds=100, tools=[_slow_lookup(clock, 85)])
+
+    assert model.requests[-1][-1].content == FINAL_TURN_NOTICE
+    assert result.stop_reason == "turn_capped"
+
+
+@pytest.mark.parametrize(("timeout_seconds", "reserved"), [(60, 12), (300, 60), (900, 180), (1800, 180)])
+def test_time_reserved_for_the_report(timeout_seconds, reserved):
+    assert report_start_time(5000, timeout_seconds) == 5000 - reserved
+
+
+@tool(return_direct=True)
+def publish(facts: str) -> str:
+    """Return the finished answer."""
+    return f"published: {facts}"
+
+
+async def _claim_dependent(tmp_path, result):
+    """Finish a batch item with this result, and return what can start next."""
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'batch.db'}", sqlite_dir=str(tmp_path))
+    try:
+        repo = SubagentBatchRepository(get_session_factory())
+        await repo.create_batch(
+            batch_id="batch",
+            user_id="user",
+            thread_id="thread",
+            run_id="run",
+            tool_call_id="call",
+            submission_key="run:call",
+            title="Research",
+            subagent_type="general-purpose",
+            items=[{"key": "facts", "prompt": "Find facts"}, {"key": "summary", "prompt": "Summarize", "depends_on": ["facts"]}],
+            max_live_items=2,
+            max_running_items=2,
+            max_attempts=1,
+            execution_spec={},
+        )
+        claim = {"lease_owner": "worker", "lease_seconds": 120, "limit": 2}
+        [item] = await repo.claim_items(now=datetime.now(UTC), **claim)
+        await repo.finalize_item(
+            item["id"],
+            lease_owner="worker",
+            succeeded=result.status.value == "completed",
+            result=result.result,
+            result_preview=result.result,
+            result_truncated=False,
+            error=result.error,
+            stop_reason=result.stop_reason,
+            token_usage=None,
+            model_name="offline",
+            completed_at=datetime.now(UTC),
+        )
+        return [item["item_key"] for item in await repo.claim_items(now=datetime.now(UTC), **claim)]
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_a_direct_result_after_the_notice_is_complete(executor_module, monkeypatch, tmp_path):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=100, publishes_when_told=True, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27), publish])
+
+    assert model.was_told() == [False, False, False, True]
+    assert result.status == executor_module.SubagentStatus.COMPLETED
+    assert result.result == "published: fact-1 fact-2 fact-3"
+    assert result.stop_reason is None
+    assert await _claim_dependent(tmp_path, result) == ["summary"]
+
+
+@pytest.mark.asyncio
+async def test_an_early_report_does_not_release_dependent_batch_items(executor_module, monkeypatch, tmp_path):
+    clock = _Clock(monkeypatch, executor_module)
+    model = _ResearchModel(items=100, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27), publish])
+
+    assert result.stop_reason == "time_capped"
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.asyncio
+async def test_a_direct_result_keeps_the_reason_of_a_guard_that_stopped_the_run(executor_module, monkeypatch):
+    clock = _Clock(monkeypatch, executor_module)
+    monkeypatch.setattr(TokenBudgetMiddleware, "consume_stop_reason", lambda self, run_id: "token_capped")
+    model = _ResearchModel(items=100, publishes_when_told=True, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=50, timeout_seconds=100, tools=[_slow_lookup(clock, 27), publish])
+
+    assert result.result == "published: fact-1 fact-2 fact-3"
+    assert result.stop_reason == "token_capped"

@@ -13,8 +13,9 @@ from langchain_core.messages import HumanMessage
 
 from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
 from deerflow.config import get_app_config
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox.acquire_serialization import AcquireSerializerClosed
+from deerflow.sandbox.catalog import resolve_sandbox_descriptor
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.lease import (
     SANDBOX_PREWARM_CONTEXT_KEY,
@@ -36,6 +37,11 @@ _PREWARM_PROVIDER_SUFFIXES = (
 
 
 def _supports_prewarm_provider(sandbox_use: object) -> bool:
+    # Registered providers (including catalog short IDs) use their descriptor;
+    # unregistered custom classes keep the legacy class-name opt-in.
+    descriptor = resolve_sandbox_descriptor(sandbox_use) if isinstance(sandbox_use, str) else None
+    if descriptor is not None:
+        return descriptor.resolve_capabilities({"use": sandbox_use}).supports_prewarm
     return isinstance(sandbox_use, str) and sandbox_use.endswith(_PREWARM_PROVIDER_SUFFIXES)
 
 
@@ -227,7 +233,7 @@ def start_sandbox_prewarm(state: dict[str, Any], runtime: Any) -> None:
     thread_id = context.get("thread_id")
     if owner_id is None or not isinstance(thread_id, str) or not thread_id or not should_prewarm_sandbox(state):
         return
-    snapshot = dict(context)
+    snapshot = runtime_authorization_context(runtime)
     handle = SandboxPrewarm(owner_id, thread_id, resolve_runtime_user_id(runtime), snapshot)
     handle.task = asyncio.create_task(handle.acquire(), name=f"sandbox-prewarm:{owner_id}")
     context[SANDBOX_PREWARM_CONTEXT_KEY] = handle

@@ -42,25 +42,30 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import posixpath
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, tzinfo
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Annotated, NotRequired, override
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from deerflow_extension_api import ContentKind, provenance_kwargs
+from deerflow_extension_api import ContentKind, provenance_kwargs, read_provenance
+from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
-from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
+from langchain.agents.middleware.types import ExtendedModelResponse, ModelCallResult, ModelRequest, ModelResponse, PrivateStateAttr
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
+from langgraph.types import Command
 
 from deerflow.agents.language import UI_LANGUAGES, ui_locale
-from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
+from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.coordination_references import MAX_WORKER_REFERENCES, WorkerReferenceCache, assemble_worker_references_request
 from deerflow.projects.context import build_project_context_message, is_project_context_message, pinned_project_snapshot, project_context_insertion_index, render_documents_block, render_project_block
 from deerflow.runtime.client_context import client_context_limits, render_client_context_for_prompt
@@ -92,6 +97,188 @@ _DYNAMIC_CONTEXT_REMINDER_KEY = "dynamic_context_reminder"
 # so it is never exposed to user-influenceable memory content.
 _REMINDER_DATE_KEY = "reminder_date"
 _SUMMARY_MESSAGE_NAME = "summary"
+
+# Request-only context this middleware assembles on every model call. Unlike
+# the persisted date/memory reminder, these messages never enter state, so a
+# Responses continuation would silently drop them whenever they sit before the
+# last ``resp_`` assistant message.
+_REQUEST_ONLY_CONTEXT_PRODUCERS = frozenset(
+    {
+        "dynamic_context_client",
+        "dynamic_context_language",
+        "dynamic_context_project",
+        "dynamic_context_worker_references",
+    }
+)
+DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY = "dynamic_context_response_fingerprints"
+_MAX_RESPONSE_FINGERPRINTS = 64
+
+
+class DynamicContextMiddlewareState(AgentState):
+    """Compatible with the ``ThreadState`` schema."""
+
+    dynamic_context_response_fingerprints: NotRequired[Annotated[dict[str, str], PrivateStateAttr]]
+
+
+def _response_chain_id(message: object) -> str | None:
+    """Return the Responses chain id carried by *message*, if any."""
+    metadata = getattr(message, "response_metadata", None)
+    response_id = metadata.get("id") if isinstance(metadata, Mapping) else None
+    return response_id if isinstance(response_id, str) and response_id.startswith("resp_") else None
+
+
+def _response_chain_index(messages: list) -> int | None:
+    """Index of the last AIMessage whose ``resp_`` id a Responses continuation resumes from."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, AIMessage) and _response_chain_id(message) is not None:
+            return index
+    return None
+
+
+def _is_request_only_context_message(message: object) -> bool:
+    provenance = read_provenance(message)
+    return provenance is not None and provenance.content_kind == ContentKind.MIDDLEWARE_INJECTION and provenance.producer_kind in _REQUEST_ONLY_CONTEXT_PRODUCERS
+
+
+def _request_only_context_fingerprint(messages: list) -> str:
+    """Digest of the request-only context blocks this call sends to the model."""
+    entries = []
+    for message in messages:
+        if not _is_request_only_context_message(message):
+            continue
+        provenance = read_provenance(message)
+        producer = provenance.producer_kind if provenance is not None else ""
+        entries.append([producer, getattr(message, "content", None)])
+    encoded = json.dumps(entries, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _read_response_fingerprints(state: object) -> dict[str, str]:
+    """Read the response-id-to-context-fingerprint map from checkpoint state.
+
+    Checkpoints may come from older releases or direct integrations; malformed
+    entries are ignored rather than allowed to abort a model call.
+    """
+    if not isinstance(state, Mapping):
+        return {}
+    raw = state.get(DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY)
+    if not isinstance(raw, Mapping):
+        return {}
+    fingerprints = {response_id: fingerprint for response_id, fingerprint in raw.items() if isinstance(response_id, str) and response_id.startswith("resp_") and isinstance(fingerprint, str)}
+    if len(fingerprints) > _MAX_RESPONSE_FINGERPRINTS:
+        fingerprints = dict(list(fingerprints.items())[-_MAX_RESPONSE_FINGERPRINTS:])
+    return fingerprints
+
+
+def _prefix_before_chain_changed(previous_messages: list, messages: list, chain_index: int) -> bool:
+    """Whether worker assembly changed the history before the continuation boundary.
+
+    Worker assembly copies rather than mutates messages, so compare values
+    instead of identity: an unchanged copy must not break continuation, while a
+    rewrite, insertion, or deletion before the chain must replay the request.
+    Shared message objects short-circuit the comparison.
+    """
+    previous_chain_index = _response_chain_index(previous_messages)
+    previous_prefix = previous_messages[:previous_chain_index] if previous_chain_index is not None else previous_messages
+    current_prefix = messages[:chain_index]
+    if len(previous_prefix) != len(current_prefix):
+        return True
+    for current, previous in zip(current_prefix, previous_prefix, strict=True):
+        if current is previous:
+            continue
+        if current != previous:
+            return True
+    return False
+
+
+def _replay_request_if_context_precedes_chain(request: ModelRequest, *, previous_messages: list | None = None) -> ModelRequest:
+    """Make request-only context visible to a Responses continuation.
+
+    The OpenAI adapter sends only the messages after the last ``resp_``
+    AIMessage and rebuilds the rest from the provider's stored copy. Context
+    before the boundary is always replayed because inner request transforms
+    may have dropped it from that stored copy. A context block that sat after
+    the boundary (anchored to the current turn) is replayed when its
+    fingerprint differs from the recorded copy, or when no fingerprint was
+    recorded for the response being continued (legacy checkpoints and callers
+    without persisted state cannot prove the stored context). Cleared context
+    therefore cannot be inherited, and replaced context cannot be duplicated.
+    Only the request copy is touched; stored responses and checkpoint metadata
+    keep their ids.
+    """
+    messages = list(request.messages)
+    chain_index = _response_chain_index(messages)
+    if chain_index is None:
+        return request
+    chain_id = _response_chain_id(messages[chain_index])
+    fingerprint = _request_only_context_fingerprint(messages)
+    fingerprints = _read_response_fingerprints(getattr(request, "state", None))
+    changed_before_chain = previous_messages is not None and _prefix_before_chain_changed(previous_messages, messages, chain_index)
+    # Context before the boundary is always replayed: inner request transforms
+    # may have dropped it from the provider's stored copy, so position alone is
+    # not proof that the continuation carries it. The fingerprint catches a
+    # context block that sat after the boundary (anchored to the current turn)
+    # and was then cleared or replaced.
+    replay = changed_before_chain or any(_is_request_only_context_message(message) for message in messages[:chain_index])
+    if not replay and chain_id is not None:
+        recorded = fingerprints.get(chain_id)
+        replay = recorded is None or recorded != fingerprint
+    if not replay:
+        return request
+    return request.override(messages=[without_response_chain_id(message) for message in messages])
+
+
+def _response_ids_from_result(response: object) -> list[str]:
+    model_response = response.model_response if isinstance(response, ExtendedModelResponse) else response
+    candidates = model_response.result if isinstance(model_response, ModelResponse) else [model_response]
+    response_ids = []
+    for message in candidates:
+        response_id = _response_chain_id(message)
+        if response_id is not None and response_id not in response_ids:
+            response_ids.append(response_id)
+    return response_ids
+
+
+def _with_recorded_context_fingerprint(response: object, *, fingerprint: str, state: object) -> object:
+    """Associate the request-only context fingerprint with each ``resp_`` response id."""
+    response_ids = _response_ids_from_result(response)
+    if not response_ids:
+        return response
+    existing = _read_response_fingerprints(state)
+    new_ids = [response_id for response_id in response_ids if response_id not in existing]
+    if not new_ids:
+        return response
+    update = dict(existing)
+    for response_id in new_ids:
+        update[response_id] = fingerprint
+    if len(update) > _MAX_RESPONSE_FINGERPRINTS:
+        update = dict(list(update.items())[-_MAX_RESPONSE_FINGERPRINTS:])
+    if isinstance(response, ExtendedModelResponse):
+        model_response = response.model_response
+        if isinstance(model_response, AIMessage):
+            model_response = ModelResponse(result=[model_response])
+        inner = response.command
+        if inner is None:
+            command = Command(update={DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: update})
+        elif inner.update is None:
+            command = replace(inner, update={DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: update})
+        elif isinstance(inner.update, Mapping):
+            command = replace(inner, update={**inner.update, DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: update})
+        elif isinstance(inner.update, (list, tuple)):
+            command = replace(inner, update=[*inner.update, (DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY, update)])
+        else:
+            logger.debug(
+                "Preserving ExtendedModelResponse command without recording dynamic context fingerprint: unsupported update type %s",
+                type(inner.update).__name__,
+            )
+            return response
+        return replace(response, model_response=model_response, command=command)
+    model_response = ModelResponse(result=[response]) if isinstance(response, AIMessage) else response
+    if not isinstance(model_response, ModelResponse):
+        return response
+    return ExtendedModelResponse(model_response=model_response, command=Command(update={DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: update}))
+
 
 # ``INJECTED_USER_MESSAGE_ID_SUFFIX`` / ``strip_injected_user_message_id_suffix``
 # are defined in ``deerflow.utils.messages`` and re-exported here, where the
@@ -264,6 +451,8 @@ def _is_user_injection_target(message: object) -> bool:
         return False
     if message.name == _SUMMARY_MESSAGE_NAME:
         return False
+    if not is_genuine_user_message(message):
+        return False
     # Prevent recursive ID-swap: a message whose ID ends with "__user" was
     # produced by a prior _make_reminder_and_user_messages call and must not
     # be processed again — doing so causes unbounded suffix growth
@@ -273,6 +462,33 @@ def _is_user_injection_target(message: object) -> bool:
     if message.id and str(message.id).endswith(INJECTED_USER_MESSAGE_ID_SUFFIX):
         return False
     return True
+
+
+def _pre_existing_message_ids(runtime: Runtime | None) -> frozenset[str] | None:
+    """Return server-pinned pre-run message IDs, or None when no boundary is pinned.
+
+    None (embedded callers, unit tests) keeps the historical scan across the
+    whole history. A present set restricts targets to messages introduced by
+    the current run; an empty set means a first run.
+    """
+    context = getattr(runtime, "context", None)
+    if not isinstance(context, dict) or CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY not in context:
+        return None
+    raw = context.get(CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY)
+    if not isinstance(raw, (frozenset, set, list, tuple)):
+        return None
+    return frozenset(str(message_id) for message_id in raw if message_id)
+
+
+def _find_user_injection_target(messages: list, pre_existing_ids: frozenset[str] | None) -> int | None:
+    """Return the latest current-run message eligible for reminder injection."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if pre_existing_ids is not None and str(getattr(message, "id", "") or "") in pre_existing_ids:
+            continue
+        if _is_user_injection_target(message):
+            return index
+    return None
 
 
 class SubagentDateContextMiddleware(AgentMiddleware):
@@ -390,6 +606,8 @@ class DynamicContextMiddleware(AgentMiddleware):
     day see the corrected date in history and skip re-injection.
     """
 
+    state_schema = DynamicContextMiddlewareState
+
     def __init__(
         self,
         agent_name: str | None = None,
@@ -417,6 +635,10 @@ class DynamicContextMiddleware(AgentMiddleware):
         ``shelf_index_max_entries`` / ``shelf_index_max_bytes`` change the
         model-visible ``<documents>`` block this middleware renders.
         The client context and worker reference entries describe request-only data.
+        ``response_continuation_replay`` names the full-history replay strategy used
+        when request-only context precedes the boundary or changes, worker assembly
+        rewrites history before it, or no fingerprint was recorded for the
+        continuation.
         All are model-visible policy, so the effective (post-config-resolution)
         values are part of the assembly identity — runs under different
         policies must not share a fingerprint.
@@ -433,6 +655,7 @@ class DynamicContextMiddleware(AgentMiddleware):
             "client_context_pii_redaction": bool(pii_redaction_config and pii_redaction_config.enabled),
             "worker_reference_delivery": "untrusted_human_message_before_current_turn",
             "worker_reference_limit": MAX_WORKER_REFERENCES,
+            "response_continuation_replay": "full_history_on_pre_boundary_context_rewrite_or_after_boundary_context_change_or_missing_fingerprint",
         }
 
     def _pii_redaction_config(self) -> PiiRedactionConfig | None:
@@ -584,19 +807,23 @@ class DynamicContextMiddleware(AgentMiddleware):
             current_date,
         )
 
+        pre_existing_ids = _pre_existing_message_ids(runtime)
+
         if last_date is None:
             # ── First turn: inject full reminder as a SystemMessage ─────
             #
-            # Scan from the end so the reminder attaches to the LAST user
-            # injection target.  Normally that is also the only message.  But
-            # when an earlier turn ended without any reminder — e.g. the async
-            # ``abefore_agent`` degraded path skipped injection on a timeout —
-            # history already holds multiple turns and the ID-swap's
+            # Scan from the end so the reminder attaches to the LAST current-run
+            # user injection target.  Normally that is also the only message.
+            # But when an earlier turn ended without any reminder — e.g. the
+            # async ``abefore_agent`` degraded path skipped injection on a
+            # timeout — history already holds multiple turns and the ID-swap's
             # ``{id}__user`` copy is APPENDED by ``add_messages``; choosing an
             # earlier message here would move the old first user prompt to the
             # tail, ahead of the latest question, and the model would answer
-            # the stale first message as if it were the current turn.
-            target_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
+            # the stale first message as if it were the current turn. The
+            # pre-existing ID boundary also keeps a hidden-only turn (such as a
+            # worker completion) from replaying an already-answered user turn.
+            target_idx = _find_user_injection_target(messages, pre_existing_ids)
             if target_idx is None:
                 return {"messages": memory_removals} if memory_removals else None
             date_reminder, memory_block = self._build_full_reminder(runtime, query=_derive_injection_query(messages[target_idx]))
@@ -613,7 +840,7 @@ class DynamicContextMiddleware(AgentMiddleware):
             return {"messages": memory_removals} if memory_removals else None
 
         # ── Midnight crossed: inject date-update reminder as a SystemMessage ──
-        last_human_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
+        last_human_idx = _find_user_injection_target(messages, pre_existing_ids)
         if last_human_idx is None:
             return {"messages": memory_removals} if memory_removals else None
 
@@ -848,8 +1075,11 @@ class DynamicContextMiddleware(AgentMiddleware):
         request, project_block, documents_block = self._assemble_project_request(request)
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
+        request = _replay_request_if_context_precedes_chain(request)
+        fingerprint = _request_only_context_fingerprint(request.messages)
         # Worker references require the async Gateway runtime to read task snapshots.
         response = handler(request)
+        response = _with_recorded_context_fingerprint(response, fingerprint=fingerprint, state=getattr(request, "state", None))
         # Record only after the call succeeded: a failed assembly must not
         # claim the context was delivered.
         self._record_context_event(request.messages, getattr(request, "runtime", None), project_block, documents_block)
@@ -860,7 +1090,12 @@ class DynamicContextMiddleware(AgentMiddleware):
         request, project_block, documents_block = self._assemble_project_request(request)
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
+        before_worker_messages = list(request.messages)
+        before_worker_request = request
         request = await assemble_worker_references_request(request, pii_redaction_config=self._pii_redaction_config(), cache=self._worker_reference_cache)
+        request = _replay_request_if_context_precedes_chain(request, previous_messages=None if request is before_worker_request else before_worker_messages)
+        fingerprint = _request_only_context_fingerprint(request.messages)
         response = await handler(request)
+        response = _with_recorded_context_fingerprint(response, fingerprint=fingerprint, state=getattr(request, "state", None))
         self._record_context_event(request.messages, getattr(request, "runtime", None), project_block, documents_block)
         return response

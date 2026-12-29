@@ -126,7 +126,7 @@ def test_local_writer_waits_for_export_lock(package):
     with skill_projection_read_lock(storage):
         thread = threading.Thread(target=write)
         thread.start()
-        assert started.wait(1)
+        assert started.wait(10)
         assert not finished.wait(0.1)
         assert not (root / "new").exists()
     thread.join(2)

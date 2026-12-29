@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from copy import copy
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
@@ -14,15 +15,19 @@ def should_advance_schedule_cursor(schedule_type: str, *, trigger: str) -> bool:
     return trigger != "manual" or schedule_type == "once"
 
 
-def validate_timezone(timezone_name: str) -> str:
+def resolve_timezone(timezone_name: str) -> ZoneInfo:
     try:
-        ZoneInfo(timezone_name)
+        return ZoneInfo(timezone_name)
     except (ZoneInfoNotFoundError, OSError, ValueError, TypeError):
         # A tzdata directory name such as "Europe" raises IsADirectoryError
         # (an OSError), malformed keys raise ValueError, and a non-string
         # stored value (e.g. a SQLite BLOB left by a manual edit) raises
         # TypeError; all mean the stored zone cannot be used.
         raise ValueError(f"Unknown timezone: {timezone_name}") from None
+
+
+def validate_timezone(timezone_name: str) -> str:
+    resolve_timezone(timezone_name)
     return timezone_name
 
 
@@ -31,6 +36,20 @@ def normalize_cron_expression(expr: str) -> str:
     if len(parts) != 5:
         raise ValueError("Cron expression must contain exactly 5 fields")
     return " ".join(parts)
+
+
+def comparable_cron_spec(spec: object) -> object:
+    """Ignore whitespace and zero padding of fixed times only for comparison."""
+    if isinstance(spec, dict) and isinstance(expr := spec.get("cron"), str):
+        try:
+            cron = normalize_cron_expression(expr)
+        except ValueError:
+            # A valid edit can still replace a malformed stored expression.
+            return spec
+        if (clock := fixed_cron_time(spec)) is not None:
+            cron = f"{clock.minute} {clock.hour} {cron.split(' ', 2)[2]}"
+        return {**spec, "cron": cron}
+    return spec
 
 
 def canonical_once_run_at(value: object) -> object:
@@ -74,13 +93,151 @@ def _is_ambiguous_datetime(dt: datetime) -> bool:
     return dt.replace(fold=0).utcoffset() != dt.replace(fold=1).utcoffset()
 
 
+def fixed_cron_time(schedule_spec: dict[str, object]) -> time | None:
+    """Only literal hours and minutes identify one stable slot per matching day."""
+    if not isinstance(schedule_spec, dict):
+        return None
+    fields = str(schedule_spec.get("cron", "")).split()
+    if len(fields) == 5 and fields[0].isdecimal() and fields[1].isdecimal():
+        try:
+            return time(int(fields[1]), int(fields[0]))
+        except (ValueError, OverflowError):
+            # Leave invalid stored expressions to the normal pause path.
+            return None
+    return None
+
+
+def _cron_day(local: datetime, clock: time) -> date:
+    # croniter moves a missing wall time to the first valid minute, which
+    # can be just after midnight on the following date.
+    return local.date() if local.time() >= clock else local.date() - timedelta(days=1)
+
+
+def _wall_before(local: datetime) -> datetime:
+    """Local wall time one real minute earlier, including across a gap."""
+    before = local.astimezone(UTC) - timedelta(minutes=1)
+    return before.astimezone(local.tzinfo).replace(tzinfo=None)
+
+
+def _matches_clock(local: datetime, clock: time) -> bool:
+    # A missing slot can land at the first valid minute of the next date.
+    return local.time() == clock or _wall_before(local) < datetime.combine(_cron_day(local, clock), clock)
+
+
+def cron_cursor_local(clock: time, timezone_name: str, due: datetime) -> str | None:
+    """Bind the local date to its UTC cursor before the zone rules can change."""
+    try:
+        instant = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
+        local = instant.astimezone(ZoneInfo(timezone_name))
+        if _matches_clock(local, clock):
+            return local.isoformat()
+    except (ZoneInfoNotFoundError, OSError, ValueError, TypeError, OverflowError, AttributeError):
+        # A legacy malformed schedule stays readable until normal pause handling.
+        pass
+    return None
+
+
+def saved_cron_day(due: datetime, local: str | None, clock: time) -> date | None:
+    """Read the nominal day only when the local and UTC cursors still agree."""
+    if isinstance(local, str):
+        try:
+            saved = datetime.fromisoformat(local)
+            # An older writer may have advanced just the UTC cursor.
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=UTC)
+            if saved.tzinfo is not None and saved.astimezone(UTC) == due:
+                return _cron_day(saved, clock)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _consumed_cron_day(due: datetime, local: str | None, zone: ZoneInfo, clock: time) -> date | None:
+    if (saved := saved_cron_day(due, local, clock)) is not None:
+        return saved
+
+    # Legacy rows have no offset. The nearest nominal wall date is unique
+    # for a displacement of less than half a day, even across midnight.
+    # At an exact tie leave the existing schedule alone.
+    projected = due.astimezone(zone)
+    if _matches_clock(projected, clock):
+        return _cron_day(projected, clock)
+    wall = projected.replace(tzinfo=None)
+    delta = wall - datetime.combine(wall.date(), clock)
+    if abs(delta) == timedelta(hours=12):
+        return None
+    if abs(delta) > timedelta(hours=12):
+        return wall.date() + timedelta(days=1 if delta > timedelta() else -1)
+    return wall.date()
+
+
+def _next_cron_run(
+    schedule_spec: dict[str, object],
+    timezone_name: str,
+    *,
+    now: datetime,
+    previous: datetime | str | None = None,
+    previous_local: str | None = None,
+    not_before_day: date | None = None,
+) -> datetime:
+    zone = resolve_timezone(timezone_name)
+    expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+
+    clock = fixed_cron_time(schedule_spec) if previous is not None or not_before_day is not None else None
+    consumed = None
+    if previous is not None and clock is not None:
+        due = datetime.fromisoformat(previous) if isinstance(previous, str) else previous
+        due = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
+        # The durable launch clock can lag the scheduler. The admitted slot
+        # is already consumed even if recovery reports an earlier start.
+        now = max(now, due)
+        consumed = _consumed_cron_day(due, previous_local, zone, clock)
+    elif clock is not None and not_before_day is not None and not_before_day > date.min:
+        # A renewed or resumed task may need a new UTC instant, but its
+        # first unconsumed date still bounds the search under today's rules.
+        consumed = not_before_day - timedelta(days=1)
+        # Even at the largest offset, this date cannot start before the
+        # preceding UTC midnight. Avoid scanning years of earlier matches.
+        now = max(now, datetime.combine(consumed, time.min, UTC))
+
+    # Use a single expansion of the expression, including random day fields.
+    it = croniter(expr, now.astimezone(zone))
+    while True:
+        candidate = it.get_next(datetime)
+        if candidate.tzinfo is None:
+            candidate = candidate.replace(tzinfo=zone)
+        # Fixed times run once during a DST fold. Hourly schedules keep both.
+        if candidate.fold == 1 and _is_fixed_time_cron(expr) and _is_ambiguous_datetime(candidate):
+            continue
+        # An offset change can put the same nominal date ahead of the launch
+        # even when the local time is unambiguous.
+        if clock is not None and consumed is not None:
+            if candidate.date() <= consumed:
+                continue
+            slot = datetime.combine(consumed, clock)
+            if _wall_before(candidate) < slot:
+                # A skipped date can put yesterday's slot at today's midnight.
+                # Check the same expanded calendar without the zone: a daily
+                # midnight may also be due here, a monthly one may not.
+                following = copy(it).get_next(datetime, start_time=slot)
+                if following > candidate.replace(tzinfo=None):
+                    continue
+        return candidate.astimezone(UTC)
+
+
 def next_run_at(
     schedule_type: str,
     schedule_spec: dict[str, object],
     timezone_name: str,
     *,
     now: datetime,
+    cron_not_before: date | None = None,
 ) -> datetime | None:
+    if schedule_type == "cron":
+        return _next_cron_run(schedule_spec, timezone_name, now=now, not_before_day=cron_not_before)
+
     validate_timezone(timezone_name)
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
@@ -100,28 +257,6 @@ def next_run_at(
         run_at = run_at.astimezone(UTC)
         return run_at if run_at > now else None
 
-    if schedule_type == "cron":
-        cron_expr = normalize_cron_expression(str(schedule_spec.get("cron", "")))
-        zone = ZoneInfo(timezone_name)
-        local_now = now.astimezone(zone)
-        it = croniter(cron_expr, local_now)
-        next_local = it.get_next(datetime)
-        if next_local.tzinfo is None:
-            next_local = next_local.replace(tzinfo=zone)
-
-        # During a daylight-saving fall-back (e.g. 03:00 -> 02:00), an ambiguous
-        # wall-clock hour repeats twice. croniter returns both occurrences (the
-        # first with fold=0, the second with fold=1). For fixed-time tasks
-        # (where neither minute nor hour contains '*'), running twice on the
-        # same calendar day violates the cron contract (Vixie cron / POSIX
-        # behavior). Skip the second occurrence (fold=1) to preserve once-per-day
-        # semantics while letting wildcard schedules (e.g. '0 * * * *') fire each hour.
-        if next_local.fold == 1 and _is_fixed_time_cron(cron_expr) and _is_ambiguous_datetime(next_local):
-            next_local = it.get_next(datetime)
-            if next_local.tzinfo is None:
-                next_local = next_local.replace(tzinfo=zone)
-
-        return next_local.astimezone(UTC)
     if schedule_type == "interval":
         every_seconds = parse_interval_seconds(schedule_spec)
         return now.astimezone(UTC) + timedelta(seconds=every_seconds)
@@ -135,8 +270,14 @@ def stored_next_run_at(
     timezone_name: str,
     *,
     now: datetime,
+    previous: datetime | str | None = None,
+    previous_local: str | None = None,
 ) -> tuple[datetime | None, str | None]:
     """``next_run_at`` for an admitted schedule, or why it no longer computes.
+
+    When advancing a fixed-time cron, ``previous`` is the pending UTC cursor
+    being consumed. ``previous_local`` records the same instant with its
+    original local date and offset, when available.
 
     Admission validates every schedule, but a stored one can stop computing
     later: a zone the installed tz database no longer has, a cron expression
@@ -147,6 +288,8 @@ def stored_next_run_at(
     instead.
     """
     try:
+        if schedule_type == "cron":
+            return _next_cron_run(schedule_spec, timezone_name, now=now, previous=previous, previous_local=previous_local), None
         return next_run_at(schedule_type, schedule_spec, timezone_name, now=now), None
     except (ValueError, OverflowError, AttributeError) as exc:
         return None, f"{UNSCHEDULABLE_ERROR_PREFIX}{exc}"

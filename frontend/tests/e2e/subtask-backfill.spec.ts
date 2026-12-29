@@ -188,12 +188,13 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
     ...messages,
   ];
   const stream = await startSubtaskStream(page, history);
-  let reads = 0;
+  const reads: (string | null)[] = [];
   let finished = false;
   await page.route(
     `**/api/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}/events*`,
     (route) => {
-      reads++;
+      const query = new URL(route.request().url()).searchParams;
+      reads.push(query.get("dispatch_message_id"));
       const tools = finished ? ["read_file", "write_file"] : ["read_file"];
       return route.fulfill({
         json: tools.map((tool_name, index) => ({
@@ -201,6 +202,7 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
           event_type: "subagent.step",
           content: {
             task_id: TASK_ID,
+            dispatch_message_id: "ai-backfill",
             message_index: index + 1,
             kind: "tool",
             tool_name,
@@ -214,9 +216,27 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
     await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
     await expect.poll(stream.joined).toBe(true);
     const card = page.getByRole("button", { name: new RegExp(TASK_PROMPT) });
+    // The live stream resumes past the first saved step. Wait for the
+    // matching model label so we know the card has processed both frames.
+    for (const [id, name, index] of [
+      ["previous-call", "other_step", 4],
+      ["ai-backfill", "live_step", 3],
+    ] as const) {
+      stream.send("custom", {
+        type: "task_running",
+        task_id: TASK_ID,
+        dispatch_message_id: id,
+        model_name: `model-${id}`,
+        message_index: index,
+        message: { type: "tool", name, content: "ok" },
+      });
+    }
+    await expect(card).toContainText("model-ai-backfill");
     await card.click();
     await expect(page.getByText("read_file", { exact: true })).toBeVisible();
-    expect(reads).toBe(1);
+    expect(reads).toEqual(["ai-backfill"]);
+    await expect(page.getByText("live_step", { exact: true })).toBeVisible();
+    await expect(page.getByText("other_step", { exact: true })).toHaveCount(0);
     finished = true;
     stream.send("values", {
       messages: [
@@ -240,7 +260,7 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
     await card.click();
     await card.click();
     await expect(page.getByText("write_file", { exact: true })).toBeVisible();
-    expect(reads).toBe(2);
+    expect(reads).toEqual(["ai-backfill", "ai-backfill"]);
   } finally {
     await stream.close();
   }
@@ -356,6 +376,7 @@ test("keeps an approved task running when the dispatch belongs to the paused run
   );
   const step = {
     task_id: "Approved task",
+    dispatch_message_id: dispatch.id,
     message_index: 1,
     kind: "tool",
     tool_name: "lookup_report",
@@ -368,6 +389,7 @@ test("keeps an approved task running when the dispatch belongs to the paused run
       const url = new URL(route.request().url());
       if (url.searchParams.get("event_types") !== "subagent.step")
         return route.fallback();
+      expect(url.searchParams.get("dispatch_message_id")).toBe(dispatch.id);
       reads.push(url.pathname);
       const events = [{ seq: 1, event_type: "subagent.step", content: step }];
       return route.fulfill({

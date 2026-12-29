@@ -30,8 +30,8 @@ from deerflow.config.app_config import AppConfig, get_app_config, reset_app_conf
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
-from deerflow.persistence.agents.model import AgentRow
 from deerflow.persistence.agents.sql import get_sync_sessionmaker
+from deerflow.persistence.models import AgentRow, AgentShareRow, UserGroupRow, UserRow
 from deerflow.tools.builtins.setup_agent_tool import setup_agent
 from deerflow.tools.builtins.update_agent_tool import update_agent as update_agent_tool
 
@@ -130,7 +130,8 @@ def _agent_store(_agent_env, tmp_path, request):
 
     database = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path))
     engine = get_sync_sessionmaker(database.app_sync_sqlalchemy_url).kw["bind"]
-    AgentRow.__table__.create(engine)
+    for table in (UserRow, UserGroupRow, AgentRow, AgentShareRow):
+        table.__table__.create(engine)
     set_app_config(get_app_config().model_copy(update={"agent_storage": AgentStorageConfig(backend="db"), "database": database}))
     try:
         yield agents_router.get_agent_store()

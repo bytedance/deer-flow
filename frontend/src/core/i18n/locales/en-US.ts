@@ -141,7 +141,7 @@ export const enUS: Translations = {
     noResults: "No matching extensions.",
     catalogEntry: "Catalog extension",
     catalogHint:
-      "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
+      "A catalog listing alone does not confirm installation. Ask your administrator whether this extension is installed and enabled.",
     installationGuide: "Installation guide",
     detail: {
       guide: "Read the guide",
@@ -163,6 +163,9 @@ export const enUS: Translations = {
         "This extension has no standalone page. Check the guide for how to use it in conversations or tasks.",
       guideHint:
         "Read the guide to explore what this extension adds to DeerFlow and how to use it.",
+      registryMatch: "Registry listing with the same namespace",
+      registryMatchHint:
+        "This listing may describe a different package from the one installed.",
       technicalDetails: "Technical details",
       category: "Category",
       package: "Package",
@@ -182,7 +185,7 @@ export const enUS: Translations = {
       installedFilteredEmpty: "No installed extensions match this filter.",
       catalogTitle: "Available catalog",
       catalogHint:
-        "Repository extensions grouped by scenario. Ask your administrator to install and enable them.",
+        "Local examples and Registry listings grouped by use case. Ask your administrator to install and enable extensions.",
       examplesTitle: "Developer & demo examples",
       examplesHint:
         "Reference packages and synthetic demos for extension authors, not connected to production data.",
@@ -205,43 +208,10 @@ export const enUS: Translations = {
         other: "Extensions without a declared category",
       },
     },
+    registryUnavailable:
+      "The community catalog is unavailable. Local examples and installed extensions are still listed when available.",
     catalog: {
-      officePreview: bundledCopy("deerflow-extension-office-preview", "en-US"),
-      workspaceSearch: bundledCopy(
-        "deerflow-extension-workspace-search",
-        "en-US",
-      ),
-      agentTeams: bundledCopy("deerflow-extension-agent-teams", "en-US"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "en-US"),
-      context: bundledCopy("deerflow-extension-jev-context", "en-US"),
-      classify: bundledCopy("deerflow-extension-jev-classify", "en-US"),
-      screening: bundledCopy("deerflow-extension-jev-screening", "en-US"),
-      workflows: bundledCopy("deerflow-extension-workflows", "en-US"),
-      reportSections: bundledCopy(
-        "deerflow-extension-report-sections",
-        "en-US",
-      ),
-      retrieval: bundledCopy("deerflow-extension-retrieval", "en-US"),
-      knowledge: bundledCopy("deerflow-extension-knowledge", "en-US"),
-      knowledgeManagement: bundledCopy(
-        "deerflow-extension-knowledge-management",
-        "en-US",
-      ),
-      knowledgePlatform: bundledCopy(
-        "deerflow-extension-knowledge-platform",
-        "en-US",
-      ),
-      knowledgeCenter: bundledCopy(
-        "deerflow-extension-knowledge-center",
-        "en-US",
-      ),
-      skillEvolution: bundledCopy(
-        "deerflow-extension-skill-evolution",
-        "en-US",
-      ),
-      lightrag: bundledCopy("deerflow-extension-lightrag", "en-US"),
-      runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "en-US"),
-      weknora: bundledCopy("deerflow-extension-weknora", "en-US"),
       example: bundledCopy("deerflow-extension-example", "en-US"),
     },
     pageUnavailable: "Extension page unavailable",
@@ -814,12 +784,7 @@ export const enUS: Translations = {
     reasoningEffortMaxDescription: "The provider's deepest reasoning budget",
     surpriseMe: "Surprise",
     surpriseMePrompt: "Surprise me",
-    followupLoading: "Generating follow-up questions...",
-    followupConfirmTitle: "Send suggestion?",
-    followupConfirmDescription:
-      "You already have text in the input. Choose how to send it.",
-    followupConfirmAppend: "Append & send",
-    followupConfirmReplace: "Replace & send",
+    acceptSuggestion: "Accept",
     suggestionPlaceholderRequired:
       "Replace the suggestion placeholder before sending.",
     goalCommandDescription: "Set, show, or clear an active goal",
@@ -1297,6 +1262,14 @@ export const enUS: Translations = {
     title: "Subagent batches",
     description: "Background batch work with saved progress.",
     followUpPending: "The requested follow-up will continue after this batch.",
+    followUpUnknown:
+      "Follow-up is waiting for unknown outcomes to be resolved.",
+    outcomeUnknown: "Outcome unknown",
+    outcomeUnknownCount: (count) => `${count} outcome unknown`,
+    outcomeUnknownHint:
+      "The operation may have taken effect before its result was saved. It will not be retried automatically; dependent items remain blocked.",
+    errorDetails: "Error details",
+    attemptId: "Attempt ID",
     followUpStopped: "Automatic follow-up has stopped.",
     workerUnavailable:
       "The batch worker is not running. Historical batches remain available in read-only mode.",
@@ -1339,6 +1312,18 @@ export const enUS: Translations = {
 
   // Scheduled tasks
   scheduledTasks: {
+    timePreview: {
+      loading: "Checking the time with the server…",
+      failed: "Couldn’t verify the time with the server.",
+      retry: "Retry preview",
+      scheduled: "Scheduled for {time}",
+      next: "Next run at {time}",
+      random:
+        "This schedule picks a random time when saved. One example is {time}.",
+      end: "Ends at {time}",
+      different:
+        "Your browser shows {time} for the same instant. The server’s timezone rules apply.",
+    },
     scheduleType: {
       cron: "Recurring",
       once: "One-time",
@@ -1363,6 +1348,8 @@ export const enUS: Translations = {
       invalidRunAt:
         "This local time does not exist in the selected timezone. Choose another time.",
       timezone: "Timezone",
+      unsupportedTimezone:
+        "This browser doesn’t support {tz}. Use a browser that supports this timezone to edit or copy one-time schedules and end times.",
       intervalAmount: "Every",
       intervalUnit: "Interval unit",
       intervalUnitSeconds: "seconds",
@@ -2086,6 +2073,7 @@ export const enUS: Translations = {
     reconnect: "Reconnect",
     addConnection: "Add connection",
     reconnectForNotifications: "Reconnect for notifications",
+    linkPrivateChat: "Link private chat",
     unlinkMyAccount: "Unlink my account",
     accountUnlinked: "Account unlinked",
     channelAdministration: "Channel administration",
@@ -2208,6 +2196,10 @@ export const enUS: Translations = {
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "To enable DingTalk notifications, get the /connect command in Settings → Channels and send it privately to the bot.",
+      dingtalkRestricted:
+        "The administrator limits who this DingTalk bot can message, and your linked account isn't on the list. Ask to be added, or link another private chat.",
       supported:
         "Scheduled task updates: supported; manage in Notification settings",
       supportedAfterConnect:
@@ -2325,6 +2317,8 @@ export const enUS: Translations = {
       reject: "Reject",
       approveAll: "Approve all",
       rejectAll: "Reject all and finish",
+      legacyRecovery:
+        "This older request has missing or duplicate tool call IDs. Reject all calls to continue this conversation. None of these calls will run.",
       submitDecisions: "Submit decisions",
       reasonLabel: "Rejection reason (optional)",
       reasonPlaceholder: "Tell the agent why it should not run these tools...",
@@ -2369,6 +2363,7 @@ export const enUS: Translations = {
 
   subtasks: {
     subtask: "Subtask",
+    stepsUnavailable: "Step history unavailable",
     executing: (count: number) =>
       `Executing ${count === 1 ? "" : count + " "}subtask${count === 1 ? "" : "s in parallel"}`,
     in_progress: "Running subtask",
@@ -2388,7 +2383,7 @@ export const enUS: Translations = {
       "No token usage yet. Usage appears only after a successful model response when the provider returns usage_metadata.",
     unavailableShort: "No usage returned",
     collecting: "Collecting tokens",
-    note: "Header totals use persisted thread usage, plus visible in-flight usage while a run is still streaming. Per-turn and debug usage come from currently visible messages only. Totals may differ from provider billing pages.",
+    note: "The header includes reported subagent usage. Totals refresh periodically while streaming and may lag behind task cards. Per-turn and debug usage come from visible messages only. Totals may differ from provider billing pages.",
     presets: {
       off: "Off",
       summary: "Summary",
@@ -3114,6 +3109,7 @@ export const enUS: Translations = {
           wecom: "WeCom",
           wechat: "WeChat",
           qq: "QQ",
+          dingtalk: "DingTalk (private chat only)",
         },
         toggleLabel: (provider: string) =>
           `${provider} scheduled task notifications`,

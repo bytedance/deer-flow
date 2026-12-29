@@ -78,6 +78,7 @@ import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, override
 from urllib.parse import urlsplit
 
@@ -137,12 +138,17 @@ _ERROR_RESULT_HASH = "error"
 
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[a-z0-9_./:-]+")
+_CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df\U0002a700-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f\u3041-\u3096\u30a1-\u30fa\u30fc"
+_CJK_KANA_RE = re.compile(rf"[{_CJK_KANA_CLASS}]+")
+# Keep Hangul words intact during tokenization, but distinguish their search targets too.
+_CJK_SEARCH_RE = re.compile(rf"[{_CJK_KANA_CLASS}\uac00-\ud7a3]")
+_TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
 
 type _RunScopeKey = tuple[str, str | None]
-type _ObservationKey = tuple[str, str | None]
+type _FileVersions = frozenset[tuple[str, str]]
+type _ObservationKey = tuple[str, str | None, _FileVersions]
 
 # Deeply nested args cannot be serialized for a key; they collapse to one opaque key.
 _UNSERIALIZABLE_ARGS = "<unserializable>"
@@ -241,14 +247,6 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
         start_line, end_line, start_column = _normalized_read_range(args)
         return f"{path}:{start_line}-{end_line if end_line is not None else _OPEN_ENDED_READ}:{start_column}"
 
-    # write_file / str_replace are content-sensitive: same path may be updated
-    # with different payloads during iteration. Using only salient fields (path)
-    # can collapse distinct calls, so we hash full args to reduce false positives.
-    if name in {"write_file", "str_replace"}:
-        if fallback_key is not None:
-            return fallback_key
-        return _stable_args_key(args) or _UNSERIALIZABLE_ARGS
-
     if fallback_key is not None:
         return fallback_key
 
@@ -258,7 +256,18 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
     # single key, so the fifth *distinct* call hard-stopped the run. A sandbox
     # tool's UI narration is dropped, so rewording it cannot make a repeated
     # call look new (#1905).
-    if name in _UI_NARRATION_TOOLS:
+    if name in _FILE_WRITE_TOOLS:
+        # Only a valid description is UI narration. A corrected call must
+        # still run after validation failures such as description=null.
+        args = args.copy()
+        if isinstance(args.get("description"), str):
+            del args["description"]
+        if name == "write_file" and args.get("append") is False:
+            del args["append"]
+        # Even an explicit false is illegal alongside a batch of edits.
+        if name == "str_replace" and "edits" not in args and args.get("replace_all") is False:
+            del args["replace_all"]
+    elif name in _UI_NARRATION_TOOLS:
         args = {field: value for field, value in args.items() if field != "description"}
     return _stable_args_key(args) or _UNSERIALIZABLE_ARGS
 
@@ -341,6 +350,25 @@ def _normalize_stem(token: str) -> str:
     return token
 
 
+def _tokenize_jitter_text(raw: str) -> frozenset[str]:
+    """Extract normalized Unicode/CJK-aware tokens for jitter similarity."""
+    tokens: set[str] = set()
+    has_cjk = _CJK_SEARCH_RE.search(raw) is not None
+    for match in _TOKEN_RE.finditer(raw.lower()):
+        cjk_run = match.group("cjk")
+        if cjk_run is not None:
+            if len(cjk_run) == 1:
+                tokens.add(cjk_run)
+            else:
+                for index in range(len(cjk_run) - 1):
+                    tokens.add(cjk_run[index : index + 2])
+            continue
+        word = match.group("word")
+        if word is not None and (len(word) >= 2 or (has_cjk and word.isalnum())):
+            tokens.add(_normalize_stem(word) if word.isascii() else word)
+    return frozenset(tokens)
+
+
 def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[str]] | None:
     """Extract normalized (tool_name, token_set) for single-tool jitter detection."""
     if len(tool_calls) != 1:
@@ -368,7 +396,7 @@ def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[
     else:
         raw = f"{args.get('path', '')} {args.get('pattern', '')}"
 
-    tokens = frozenset(_normalize_stem(tok) for tok in _TOKEN_RE.findall(raw.lower()) if len(tok) >= 2)
+    tokens = _tokenize_jitter_text(raw)
     if not tokens:
         return None
     return name, tokens
@@ -391,8 +419,13 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
         url = str(args.get("url") or "").rstrip("/")
         return f"web_fetch:{url}" if url else None
     if name == "web_search":
+        query = str(args.get("query") or "")
+        if _CJK_SEARCH_RE.search(query):
+            # Preserve word order and filters, but keep case-only retries
+            # equivalent for cycle detection, as in ASCII searches.
+            return _search_signature(args, " ".join(query.lower().split()))
         feat = _extract_jitter_feature(tool_calls)
-        return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
+        return _search_signature(args, " ".join(sorted(feat[1]))) if feat else None
     if name in {"grep", "glob"}:
         path = _tool_file_path(tc) or ""
         pattern = str(args.get("pattern") or "")
@@ -407,6 +440,112 @@ def _jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
     return (len(left & right) / union) if union else 0.0
 
 
+def _compatible_identifiers(left: frozenset[str], right: frozenset[str]) -> bool:
+    """Allow additions without replacing a non-CJK identifier in a shared template."""
+    left_non_cjk = frozenset(tok for tok in left if not _CJK_KANA_RE.match(tok))
+    right_non_cjk = frozenset(tok for tok in right if not _CJK_KANA_RE.match(tok))
+    if left_non_cjk and right_non_cjk and (len(left_non_cjk) < len(left) or len(right_non_cjk) < len(right)):
+        return left_non_cjk <= right_non_cjk or right_non_cjk <= left_non_cjk
+    return True
+
+
+# Treat unknown terms as part of the target, regardless of capitalization.
+_CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 汇总 概览 介绍 解説 詳細 検索 即時".split())
+_EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
+
+
+def _search_filter_scope(args: dict) -> str | None:
+    # A provider can override the requested result count. When a larger
+    # request actually returns more results, the result hash records progress.
+    filters = {k: v for k, v in args.items() if k not in {"query", "max_results"} and v is not None}
+    return _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else None
+
+
+def _search_signature(args: dict, query: str) -> str:
+    return f"web_search:{_search_filter_scope(args) or ''}:{query}"
+
+
+def _has_quoted_phrase(query: str) -> bool:
+    # Apostrophes inside English words are not quotation marks.
+    text = re.sub(r"(?<=[a-zA-Z])['’](?=[a-zA-Z])", "", query)
+    return any(0 <= text.find(left) < text.rfind(right) for left, right in ('""', "''", "“”", "‘’", "「」", "『』"))
+
+
+def _trim_cjk_qualifier(word: str) -> str:
+    """Trim a joined qualifier only if a complete CJK phrase remains."""
+    if word[:2] in _CJK_SEARCH_QUALIFIERS:
+        core = word[2:].lstrip("：:")
+    elif word[-2:] in _CJK_SEARCH_QUALIFIERS:
+        core = word[:-2].rstrip("：:")
+    else:
+        return word
+    return core if len(core) >= 2 and _CJK_KANA_RE.fullmatch(core) else word
+
+
+def _grep_glob_key(pattern: str) -> str:
+    # Match sandbox.search.path_matches: a bare name matches at any depth.
+    # Check for a slash before dropping "." so ./*.py stays root-only.
+    parts = PurePosixPath(pattern).parts if "/" in pattern else ("**", pattern)
+    normalized: list[str] = []
+    for part in parts:
+        if part == "**" and normalized and normalized[-1] == "**":
+            continue
+        normalized.append(part)
+    return "grep:" + "/".join(normalized)
+
+
+def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
+    """Compare retries within the same search filters, preserving CJK query grouping."""
+    args, _ = _normalize_tool_call_args(call.get("args", {}))
+    if call.get("name") == "grep":
+        # Different file sets can produce identical empty results under one root.
+        glob = args.get("glob")
+        return _grep_glob_key(glob) if isinstance(glob, str) else None
+    query = str(args.get("query") or "")
+    if not _CJK_SEARCH_RE.search(query):
+        # Token similarity already compares these queries. A new time range is a new search.
+        return _search_filter_scope(args)
+    if _has_quoted_phrase(query):
+        return _search_signature(args, " ".join(query.split()))
+
+    words = query.lower().split()
+    # A separate year still belongs to the target.
+    if sum(not word.isdecimal() for word in words) == 1:
+        return _search_signature(args, " ".join(_trim_cjk_qualifier(word) for word in words))
+
+    terms = [word for i, word in enumerate(words) if 0 < i < len(words) - 1 or word not in _CJK_SEARCH_QUALIFIERS] or words
+    # Consider at most one addition, keeping names already in the base.
+    core = terms[:-1] if terms[-1] in _EN_SEARCH_QUALIFIERS else [w for w in terms if w not in _EN_SEARCH_QUALIFIERS]
+    if core and len(core) + 1 == len(terms):
+        base = _search_signature(args, " ".join(core))
+        prior = [e for e in history if e.settled and not e.is_error and e.search_key == base]
+        if _optional_search_word(terms, core, tokens, prior):
+            return base
+    return _search_signature(args, " ".join(terms))
+
+
+def _optional_search_word(terms: list[str], core: list[str], tokens: frozenset[str], prior: Sequence[_CallObservation]) -> bool:
+    """Keep changing identifiers distinct even after a generic query."""
+    detached = terms[-1] in _EN_SEARCH_QUALIFIERS and (_CJK_SEARCH_RE.search(core[-1]) is not None or re.fullmatch(r"\d+(?:\.\d+)*", core[-1]) is not None)
+    # Exclude the proposed modifier itself from the English context.
+    english = sum(t.isascii() and t.isalpha() and len(t) > 1 for t in tokens) - 1
+    if detached and english >= 2:
+        # Count letters in the base, not overlapping bigrams. Numbers stay
+        # in the target but do not change which language predominates.
+        letters = [c for word in core for c in word if c.isalpha()]
+        if sum(c.isascii() for c in letters) > len(letters) // 2:
+            return True
+    if not any(e.target_signature == e.search_key for e in prior):
+        return False
+    prior_tokens = [e.jitter_feature[1] for e in prior if e.jitter_feature]
+    if not detached:
+        # Judge the stable English context against both versions, including
+        # the words being swapped. A shared CJK template cannot supply it.
+        return all(english > len(tokens | other) // 2 for other in prior_tokens)
+    # A suffix can extend the base, but cannot replace another identifier.
+    return all(_compatible_identifiers(other, tokens) for other in prior_tokens)
+
+
 @dataclass(frozen=True, slots=True)
 class _CallObservation:
     """Bounded process state; result fingerprints are never persisted or logged."""
@@ -416,18 +555,46 @@ class _CallObservation:
     result_hash: str | None = None
     raw_result_hash: str | None = None
     written_paths: frozenset[str] = frozenset()
+    read_versions: _FileVersions = frozenset()
+    edit_versions: _FileVersions = frozenset()
     tool_names: tuple[str, ...] = ()
     jitter_feature: tuple[str, frozenset[str]] | None = None
     target_signature: str | None = None
     is_error: bool = False
     error_signature: str | None = None
     failed_tools: frozenset[str] = frozenset()
+    # (tool, call hash, result hash) of each successful call in the batch.
+    successes: frozenset[tuple[str, str, str]] = frozenset()
+    # Tools with a success that was new when the batch settled. Decided once, so
+    # it cannot change when the earlier call leaves the window.
+    new_success_tools: frozenset[str] = frozenset()
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
+    search_key: str | None = None
+
+    def matches_jitter(self, current: _CallObservation, threshold: float) -> bool:
+        if not self.settled or self.jitter_feature is None or current.jitter_feature is None:
+            return False
+        tool, prior = self.jitter_feature
+        current_tool, tokens = current.jitter_feature
+        if tool != current_tool or _jaccard_similarity(prior, tokens) < threshold:
+            return False
+        if tool == "web_search" and not self.is_error:
+            return self.search_key == current.search_key
+        if tool == "grep" and not self.is_error and self.search_key != current.search_key:
+            return False
+        return _compatible_identifiers(prior, tokens)
 
     @property
     def key(self) -> _ObservationKey:
-        return self.call_hash, self.result_hash
+        return self.call_hash, self.result_hash, self.edit_versions
+
+    @property
+    def warning_key(self) -> _ObservationKey:
+        # A new version can justify a retry, but should not repeat the warning.
+        if self.edit_versions:
+            return self.call_hash, None, frozenset()
+        return self.key
 
     @property
     def cycle_signature(self) -> tuple[object, ...]:
@@ -439,31 +606,18 @@ class _CallObservation:
         return ("exact", self.call_hash, self.result_hash)
 
 
-def _tool_result_hash(result: ToolMessage, *, distinguish_error_signature: bool = False) -> str | None:
-    """Fingerprint successful data, ignoring receipt IDs and diagnostic churn."""
-    metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
-    meta = metadata.get(TOOL_META_KEY)
-    # Read structured producer status, never infer errors from prose.
-    # Without an intervening file write, repeated failures collapse to
-    # ``_ERROR_RESULT_HASH`` so changing attempt numbers never look like progress.
-    # After a file edit, distinguishing structured exception classes (e.g.
-    # ``ImportError`` -> ``AssertionError``) prevents false loop warnings during
-    # legitimate iterative debugging.
-    if result.status == "error" or (isinstance(meta, dict) and meta.get("status") == "error"):
-        if distinguish_error_signature:
-            sig = _extract_error_signature(result)
-            if sig is not None:
-                return f"{_ERROR_RESULT_HASH}:{sig}"
-        return _ERROR_RESULT_HASH
+def _read_version(metadata: dict) -> tuple[str, str] | None:
+    """Reuse the read gate's full-file digest, including for a ranged read."""
+    mark = metadata.get("deerflow_read_mark")
+    if isinstance(mark, dict):
+        path, digest = mark.get("path"), mark.get("hash")
+        if isinstance(path, str) and path and isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            return path, digest.lower()
+    return None
 
-    # Ranged reads may return identical lines while the rest of a file changes.
-    # Consume the gate's existing full-file version without importing its I/O code.
-    read_mark = metadata.get("deerflow_read_mark")
-    version = None
-    if isinstance(read_mark, dict):
-        path, digest = read_mark.get("path"), read_mark.get("hash")
-        if isinstance(path, str) and path and isinstance(digest, str) and len(digest) == 64 and all(char in "0123456789abcdefABCDEF" for char in digest):
-            version = (path, digest.lower())
+
+def _success_result_hash(result: ToolMessage, version: tuple[str, str] | None) -> str | None:
+    """Fingerprint successful data, ignoring receipt IDs and diagnostic churn."""
     # Compare the data the tool returned, not per-call bytes around it: a budget
     # replacement names a per-call externalized file, and converted content
     # blocks (every MCP result) carry a fresh random block id.
@@ -480,6 +634,66 @@ def _tool_file_path(tool_call: dict) -> str | None:
     args, _ = _normalize_tool_call_args(tool_call.get("args", {}))
     path = args.get("path")
     return posixpath.normpath(path) if isinstance(path, str) and path else None
+
+
+def _first_match_path(call: dict) -> str | None:
+    """The same first-match edit can consume a different occurrence each time."""
+    if call.get("name") != "str_replace":
+        return None
+    args, _ = _normalize_tool_call_args(call.get("args"))
+    if "edits" in args or args.get("replace_all", False) is not False:
+        return None
+    old, new = args.get("old_str"), args.get("new_str")
+    if not isinstance(old, str) or not old or not isinstance(new, str):
+        return None
+    # Putting the match back can grow a file indefinitely, just like append.
+    # The sandbox may preserve CRLF even when the replacement spells LF.
+    if old.replace("\r\n", "\n") in new.replace("\r\n", "\n"):
+        return None
+    return _tool_file_path(call)
+
+
+def _edit_versions(history: Sequence[_CallObservation], call_hash: str, paths: set[str]) -> _FileVersions:
+    """Change an edit's repetition group only on a confirmed new read."""
+    if not paths:
+        return frozenset()
+    pending = paths.copy()
+    versions: dict[str, str] = {}
+    for entry in reversed(history):
+        # A parallel read cannot establish that it ran after a sibling write.
+        pending.difference_update(entry.written_paths)
+        if entry.settled and entry.read_versions:
+            counts = Counter(path for path, _ in entry.read_versions)
+            for path, digest in entry.read_versions:
+                if path in pending and counts[path] == 1:
+                    versions[path] = digest
+            pending.difference_update(counts)
+        if len(versions) == len(paths):
+            break
+        if entry.call_hash == call_hash:
+            # Lost, ambiguous or invalidated marks are not evidence of progress.
+            # Retain the previous count without treating the mark as write access.
+            for path, digest in entry.edit_versions:
+                versions.setdefault(path, digest)
+            break
+    return frozenset(versions.items())
+
+
+def _failed_edit_count(history: Sequence[_CallObservation], call_hash: str, calls: Sequence[dict]) -> int:
+    """Count completed batches in which the same first-match edit kept failing."""
+    failures = 0
+    candidates = {_hash_tool_calls([call]) for call in calls if _first_match_path(call) is not None}
+    for entry in reversed(history):
+        if not entry.settled or "str_replace" not in entry.tool_names:
+            continue
+        # Only a complete batch accounts for every edit. A successful retry
+        # ends that edit's streak even when it ran without its siblings.
+        candidates.difference_update(key for name, key, _ in entry.successes if name == "str_replace")
+        if not candidates:
+            break
+        if entry.call_hash == call_hash and "str_replace" in entry.failed_tools:
+            failures += 1
+    return failures
 
 
 def _previous_observation(messages: Sequence, *, distinguish_error_signature: bool = False) -> _CallObservation | None:
@@ -507,36 +721,48 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             return observation
         outcomes = []
         written_paths: set[str] = set()
+        read_versions = set()
         any_error = False
         error_sigs: list[str] = []
         failed_tools: set[str] = set()
+        successes: set[tuple[str, str, str]] = set()
         tool_error_pairs: set[tuple[str, str]] = set()
         for occurrence in occurrences:
             result = occurrence.result
             if result is None:
                 continue
+            call = occurrence.tool_call
+            call_name = str(call.get("name") or "")
+            call_hash = _hash_tool_calls([call])
             metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
             meta = metadata.get(TOOL_META_KEY)
             is_err = result.status == "error" or (isinstance(meta, dict) and meta.get("status") == "error")
-            result_hash = _tool_result_hash(result, distinguish_error_signature=distinguish_error_signature)
-            if result_hash is None:
-                continue
-            call = occurrence.tool_call
-            call_name = str(call.get("name") or "")
-            outcomes.append((_hash_tool_calls([call]), result_hash))
             if is_err:
                 any_error = True
                 if call_name:
                     failed_tools.add(call_name)
                 sig = _extract_error_signature(result)
+                # A changed error class after a write can signal progress for
+                # verification commands. Edits already track the target version.
+                # Switching error keys on any write would reset even a no-op retry.
+                use_signature = distinguish_error_signature and call_name not in _FILE_WRITE_TOOLS
+                result_hash = f"{_ERROR_RESULT_HASH}:{sig}" if use_signature and sig else _ERROR_RESULT_HASH
                 if sig is not None:
                     error_sigs.append(sig)
                     if call_name:
                         tool_error_pairs.add((call_name, sig))
-            if result.status == "success" and not is_err and call_name in _FILE_WRITE_TOOLS:
-                path = _tool_file_path(call)
-                if path is not None:
+            else:
+                version = _read_version(metadata)
+                result_hash = _success_result_hash(result, version)
+                if result_hash is None:
+                    continue
+                if call_name:
+                    successes.add((call_name, call_hash, result_hash))
+                if call_name == "read_file" and version and version[0] == _tool_file_path(call):
+                    read_versions.add(version)
+                if result.status == "success" and call_name in _FILE_WRITE_TOOLS and (path := _tool_file_path(call)) is not None:
                     written_paths.add(path)
+            outcomes.append((call_hash, result_hash))
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
         raw_result_hash = outcomes[0][1] if len(outcomes) == 1 and len(ids) == 1 else None
         merged_err_sig = ",".join(sorted(set(error_sigs))) if error_sigs else None
@@ -545,9 +771,11 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             result_hash=result_hash,
             raw_result_hash=raw_result_hash,
             written_paths=frozenset(written_paths),
+            read_versions=frozenset(read_versions),
             is_error=any_error,
             error_signature=merged_err_sig,
             failed_tools=frozenset(failed_tools),
+            successes=frozenset(successes),
             tool_error_signatures=tuple(sorted(tool_error_pairs)),
             settled=(len(outcomes) == len(ids)),
         )
@@ -560,6 +788,7 @@ def _predict_result_hash(
     read_paths: set[str],
     *,
     has_bash: bool = False,
+    edit_versions: _FileVersions = frozenset(),
 ) -> str | None:
     for entry in reversed(history):
         # A completed write can invalidate an older read result or alter the
@@ -568,7 +797,7 @@ def _predict_result_hash(
             return None
         if has_bash and entry.written_paths:
             return None
-        if entry.call_hash == call_hash:
+        if entry.call_hash == call_hash and entry.edit_versions == edit_versions:
             return entry.result_hash
     return None
 
@@ -755,7 +984,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v1",
+            "repetition_key": "call_and_result_v3",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -1030,11 +1259,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         """Detect argument-jitter loops hitting the same failure or empty result."""
         if current.jitter_feature is None:
             return None, None
-        tool_name, curr_tokens = current.jitter_feature
+        tool_name = current.jitter_feature[0]
 
-        similar_settled = [
-            entry for entry in history[:-1] if entry.settled and entry.jitter_feature is not None and entry.jitter_feature[0] == tool_name and _jaccard_similarity(entry.jitter_feature[1], curr_tokens) >= self.jitter_similarity_threshold
-        ]
+        similar_settled = [entry for entry in history[:-1] if entry.matches_jitter(current, self.jitter_similarity_threshold)]
         if len(similar_settled) < 2:
             return None, None
 
@@ -1091,6 +1318,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         if stagnant_count >= self.jitter_warn_threshold:
             warn_key = f"jitter:{tool_name}:{best_kind}:{best_sig}"
+            if best_kind == "unchanged" and current.search_key is not None:
+                # Independent searches can return the same empty result.
+                warn_key += ":" + hashlib.sha256(current.search_key.encode("utf-8", "surrogatepass")).hexdigest()
             if warn_key not in self._stagnation_warned.get(scope_key, set()):
                 return (
                     _LoopDecision(
@@ -1140,9 +1370,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     continue
                 if tool_name not in entry.tool_names:
                     continue
-                # Attribute errors strictly to the paired tool that failed; if
-                # *tool_name* succeeded in a mixed batch, reset its streak.
-                if tool_name not in entry.failed_tools:
+                # Attribute errors strictly to the paired tool that failed. A
+                # parallel success of *tool_name* resets its streak too, unless it
+                # only repeats an earlier call with the same result.
+                if tool_name not in entry.failed_tools or tool_name in entry.new_success_tools:
                     break
                 sigs_for_tool = [sig for t_name, sig in entry.tool_error_signatures if t_name == tool_name]
                 if not sigs_for_tool:
@@ -1260,16 +1491,22 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_calls = getattr(last_msg, "tool_calls", None)
         call_hash = _hash_tool_calls(tool_calls) if tool_calls else ""
         read_paths = {path for call in tool_calls or () if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
+        edit_paths = {path for call in tool_calls or () if (path := _first_match_path(call)) is not None}
         has_bash = any((call.get("name") in _BASH_TOOL_NAMES) for call in tool_calls or ())
 
         with self._lock:
-            existing_history = self._history.get(scope_key)
-            has_prior_write = any(bool(entry.written_paths) for entry in existing_history) if existing_history else False
-            previous = _previous_observation(messages, distinguish_error_signature=has_prior_write)
-
             history = self._history.get(scope_key)
+            has_prior_write = any(entry.written_paths for entry in history or ())
+            previous = _previous_observation(messages, distinguish_error_signature=has_prior_write) if history else None
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
-                history[-1] = previous
+                # Keep the grouping chosen before this call ran.
+                seen = {item for entry in history[:-1] for item in entry.successes}
+                history[-1] = replace(
+                    previous,
+                    search_key=history[-1].search_key,
+                    edit_versions=history[-1].edit_versions,
+                    new_success_tools=frozenset(item[0] for item in previous.successes - seen),
+                )
             if not tool_calls:
                 return None
 
@@ -1286,16 +1523,20 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # This preserves warning/stop timing for stagnant calls while a new
             # successful outcome separates prior observations instead of resetting
             # the entire budget (so repeated result cycles still accumulate).
-            result_hash = _predict_result_hash(history, call_hash, read_paths, has_bash=has_bash)
+            edit_versions = _edit_versions(history, call_hash, edit_paths)
+            result_hash = _predict_result_hash(history, call_hash, read_paths, has_bash=has_bash, edit_versions=edit_versions)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
             tool_names_tuple = tuple(str(tc.get("name") or "?") for tc in tool_calls)
+            feature = _extract_jitter_feature(tool_calls)
             observation = _CallObservation(
                 call_hash,
                 message_id,
                 result_hash,
+                edit_versions=edit_versions,
                 tool_names=tool_names_tuple,
-                jitter_feature=_extract_jitter_feature(tool_calls),
+                jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
+                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep"} else None,
             )
             history.append(observation)
             if len(history) > self.window_size:
@@ -1303,11 +1544,16 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             warned_hashes = self._warned.get(scope_key)
             if warned_hashes is not None:
-                warned_hashes.intersection_update(entry.key for entry in history)
+                warned_hashes.intersection_update(entry.warning_key for entry in history)
                 if not warned_hashes:
                     self._warned.pop(scope_key, None)
 
             count = sum(entry.key == observation.key for entry in history)
+            if edit_versions:
+                # A reread can reveal a newly available match. Give the new
+                # version a chance, but never renew a whole budget on each read.
+                # Only confirmed failures count across versions, not this attempt.
+                count = max(count, _failed_edit_count(history, call_hash, tool_calls))
             tool_names = list(tool_names_tuple)
 
             # --- Layer 1: hash-based (identical call sets) ---
@@ -1336,7 +1582,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # call has been checked. Only the selected warning is marked/logged.
             warning: _LoopDecision | None = None
             stagnation_warn_key: str | None = None
-            if count >= self.warn_threshold and observation.key not in self._warned.get(scope_key, set()):
+            if count >= self.warn_threshold and observation.warning_key not in self._warned.get(scope_key, set()):
                 warning = _LoopDecision(
                     message=_WARNING_MSG,
                     action="warn",
@@ -1415,7 +1661,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             if warning is not None:
                 if warning.detection_layer == "identical_call_set":
-                    self._warned[scope_key].add(observation.key)
+                    self._warned[scope_key].add(observation.warning_key)
                 elif stagnation_warn_key is not None:
                     self._stagnation_warned[scope_key].add(stagnation_warn_key)
                 logger.warning(

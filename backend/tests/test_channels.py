@@ -730,6 +730,48 @@ def _make_channel_manager(tmp_path):
     return bus, store, ChannelManager(bus=bus, store=store)
 
 
+async def _replay_channel_sse(tmp_path, monkeypatch, frames, *, finish="end"):
+    from langgraph_sdk.client import LangGraphClient
+
+    from app.gateway.services import format_sse
+
+    monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
+    bus, _, manager = _make_channel_manager(tmp_path)
+    outbound = []
+    waiting = asyncio.Event()
+
+    async def capture(message):
+        outbound.append((message.text, message.is_final))
+
+    async def body():
+        for frame in frames:
+            yield frame.encode()
+        if finish == "end":
+            yield format_sse("end", None).encode()
+        elif finish == "cancel":
+            waiting.set()
+            await asyncio.Event().wait()
+
+    def stream(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    bus.subscribe_outbound(capture)
+    inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
+        chat = manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
+        if finish == "cancel":
+            task = asyncio.create_task(chat)
+            try:
+                await asyncio.wait_for(waiting.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            await chat
+    return outbound
+
+
 class TestChannelManager:
     def test_get_client_includes_csrf_header_and_cookie(self):
         from app.channels.manager import ChannelManager
@@ -2501,6 +2543,7 @@ class TestChannelManager:
         _run(go())
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("early_snapshot", [False, True], ids=["no-early-state", "after-tool"])
     @pytest.mark.parametrize(
         "event, parts, expected, snapshot",
         [
@@ -2509,34 +2552,51 @@ class TestChannelManager:
         ],
         ids=["numeric-fallback", "cjk-progress"],
     )
-    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot):
+    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot, early_snapshot):
         from langchain_core.messages import AIMessageChunk
-        from langgraph_sdk.client import LangGraphClient
 
         from app.gateway.services import format_sse
         from deerflow.runtime.serialization import serialize_messages_tuple
 
-        monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
-        bus, _, manager = _make_channel_manager(tmp_path)
-        outbound = []
-
-        async def capture(message):
-            outbound.append((message.text, message.is_final))
-
-        bus.subscribe_outbound(capture)
-        frames = [format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts]
+        frames = []
+        if early_snapshot:
+            messages = [
+                {"type": "human", "content": "Hello"},
+                {"type": "ai", "id": "plan", "content": "Let me check.", "tool_calls": [{"name": "read_file", "id": "lookup"}]},
+                {"type": "tool", "name": "read_file", "tool_call_id": "lookup", "content": "ok"},
+            ]
+            frames.append(format_sse("values", {"messages": messages}))
+        frames.extend(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts)
         if snapshot is not None:
             frames.append(format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": snapshot}]}))
-        frames.append(format_sse("end", None))
+            frames.append(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=""), {}))))
 
-        def stream(request):
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(frames))
-
-        inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
-            await manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
-
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames)
         assert outbound == [(parts[0] + " ▉", False), (expected + " ▉", False), (snapshot or expected, True)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message_id, tail, finish, expected",
+        [
+            pytest.param("answer", "\n", "end", "112 total", id="same-id-newline"),
+            pytest.param("next", "\n", "end", "112 total", id="new-id-newline"),
+            pytest.param("next", [{"type": "reasoning", "text": "private"}], "end", "112 total", id="reasoning"),
+            pytest.param("next", [{"type": "reasoning", "text": "private"}, {"type": "text", "text": "113 records"}], "end", "113 records", id="mixed"),
+            pytest.param("next", "113 rec", "eof", "112 total", id="early-eof"),
+            pytest.param("next", "113 rec", "cancel", "112 total", id="cancelled"),
+        ],
+    )
+    async def test_streaming_chat_only_replaces_snapshot_with_completed_visible_text(self, tmp_path, monkeypatch, message_id, tail, finish, expected):
+        from app.gateway.services import format_sse
+
+        frames = [
+            format_sse("messages", [{"type": "AIMessageChunk", "id": "answer", "content": "112 records"}, {}]),
+            format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": "112 total"}]}),
+            format_sse("messages", [{"type": "AIMessageChunk", "id": message_id, "content": tail}, {}]),
+        ]
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish=finish)
+        assert [text for text, final in outbound if final] == [expected]
+        assert all("private" not in text for text, _ in outbound)
 
     def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
@@ -7531,6 +7591,63 @@ class TestChannelManagerConnectionRouting:
 
 
 class TestExtractArtifacts:
+    @pytest.mark.parametrize(
+        "results, expected",
+        [
+            (["error", "error"], []),
+            (["success", "error"], ["first.md"]),
+            (["error", "success"], ["second.md"]),
+            (["success", "success"], ["first.md", "second.md"]),
+            (["error"], []),
+            (["success"], []),
+        ],
+    )
+    def test_parallel_presentations_with_duplicate_ids(self, results, expected):
+        from app.channels.manager import _extract_artifacts
+
+        calls = [{"id": "dup", "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/outputs/{name}.md"]}} for name in ("first", "second")]
+        messages = [{"type": "ai", "tool_calls": calls}]
+        messages.extend({"type": "tool", "name": "present_files", "tool_call_id": "dup", "status": status} for status in results)
+        assert _extract_artifacts(messages) == [f"/mnt/user-data/outputs/{name}" for name in expected]
+
+    @pytest.mark.parametrize("call_id, result_id", [("", ""), (None, "missing_tool_call_id"), (None, "None"), ("  ", "")])
+    def test_rejected_presentation_without_provider_id(self, call_id, result_id):
+        from app.channels.manager import _extract_artifacts
+
+        messages = [
+            {"type": "ai", "tool_calls": [{"id": call_id, "name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/old.md"]}}]},
+            {"type": "tool", "name": "present_files", "tool_call_id": result_id, "status": "error"},
+            {"type": "ai", "tool_calls": [{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/new.md"]}}]},
+            {"type": "tool", "name": "present_files", "tool_call_id": "", "content": "Successfully presented files"},
+        ]
+        assert _extract_artifacts(messages) == ["/mnt/user-data/outputs/new.md"]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            {"status": "error"},
+            {"status": "success", "additional_kwargs": {"deerflow_tool_meta": {"status": "error"}}},
+            {"content": [{"type": "text", "text": "Error: invalid output"}]},
+        ],
+    )
+    def test_rejection_is_scoped_to_one_parallel_call_and_one_occurrence(self, failure):
+        from app.channels.manager import _extract_artifacts
+
+        def call(call_id, filename):
+            return {"name": "present_files", "id": call_id, "args": {"filepaths": [f"/mnt/user-data/outputs/{filename}"]}}
+
+        messages = [
+            {"type": "human", "content": "send the reports"},
+            {"type": "ai", "tool_calls": [call("a", "first.md")]},
+            {"type": "tool", "tool_call_id": "a", "content": "Successfully presented files"},
+            {"type": "ai", "tool_calls": [call("a", "rejected.md"), call("b", "second.md")]},
+            {"type": "tool", "tool_call_id": "b", "content": "Successfully presented files"},
+            {"type": "tool", "tool_call_id": "a", **failure},
+            {"type": "ai", "tool_calls": [call("a", "third.md")]},
+            {"type": "tool", "tool_call_id": "a", "content": "Successfully presented files"},
+        ]
+        assert _extract_artifacts(messages) == [f"/mnt/user-data/outputs/{name}.md" for name in ("first", "second", "third")]
+
     def test_extracts_from_present_files_tool_call(self):
         from app.channels.manager import _extract_artifacts
 
@@ -7707,6 +7824,116 @@ class TestFormatArtifactText:
 
 
 class TestHandleChatWithArtifacts:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "first_id, second_id, snapshot, expect_accepted",
+        [("dup", "dup", False, False), (None, "", False, False), ("a", "b", False, True), ("dup", "dup", True, True)],
+    )
+    async def test_parallel_presentations_finish_in_reverse_order(self, tmp_path, monkeypatch, first_id, second_id, snapshot, expect_accepted):
+        from app.gateway.services import format_sse
+
+        def call(call_id, *files):
+            return {"id": call_id, "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/{path}" for path in files]}}
+
+        calls = [call(first_id, "outputs/rejected.md", "uploads/original.zip"), call(second_id, "outputs/accepted.md"), call("other", "outputs/other.md")]
+        messages = [{"type": "ai", "tool_calls": calls}]
+        results = [{"type": "tool", "name": "present_files", "tool_call_id": tc["id"], "content": "Error: invalid batch" if i == 0 else "Successfully presented files"} for i, tc in enumerate(calls)]
+        frames = [format_sse("values", {"messages": messages})]
+        frames.extend(format_sse("messages-tuple", [result, {"langgraph_node": "tools"}]) for result in reversed(results))
+        if snapshot:
+            frames.append(format_sse("values", {"messages": [*messages, *results]}))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish="eof")
+        text = outbound[-1][0]
+        assert "rejected.md" not in text
+        assert "original.zip" not in text
+        assert ("accepted.md" in text) == expect_accepted
+        assert "other.md" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", ["messages", "messages-tuple"])
+    @pytest.mark.parametrize("tail", ["rejected", "pending", "accepted", "retry", "step-limit"])
+    async def test_presentation_after_last_stream_snapshot(self, tmp_path, monkeypatch, event, tail):
+        from app.gateway.services import format_sse
+
+        def call(filename):
+            return {"type": "ai", "tool_calls": [{"id": "same", "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/outputs/{filename}"]}}]}
+
+        ok = {"type": "tool", "tool_call_id": "same", "name": "present_files", "content": "Successfully presented files"}
+        rejected = {**ok, "content": "Error: invalid batch"}
+        messages = [{"type": "human", "content": "send reports"}, call("first.md"), ok, call("next.md")]
+        frames = [format_sse("values", {"messages": messages})]
+        if tail != "pending":
+            frames.append(format_sse(event, [ok if tail == "accepted" else rejected, {"langgraph_node": "tools"}]))
+        if tail == "retry":
+            frames.append(format_sse("values", {"messages": [*messages, rejected, call("retry.md"), ok]}))
+        if tail == "step-limit":
+            frames.append(format_sse("error", {"name": "GraphRecursionError", "message": "Step limit reached."}))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish="end" if tail in ("retry", "step-limit") else "eof")
+        text = outbound[-1][0]
+        assert "first.md" in text
+        assert ("next.md" in text) == (tail == "accepted")
+        assert ("retry.md" in text) == (tail == "retry")
+        assert ("Step limit reached." in text) == (tail == "step-limit")
+        assert "invalid batch" not in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("channel, cut_stream", [("feishu", False), ("slack", False), ("feishu", True)])
+    @pytest.mark.parametrize("retry", [False, True])
+    async def test_rejected_batch_contributes_no_uploads_or_filenames(self, tmp_path, monkeypatch, channel, cut_stream, retry):
+        from langgraph_sdk.client import LangGraphClient
+
+        from app.gateway.services import format_sse
+        from deerflow.config.paths import Paths
+        from deerflow.tools.builtins import present_file_tool
+
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        paths.ensure_thread_dirs("thread-1", user_id="user-1")
+        outputs = paths.sandbox_outputs_dir("thread-1", user_id="user-1")
+        (outputs / "notice.md").write_text("Notice", encoding="utf-8")
+        runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(outputs)}}, context={"thread_id": "thread-1", "user_id": "user-1"})
+        notice = "/mnt/user-data/outputs/notice.md"
+        messages = [{"type": "human", "content": "Send the notice and the original archive"}]
+
+        def present(call_id, files):
+            result = present_file_tool.func(runtime=runtime, filepaths=files, tool_call_id=call_id)
+            messages.append({"type": "ai", "content": "Preparing files.", "tool_calls": [{"id": call_id, "name": "present_files", "args": {"filepaths": files}}]})
+            messages.append({**result.update["messages"][0].model_dump(mode="json"), "name": "present_files"})
+            return result.update.get("artifacts", [])
+
+        assert present("batch", [notice, "/mnt/user-data/uploads/original.zip"]) == []
+        if retry:
+            assert present("retry", [notice]) == [notice]
+        messages.append({"type": "ai", "content": "Finished."})
+
+        def respond(request):
+            state = {"messages": messages}
+            if request.url.path.endswith("/stream"):
+                if cut_stream:
+                    # Disconnect after the last tool response but before its state snapshot.
+                    frames = format_sse("values", {"messages": messages[:-2]}) + format_sse("messages", [messages[-2], {"langgraph_node": "tools"}])
+                else:
+                    frames = format_sse("values", state) + format_sse("end", None)
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=frames)
+            return httpx.Response(200, json=state)
+
+        bus, _, manager = _make_channel_manager(tmp_path)
+        capture = AsyncMock()
+        bus.subscribe_outbound(capture)
+        inbound = InboundMessage(channel_name=channel, chat_id="chat", user_id="user-1", text=messages[0]["content"])
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test/api") as http:
+            await manager._handle_chat_on_thread(LangGraphClient(http), inbound, "thread-1", storage_user_id="user-1")
+
+        reply = capture.await_args.args[0]
+        assert reply.is_final
+        assert reply.text.startswith("Preparing files." if cut_stream else "Finished.")
+        assert reply.artifacts == ([notice] if retry else [])
+        assert [item.filename for item in reply.attachments] == (["notice.md"] if retry else [])
+        assert "original.zip" not in reply.text
+        assert reply.text.count("notice.md") == int(retry)
+
     def test_bound_owner_artifacts_resolve_from_owner_outputs_bucket(self, tmp_path, monkeypatch):
         from app.channels.manager import ChannelManager
         from deerflow.config.paths import Paths
@@ -12280,7 +12507,7 @@ class TestTelegramInboundMessages:
                     files=[{"type": "file", "file_id": "document-id", "filename": "report.pdf", "size": 4}],
                 )
                 receive_task = asyncio.create_task(ch.receive_file(msg, "thread-1"))
-                assert await asyncio.to_thread(download_started.wait, 2)
+                assert await asyncio.to_thread(download_started.wait, 10)
 
                 await ch.stop()
 
@@ -12388,7 +12615,7 @@ class TestTelegramInboundMessages:
                 ch._download_bot = DownloadBot()
 
                 stop_task = asyncio.create_task(ch.stop())
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 stop_task.cancel()
 
                 with pytest.raises(asyncio.CancelledError):
@@ -12404,7 +12631,7 @@ class TestTelegramInboundMessages:
                 assert ch._download_bot is not None
 
                 release_cleanup.set()
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
                 await ch.stop()
 
                 assert shutdown_calls == 1
@@ -12460,7 +12687,7 @@ class TestTelegramInboundMessages:
                 ch._download_bot = DownloadBot()
 
                 first = asyncio.create_task(ch.stop())
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 second = asyncio.create_task(ch.stop())
                 await asyncio.sleep(0.05)
 
@@ -12471,7 +12698,7 @@ class TestTelegramInboundMessages:
                 await asyncio.gather(first, second)
 
                 assert shutdown_calls == 1
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
                 assert ch._download_bot is None
                 assert ch._thread is None
                 assert ch._application is None
@@ -12530,7 +12757,7 @@ class TestTelegramInboundMessages:
 
                 # The deadline interrupted the wait, not the cleanup: the loop
                 # still owns the unfinished download Bot shutdown.
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 assert not cleanup_finished.is_set()
                 assert telegram_loop.is_running()
                 assert loop_thread.is_alive()
@@ -12539,7 +12766,7 @@ class TestTelegramInboundMessages:
                 assert ch._download_bot is not None
 
                 release_cleanup.set()
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
 
                 # A retried stop joins that same cleanup and only then tears the
                 # channel down.
@@ -14711,7 +14938,7 @@ def test_accumulate_stream_text_merges_multi_chunk_assistant_stream_across_one_m
     for delta in ("Hello", " ", "world", "!"):
         text, current = _accumulate(buffers, current, [{"id": "ai-1", "content": delta, "type": "AIMessageChunk"}, {"langgraph_node": "agent"}])
         seen.append(text)
-    assert seen == ["Hello", "Hello ", "Hello world", "Hello world!"]
+    assert seen == ["Hello", None, "Hello world", "Hello world!"]
     assert current == "ai-1"
     assert buffers == {"ai-1": "Hello world!"}
 

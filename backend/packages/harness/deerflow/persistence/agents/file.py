@@ -14,11 +14,12 @@ tests target.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 import tempfile
 import threading
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -141,16 +142,10 @@ class FileAgentStore(AgentStore):
         return agents
 
     def list_all(self) -> list[tuple[str, AgentConfig]]:
-        result: list[tuple[str, AgentConfig]] = []
-        for user_id, name in self._discover():
-            try:
-                result.append((user_id, self.get(name, user_id=user_id)))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
-        return result
+        return self.snapshot()[1]
 
     def create(self, name: str, config: dict, soul: str, *, user_id: str | None = None) -> None:
-        name = validate_agent_name(name)
+        name = validate_agent_name(name, for_creation=True)
         paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
         agent_dir = paths.user_agent_dir(effective_user, name)
@@ -170,32 +165,43 @@ class FileAgentStore(AgentStore):
                 shutil.rmtree(agent_dir, ignore_errors=True)
                 raise
 
-    def update(self, name: str, config: AgentConfigUpdate, soul: str | None, *, user_id: str | None = None, require_existing: bool = False) -> None:
+    def update(self, name: str, config: AgentConfigUpdate, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         name = validate_agent_name(name)
+        paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
-        agent_dir = _ac.get_paths().user_agent_dir(effective_user, name)
+        agent_dir = paths.user_agent_dir(effective_user, name)
         config_path = agent_dir / "config.yaml"
-        if require_existing and not config_path.exists():
-            raise FileNotFoundError(f"Agent config not found: {config_path}")
+        if must_exist and not config_path.is_file():
+            raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
         with _get_agent_write_lock(agent_dir), advisory_file_lock(_agent_lock_path(agent_dir)):
-            if require_existing and not config_path.exists():
-                raise FileNotFoundError(f"Agent config not found: {config_path}")
+            if must_exist and not config_path.is_file():
+                raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
+            # ``update`` is an upsert: setup_agent and a first write mint a record.
+            # Apply the reserved-name rule only when neither layout already holds a
+            # definition. A memory-only directory is not an agent, and a directory
+            # that merely exists must not skip the check. Reads and edits of a
+            # legacy reserved name stay allowed because that definition is already
+            # on disk.
+            definition_dirs = (agent_dir, paths.agent_dir(name))
+            if not any((directory / "config.yaml").is_file() for directory in definition_dirs):
+                name = validate_agent_name(name, for_creation=True)
             if callable(config):
                 try:
                     current = self.get(name, user_id=effective_user)
                 except FileNotFoundError:
-                    if require_existing:
+                    if must_exist:
                         raise
                     current = None
                 config = config(current)
-            if config is None and soul is None and require_existing:
+            if config is None and soul is None and must_exist:
                 return
             pre_existing = agent_dir.exists()
             agent_dir.mkdir(parents=True, exist_ok=True)
             try:
                 self._write(agent_dir, config, soul)
             except Exception:
-                # Only clean up a directory this call created.
+                # Only clean up a directory this call created — never delete a
+                # pre-existing agent on a failed write.
                 if not pre_existing:
                     shutil.rmtree(agent_dir, ignore_errors=True)
                 raise
@@ -217,15 +223,70 @@ class FileAgentStore(AgentStore):
             shutil.rmtree(agent_dir)
             return "deleted"
 
-    def signature(self) -> Hashable:
-        sig: list[tuple[str, str, float]] = []
-        for user_id, name in self._discover():
-            config = resolve_agent_dir(name, user_id=user_id) / "config.yaml"
+    def _scan(self) -> Iterator[tuple[str, str, bytes, bytes]]:
+        """Yield ``(user_id, name, digest, config_bytes)`` per readable agent, sorted.
+
+        The digest and the bytes to parse come from the same read, so a caller
+        that needs both a token and the parsed agents cannot mix two states.
+        Streaming one agent at a time lets ``signature()`` drop each config as
+        soon as it is hashed, instead of holding every agent's YAML for the
+        whole scan.
+        """
+        for user_id, name in sorted(self._discover()):
+            agent_dir = resolve_agent_dir(name, user_id=user_id)
+            digest = hashlib.sha256()
             try:
-                sig.append((user_id, name, config.stat().st_mtime))
-            except OSError:
+                config_bytes = (agent_dir / "config.yaml").read_bytes()
+            except OSError as e:
+                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
                 continue
-        return tuple(sig)
+            digest.update(config_bytes)
+            soul_path = agent_dir / SOUL_FILENAME
+            digest.update(b"\x00soul\x00")
+            try:
+                soul_bytes = soul_path.read_bytes()
+            except FileNotFoundError:
+                digest.update(b"\x00")
+            except OSError:
+                # Keep the agent's config digest with its own marker: list_all()
+                # still exposes this agent, and dropping the entry here would
+                # hide config edits from the cache token until the soul is
+                # readable again.
+                digest.update(b"\x02")
+            else:
+                digest.update(b"\x01")
+                digest.update(soul_bytes)
+            yield user_id, name, digest.digest(), config_bytes
+
+    def signature(self) -> Hashable:
+        # The GitHub registry uses this token to decide whether cached agent
+        # bindings are still current. File metadata alone is not sufficient:
+        # a rewrite can reuse the same mtime (coarse filesystem resolution,
+        # timestamp-preserving copy/restore) or keep the same byte length, and
+        # a SOUL.md-only edit never touches config.yaml. Digest the effective
+        # definition — config.yaml and SOUL.md contents — like the SQL store.
+        return tuple((user_id, name, digest) for user_id, name, digest, _ in self._scan())
+
+    def snapshot(self) -> tuple[Hashable, list[tuple[str, AgentConfig]]]:
+        """Return the change token and ``list_all()`` from the same file reads.
+
+        Both are derived from one ``_scan()``: the token hashes the exact
+        ``config.yaml``/``SOUL.md`` bytes the configs are parsed from, and an
+        agent whose config cannot be read stays out of both. A transient read
+        error therefore cannot cache one agent's binding under a token that
+        does not describe it (or under the empty token left by a skipped scan).
+        """
+        signature: list[tuple[str, str, bytes]] = []
+        agents: list[tuple[str, AgentConfig]] = []
+        for user_id, name, digest, config_bytes in self._scan():
+            signature.append((user_id, name, digest))
+            try:
+                validate_agent_name(name)
+                data = yaml.safe_load(config_bytes.decode("utf-8")) or {}
+                agents.append((user_id, parse_agent_config(data, name)))
+            except Exception as e:  # noqa: BLE001 — one bad agent must not hide the rest
+                logger.warning("list_all: skipping agent %s/%s: %s", user_id, name, e)
+        return tuple(signature), agents
 
     # -- internals --
 

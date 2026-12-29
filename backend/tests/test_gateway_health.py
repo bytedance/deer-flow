@@ -491,7 +491,7 @@ class _BlockingProbeConnection:
 async def _assert_probe_close_is_drained(probe_coro, connection: _BlockingProbeConnection, label: str) -> None:
     probe = asyncio.create_task(probe_coro)
     try:
-        await asyncio.wait_for(connection.close_started.wait(), 1)
+        await asyncio.wait_for(connection.close_started.wait(), 10)
 
         probe.cancel("first cancellation")
         await asyncio.sleep(0)

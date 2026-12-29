@@ -1,5 +1,6 @@
 """Integration tests for ``main`` dispatch (headless paths), with a fake session."""
 
+import errno
 import io
 import json
 import os
@@ -82,6 +83,19 @@ def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
     monkeypatch.setattr(cli.sys, "stdin", StringIO(" \t\n"))
     assert cli.main([mode]) == 2
     assert "No message provided." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_undecodable_piped_message_reports_a_headless_error(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8"))
+    monkeypatch.setattr(cli, "_make_session", lambda: pytest.fail("invalid input should not start a session"))
+    assert cli.main([mode]) == 1
+    captured = capsys.readouterr()
+    assert "utf-8" in captured.err and "Traceback" not in captured.err
+    if mode == "--json":
+        assert json.loads(captured.out) == {"type": "error", "data": {"message": captured.err.removeprefix("Error: ").strip()}}
+    else:
+        assert captured.out == ""
 
 
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
@@ -258,6 +272,31 @@ def test_main_json_broken_pipe_error_record_fails_silently(monkeypatch):
     assert rc == 1
 
 
+class _EinvalStdout(_BrokenStdout):
+    """Windows can report a closed pipe as EINVAL."""
+
+    def write(self, *_args, **_kwargs):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+
+def test_main_print_einval_is_a_closed_pipe_on_windows(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    assert cli.main(["--print", "hello"]) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_main_print_einval_still_raises_elsewhere(monkeypatch):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    with pytest.raises(OSError, match="Invalid argument"):
+        cli.main(["--print", "hello"])
+
+
 # --------------------------------------------------------------------------- #
 # Headless exit status: an LLM error fallback is a failed run, not an answer.
 # --------------------------------------------------------------------------- #
@@ -418,6 +457,16 @@ def test_main_threads_list_prints_ids_titles_and_update_times(monkeypatch, capsy
     assert "thread-bbbb" in lines[2]
     assert "(untitled)" in lines[2]
     assert session.calls == [(20, "updated_at")]
+
+
+@pytest.mark.parametrize(("encoding", "expected"), [("gbk", "进展 ?"), ("utf-8", "进展 📊")])
+def test_main_threads_list_replaces_only_unencodable_title_characters(monkeypatch, encoding, expected):
+    document = {"thread_list": [{"thread_id": "work", "title": "进展 📊"}]}
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert cli.main(["threads", "list"]) == 0
+    assert raw.getvalue().decode(encoding).splitlines()[1].endswith(expected)
 
 
 def test_main_help_advertises_thread_listing(capsys):

@@ -24,13 +24,14 @@ from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.extensions_config import reset_extensions_config
 from deerflow.persistence.agents import get_agent_store, make_agent_store
 from deerflow.persistence.agents.file import FileAgentStore
-from deerflow.persistence.agents.model import AgentRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.agents.sql import SqlAgentStore
 from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents.base import ManagedSubagentDefinition
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
 from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
 from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
+from deerflow.persistence.user.model import UserGroupRow, UserRow
 from deerflow.tools.builtins.update_agent_tool import update_agent
 
 
@@ -117,7 +118,7 @@ def _patch_importer(monkeypatch, cfg):
     # does, which also creates the sqlite directory).
     pathlib.Path(cfg.database.sqlite_dir).mkdir(parents=True, exist_ok=True)
     engine = create_engine(cfg.database.app_sync_sqlalchemy_url)
-    Base.metadata.create_all(engine, tables=[AgentRow.__table__, ManagedSubagentRow.__table__])
+    Base.metadata.create_all(engine, tables=[UserRow.__table__, UserGroupRow.__table__, AgentRow.__table__, AgentShareRow.__table__, ManagedSubagentRow.__table__])
     engine.dispose()
 
     monkeypatch.setattr(importer, "get_app_config", lambda: cfg)
@@ -356,7 +357,7 @@ with open(sys.argv[1], "r+b") as handle:
         assert current.subagent_policy.max_total == 10
         return {"name": current.name, "subagent_policy": {"max_concurrent": 2, "max_total": current.subagent_policy.max_total}}
 
-    store.update("bounded", lower_concurrency, None, user_id="u1", require_existing=True)
+    store.update("bounded", lower_concurrency, None, user_id="u1", must_exist=True)
     assert probe_lock() == "available"
     assert store.get("bounded", user_id="u1").subagent_policy.max_concurrent == 2
 
@@ -382,7 +383,7 @@ def test_file_update_holds_agent_lock_across_threads(tmp_path, monkeypatch):
             },
             None,
             user_id="u1",
-            require_existing=True,
+            must_exist=True,
         )
         release.set()
 
@@ -395,7 +396,7 @@ def test_file_update_holds_agent_lock_across_threads(tmp_path, monkeypatch):
         assert current.subagent_policy.max_total == 10
         return {"name": current.name, "subagent_policy": {"max_concurrent": 2, "max_total": 10}}
 
-    store.update("bounded", hold_lock, None, user_id="u1", require_existing=True)
+    store.update("bounded", hold_lock, None, user_id="u1", must_exist=True)
     assert peer is not None
     peer.join(10)
     assert release.is_set()
@@ -432,7 +433,7 @@ def test_file_updates_for_different_agents_do_not_share_thread_lock(tmp_path, mo
                 },
                 None,
                 user_id="u1",
-                require_existing=True,
+                must_exist=True,
             )
         except BaseException as error:  # pragma: no cover - surfaced below
             peer_error.append(error)
@@ -450,7 +451,7 @@ def test_file_updates_for_different_agents_do_not_share_thread_lock(tmp_path, mo
         assert current.subagent_policy.max_total == 10
         return {"name": current.name, "subagent_policy": {"max_total": 11}}
 
-    store.update("slow", hold_slow_agent, None, user_id="u1", require_existing=True)
+    store.update("slow", hold_slow_agent, None, user_id="u1", must_exist=True)
     assert peer is not None
     peer.join(10)
     assert not peer.is_alive()

@@ -20,6 +20,7 @@ import {
   mergeMessages as mergeMessagesFromModule,
   messageIdentity,
   trustedMessageSeq,
+  withRecoveredInputSeq,
 } from "@/core/threads/message-order";
 import type { RunMessage } from "@/core/threads/types";
 
@@ -695,6 +696,19 @@ test("a seq carried only by a hidden control copy still positions its visible tw
   expect(idsOf(merged)).toEqual(["h0", "m1", "a3"]);
   expect(seqsOf(merged)).toEqual([1, 2, 3]);
   expect(merged[1]!.content).toBe("visible twin");
+});
+
+test("an echo's server sequence supersedes the recovered input position", () => {
+  const input = withRecoveredInputSeq(msg("question", "human", "q"), 3);
+  const first = msg("first", "ai", "step", 4);
+  const answer = msg("answer", "ai", "reply", 53);
+  const recovered = mergeMessages([first, answer], [input, answer], []);
+  expect(idsOf(recovered)).toEqual(["question", "first", "answer"]);
+
+  const echo = msg("question__user", "human", "q", 5);
+  const merged = mergeMessages([first, answer], [...recovered, echo], []);
+  expect(idsOf(merged)).toEqual(["first", "question__user", "answer"]);
+  expect(seqsOf(merged)).toEqual([4, 5, 53]);
 });
 
 test("live-only sequenced results anchor preceding unsequenced steps", () => {
