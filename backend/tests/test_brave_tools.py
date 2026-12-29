@@ -733,8 +733,14 @@ def test_package_exports_image_search_tool():
     assert image_search_tool is direct_image_search_tool
 
 
-def test_coerce_max_results_inf_falls_back_to_default():
-    """A YAML `.inf` max_results must fall back to the default, not crash."""
+def test_count_for_request_invalid_values_fall_back_to_default():
+    """Invalid max_results values use the shared bar, not local coercion.
+
+    A YAML `.inf` must not crash, `true` must not become 1, a non-integral
+    float must not truncate, and a non-positive value must not clamp to 1.
+    """
     import deerflow.community.brave.tools as brave_mod
 
-    assert brave_mod._coerce_max_results(float("inf")) == brave_mod._DEFAULT_MAX_RESULTS
+    for value in (float("inf"), True, 3.5, 0, -2):
+        assert brave_mod._count_for_request(value, max_allowed=20) == brave_mod._DEFAULT_MAX_RESULTS
+    assert brave_mod._count_for_request("50", max_allowed=20) == 20
