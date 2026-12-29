@@ -391,6 +391,7 @@ function MessageListContent({
   onSubmitHumanInput,
   activeHumanInputRequestId,
   approvalRequests = [],
+  approvalExecutionId,
   approvalMetadataLoading = false,
   approvalMetadataError = false,
   onReloadApprovalMetadata,
@@ -436,6 +437,7 @@ function MessageListContent({
     response: HumanInputResponse,
   ) => HumanInputSubmitResult | Promise<HumanInputSubmitResult>;
   approvalRequests?: readonly HitlApprovalRequest[];
+  approvalExecutionId?: string;
   approvalMetadataLoading?: boolean;
   approvalMetadataError?: boolean;
   onReloadApprovalMetadata?: () => unknown;
@@ -1952,7 +1954,11 @@ function MessageListContent({
           {approvalRequests.map((request) => (
             <ToolApprovalCard
               disabled={thread.isLoading && request.transport !== "live"}
-              key={request.request_id}
+              key={
+                approvalExecutionId && request.transport !== "live"
+                  ? JSON.stringify([approvalExecutionId, request.request_id])
+                  : request.request_id
+              }
               request={request}
               onSubmit={onSubmitApproval}
             />

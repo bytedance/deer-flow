@@ -223,10 +223,7 @@ export function deriveHitlApprovalState({
   next: readonly string[];
   answeredRequestIds: ReadonlySet<string>;
 }) {
-  const requests = extractHitlApprovalRequests([
-    ...extractHitlApprovalRequests(liveInterrupt),
-    ...extractHitlApprovalRequests(restInterrupts),
-  ]);
+  const requests = extractHitlApprovalRequests([liveInterrupt, restInterrupts]);
   const pendingRequests = requests.filter(
     (request) => !answeredRequestIds.has(request.request_id),
   );
@@ -2816,8 +2813,8 @@ export function useThreadStream({
       // still advertised as pending; completed historical answers stay hidden.
       const stillPendingRequestIds = new Set(
         extractHitlApprovalRequests([
-          ...extractHitlApprovalRequests(liveInterruptRef.current),
-          ...extractHitlApprovalRequests(restInterruptsRef.current),
+          liveInterruptRef.current,
+          restInterruptsRef.current,
         ]).map((request) => request.request_id),
       );
       setAnsweredApprovalState((current) => {
@@ -3663,13 +3660,18 @@ export function useThreadStream({
       const responseIds = new Set<string>();
       const valid =
         responses.length === request.actions.length &&
-        responses.every((response) => {
-          const action = request.actions.find(
-            (candidate) => candidate.tool_call_id === response.tool_call_id,
-          );
+        responses.every((response, index) => {
+          const action = request.legacyToolCallIds
+            ? request.actions[index]
+            : request.actions.find(
+                (candidate) => candidate.tool_call_id === response.tool_call_id,
+              );
           if (
             !action ||
-            responseIds.has(response.tool_call_id) ||
+            responseIds.has(action.tool_call_id) ||
+            (request.legacyToolCallIds &&
+              (response.option_id !== "reject" ||
+                response.tool_call_id !== request.legacyToolCallIds[index])) ||
             response.request_id !== action.request_id ||
             response.source !== "hitl_approval" ||
             response.response_kind !== "option" ||
@@ -3679,7 +3681,7 @@ export function useThreadStream({
           ) {
             return false;
           }
-          responseIds.add(response.tool_call_id);
+          responseIds.add(action.tool_call_id);
           return true;
         });
       if (!valid || responseIds.size !== expected.size) return false;

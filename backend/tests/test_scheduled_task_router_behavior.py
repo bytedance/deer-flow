@@ -113,7 +113,7 @@ class _Repo:
             return None
         return item
 
-    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None):
+    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None, expected_updated_at=None, expected_next_run_at=None):
         item = await self.get(task_id, user_id=user_id)
         if item is None:
             return None
@@ -1938,6 +1938,113 @@ async def test_once_patch_keeps_the_stored_instant_after_zone_rules_change(http,
 
 
 @pytest.mark.asyncio
+async def test_duplicate_previews_long_cron_from_saved_task(http, fixed_schedule_clock):
+    path = "/api/scheduled-tasks"
+    minutes, hours, days = (",".join(map(str, values)) for values in (range(60), range(24), range(3, 29)))
+    cron = f"{minutes} {hours} {days} * *"
+    assert len(cron) > 256
+    payload = {**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": cron}}
+    created = await http.client.post(path, json=payload)
+    assert created.status_code == 200, created.text
+    source = created.json()
+    assert source["schedule_spec"]["cron"] == cron
+
+    preview = await http.client.post(f"{path}/preview-cron", json={"cron": source["schedule_spec"]["cron"], "timezone": source["timezone"], "count": 1})
+    assert preview.status_code == 200, preview.text
+    expected = preview.json()["occurrences"][0]["run_at"]
+    duplicate = await http.client.post(path, json={**payload, "title": "Copy", "schedule_spec": source["schedule_spec"], "expected_next_run_at": expected})
+    assert duplicate.status_code == 200, duplicate.text
+    copy = duplicate.json()
+    assert copy["id"] != source["id"]
+    assert copy["schedule_spec"] == source["schedule_spec"]
+    assert _when(copy) == _when(source) == datetime.fromisoformat(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("server_zone", "hour"), [("Etc/GMT-1", 8), ("UTC", 9)])
+async def test_wall_time_preview_matches_daily_creation_and_dispatch(http, monkeypatch, server_zone, hour):
+    from app.gateway import scheduled_task_validation
+    from deerflow.scheduler import schedules
+
+    # Model both releases without relying on the host's Morocco rules.
+    zone = "Africa/Casablanca"
+    for module in (schedules, scheduled_task_validation, scheduled_tasks):
+        monkeypatch.setattr(module, "ZoneInfo", lambda name: ZoneInfo(server_zone if name == zone else name))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 7, 15, 6, tzinfo=UTC)
+
+    monkeypatch.setattr(scheduled_tasks, "datetime", Clock)
+    path = "/api/scheduled-tasks"
+    local = "2027-07-15T09:30"
+    once = (await http.client.post(f"{path}/preview-time", json={"timezone": zone, "time": local})).json()
+    cron = (await http.client.post(f"{path}/preview-cron", json={"timezone": zone, "cron": "30 9 * * *", "count": 1})).json()
+    assert once == cron["occurrences"][0]
+    due = datetime(2027, 7, 15, hour, 30, tzinfo=UTC)
+    ids = set()
+    for kind, spec in [("once", {"run_at": once["run_at"]}), ("once", {"run_at": local}), ("cron", {"cron": "30 9 * * *"})]:
+        response = await http.client.post(path, json={**_CREATE, "timezone": zone, "schedule_type": kind, "schedule_spec": spec, "expected_next_run_at": once["run_at"]})
+        assert response.status_code == 200, response.text
+        task = response.json()
+        ids.add(task["id"])
+        assert _when(task) == due
+        assert datetime.fromisoformat(task["local_times"]["next_run_at"]).replace(tzinfo=None) == datetime.fromisoformat(local)
+    service = http.app.state.scheduled_task_service
+    await service.run_once(now=due - timedelta(seconds=1))
+    assert not http.launches
+    await service.run_once(now=due)
+    assert {launch["metadata"]["scheduled_task_id"] for launch in http.launches} == ids
+
+
+@pytest.mark.asyncio
+async def test_local_times_project_stored_instants_including_a_pending_old_rule(http, fixed_schedule_clock):
+    due = datetime(2027, 7, 15, 8, 30, 45, 123456, tzinfo=UTC)
+    await _seed(http.repo, schedule_type="once", schedule_spec={"run_at": "2027-07-15T09:30:45.123456"}, next_run_at=due, end_at=due + timedelta(hours=2))
+    path = "/api/scheduled-tasks/task-l"
+    [listed] = (await http.client.get("/api/scheduled-tasks")).json()
+    detail = (await http.client.get(path)).json()
+    renamed = (await http.client.patch(path, json={"title": "Renamed"})).json()
+    for task in (listed, detail, renamed):
+        assert task["local_times"] == {"next_run_at": due.isoformat(), "end_at": (due + timedelta(hours=2)).isoformat()}
+        assert _when(task) == due
+        assert task["schedule_spec"]["run_at"] == "2027-07-15T09:30:45.123456"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("run_at", "expected"), [("2027-07-15T23:15:00Z", {"run_at": "2027-07-16T05:00:00+05:45"}), ("2027-07-15T23:15:00", {})])
+async def test_once_without_a_next_run_projects_only_an_explicit_instant(http, run_at, expected):
+    await _seed(http.repo, schedule_type="once", schedule_spec={"run_at": run_at}, timezone="Asia/Kathmandu")
+    await http.repo.update("task-l", user_id=OWNER, updates={"status": "completed", "next_run_at": None})
+    task = (await http.client.get("/api/scheduled-tasks/task-l")).json()
+    assert task["next_run_at"] is None
+    assert task["local_times"] == expected
+
+
+@pytest.mark.asyncio
+async def test_stale_preview_cannot_move_a_run_or_overwrite_an_edit(http, fixed_schedule_clock):
+    path = "/api/scheduled-tasks"
+    body = {**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": "0 9 * * *"}}
+    stale = {"expected_next_run_at": "2026-10-21T09:00:00Z"}
+    coded(await http.client.post(path, json={**body, **stale}), 409, "task_changed")
+    assert await http.repo.list_by_user(OWNER) == []
+    task = await _seed(http.repo)
+    url = f"{path}/{task['id']}"
+    coded(await http.client.patch(url, json={**body, **stale}), 409, "task_changed")
+    stale_limit = {"expected_updated_at": (datetime.fromisoformat(task["updated_at"]) - timedelta(seconds=1)).isoformat(), "end_at": "2027-07-15T09:30Z"}
+    coded(await http.client.patch(url, json=stale_limit), 409, "task_changed")
+    # Another editor already resumed it. Do not report an unapplied renewal as successful.
+    coded(await http.client.post(f"{url}/resume", json=stale_limit), 409, "task_changed")
+    assert await http.repo.get(task["id"], user_id=OWNER) == task
+
+    # A fresh preview pins the proposed cron instant, not the previous interval cursor.
+    saved = await http.client.patch(url, json={**body, "expected_updated_at": task["updated_at"], "expected_next_run_at": "2026-10-22T17:00:00+08:00"})
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) == datetime(2026, 10, 22, 9, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
 async def test_rescheduled_wall_time_follows_the_task_zone(http, fixed_schedule_clock):
     task = await _seed(http.repo)
     url = f"/api/scheduled-tasks/{task['id']}"
@@ -2189,6 +2296,48 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
     detail = coded(await http.client.post("/api/scheduled-tasks", json={**_CREATE, **extra}), 422, code)
     assert detail.get("params") == params
     assert await http.repo.list_by_user(OWNER) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["title", "title-and-limit", "pinned-occurrence", "resume"])
+async def test_editor_preconditions_are_rechecked_under_the_write_lock(http, fixed_schedule_clock, run_lease_clock, monkeypatch, edit):
+    now = scheduled_tasks.datetime.now(UTC)
+    run_lease_clock.current = now
+    monkeypatch.setattr("deerflow.persistence.scheduled_tasks.sql.datetime", run_lease_clock)
+    url = "/api/scheduled-tasks/task-l"
+    await _seed(http.repo, next_run_at=now + timedelta(hours=1))
+    if edit == "resume":
+        assert (await http.client.post(f"{url}/pause")).status_code == 200
+    before = (await http.client.get(url)).json()
+    version = {"expected_updated_at": before["updated_at"]}
+    first = {"title": "Stale title", **version}
+    other = {"title": "Winning title", **version}
+    if edit == "title-and-limit":
+        first["end_at"] = (now + timedelta(days=1)).isoformat()
+    elif edit == "pinned-occurrence":
+        first = {"title": "Stale title", "expected_next_run_at": before["next_run_at"]}
+        other["schedule_spec"] = {"every_seconds": 7200}
+
+    update = http.repo.update
+    winner = None
+
+    async def commit_other_edit_first(*args, **kwargs):
+        nonlocal winner
+        # The first request has validated its snapshot but has not acquired the writer.
+        monkeypatch.setattr(http.repo, "update", update)
+        run_lease_clock.current += timedelta(seconds=1)
+        response = await http.client.patch(url, json=other)
+        assert response.status_code == 200, response.text
+        winner = response.json()
+        return await update(*args, **kwargs)
+
+    monkeypatch.setattr(http.repo, "update", commit_other_edit_first)
+    stale = await http.client.post(f"{url}/resume", json=version) if edit == "resume" else await http.client.patch(url, json=first)
+    coded(stale, 409, "task_changed")
+    assert winner is not None and winner["updated_at"] != before["updated_at"]
+    if edit == "pinned-occurrence":
+        assert winner["next_run_at"] != before["next_run_at"]
+    assert (await http.client.get(url)).json() == winner
 
 
 @pytest.mark.asyncio
