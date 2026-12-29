@@ -76,15 +76,15 @@ answering a denial `ToolMessage` also answers any other call that shares its id,
 so a shared id is stripped rather than answered, and the next request cannot
 carry the id twice.
 
-Recovery for a stored version 1 `hitl_approval` with a null or duplicated
+Recovery for a stored version 1 `hitl_approval` with a null, blank, or duplicated
 `tool_call_id` is reject-only. In chat, choose **Reject all and finish** on
 the approval card to continue in the same thread. The listed calls will not run.
 Thread owners can also use the authenticated Gateway API.
 
 1. Read `GET /api/threads/{thread_id}` and find the single pending approval in
    `interrupts[task_id][0].value`. Use each entry in `actions` in its original
-   order. Copy both `request_id` and `tool_call_id` exactly, including nulls
-   and repeated IDs.
+   order. Copy both `request_id` and `tool_call_id` exactly, including nulls,
+   blank strings, and repeated IDs.
 2. Send `POST /api/threads/{thread_id}/runs` with one `reject` per action.
    Omit checkpoint selectors. For a custom agent, include the original
    `assistant_id` or `context.agent_name` in the request. If you omit both,

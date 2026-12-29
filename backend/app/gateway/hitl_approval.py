@@ -258,7 +258,7 @@ async def has_waiting_for_input_run(request: Any, thread_id: str) -> bool:
         if isinstance(exc, AttributeError) or exc.status_code == 503:
             return False
         raise
-    runs = await run_store.list_by_thread(thread_id, limit=5)
+    runs = await run_store.list_by_thread(thread_id, status="waiting_for_input", limit=1)
     return any(run.get("status") == "waiting_for_input" for run in runs)
 
 
@@ -373,7 +373,7 @@ async def find_pending_interrupts(
             raise
         runs = []
     else:
-        runs = await run_store.list_by_thread(thread_id, limit=10)
+        runs = await run_store.list_by_thread(thread_id, status="waiting_for_input", limit=10)
     checkpointer = getattr(accessor, "checkpointer", None)
     # A retired v1 task can disappear from the snapshot before its interrupt
     # is consumed. After the run row is answered, check only this loop head

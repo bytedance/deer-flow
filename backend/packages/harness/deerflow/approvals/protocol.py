@@ -24,7 +24,7 @@ def legacy_rejection(payload: Mapping) -> LegacyRejection | None:
         return None
     if any(key is not None and not isinstance(key, str) for key in ids):
         return None
-    if None not in ids and len(set(ids)) == len(ids):
+    if all(key is not None and key.strip() for key in ids) and len(set(ids)) == len(ids):
         return None
     if not isinstance(payload.get("request_id"), str) or not payload["request_id"]:
         return None

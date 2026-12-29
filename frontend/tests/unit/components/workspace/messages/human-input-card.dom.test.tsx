@@ -241,10 +241,13 @@ describe("ToolApprovalCard", () => {
     { ids: ["", ""] },
     { ids: [null, ""] },
     { ids: [" ", " "] },
+    { ids: [""] },
+    { ids: [" "] },
+    { ids: ["real", ""] },
   ])("can only reject a legacy pause %#", async ({ ids }) => {
-    const actions = approvalRequest.actions.map((action, i) => ({
-      ...action,
-      tool_call_id: ids[i],
+    const actions = ids.map((id, i) => ({
+      ...approvalRequest.actions[i]!,
+      tool_call_id: id,
       request_id: `request:${ids[i]}`,
     }));
     const [request] = extractHitlApprovalRequests({

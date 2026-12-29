@@ -111,8 +111,15 @@ describe("HITL approval interrupt state", () => {
         actions: [{ ...request.actions[0], tool_call_id: id }],
         pending_tool_call_ids: [id],
       };
-      expect(parseHitlApprovalRequest(malformed)).toBeNull();
-      if (typeof id !== "string") {
+      if (typeof id === "string") {
+        expect(parseHitlApprovalRequest(malformed)?.legacyToolCallIds).toEqual([
+          id,
+        ]);
+        expect(
+          parseHitlApprovalRequest({ ...malformed, version: 2 }),
+        ).toBeNull();
+      } else {
+        expect(parseHitlApprovalRequest(malformed)).toBeNull();
         expect(
           parseHitlApprovalRequest({
             ...malformed,

@@ -339,7 +339,7 @@ def test_checkpointed_approval_survives_gateway_restart(isolated_app):
 
 
 def _pause_legacy_calls(client, csrf, tid, ids):
-    """Pause the retired v1 graph and return the workspace for checking writes."""
+    """Pause the retired v1 graph and return the workspace and paused run ID."""
     from _agent_e2e_helpers import FakeToolCallingModel
     from langchain.agents.middleware import AgentMiddleware
     from langgraph.types import interrupt
@@ -367,7 +367,7 @@ def _pause_legacy_calls(client, csrf, tid, ids):
         run_id = _run(client, csrf, tid, prompt).json()["run_id"]
         assert _wait_run_terminal(client, tid, run_id)["status"] == "waiting_for_input"
     owner = client.get("/api/v1/auth/me").json()["id"]
-    return get_paths().sandbox_work_dir(tid, user_id=owner)
+    return get_paths().sandbox_work_dir(tid, user_id=owner), run_id
 
 
 def _legacy_rejections(state, ids):
@@ -378,8 +378,8 @@ def _legacy_rejections(state, ids):
 
 @pytest.mark.parametrize(
     ("ids", "checkpoint_only"),
-    [([None], False), (["duplicate", "duplicate"], False), ([None, "other"], True), (["", ""], False), ([None, ""], False), ([" ", " "], False)],
-    ids=["null", "duplicate", "checkpoint-only-disabled", "empty-duplicate", "null-and-empty", "whitespace-duplicate"],
+    [([None], False), (["duplicate", "duplicate"], False), ([None, "other"], True), (["", ""], False), ([None, ""], False), ([" ", " "], False), ([""], False), ([" "], False), (["real", ""], False)],
+    ids=["null", "duplicate", "checkpoint-only-disabled", "empty-duplicate", "null-and-empty", "whitespace-duplicate", "empty-single", "space-single", "mixed-empty"],
 )
 def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
     from _agent_e2e_helpers import FakeToolCallingModel
@@ -389,7 +389,7 @@ def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
     with TestClient(isolated_app) as client:
         csrf = _register_user(client)
         tid = _create_thread(client, csrf)
-        workspace = _pause_legacy_calls(client, csrf, tid, ids)
+        workspace, paused_id = _pause_legacy_calls(client, csrf, tid, ids)
         cookies = dict(client.cookies)
 
     with TestClient(isolated_app) as client:
@@ -424,10 +424,20 @@ def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
             assert _run(client, csrf, tid, prompt).status_code == 409
             assert answer(answers[::-1]).status_code == 422
 
+        if ids == [None]:
+            # Failed admissions create newer run rows without consuming the pause.
+            from fastapi import HTTPException
+
+            with patch("app.gateway.hitl_approval.mark_approval_answered", side_effect=HTTPException(503, "retry")):
+                for _ in range(4):
+                    assert answer(answers).status_code == 503
+            assert _wait_run_terminal(client, tid, paused_id)["status"] == "waiting_for_input"
+
         with patch(_MODEL_PATCH, return_value=final):
             resumed = answer(answers)
             assert resumed.status_code == 200, resumed.text
             assert _wait_run_terminal(client, tid, resumed.json()["run_id"])["status"] == "success"
+            assert _wait_run_terminal(client, tid, paused_id)["status"] == "success"
             assert not (workspace / "legacy.txt").exists()
             state = client.get(f"/api/threads/{tid}").json()
             assert not state["interrupts"]
@@ -460,7 +470,7 @@ def test_disabled_legacy_rejection_allows_new_goal_tool(isolated_app):
         goal = {"objective": "Write the separate report", "max_continuations": 1}
         assert client.put(f"/api/threads/{tid}/goal", json=goal, headers={"X-CSRF-Token": csrf}).status_code == 200
         ids = ["duplicate", "duplicate"]
-        workspace = _pause_legacy_calls(client, csrf, tid, ids)
+        workspace, paused_id = _pause_legacy_calls(client, csrf, tid, ids)
         answers = _legacy_rejections(_wait_for_approval(client, tid), ids)
         get_app_config().hitl_approval.enabled = False
         evaluator = FakeMessagesListChatModel(responses=[AIMessage(content='{"satisfied":false,"blocker":"goal_not_met_yet","reason":"Report missing"}')])
@@ -469,6 +479,7 @@ def test_disabled_legacy_rejection_allows_new_goal_tool(isolated_app):
             resumed = _run(client, csrf, tid, {"command": {"resume": {"responses": answers}}})
             assert resumed.status_code == 200, resumed.text
             assert _wait_run_terminal(client, tid, resumed.json()["run_id"])["status"] == "success"
+            assert _wait_run_terminal(client, tid, paused_id)["status"] == "success"
         assert not (workspace / "legacy.txt").exists()
         assert (workspace / "report.txt").read_text() == "report"
 
@@ -864,7 +875,8 @@ async def test_finished_loop_does_not_recover_a_legacy_pause_from_an_older_turn(
     from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 
     class EmptyRunStore:
-        async def list_by_thread(self, thread_id, limit):
+        async def list_by_thread(self, thread_id, limit, *, status):
+            assert status == "waiting_for_input"
             return []
 
     monkeypatch.setattr("app.gateway.deps.get_run_store", lambda request: EmptyRunStore())
@@ -922,7 +934,8 @@ async def test_generic_interrupt_resume_admission_survives_head_moving_state_upd
     from app.gateway.hitl_approval import validate_resume_request
 
     class EmptyRunStore:
-        async def list_by_thread(self, thread_id, limit):
+        async def list_by_thread(self, thread_id, limit, *, status):
+            assert status == "waiting_for_input"
             return []
 
     monkeypatch.setattr("app.gateway.deps.get_run_store", lambda request: EmptyRunStore())
@@ -1000,7 +1013,8 @@ async def test_run_store_fallback_uses_original_langgraph_task_id(monkeypatch):
     }
 
     class WaitingRunStore:
-        async def list_by_thread(self, thread_id, limit):
+        async def list_by_thread(self, thread_id, limit, *, status):
+            assert status == "waiting_for_input"
             return [{"run_id": "paused-run", "status": "waiting_for_input", "metadata": {"hitl_approval": payload}}]
 
     monkeypatch.setattr("app.gateway.deps.get_run_store", lambda request: WaitingRunStore())

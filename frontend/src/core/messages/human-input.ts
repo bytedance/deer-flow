@@ -188,7 +188,8 @@ export function parseHitlApprovalRequest(
   const legacy =
     value.version === 1 &&
     value.transport === undefined &&
-    (ids.includes(null) || new Set(ids).size !== ids.length);
+    (ids.some((id) => id === null || (typeof id === "string" && !id.trim())) ||
+      new Set(ids).size !== ids.length);
   const legacyToolCallIds: (string | null)[] = [];
   if (
     legacy &&

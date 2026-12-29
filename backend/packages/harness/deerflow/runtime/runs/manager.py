@@ -1328,6 +1328,7 @@ class RunManager:
         *,
         user_id: str | None = None,
         limit: int = 100,
+        status: str | None = None,
         before_created_at: str | None = None,
         before_run_id: str | None = None,
     ) -> list[RunRecord]:
@@ -1343,6 +1344,7 @@ class RunManager:
             thread_id: The thread ID to filter by.
             user_id: Optional user ID for permission filtering when hydrating from store.
             limit: Maximum number of runs to return.
+            status: Filter by status before applying the page limit.
             before_created_at: ISO timestamp of the last run on the previous page.
             before_run_id: Run id of the last run on the previous page.
         """
@@ -1358,6 +1360,9 @@ class RunManager:
                 raise ValueError("before_created_at must be an ISO-8601 timestamp") from None
 
         def _page(records: list[RunRecord]) -> list[RunRecord]:
+            # Apply the filter after merging so local state overrides stale store rows.
+            if status is not None:
+                records = [record for record in records if record.status == status]
             return sorted(records, key=lambda record: run_sort_key(record.created_at, record.run_id), reverse=True)[:limit]
 
         async with self._thread_registry_lock(thread_id):
@@ -1383,6 +1388,8 @@ class RunManager:
         # distinct row when that page is occupied by duplicate local records.
         store_limit = limit + len(memory_records)
         store_kwargs: dict[str, Any] = {"user_id": user_id, "limit": store_limit}
+        if status is not None:
+            store_kwargs["status"] = status
         if before_created_at is not None and before_run_id is not None:
             store_kwargs["before_created_at"] = before_created_at
             store_kwargs["before_run_id"] = before_run_id
@@ -1724,7 +1731,7 @@ class RunManager:
 
     async def mark_approval_answered(self, thread_id: str, *, expected_request_ids: ApprovalIdentity | None = None) -> ApprovalAnswerHandle | None:
         """Atomically answer the validated pause; return ``None`` for a stale response or another winner."""
-        records = await self.list_by_thread(thread_id, limit=5)
+        records = await self.list_by_thread(thread_id, status=RunStatus.waiting_for_input, limit=1)
         record = next((item for item in records if item.status == RunStatus.waiting_for_input), None)
         if record is None:
             return None
