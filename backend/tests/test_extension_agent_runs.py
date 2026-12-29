@@ -1329,9 +1329,33 @@ async def test_restored_delegated_handle_is_plugin_scoped_with_extension_origin(
         runs.for_plugin("other")
 
 
-@pytest_asyncio.fixture
-async def worker_gateway(runtime, tmp_path):
+@pytest.fixture(scope="module")
+def migrated_worker_database(tmp_path_factory):
+    """Build the schema once; every worker_gateway test starts from its own copy."""
     import asyncio
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from deerflow.persistence.bootstrap import bootstrap_schema
+
+    path = tmp_path_factory.mktemp("worker-database") / "workers.db"
+
+    async def build():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        # Match the Gateway journal mode so concurrent readers do not block worker commits.
+        async with engine.connect() as connection:
+            await connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+        await bootstrap_schema(engine, backend="sqlite")
+        await engine.dispose()
+
+    asyncio.run(build())
+    return path
+
+
+@pytest_asyncio.fixture
+async def worker_gateway(runtime, monkeypatch, tmp_path, migrated_worker_database):
+    import asyncio
+    import shutil
 
     from httpx import ASGITransport, AsyncClient
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -1339,7 +1363,6 @@ async def worker_gateway(runtime, tmp_path):
     from app.gateway.coordination_workers import CoordinationWorkers
     from app.gateway.routers import coordination, thread_runs, threads
     from app.gateway.routers import runs as stateless_runs
-    from deerflow.persistence.bootstrap import bootstrap_schema
     from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
     from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
     from deerflow.persistence.run import RunRepository
@@ -1348,11 +1371,10 @@ async def worker_gateway(runtime, tmp_path):
     from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     runs, state, request, entered, _ = runtime
+    # Observe settled runs promptly; test_wait_uses_capped_backoff_and_returns_committed_status covers the real delays.
+    monkeypatch.setattr("app.gateway.extension_agent_runs.asyncio", SimpleNamespace(timeout=asyncio.timeout, to_thread=asyncio.to_thread, sleep=lambda delay: asyncio.sleep(min(delay, 0.02))))
+    await asyncio.to_thread(shutil.copyfile, migrated_worker_database, tmp_path / "workers.db")
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'workers.db'}")
-    # Match the Gateway journal mode so concurrent readers do not block worker commits.
-    async with engine.connect() as connection:
-        await connection.exec_driver_sql("PRAGMA journal_mode=WAL")
-    await bootstrap_schema(engine, backend="sqlite")
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory.begin() as session:
         session.add(UserRow(id=str(request.state.user.id), email=request.state.user.email))
@@ -2743,7 +2765,11 @@ async def test_coordinator_bounds_retries_before_committing_a_decision(worker_ga
     from langchain_core.messages import AIMessage
     from openai import AuthenticationError, RateLimitError
 
+    from app.gateway import coordinator_agent
+
     client, runs, state, _, _ = worker_gateway
+    # Keep the attempt limit and the retry predicate; only drop the backoff wait.
+    monkeypatch.setattr(coordinator_agent, "_PLANNER_RETRY", coordinator_agent._PLANNER_RETRY._replace(initial_interval=0.01, jitter=False))
     request = httpx.Request("POST", "https://provider.example.test/v1/chat/completions")
     failure_outcomes = {
         "rate-limit": RateLimitError("Rate limited", response=httpx.Response(429, request=request), body=None),
@@ -3736,7 +3762,9 @@ async def test_worker_restart_without_checkpoint(worker_gateway, monkeypatch, ph
             peer = RunManager(store=state.run_store)
             recovered = await peer.reconcile_orphaned_inflight_runs(error=STARTUP_ORPHAN_RECOVERY_ERROR, stop_reason=ORPHAN_RECOVERY_STOP_REASON)
             assert [run.run_id for run in recovered] == [run_id]
-        await state.run_manager.shutdown()
+        # A locally cancelled run stays parked in try_start until ``release``, so
+        # shutdown always spends its whole drain budget on it.
+        await state.run_manager.shutdown(timeout=0.2 if phase == "local-cancel" else 5.0)
     finally:
         release.set()
 
@@ -5009,7 +5037,9 @@ async def test_worker_wakeup_recovers_only_unstarted_shutdown(worker_gateway, co
             response = await client.post(f"/api/threads/{parent}/runs/{first_id}/cancel")
             assert response.status_code == 202, response.text
         await service.close()
-        await manager.shutdown()
+        # A cancelled run stays parked in try_start until ``release``, so
+        # shutdown always spends its whole drain budget on it.
+        await manager.shutdown(timeout=0.2 if cancel and not started else 5.0)
     finally:
         release.set()
 

@@ -134,7 +134,11 @@ def _frontend_path_chain(value: ast.expr, constants: dict[str, tuple[str, ...]])
 def _frontend_paths_named_in_python(source: Path) -> set[str]:
     """Find frontend path literals and pathlib chains, including module-level aliases."""
     named: set[str] = set()
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+    text = source.read_text(encoding="utf-8")
+    # Every path this finds starts with the literal "frontend"; most files never spell it.
+    if "frontend" not in text:
+        return named
+    tree = ast.parse(text)
     constants: dict[str, tuple[str, ...]] = {}
     for statement in tree.body:
         if isinstance(statement, ast.Assign):
