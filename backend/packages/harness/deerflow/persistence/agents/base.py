@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import Hashable, Iterable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Any, Literal, NamedTuple
 
 from pydantic import ValidationError
@@ -77,6 +77,9 @@ AgentDeleteOutcome = Literal["deleted", "legacy", "missing", "not-custom-agent"]
 
 class AgentExistsError(Exception):
     """Raised by :meth:`AgentStore.create` when ``(user_id, name)`` already exists."""
+
+
+type AgentConfigUpdate = dict | Callable[[AgentConfig | None], dict | None] | None
 
 
 class AgentShareConflictError(Exception):
@@ -157,15 +160,18 @@ class AgentStore(abc.ABC):
         """
 
     @abc.abstractmethod
-    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
+    def update(self, name: str, config: AgentConfigUpdate, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         """Write an agent's config and/or soul (upsert).
 
         ``config`` / ``soul`` are each independently optional: ``None`` means
         "leave that part unchanged" — the agents router updates config only when
-        a config field changed, and soul only when one was supplied. Creates the
-        record if it does not exist (the ``setup_agent`` / first-write path).
-        With ``must_exist`` it raises :class:`FileNotFoundError` instead, so an
-        edit can never leave ``user_id`` with an agent they did not create.
+        a config field changed, and soul only when one was supplied. A callable
+        builds the document from the latest config inside the write lock; it
+        may run twice if an upsert races a create, so keep it free of side
+        effects and slow I/O. Creates the record if it does not exist (the
+        ``setup_agent`` / first-write path). With ``must_exist`` it raises
+        :class:`FileNotFoundError` instead, so an edit can never recreate a
+        deleted agent or leave ``user_id`` with an agent they did not create.
         """
 
     @abc.abstractmethod

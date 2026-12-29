@@ -30,6 +30,7 @@ from deerflow.config.agents_config import AgentConfig, AgentDefinition, validate
 from deerflow.config.database_config import SqliteSynchronous
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents.base import (
+    AgentConfigUpdate,
     AgentDeleteOutcome,
     AgentExistsError,
     AgentShare,
@@ -149,6 +150,14 @@ class SqlAgentStore(AgentStore):
         stmt = select(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower())
         return session.execute(stmt).scalar_one_or_none()
 
+    def _row_for_update(self, session: Session, name: str, user_id: str) -> AgentRow | None:
+        if session.get_bind().dialect.name == "sqlite":
+            # Reserve the writer before reading; FOR UPDATE is ignored by SQLite.
+            session.execute(text("BEGIN IMMEDIATE"))
+            return self._row(session, name, user_id)
+        stmt = select(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower()).with_for_update()
+        return session.execute(stmt).scalar_one_or_none()
+
     def get(self, name: str, *, user_id: str | None = None) -> AgentConfig:
         return self.get_definition(name, user_id=user_id).config
 
@@ -210,15 +219,21 @@ class SqlAgentStore(AgentStore):
             # UNIQUE(user_id, name) turns the check-then-write race into a clean conflict.
             raise AgentExistsError(f"Agent '{name}' already exists for user '{effective_user}'") from e
 
-    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
+    def update(self, name: str, config: AgentConfigUpdate, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         # Loose check first so a legacy reserved-name row stays editable. The
         # strict rule runs only on the insert path below, after the lookup.
         name = validate_agent_name(name)
         effective_user = user_id or get_effective_user_id()
+
+        def document(row: AgentRow | None) -> dict | None:
+            if not callable(config):
+                return config
+            return config(parse_agent_config(row.config or {}, row.name) if row is not None else None)
+
         with self._Session() as session:
-            row = self._row(session, name, effective_user)
+            row = self._row_for_update(session, name, effective_user)
             if row is not None:
-                self._apply_update(row, config, soul)
+                self._apply_update(row, document(row), soul)
                 try:
                     session.commit()
                 except StaleDataError as e:
@@ -237,7 +252,7 @@ class SqlAgentStore(AgentStore):
                 id=uuid.uuid4().hex,
                 user_id=effective_user,
                 name=name.lower(),
-                config=_config_document(config or {}),
+                config=_config_document(document(None) or {}),
                 soul=soul or "",
             )
             session.add(row)
@@ -245,10 +260,10 @@ class SqlAgentStore(AgentStore):
                 session.commit()
             except IntegrityError:
                 session.rollback()
-                existing = self._row(session, name, effective_user)
+                existing = self._row_for_update(session, name, effective_user)
                 if existing is None:
                     raise
-                self._apply_update(existing, config, soul)
+                self._apply_update(existing, document(existing), soul)
                 session.commit()
 
     @staticmethod
