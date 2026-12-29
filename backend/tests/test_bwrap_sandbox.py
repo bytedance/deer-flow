@@ -3,7 +3,6 @@ from __future__ import annotations
 import shutil
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ import pytest
 
 from deerflow.config.sandbox_config import BwrapCgroupConfig, BwrapSandboxConfig
 from deerflow.sandbox.bwrap import BwrapSandbox, BwrapSandboxProvider
+from deerflow.sandbox.command_scope import CommandScopeCancelled, command_owner
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 
@@ -328,6 +328,9 @@ def test_bwrap_cgroup_max_only_skips_systemd_run(tmp_path, monkeypatch) -> None:
 
 
 def test_bwrap_cgroup_serializes_concurrent_commands(tmp_path, monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    second_attempt = threading.Event()
     active = 0
     max_active = 0
     active_lock = threading.Lock()
@@ -337,7 +340,8 @@ def test_bwrap_cgroup_serializes_concurrent_commands(tmp_path, monkeypatch) -> N
         with active_lock:
             active += 1
             max_active = max(max_active, active)
-        time.sleep(0.05)
+        started.set()
+        assert release.wait(5)
         with active_lock:
             active -= 1
         return "ok", "", 0, False
@@ -352,10 +356,192 @@ def test_bwrap_cgroup_serializes_concurrent_commands(tmp_path, monkeypatch) -> N
         validate_cgroup=False,
     )
 
+    original_acquire = sandbox._cgroup_lock.acquire
+    attempts = 0
+
+    def tracked_acquire(timeout=-1):
+        nonlocal attempts
+        attempts += 1
+        if attempts >= 2:
+            second_attempt.set()
+        return original_acquire(timeout)
+
+    sandbox._cgroup_lock.acquire = tracked_acquire
+
+    def execute(owner: str) -> None:
+        with command_owner(sandbox, owner):
+            sandbox.execute_command(f"echo {owner}")
+
     with ThreadPoolExecutor(max_workers=2) as executor:
-        list(executor.map(lambda _: sandbox.execute_command("echo hi"), range(2)))
+        first = executor.submit(execute, "first")
+        assert started.wait(5)
+        second = executor.submit(execute, "second")
+        assert second_attempt.wait(5)
+        assert not second.done()
+        assert active == 1
+        release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
 
     assert max_active == 1
+
+
+def test_cancelled_bwrap_waiter_does_not_start_after_active_command(tmp_path, monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    second_attempt = threading.Event()
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+
+    def fake_run(args, timeout, env=None):
+        with calls_lock:
+            calls.append(args[-1])
+        started.set()
+        assert release.wait(5)
+        return "ok", "", 0, False
+
+    monkeypatch.setattr(LocalSandbox, "_run_posix_command", staticmethod(fake_run))
+    sandbox = BwrapSandbox(
+        "bwrap:user:cancelled-waiter",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_config=BwrapSandboxConfig(cgroup=BwrapCgroupConfig(memory_max="2G")),
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
+    )
+
+    original_acquire = sandbox._cgroup_lock.acquire
+    attempts = 0
+
+    def tracked_acquire(timeout=-1):
+        nonlocal attempts
+        attempts += 1
+        if attempts >= 2:
+            second_attempt.set()
+        return original_acquire(timeout)
+
+    sandbox._cgroup_lock.acquire = tracked_acquire
+
+    def execute(owner: str) -> None:
+        with command_owner(sandbox, owner):
+            sandbox.execute_command(f"echo {owner}")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(execute, "active")
+        assert started.wait(5)
+        waiter = executor.submit(execute, "queued")
+        assert second_attempt.wait(5)
+        sandbox.request_command_cancel("queued")
+        with pytest.raises(CommandScopeCancelled):
+            waiter.result(timeout=1)
+        assert not release.is_set()
+        assert calls == ["echo active"]
+        release.set()
+        first.result(timeout=5)
+
+    assert calls == ["echo active"]
+
+
+def test_bwrap_cgroup_lock_survives_sandbox_cache_replacement(tmp_path, monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    second_attempt = threading.Event()
+    active = 0
+    max_active = 0
+    active_lock = threading.Lock()
+
+    def fake_run(args, timeout, env=None):
+        nonlocal active, max_active
+        with active_lock:
+            active += 1
+            max_active = max(max_active, active)
+        started.set()
+        assert release.wait(5)
+        with active_lock:
+            active -= 1
+        return "ok", "", 0, False
+
+    monkeypatch.setattr(LocalSandbox, "_run_posix_command", staticmethod(fake_run))
+    mappings = _workspace_mapping(tmp_path)
+    config = BwrapSandboxConfig(cgroup=BwrapCgroupConfig(memory_max="2G"))
+    old_client = BwrapSandbox(
+        "bwrap:user:replacement",
+        path_mappings=mappings,
+        bwrap_config=config,
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
+    )
+    replacement = BwrapSandbox(
+        "bwrap:user:replacement",
+        path_mappings=mappings,
+        bwrap_config=config,
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
+    )
+    assert old_client._cgroup_lock is replacement._cgroup_lock
+
+    original_acquire = old_client._cgroup_lock.acquire
+    attempts = 0
+
+    def tracked_acquire(timeout=-1):
+        nonlocal attempts
+        attempts += 1
+        if attempts >= 2:
+            second_attempt.set()
+        return original_acquire(timeout)
+
+    old_client._cgroup_lock.acquire = tracked_acquire
+
+    def execute(sandbox: BwrapSandbox, owner: str) -> None:
+        with command_owner(sandbox, owner):
+            sandbox.execute_command(f"echo {owner}")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(execute, old_client, "old")
+        assert started.wait(5)
+        second = executor.submit(execute, replacement, "replacement")
+        assert second_attempt.wait(5)
+        assert not second.done()
+        assert active == 1
+        release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+    assert max_active == 1
+
+
+def test_provider_creation_does_not_block_cached_lookup(monkeypatch) -> None:
+    monkeypatch.setattr(BwrapSandboxProvider, "_require_runtime", staticmethod(lambda: "/usr/bin/bwrap"))
+    monkeypatch.setattr(BwrapSandboxProvider, "_setup_path_mappings", lambda self: [])
+    monkeypatch.setattr(BwrapSandboxProvider, "_load_sandbox_environment", lambda self: {})
+    monkeypatch.setattr(BwrapSandboxProvider, "_ensure_skills_projection", staticmethod(lambda *args, **kwargs: None))
+    monkeypatch.setattr(BwrapSandboxProvider, "_load_bwrap_config", lambda self: BwrapSandboxConfig())
+    monkeypatch.setattr(BwrapSandboxProvider, "_build_thread_path_mappings", staticmethod(lambda *args, **kwargs: []))
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_create(sandbox_id, path_mappings):
+        started.set()
+        assert release.wait(5)
+        return SimpleNamespace(id=sandbox_id, path_mappings=path_mappings, _agent_written_paths={})
+
+    monkeypatch.setattr(BwrapSandboxProvider, "_create_sandbox", lambda self, sandbox_id, path_mappings: fake_create(sandbox_id, path_mappings))
+    provider = BwrapSandboxProvider()
+    cached = SimpleNamespace(id="bwrap:user:cached", path_mappings=[])
+    provider._thread_sandboxes[("user", "cached")] = cached
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        creating = executor.submit(provider.acquire, "slow", user_id="user")
+        assert started.wait(5)
+        lookup = executor.submit(provider.get, "bwrap:user:cached")
+        try:
+            assert lookup.result(timeout=1) is cached
+        finally:
+            release.set()
+        assert creating.result(timeout=5) == "bwrap:user:slow"
 
 
 def test_bwrap_cgroup_validation_fails_closed(monkeypatch) -> None:

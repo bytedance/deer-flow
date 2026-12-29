@@ -1,6 +1,7 @@
 import logging
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 
 from deerflow.config.paths import SkillSandboxScope
@@ -33,6 +34,12 @@ _ACP_WORKSPACE_VIRTUAL_PREFIX = "/mnt/acp-workspace"
 # cost of losing its accumulated ``_agent_written_paths`` (read_file falls
 # back to no reverse resolution, which is the same behaviour as a fresh run).
 DEFAULT_MAX_CACHED_THREAD_SANDBOXES = 256
+
+
+class _SandboxCreationLock:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.users = 0
 
 
 class LocalSandboxProvider(SandboxProvider):
@@ -100,7 +107,27 @@ class LocalSandboxProvider(SandboxProvider):
         self._thread_sandboxes: OrderedDict[tuple[str, str], LocalSandbox] = OrderedDict()
         self._max_cached_threads = max_cached_threads
         self._lock = threading.Lock()
+        self._creation_locks_guard = threading.Lock()
+        self._creation_locks: dict[object, _SandboxCreationLock] = {}
+        self._generic_creation_key = object()
         self._environment = self._load_sandbox_environment()
+
+    @contextmanager
+    def _sandbox_creation_lock(self, key: object):
+        with self._creation_locks_guard:
+            state = self._creation_locks.get(key)
+            if state is None:
+                state = self._creation_locks[key] = _SandboxCreationLock()
+            state.users += 1
+        state.lock.acquire()
+        try:
+            yield
+        finally:
+            state.lock.release()
+            with self._creation_locks_guard:
+                state.users -= 1
+                if state.users == 0:
+                    self._creation_locks.pop(key, None)
 
     def _load_sandbox_environment(self) -> dict[str, str]:
         """Load operator-configured ``sandbox.environment`` for local sandboxes.
@@ -479,14 +506,21 @@ class LocalSandboxProvider(SandboxProvider):
 
         if thread_id is None:
             skill_projection = self._ensure_skills_projection()
-            with self._lock:
-                if self._generic_sandbox is None:
+            with self._sandbox_creation_lock(self._generic_creation_key):
+                with self._lock:
+                    generic = self._generic_sandbox
+                if generic is None:
                     mappings = list(self._path_mappings)
                     self._append_public_skill_mapping(mappings, skill_projection)
-                    self._generic_sandbox = self._create_sandbox(self._generic_sandbox_id, mappings)
-                    if self._sandbox_id_prefix == "local":
-                        _singleton = self._generic_sandbox
-                return self._generic_sandbox.id
+                    created = self._create_sandbox(self._generic_sandbox_id, mappings)
+                    with self._lock:
+                        generic = self._generic_sandbox
+                        if generic is None:
+                            self._generic_sandbox = created
+                            generic = created
+                            if self._sandbox_id_prefix == "local":
+                                _singleton = generic
+                return generic.id
 
         effective_user_id = self._effective_acquire_user_id(user_id)
         # Runs on every acquire, including cache hits, to self-heal drift —
@@ -530,21 +564,32 @@ class LocalSandboxProvider(SandboxProvider):
             skill_projection=skill_projection,
         )
 
-        with self._lock:
-            cached = self._thread_sandboxes.get(key)
-            if cached is None or cached.path_mappings != new_mappings:
-                replacement = self._create_sandbox(
-                    self._sandbox_id_for_thread(thread_id, effective_user_id),
-                    path_mappings=new_mappings,
-                )
-                if cached is not None:
-                    replacement._agent_written_paths.update(cached._agent_written_paths)
-                cached = replacement
-                self._thread_sandboxes[key] = cached
-                self._evict_until_within_cap_locked()
-            else:
-                self._thread_sandboxes.move_to_end(key)
-            return cached.id
+        with self._sandbox_creation_lock(key):
+            with self._lock:
+                cached = self._thread_sandboxes.get(key)
+                if cached is not None and cached.path_mappings == new_mappings:
+                    self._thread_sandboxes.move_to_end(key)
+                    return cached.id
+                previous = cached
+
+            replacement = self._create_sandbox(
+                self._sandbox_id_for_thread(thread_id, effective_user_id),
+                path_mappings=new_mappings,
+            )
+            with self._lock:
+                cached = self._thread_sandboxes.get(key)
+                if cached is not None and cached.path_mappings == new_mappings:
+                    self._thread_sandboxes.move_to_end(key)
+                    selected = cached
+                else:
+                    if previous is not None:
+                        replacement._agent_written_paths.update(previous._agent_written_paths)
+                    if cached is not None and cached is not previous:
+                        replacement._agent_written_paths.update(cached._agent_written_paths)
+                    self._thread_sandboxes[key] = replacement
+                    self._evict_until_within_cap_locked()
+                    selected = replacement
+            return selected.id
 
     def _evict_until_within_cap_locked(self) -> None:
         """LRU-evict cached thread sandboxes once the cap is exceeded.

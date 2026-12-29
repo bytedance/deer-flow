@@ -6,8 +6,10 @@ import posixpath
 import shutil
 import subprocess
 import threading
+import weakref
 
 from deerflow.config.sandbox_config import BwrapSandboxConfig
+from deerflow.sandbox.command_scope import command_lock, current_command_scope
 from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.local.local_sandbox import (
@@ -40,6 +42,38 @@ _SYSTEM_ETC_RO_BINDS = (
     "/etc/bash.bashrc",
 )
 _SYSTEM_LINK_PATHS = ("/bin", "/lib", "/lib64", "/sbin")
+
+
+class _SharedCgroupLock:
+    """A weak-referenceable lock shared across sandbox cache replacements."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self, timeout: float = -1) -> bool:
+        return self._lock.acquire(timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self._lock.release()
+
+
+_CGROUP_LOCKS: weakref.WeakValueDictionary[str, _SharedCgroupLock] = weakref.WeakValueDictionary()
+_CGROUP_LOCKS_GUARD = threading.Lock()
+
+
+def _cgroup_lock_for(sandbox_id: str) -> _SharedCgroupLock:
+    with _CGROUP_LOCKS_GUARD:
+        lock = _CGROUP_LOCKS.get(sandbox_id)
+        if lock is None:
+            lock = _SharedCgroupLock()
+            _CGROUP_LOCKS[sandbox_id] = lock
+        return lock
 
 
 def _cpu_limits(value: str) -> tuple[str, str | None]:
@@ -91,7 +125,7 @@ class BwrapSandbox(Sandbox):
         if not os.path.exists(self._bash_path):
             raise SandboxRuntimeError("BwrapSandbox requires bash inside the Linux runtime.")
         self._systemd_run_path = systemd_run_path
-        self._cgroup_lock = threading.Lock()
+        self._cgroup_lock = _cgroup_lock_for(id)
         if validate_cgroup:
             self._validate_cgroup_limits()
 
@@ -266,7 +300,7 @@ class BwrapSandbox(Sandbox):
         sandbox_env["HOME"] = "/mnt/user-data/workspace" if any(mapping.container_path.rstrip("/") == "/mnt/user-data/workspace" for mapping in self.path_mappings) else "/tmp"
         sandbox_env["TMPDIR"] = "/tmp"
         if wrapper:
-            with self._cgroup_lock:
+            with command_lock(self._cgroup_lock, current_command_scope(self)):
                 stdout, stderr, returncode, timed_out = LocalSandbox._run_posix_command(args, timeout, sandbox_env)
         else:
             stdout, stderr, returncode, timed_out = LocalSandbox._run_posix_command(args, timeout, sandbox_env)
