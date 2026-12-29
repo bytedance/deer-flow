@@ -12,6 +12,9 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
 
+from langchain_core.runnables.config import var_child_runnable_config
+from langgraph.runtime import get_runtime
+
 from deerflow.authz.provider import Principal
 from deerflow.community.ragflow.sources import durable_source_artifact
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -19,11 +22,12 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
-from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest, batch_execution_owner
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.executor import (
@@ -71,6 +75,9 @@ def _submission_digest(request: BatchSubmitRequest) -> str:
         "max_running_items": request.max_running_items,
         "continuation": request.continuation,
     }
+    # Bind retries to the caller without changing any legacy named digest.
+    if request.execution_spec.get("anonymous") is True:
+        payload["anonymous"] = True
     digest = hashlib.sha256()
     for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
         digest.update(chunk.encode("utf-8"))
@@ -582,6 +589,23 @@ class SubagentBatchService:
                 pass
 
     async def run_once(self, *, now: datetime) -> None:
+        # Only the catalog selector may follow a matching named item.
+        try:
+            runtime = get_runtime()
+        except (RuntimeError, KeyError):
+            # Standalone workers and plain runnables may have no graph runtime.
+            runtime = None
+        catalog_owner = resolve_runtime_owner(runtime)
+        # A host may poll from inside an unrelated graph. Detach its server
+        # identity, callbacks and checkpoint before any child task is created.
+        token = var_child_runnable_config.set({})
+        try:
+            with bind_authenticated_user(None):
+                await self._poll_once(now=now, catalog_owner=catalog_owner)
+        finally:
+            var_child_runnable_config.reset(token)
+
+    async def _poll_once(self, *, now: datetime, catalog_owner: str | None) -> None:
         if self._stopping or self._stop.is_set():
             return
         pass_epoch = getattr(self, "_stop_epoch", 0)
@@ -611,7 +635,11 @@ class SubagentBatchService:
                     batch_id = batch["id"]
                     if batch_id in self._continuations:
                         continue
-                    task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
+                    # A follow-up resolves its own principal from the batch.
+                    # Clear both implicit repository and SDK storage ownership
+                    # before asyncio copies the context into the child task.
+                    with bind_embedded_user(None, None, None):
+                        task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
                     self._continuations[batch_id] = task
                     task.add_done_callback(lambda done, key=batch_id: self._continuations.pop(key, None) if self._continuations.get(key) is done else None)
             if self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
@@ -643,7 +671,7 @@ class SubagentBatchService:
                 # Register before create_task, which can start the coroutine eagerly.
                 self._unstarted_claims.add((item_id, claim_owner))
                 task = asyncio.create_task(
-                    self._execute_item(item, lease_owner=claim_owner),
+                    self._execute_item(item, lease_owner=claim_owner, catalog_owner=catalog_owner),
                     name=f"subagent-batch-item-{item_id}",
                 )
                 self._executions[item_id] = task
@@ -751,6 +779,9 @@ class SubagentBatchService:
         return await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key)
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
+        owner = batch_execution_owner(request.user_id, request.execution_spec)
+        if owner is None and (self._resolve_principal is not None or request.continuation):
+            raise ValueError("Account verification and automatic follow-up require a named batch owner")
         continuation = None
         if request.continuation:
             if self._prepare_continuation is None or self._dispatch_continuation is None:
@@ -795,6 +826,7 @@ class SubagentBatchService:
             max_live_items=max_live,
             max_running_items=max_running,
             max_attempts=self._config.max_attempts,
+            recovery_policy=self._config.recovery_policy,
             execution_spec=execution_spec,
             **({"continuation": continuation} if continuation is not None else {}),
         )
@@ -881,6 +913,8 @@ class SubagentBatchService:
             "position": item.get("position"),
             "status": item.get("status"),
             "attempt": item.get("attempt"),
+            "attempt_id": item.get("attempt_id"),
+            "dispatch_started_at": item.get("dispatch_started_at"),
             "model_name": item.get("model_name"),
             "report": item.get("result"),
             "report_truncated": item.get("result_truncated") is True,
@@ -928,14 +962,14 @@ class SubagentBatchService:
         # what lets another worker own the HTTP control request safely.
         return batch
 
-    async def _execute_item(self, item: dict[str, Any], *, lease_owner: str) -> None:
+    async def _execute_item(self, item: dict[str, Any], *, lease_owner: str, catalog_owner: str | None = None) -> None:
         self._unstarted_claims.discard((item["id"], lease_owner))
         entered = False
         try:
             async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
                 entered = True
                 if lease.valid:
-                    await self._execute_leased_item(item, lease)
+                    await self._execute_leased_item(item, lease, catalog_owner)
         except asyncio.CancelledError:
             if not entered:
                 await self._release_unstarted_claims([(item["id"], lease_owner)])
@@ -967,9 +1001,18 @@ class SubagentBatchService:
 
         return resolve_on_owner_loop
 
-    async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
+    async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease, catalog_owner: str | None = None) -> None:
+        # Preserve the graphless worker's fallback for an unrelated poller.
+        # Anonymous execution skips personal discovery even in the default bucket.
+        personal_owner = catalog_owner if catalog_owner == item["batch"]["user_id"] else resolve_runtime_user_id(None)
+        with bind_embedded_user(None, item["batch"]["user_id"], None):
+            await self._run_leased_item(item, lease, personal_owner)
+
+    async def _run_leased_item(self, item: dict[str, Any], lease: BatchItemLease, personal_owner: str) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        conservative = item["batch"].get("recovery_policy") == "conservative"
+        dispatch_attempted = False
         view_pin: ThreadSkillViewPin | None = None
         pin_heartbeat: asyncio.Future[None] | None = None
         result = None
@@ -978,6 +1021,10 @@ class SubagentBatchService:
             batch = item["batch"]
             self._item_batches[item_id] = batch["id"]
             spec = batch["execution_spec"]
+            owner = batch_execution_owner(batch["user_id"], spec)
+            # A different worker may claim the item after submission or restart.
+            if owner is None and self._resolve_principal is not None:
+                raise PermissionError("Batch requires a named execution owner")
             principal_resolver = self._bind_principal_resolver(batch)
             principal = await principal_resolver() if principal_resolver is not None else None
             config_data = spec["subagent_config"]
@@ -1005,7 +1052,9 @@ class SubagentBatchService:
                 include_upload_tool=False,
                 app_config=app_config,
                 extensions=self._extensions,
-                mcp_user_id=batch["user_id"],
+                mcp_user_id=owner,
+                # Only named batches retain the worker's legacy personal catalog.
+                personal_mcp_user_id=personal_owner if owner is not None else None,
             )
             # The last awaited assembly step, so the lease check below covers
             # it: pin the lead's sandbox skill view for this item, if the
@@ -1026,8 +1075,8 @@ class SubagentBatchService:
             # terminalized this item (or its lease may have been lost) while
             # assembly blocked in the worker thread — the poll loop's checks
             # only start after execute_async(), so launching without this
-            # check would run work the user already cancelled. Nothing is
-            # awaited between this check and execute_async().
+            # check would run work the user already cancelled. Conservative
+            # dispatch also fences ownership when it records intent below.
             if not await lease.renew():
                 logger.info(
                     "Durable batch item %s cancelled or lease lost during tool assembly; skipping launch",
@@ -1036,9 +1085,26 @@ class SubagentBatchService:
                 return
             if self._stopping or self._stop.is_set():
                 raise asyncio.CancelledError
+            if conservative:
+                # Record intent before selecting the executor's skill view:
+                # a database lock wait can outlive the pin. Even a lost commit
+                # acknowledgement is uncertain; only the repository can
+                # determine whether dispatch was recorded.
+                dispatch_attempted = True
+                if not await self._repository.mark_item_dispatch_started(item_id, lease_owner=lease.owner, now=datetime.now(UTC)):
+                    return
+                # Cancellation can commit after dispatch intent but before its
+                # acknowledgement returns, when no execution id exists to stop.
+                if not await lease.renew():
+                    logger.info("Durable batch item %s cancelled or lease lost during dispatch; skipping launch", item_id)
+                    return
+                # Shutdown can begin while either database write is in flight.
+                if self._stopping or self._stop.is_set():
+                    raise asyncio.CancelledError
+            # Keep this view check through execute_async() await-free.
             if view_pin is not None and not view_pin.is_live():
-                # The pin lapsed while the renewal was pending, so another run
-                # may already rebuild the view: launch on the item's own view.
+                # The pin lapsed during renewal or dispatch intent, so another
+                # run may already rebuild the view: launch on the item's own view.
                 # Released in the background to keep the launch await-free.
                 logger.info("Skill view pin of durable batch item %s lapsed before launch; the item keeps its own view", item_id)
                 _release_pin_in_background(view_pin)
@@ -1046,10 +1112,10 @@ class SubagentBatchService:
             executor_kwargs = {}
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
-            if "mcp_agent_auth" in spec:
+            if owner is not None and "mcp_agent_auth" in spec:
                 from deerflow.mcp.agent_auth import restore_agent_authority
 
-                executor_kwargs["agent_mcp_authority"] = restore_agent_authority(batch["user_id"], spec["mcp_agent_auth"])
+                executor_kwargs["agent_mcp_authority"] = restore_agent_authority(owner, spec["mcp_agent_auth"])
             if THREAD_INCARNATION_CONTEXT_KEY in spec:
                 executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] = spec[THREAD_INCARNATION_CONTEXT_KEY]
             if view_pin is not None:
@@ -1060,7 +1126,7 @@ class SubagentBatchService:
                 app_config=app_config,
                 parent_model=spec.get("parent_model"),
                 thread_id=batch["thread_id"],
-                user_id=batch["user_id"],
+                user_id=owner,
                 user_role=principal.role if principal is not None else spec.get("user_role"),
                 oauth_provider=principal.oauth_provider if principal is not None else spec.get("oauth_provider"),
                 oauth_id=principal.oauth_id if principal is not None else spec.get("oauth_id"),
@@ -1151,7 +1217,21 @@ class SubagentBatchService:
                     now=datetime.now(UTC),
                 )
                 return
-            if getattr(result, "provider_outage", False):
+            records = getattr(result, "token_usage_records", None)
+            usage = _usage(records, effective_model)
+            missing_usage = _missing_usage_by_model(records, effective_model)
+            if conservative and result.status is SubagentStatus.TIMED_OUT:
+                await self._repository.mark_item_outcome_unknown(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error="Execution timed out after dispatch; external effects may have occurred. Automatic replay is blocked.",
+                    token_usage=usage,
+                    missing_usage=missing_usage,
+                    model_name=effective_model,
+                    now=datetime.now(UTC),
+                )
+                return
+            if not conservative and getattr(result, "provider_outage", False):
                 # The endpoint, not this item, ended the attempt: hand the
                 # attempt back and let the item wait instead of spending the
                 # rest of its tries on a service that is down (#8972).
@@ -1160,8 +1240,8 @@ class SubagentBatchService:
                     lease_owner=lease.owner,
                     error=result.error,
                     now=datetime.now(UTC),
-                    token_usage=_usage(result.token_usage_records, effective_model),
-                    missing_usage=_missing_usage_by_model(result.token_usage_records, effective_model),
+                    token_usage=usage,
+                    missing_usage=missing_usage,
                     model_name=effective_model,
                     # Waiting out a rate limit is about this item; pausing the
                     # batch is a claim the endpoint is down for everyone, and it
@@ -1212,8 +1292,8 @@ class SubagentBatchService:
                 result_truncated=truncated,
                 error=result.error,
                 stop_reason=result.stop_reason,
-                token_usage=_usage(result.token_usage_records, effective_model),
-                missing_usage=_missing_usage_by_model(result.token_usage_records, effective_model),
+                token_usage=usage,
+                missing_usage=missing_usage,
                 model_name=effective_model,
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
@@ -1221,21 +1301,37 @@ class SubagentBatchService:
                 provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
-            if execution_id is None and lease.valid:
+            # Cancellation can race the dispatch commit acknowledgement.
+            # Only release a claim that has not attempted a durable dispatch.
+            if execution_id is None and lease.valid and not dispatch_attempted:
                 await self._release_unstarted_claims([(item_id, lease.owner)])
             # Do not finalize on process shutdown. The durable lease expires and
-            # another worker reclaims the same stable item key.
+            # recovery applies the batch's persisted retry/conservative policy.
             raise
         except Exception as exc:
             logger.exception(
                 "Durable subagent batch item failed (item_id=%s)",
                 item_id,
             )
-            # Keep the tokens this attempt spent, e.g. when the finalize that
-            # carried them rolled back. If that finalize committed, the lease
-            # is gone and this call writes nothing, so nothing counts twice.
+            # A failed acknowledgement may follow a rollback. Both writes below
+            # fence on the lease, so an already committed attempt cannot count twice.
             records = getattr(result, "token_usage_records", None)
             usage = _usage(records, effective_model)
+            missing_usage = _missing_usage_by_model(records, effective_model)
+            if conservative and dispatch_attempted:
+                # Do not convert missing execution state or a failed result
+                # acknowledgement into an ordinary retry. A committed result
+                # wins: this write cannot replace a terminal or newer attempt.
+                await self._repository.mark_item_outcome_unknown(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error="Execution outcome could not be recorded after dispatch; external effects may have occurred. Automatic replay is blocked.",
+                    token_usage=usage,
+                    missing_usage=missing_usage,
+                    model_name=effective_model if usage else None,
+                    now=datetime.now(UTC),
+                )
+                return
             await self._repository.finalize_item(
                 item_id,
                 lease_owner=lease.owner,
@@ -1246,7 +1342,7 @@ class SubagentBatchService:
                 error=str(exc)[:4_000],
                 stop_reason=None,
                 token_usage=usage,
-                missing_usage=_missing_usage_by_model(records, effective_model),
+                missing_usage=missing_usage,
                 model_name=effective_model if usage else None,
                 completed_at=datetime.now(UTC),
             )

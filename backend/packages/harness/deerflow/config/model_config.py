@@ -31,6 +31,8 @@ class RequestAdmissionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     requests_per_minute: StrictIntFromEnv = Field(gt=0, strict=True)
+    tokens_per_minute: Annotated[StrictIntFromEnv, Field(gt=0, strict=True)] | None = None
+    output_reserve_tokens: StrictIntFromEnv = Field(default=0, ge=0, strict=True)
     group: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
     max_wait_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
     max_queue_size: StrictIntFromEnv = Field(default=256, gt=0, strict=True)
@@ -137,7 +139,7 @@ class ModelConfig(BaseModel):
     _managed_provider: str | None = PrivateAttr(default=None)
 
     name: str = Field(..., description="Unique name for the model")
-    request_admission: RequestAdmissionConfig | None = Field(default=None, description="Opt-in process-local RPM pacing. Changing an active group's policy requires a process restart.")
+    request_admission: RequestAdmissionConfig | None = Field(default=None, description="Opt-in process-local RPM pacing and estimated TPM budget. Changing an active group's policy requires a process restart.")
     display_name: str | None = Field(..., default_factory=lambda: None, description="Display name for the model")
     aliases: list[str] = Field(default_factory=list, max_length=16, description="Optional names users can use when selecting this configured model")
     fallbacks: list[str] = Field(

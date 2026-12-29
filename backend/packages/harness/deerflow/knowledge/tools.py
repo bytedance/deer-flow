@@ -1,5 +1,6 @@
 """Stable Agent entry point for registered read-only knowledge providers."""
 
+import asyncio
 import logging
 from collections.abc import Mapping
 
@@ -11,7 +12,7 @@ from deerflow.extensions import resolve_run_extensions
 from deerflow.knowledge.providers import KNOWLEDGE_TOOL_OPERATIONS, get_knowledge_capabilities, resolve_knowledge_provider, search_provider, validate_scope_capabilities
 from deerflow.knowledge.sources import format_result
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_execution_proof, get_authenticated_user_id, resolve_runtime_owner
 from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,18 @@ def _execution_agent_name(context: Mapping, config: object = None) -> str:
     return name
 
 
+def _http_status_artifact(exc: BaseException) -> dict[str, dict[str, int]] | None:
+    try:
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
+            return {"deerflow_http_response": {"status_code": int(status)}}
+    except Exception:
+        return None
+    return None
+
+
 async def execute_knowledge_search(query: str, runtime: Runtime, *, tool_name: str = "knowledge_search") -> tuple[str, dict | None]:
     """Retrieve evidence from the configured knowledge provider.
 
@@ -50,26 +63,29 @@ async def execute_knowledge_search(query: str, runtime: Runtime, *, tool_name: s
             return "Error: Knowledge search is disabled for this turn.", None
         app_config = context.get("app_config")
         if not isinstance(app_config, AppConfig):
-            app_config = get_app_config()
+            app_config = await asyncio.to_thread(get_app_config)
         extensions = resolve_run_extensions(context)
         if scope is not None:
             validate_scope_capabilities(scope, get_knowledge_capabilities(app_config, extensions=extensions))
         provider = resolve_knowledge_provider(app_config, extensions=extensions, tool_name=tool_name)
-        result = await search_provider(
-            provider,
-            query.strip(),
-            scope=scope,
-            user_id=resolve_runtime_user_id(runtime),
-            operation=KNOWLEDGE_TOOL_OPERATIONS[tool_name],
-            agent_name=_execution_agent_name(context, getattr(runtime, "config", None)),
-        )
+        # Standalone graphs can run under a different host user without the SDK.
+        owner = resolve_runtime_owner(runtime)
+        with bind_execution_proof(owner, get_authenticated_user_id()):
+            result = await search_provider(
+                provider,
+                query.strip(),
+                scope=scope,
+                user_id=owner or DEFAULT_USER_ID,
+                operation=KNOWLEDGE_TOOL_OPERATIONS[tool_name],
+                agent_name=_execution_agent_name(context, getattr(runtime, "config", None)),
+            )
         return format_result(result)
     except PermissionError:
         return "Error: The selected knowledge scope is not accessible.", None
     except Exception as exc:
         # Provider exceptions may contain credentials or resource identifiers.
         logger.warning("Knowledge retrieval failed (%s)", type(exc).__name__)
-        return "Error: Knowledge retrieval failed; check the provider and selected scope.", None
+        return "Error: Knowledge retrieval failed; check the provider and selected scope.", _http_status_artifact(exc)
 
 
 async def _knowledge_search_entrypoint(query: str, runtime: Runtime) -> tuple[str, dict | None]:

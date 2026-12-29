@@ -15,7 +15,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -64,6 +64,31 @@ class SandboxProviderDescriptor:
     class_path_aliases: tuple[str, ...] = ()
     validate_config: str | None = None
     probe_readiness: str | None = None
+    accepted_legacy_extra_keys: frozenset[str] = frozenset()
+    legacy_option_mappings: Mapping[str, str] = MappingProxyType({})
+    accepted_option_keys: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "accepted_legacy_extra_keys", frozenset(self.accepted_legacy_extra_keys))
+        object.__setattr__(self, "legacy_option_mappings", MappingProxyType(dict(self.legacy_option_mappings)))
+        if self.accepted_option_keys is not None:
+            object.__setattr__(self, "accepted_option_keys", frozenset(self.accepted_option_keys))
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.id,
+                self.display_name,
+                self.factory,
+                self.resolve_capabilities,
+                self.class_path_aliases,
+                self.validate_config,
+                self.probe_readiness,
+                self.accepted_legacy_extra_keys,
+                tuple(sorted(self.legacy_option_mappings.items())),
+                self.accepted_option_keys,
+            )
+        )
 
 
 _FAIL_CLOSED_CAPABILITIES = SandboxCapabilities(
@@ -108,7 +133,10 @@ def _resolve_local_capabilities(_sandbox_config: Any) -> SandboxCapabilities:
 
 def _resolve_aio_capabilities(sandbox_config: Any) -> SandboxCapabilities:
     provisioner_url = _read_config_field(sandbox_config, "provisioner_url")
-    if isinstance(provisioner_url, str) and provisioner_url.strip():
+    # Match AioSandboxProvider._load_config() / _create_backend() and the
+    # documented SandboxConfig.provisioner_url contract: any non-empty string
+    # selects remote provisioner mode; empty string or None selects local mode.
+    if isinstance(provisioner_url, str) and provisioner_url:
         return _AIO_REMOTE_PROBE_CAPABILITIES
     return _AIO_LOCAL_MOUNT_CAPABILITIES
 
@@ -128,6 +156,8 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.sandbox.local:LocalSandboxProvider",
         class_path_aliases=("deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider",),
         resolve_capabilities=_resolve_local_capabilities,
+        accepted_legacy_extra_keys=frozenset(),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="aio",
@@ -135,6 +165,9 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.aio_sandbox:AioSandboxProvider",
         class_path_aliases=("deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider",),
         resolve_capabilities=_resolve_aio_capabilities,
+        validate_config="deerflow.community.aio_sandbox.remote_backend:validate_aio_sandbox_config",
+        accepted_legacy_extra_keys=frozenset(),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="vefaas",
@@ -142,6 +175,43 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider",
         class_path_aliases=("deerflow.community.vefaas_sandbox.provider:VeFaaSSandboxProvider",),
         resolve_capabilities=_resolve_vefaas_capabilities,
+        accepted_legacy_extra_keys=frozenset(
+            {
+                "vefaas",
+                "region",
+                "endpoint",
+                "function_id",
+                "sandbox_base_url",
+                "access_key",
+                "secret_key",
+                "session_token",
+                "access_key_env",
+                "secret_key_env",
+                "session_token_env",
+                "sandbox_access_token",
+                "sandbox_access_header",
+                "cpu_milli",
+                "memory_mb",
+                "timeout_minutes",
+                "ready_timeout",
+                "request_timeout",
+                "allow_insecure_http",
+                "tos_mount",
+                "metadata",
+                "snapshot_id",
+                "pause_on_idle",
+                "auto_pause",
+                "snapshot_on_idle",
+                "snapshot_type",
+                "snapshot_retention_days",
+                "snapshot_timeout",
+                "max_snapshots_per_sandbox",
+                "precache_images",
+                "precache_on_startup",
+                "command",
+            }
+        ),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="opensandbox",
@@ -149,6 +219,22 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.opensandbox:OpenSandboxProvider",
         class_path_aliases=("deerflow.community.opensandbox.provider:OpenSandboxProvider",),
         resolve_capabilities=_resolve_isolated_default_capabilities,
+        accepted_legacy_extra_keys=frozenset(
+            {
+                "api_key",
+                "domain",
+                "protocol",
+                "request_timeout",
+                "use_server_proxy",
+                "secure_access",
+                "ready_timeout",
+                "sandbox_timeout",
+                "resource",
+                "resource_requests",
+                "thread_workspace",
+            }
+        ),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="e2b",
@@ -156,6 +242,22 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.e2b_sandbox:E2BSandboxProvider",
         class_path_aliases=("deerflow.community.e2b_sandbox.e2b_sandbox_provider:E2BSandboxProvider",),
         resolve_capabilities=_resolve_isolated_default_capabilities,
+        accepted_legacy_extra_keys=frozenset(
+            {
+                "api_key",
+                "domain",
+                "home_dir",
+                "template",
+                "mount_upload_deadline_seconds",
+                "reconciliation_grace_seconds",
+                "reconciliation_interval_seconds",
+                "reconciliation_max_items",
+                "reconciliation_max_pages",
+                "reconciliation_max_seconds",
+                "reconciliation_orphan_ttl_seconds",
+            }
+        ),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="boxlite",
@@ -163,6 +265,13 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.boxlite:BoxliteProvider",
         class_path_aliases=("deerflow.community.boxlite.provider:BoxliteProvider",),
         resolve_capabilities=_resolve_isolated_default_capabilities,
+        accepted_legacy_extra_keys=frozenset(
+            {
+                "memory_mib",
+                "cpus",
+            }
+        ),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="boxd",
@@ -170,6 +279,21 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.boxd_sandbox:BoxdSandboxProvider",
         class_path_aliases=("deerflow.community.boxd_sandbox.boxd_sandbox_provider:BoxdSandboxProvider",),
         resolve_capabilities=_resolve_isolated_default_capabilities,
+        accepted_legacy_extra_keys=frozenset(
+            {
+                "boxd_api_key",
+                "org",
+                "region",
+                "vcpu",
+                "memory",
+                "from_snapshot",
+                "auto_suspend_timeout",
+                "ready_timeout",
+                "labels",
+                "name_prefix",
+            }
+        ),
+        accepted_option_keys=frozenset(),
     ),
     SandboxProviderDescriptor(
         id="tenki",
@@ -177,6 +301,20 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
         factory="deerflow.community.tenki:TenkiSandboxProvider",
         class_path_aliases=("deerflow.community.tenki.provider:TenkiSandboxProvider",),
         resolve_capabilities=_resolve_isolated_default_capabilities,
+        accepted_legacy_extra_keys=frozenset(
+            {
+                "api_key",
+                "base_url",
+                "home_dir",
+                "workspace_id",
+                "cpu_cores",
+                "memory_mb",
+                "max_duration",
+                "sticky",
+                "project_id",
+            }
+        ),
+        accepted_option_keys=frozenset(),
     ),
 )
 
@@ -277,7 +415,10 @@ def _read_loaded_isolation_declaration(module_path: str, attr_name: str) -> bool
 
     provider, initialized_factory_path = get_initialized_sandbox_provider_with_factory()
     target_factory_path = f"{module_path}:{attr_name}"
-    if provider is not None and initialized_factory_path == target_factory_path:
+    canonical_initialized_path = initialized_factory_path
+    if isinstance(initialized_factory_path, str) and initialized_factory_path.strip():
+        canonical_initialized_path = _strip_init_module_suffix(initialized_factory_path.strip())
+    if provider is not None and canonical_initialized_path == target_factory_path:
         declared = inspect.getattr_static(provider, "supports_isolated_bash", None)
         if isinstance(declared, bool):
             return declared
@@ -329,6 +470,26 @@ def get_builtin_sandbox_descriptors() -> tuple[SandboxProviderDescriptor, ...]:
     return _BUILTIN_SANDBOX_DESCRIPTORS
 
 
+def _strip_init_module_suffix(normalized: str) -> str:
+    """Strip a single trailing ``.__init__`` segment from a valid ``pkg.mod:Class`` path."""
+    parsed = _split_valid_class_path(normalized)
+    if parsed is not None:
+        module_path, attr_name = parsed
+        if module_path.endswith(".__init__"):
+            return f"{module_path[:-9]}:{attr_name}"
+    return normalized
+
+
+def _lookup_descriptor(normalized: str) -> SandboxProviderDescriptor | None:
+    descriptor = _DESCRIPTOR_LOOKUP.get(normalized)
+    if descriptor is not None:
+        return descriptor
+    canonical = _strip_init_module_suffix(normalized)
+    if canonical != normalized:
+        return _DESCRIPTOR_LOOKUP.get(canonical)
+    return None
+
+
 def resolve_sandbox_descriptor(use: str) -> SandboxProviderDescriptor | None:
     """Resolve a short ID, canonical factory path, or legacy alias to its descriptor.
 
@@ -340,7 +501,7 @@ def resolve_sandbox_descriptor(use: str) -> SandboxProviderDescriptor | None:
     normalized = use.strip()
     if not normalized:
         return None
-    return _DESCRIPTOR_LOOKUP.get(normalized)
+    return _lookup_descriptor(normalized)
 
 
 def resolve_sandbox_factory_path(use: str) -> str:
@@ -348,19 +509,23 @@ def resolve_sandbox_factory_path(use: str) -> str:
 
     Registered short IDs and legacy aliases map to their descriptor's canonical
     ``factory`` path. Valid unregistered ``pkg.mod:Class`` paths pass through
-    stripped. Blank values, malformed class paths, and unknown short IDs raise
-    ``ValueError``.
+    stripped with a single trailing ``.__init__`` module suffix removed: by
+    design, ``pkg.__init__:Class`` is canonicalized to ``pkg:Class`` (normal
+    packages define their namespace in ``__init__.py``) so both provider
+    construction (``sandbox_provider.py``) and config fingerprinting treat both
+    spellings identically. Blank values, malformed class paths, and unknown
+    short IDs raise ``ValueError``.
     """
     if not isinstance(use, str):
         raise ValueError(f"Invalid sandbox provider {use!r}: expected a registered short ID ({_REGISTERED_IDS_SUMMARY}) or a 'module.path:ClassName' class path.")
     normalized = use.strip()
     if not normalized:
         raise ValueError(f"Sandbox provider 'sandbox.use' must not be blank. Registered providers: {_REGISTERED_IDS_SUMMARY}.")
-    descriptor = _DESCRIPTOR_LOOKUP.get(normalized)
+    descriptor = _lookup_descriptor(normalized)
     if descriptor is not None:
         return descriptor.factory
     if _split_valid_class_path(normalized) is not None:
-        return normalized
+        return _strip_init_module_suffix(normalized)
     if ":" in normalized:
         raise ValueError(f"Invalid sandbox provider class path {normalized!r}. Expected 'module.path:ClassName' or a registered provider ID ({_REGISTERED_IDS_SUMMARY}).")
     raise ValueError(f"Unknown sandbox provider {normalized!r}. Registered providers: {_REGISTERED_IDS_SUMMARY}.")
@@ -383,11 +548,12 @@ def resolve_sandbox_capabilities(sandbox_config: Any) -> SandboxCapabilities:
     if not normalized:
         return _FAIL_CLOSED_CAPABILITIES
 
-    descriptor = _DESCRIPTOR_LOOKUP.get(normalized)
+    descriptor = _lookup_descriptor(normalized)
     if descriptor is not None:
         return descriptor.resolve_capabilities(sandbox_config)
 
-    parsed = _split_valid_class_path(normalized)
+    canonical = _strip_init_module_suffix(normalized)
+    parsed = _split_valid_class_path(canonical)
     if parsed is None:
         return _FAIL_CLOSED_CAPABILITIES
 
@@ -401,7 +567,7 @@ def resolve_sandbox_capabilities(sandbox_config: Any) -> SandboxCapabilities:
     if declared is not None:
         return _ISOLATED_DEFAULT_CAPABILITIES if declared else _FAIL_CLOSED_CAPABILITIES
 
-    _warn_unregistered_provider_once(normalized)
+    _warn_unregistered_provider_once(canonical)
     return _ISOLATED_DEFAULT_CAPABILITIES
 
 

@@ -233,6 +233,8 @@ async def test_task_tool_sandbox_policy_resolves_off_loop(monkeypatch, tmp_path)
     monkeypatch.setattr(task_tool_module, "SubagentStatus", _FakeSubagentStatus)
     monkeypatch.setattr(task_tool_module, "SubagentExecutor", _DummyExecutor)
     monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", _blocking_probe_is_host_bash_allowed)
+    # The registry filters "bash" through its own copy of the import.
+    monkeypatch.setattr(registry, "is_host_bash_allowed", _blocking_probe_is_host_bash_allowed)
     monkeypatch.setattr(task_tool_module, "get_app_config", lambda: SimpleNamespace(models=[SimpleNamespace(name="default-model")]))
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
     monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _task_id: _completed_result())

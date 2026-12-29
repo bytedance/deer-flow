@@ -1,0 +1,193 @@
+---
+title: "Tracing two missing summaries with Kleene"
+description: "Both tool calls succeeded. The lead agent got one word, preparing. Replay DeerFlow #6083, find where the results went missing, and compare two cases from Deep Agents and LangGraph."
+date: 2026-12-24
+tags:
+  - Extensions
+  - Debugging
+  - Agents
+authors:
+  - name: LingYi-Liang
+    url: https://github.com/LingYi-Liang
+---
+
+## Tracing two missing summaries with Kleene
+
+If I asked an agent for two summaries and got back `preparing`, I’d probably wait a little longer.
+
+In this replay of [DeerFlow #6083](https://github.com/bytedance/deer-flow/pull/6083), **that was the last message.** Both calls to `summarize` had succeeded. The subagent had finished. All the lead agent got was that one word.
+
+It’s tempting to start tweaking the prompt so the lead agent quotes the tool results. Before I touch the prompt, I want to know whether the lead agent ever saw those results.
+
+```text
+Child child-1 (writer) · completed · internal PASS · output FAIL · CHILD_RESULT_DRIFT
+```
+
+That line comes from [Kleene](https://github.com/LingYi-Liang/kleene/tree/v0.2.0), a standalone, open-source tool I maintain for checking agent runs. It compares evidence captured at different stages of a run. You can follow a tool result through middleware to the model interface, or check what a parent received when a child finished. We’ll start with that second case.
+
+Both tool results checked out inside the subagent (`internal PASS`). The result that reached the lead agent differed from the subagent’s final output (`output FAIL`).
+
+The first line of the full report counts **one** tool execution for the lead agent. That’s the `task` call it made to delegate the work. Both `summarize` calls belong to the child and are counted separately.
+
+## How the opening line became the final answer
+
+In a single message, the assistant wrote `preparing` and called `summarize` twice, first with ID `item-A` and then with `item-B`. B returned `artifact-B` first. A followed with `artifact-A`.
+
+Both calls used `return_direct=True`. Once the whole batch came back, the subagent was done. The model never took another turn to write a summary. So when the old code looked for the last assistant message, it picked up the opening line.
+
+![The subagent calls A then B. B finishes first. Before the fix, the lead agent receives preparing. After the fix it receives artifact-A followed by artifact-B.](/images/blog/kleene-tool-handoff-en.png)
+
+*B finished first in both replays. Follow the dashed line back and you can see the old code skip both tool results.*
+
+DeerFlow fixed this in [#6083](https://github.com/bytedance/deer-flow/pull/6083). The new code matches the full set of call IDs and joins the results in the order the calls were made, A followed by B with a blank line between them.
+
+You can see the two versions side by side in the [replay script](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/tests/record_direct.py). It feeds the same controlled inputs to the old and new result selectors. The script supplies the messages and tool outputs. No customer logs or live model calls are involved.
+
+## Replay the handoff locally
+
+Start in a clean Python 3.12 virtual environment. The checkout gives you seven recorded examples. Once you’ve cloned the repository and installed Kleene, you can run the examples offline without DeerFlow or a model API key.
+
+```bash
+git clone --depth 1 --branch v0.2.0 https://github.com/LingYi-Liang/kleene.git
+cd kleene
+python -m pip install kleene==0.2.0
+```
+
+Run these commands individually from the cloned `kleene` directory. The first one checks the failing trace and exits with code `1`, which can stop a shell configured to exit on error.
+
+```bash
+kleene diagnose tests/regressions/tasks/df-6083-old.jsonl --lang en
+kleene diagnose tests/regressions/tasks/df-6083-fixed.jsonl --lang en
+kleene diff tests/regressions/tasks/df-6083-old.jsonl tests/regressions/tasks/df-6083-fixed.jsonl --lang en
+```
+
+The first report identifies `task-1`, the call the lead agent made to delegate the work.
+
+```text
+First confirmed discrepancy · CHILD_RESULT_DRIFT
+  child child-1 · execution #1 · ID task-1
+  The task return differs from the observed child output.
+  Expected and observed digests · d03faff04eaa / d932d92a2579
+```
+
+You only see digests in this excerpt. The replay gives us two candidate strings, so we can check which is which.
+
+<details>
+<summary>Check the two SHA-256 digests</summary>
+
+```python
+from hashlib import sha256
+
+for text in ("artifact-A\n\nartifact-B", "preparing"):
+    print(sha256(text.encode("utf-8")).hexdigest()[:12])
+```
+
+The first line prints `d03faff04eaa` for the two joined results. The second prints `d932d92a2579` for `preparing`. We can identify the text here because we know the candidates. A digest alone can’t recover arbitrary original text. Traces may still contain sensitive tool names, IDs and other metadata. Inspect a trace before sharing it.
+
+</details>
+
+The second report shows `output PASS`. Both runs still say `completed`. Here’s the first line of `kleene diff`.
+
+```text
+FAIL → PASS · NO_LONGER_OBSERVED · The earlier failure was not observed in this run.
+```
+
+`NO_LONGER_OBSERVED` tells you the earlier failure didn’t show up in the second run. Kleene reads the evidence and locates the mismatch. To explain why the old code picked that particular message, we still needed the selector and its inputs.
+
+## When the same reply gets a different verdict
+
+In the [controlled replay](https://github.com/LingYi-Liang/kleene/blob/v0.2.0/tests/regressions/record_deepagents.py) of [Deep Agents #8328](https://github.com/langchain-ai/deepagents/issues/8328), a tool found `42 rows`. The final assistant message was empty. The selector walked back to an earlier message, `Looking up the record count.`
+
+Suppose the caller asked for the final message verbatim. An empty string is a known value. Substituting the earlier message breaks that agreement, so Kleene reports `FAIL`. Take away the independent evidence of what the caller expected and the same suspicious reply gets `UNKNOWN`.
+
+The [LangGraph #7989](https://github.com/langchain-ai/langgraph/issues/7989) examples use a real `ToolNode` with controlled tools. Remember how B finished first in the DeerFlow replay? Each call still had exactly one result. Here, one tool returns an extra result for its sibling. The model input contains `a, b, b`. That’s enough to flag `DUPLICATE_TOOL_RESULT`.
+
+These five examples describe the versions used to record them. The last part of each filename matches a row below, in command order.
+
+| Example | What the trace shows | Verdict | Exit |
+| --- | --- | --- | --- |
+| `strict` | The caller expected an empty message and got the preamble | `FAIL` | 1 |
+| `unspecified` | Same preamble, expected reply unknown | `UNKNOWN` | 2 |
+| `normal` (Deep Agents) | The caller got the final answer, `42 rows` | `PASS` | 0 |
+| `normal` (LangGraph) | One result each for `a` and `b` | `PASS` | 0 |
+| `extra` | Two results for `b` | `FAIL` | 1 |
+
+```bash
+kleene diagnose tests/regressions/tasks/deepagents-8328-strict.jsonl --lang en
+kleene diagnose tests/regressions/tasks/deepagents-8328-unspecified.jsonl --lang en
+kleene diagnose tests/regressions/tasks/deepagents-8328-normal.jsonl --lang en
+kleene diagnose tests/regressions/langgraph-7989-normal.jsonl --lang en
+kleene diagnose tests/regressions/langgraph-7989-extra.jsonl --lang en
+```
+
+## Check a fresh capture in DeerFlow
+
+The replays only need the core package. To record a new run, install the [read-only DeerFlow extension](https://github.com/deer-flow/deerflow-extension-kleene/tree/v0.2.0). I checked these steps on [DeerFlow v2.2.0](https://github.com/bytedance/deer-flow/commit/58fc5bd5b8e6ea46538e9481ba06ca2a46e14e2a) with its pinned `deerflow-extension-api==0.2.9` and version 0.2.0 of both Kleene packages.
+
+Extensions run with Gateway privileges. An administrator should review the package and its source before running these commands from an initialized DeerFlow project root.
+
+```bash
+uv run --project backend --no-sync deerflow extensions install "deerflow-extension-kleene==0.2.0" --yes
+uv run --project backend --no-sync deerflow extensions list --json
+```
+
+If the list says `enabled` and you can’t find a report, check the output settings first. Kleene collects in memory by default. In `config.yaml`, find the existing entry for `deerflow_extension_kleene:install`. Replace just its `config: {}` with the following block, preserving the surrounding indentation and other fields. Relative paths resolve against the worker’s working directory. This example assumes the worker starts in `backend`.
+
+```yaml
+config:
+  trace_path: ./kleene-traces/
+  report_language: en
+```
+
+Save the file and check the configuration.
+
+```bash
+uv run --directory backend --no-sync python -m deerflow_extension_kleene doctor --config ../config.yaml --lang en
+```
+
+`READY` confirms the settings. Restart the Gateway and run a task. With this configuration, look in `backend/kleene-traces/`. Open the `.report.txt` file when the task ends. Keep the matching `.jsonl` if you want to rerun a check or compare traces. I drew the diagram above for this walkthrough. Version 0.2.0 doesn’t generate it.
+
+### Have one agent read a line and another pass it on
+
+Start a conversation with subagents and `read_file` enabled. Upload a file called `handoff.txt` containing just one line, `CEDAR-407`. I deliberately left the value out of the prompt.
+
+> Use task to delegate to a general-purpose subagent. Have it use read_file to read the first line of /mnt/user-data/uploads/handoff.txt and return only that line. Don’t open the file yourself. Pass the result back to me verbatim.
+
+Live model calls may incur charges. Check that the lead agent actually called `task`. If it opened the file itself, you could get the right answer without testing a single handoff.
+
+From the same project root, point both commands at **the same trace**. Replace `RUN.jsonl` with the filename for your run. On a shared deployment, the newest file might belong to another session.
+
+```bash
+uv run --directory backend --no-sync kleene doctor ./kleene-traces/RUN.jsonl --require tools --require children --require handoff --lang en
+uv run --directory backend --no-sync kleene diagnose ./kleene-traces/RUN.jsonl --lang en
+```
+
+I tested this in an isolated Gateway with scripted model turns and the built-in `task` and `read_file` tools. The subagent read `CEDAR-407`. The lead agent received `Task Succeeded. Result: CEDAR-407` and replied with just `CEDAR-407`. DeerFlow adds the status prefix. Kleene checks the result inside that wrapper.
+
+`doctor` showed `tools`, `children` and `handoff` as observed. In `diagnose`, the child completed with `internal PASS` and `output PASS`. I also tried a single-agent trace with one tool call. Requiring only `tools` passed. Requiring child and handoff evidence as well gave me `UNKNOWN`. If you see that, check whether the lead delegated the task and whether the child was recorded.
+
+I tried the same task again with Qwen2.5 7B Instruct running locally. It delegated the read and got the right line. The child’s final output matched the result inside the parent’s task message exactly. The handoff passed. But I’d asked for the code alone, and I got a sentence.
+
+> The first line of `/mnt/user-data/uploads/handoff.txt` is `CEDAR-407`.
+
+On a second run I explicitly asked for the code alone, with no explanation or Markdown. The final reply was just `CEDAR-407`. Both handoffs passed. If the next step accepts only a bare code, test that format separately.
+
+A plain `DeerFlowClient` doesn’t automatically load Gateway plugins. For standalone runs, use the [explicit Python or CLI entry points](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/README.md#embedded-client-and-terminal).
+
+## Where I’d look next
+
+Suppose the code you got back was yesterday’s. I’d check which file the subagent opened. It could read an old copy, pass the text along intact and earn a handoff `PASS`.
+
+Kleene can compare raw tool output, the result after middleware processing and the messages passed to the model interface. `PASS` covers the checks supported by the evidence. Default capture ends at the model interface, so it can’t establish whether a remote service received the request. `UNKNOWN` tells you evidence is missing. A confirmed discrepancy elsewhere in the run still gives you `FAIL`.
+
+Think back to `preparing`. Asking whether the subagent finished gives you the same answer on both sides of the fix. Put what it produced next to what the lead agent received, and you know where to start looking.
+
+## What I’d like to make easier
+
+I knew which handoff to look for in this replay. With ten subagents running at once, I’d spend much more time matching a delegation in the parent to the right output in the child.
+
+I’d like to open a trace as a local diagram, select a failed handoff and see the two digests side by side, with any missing evidence marked at its source. In DeerFlow I’d like to open that view from the task itself. A teammate using another framework should be able to inspect the same trace offline. That view is still an idea.
+
+There’s already a way to keep a regression test. I used `kleene reproduce` with the two #6083 traces to generate a pytest file. With the old trace as the candidate, the test caught `CHILD_RESULT_DRIFT`. With the fixed trace, all three checks passed. I’d like to put that action on the handoff diagram. After upgrading the framework, a team could run the same scenario and feed the fresh trace to the test to check that both summaries still make it back.
+
+[Fixture sources and recording versions](https://github.com/LingYi-Liang/kleene/blob/v0.2.0/tests/regressions/README.md) · [Extension setup and configuration](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/README.md)

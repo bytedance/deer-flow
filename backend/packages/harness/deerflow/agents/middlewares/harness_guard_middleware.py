@@ -37,7 +37,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
 )
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 from deerflow.config.harness_guard_config import HarnessGuardConfig
-from deerflow.sandbox.tools import _BATCH_SYNTAX_CHECK, _replace_keeping_line_endings, _uses_locked_str_replace_batch, read_current_file_content
+from deerflow.sandbox.tools import _STR_REPLACE_SYNTAX_CHECK, _replace_keeping_line_endings, read_current_file_content, str_replace_tool
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +220,16 @@ class HarnessGuardMiddleware(AgentMiddleware):
         # Bounded LRU history: _ScopeKey -> deque of _ToolRecord
         self._history: BoundedDict[_ScopeKey, deque[_ToolRecord]] = BoundedDict(maxsize=self.config.max_tracked_scopes)
 
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {
+            "config": self.config.model_dump(mode="python"),
+            "single_str_replace_syntax_check": {
+                "source": "locked_snapshot",
+                "on_source_recursion_error": "allow_edit",
+                "on_candidate_recursion_error": "allow_edit",
+            },
+        }
+
     def _get_history(self, scope_key: _ScopeKey) -> deque[_ToolRecord]:
         with self._lock:
             if scope_key not in self._history:
@@ -282,21 +292,21 @@ class HarnessGuardMiddleware(AgentMiddleware):
         return file_path
 
     @contextmanager
-    def _batch_syntax_check(self, request: ToolCallRequest) -> Iterator[bool]:
-        batch = _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args"))
-        path = self._syntax_path(request) if batch else None
+    def _locked_syntax_check(self, request: ToolCallRequest) -> Iterator[bool]:
+        locked = request.tool is str_replace_tool
+        path = self._syntax_path(request) if locked else None
         if path is None:
-            yield batch
+            yield locked
             return
-        check = partial(self._check_spliced_syntax, request, path, reject_empty_json=True)
-        token = _BATCH_SYNTAX_CHECK.set((request.tool_call.get("id"), path, check))
+        check = partial(self._check_spliced_syntax, request, path, batch="edits" in request.tool_call["args"])
+        token = _STR_REPLACE_SYNTAX_CHECK.set((request.tool_call.get("id"), path, check))
         try:
-            yield batch
+            yield locked
         finally:
-            _BATCH_SYNTAX_CHECK.reset(token)
+            _STR_REPLACE_SYNTAX_CHECK.reset(token)
 
     def _check_write_syntax_block(self, request: ToolCallRequest) -> ToolMessage | None:
-        """Check a legacy single replacement before its tool handler."""
+        """Check a replacement handled outside the built-in str_replace tool."""
         file_path = self._syntax_path(request)
         if file_path is None:
             return None
@@ -313,13 +323,19 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 pass
         return None
 
-    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, reject_empty_json: bool = False) -> ToolMessage | None:
-        if verify_content_syntax(file_path, current) is not None:
+    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, batch: bool = False) -> ToolMessage | None:
+        try:
+            if verify_content_syntax(file_path, current) is not None:
+                return None
+            if batch and not spliced and file_path.endswith(".json"):
+                err = "Invalid JSON format: empty document"
+            else:
+                err = verify_content_syntax(file_path, spliced)
+        except RecursionError:
+            if batch:
+                raise
+            # Preserve the single-edit behavior when the AST parser reaches its depth limit.
             return None
-        if reject_empty_json and not spliced and file_path.endswith(".json"):
-            err = "Invalid JSON format: empty document"
-        else:
-            err = verify_content_syntax(file_path, spliced)
         if err:
             tool_name = str(request.tool_call.get("name") or "")
             tool_call_id = str(request.tool_call.get("id") or "missing-id")
@@ -460,8 +476,8 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if not self.config.enabled:
             return handler(request)
 
-        with self._batch_syntax_check(request) as batch:
-            if not batch:
+        with self._locked_syntax_check(request) as locked:
+            if not locked:
                 blocked = self._check_write_syntax_block(request)
                 if blocked is not None:
                     return blocked
@@ -477,8 +493,8 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if not self.config.enabled:
             return await handler(request)
 
-        with self._batch_syntax_check(request) as batch:
-            if not batch:
+        with self._locked_syntax_check(request) as locked:
+            if not locked:
                 blocked = await asyncio.to_thread(self._check_write_syntax_block, request)
                 if blocked is not None:
                     return blocked

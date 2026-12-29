@@ -57,10 +57,12 @@ test("finds the latest sidecar thread for a parent thread", async () => {
     parent_thread_id: "parent-1",
   });
   const search = rs.fn().mockResolvedValue([sidecar]);
+  const { signal } = new AbortController();
 
   await expect(
     findLatestSidecarThread({
       parentThreadId: "parent-1",
+      signal,
       apiClient: { threads: { search } },
     }),
   ).resolves.toBe(sidecar);
@@ -74,6 +76,7 @@ test("finds the latest sidecar thread for a parent thread", async () => {
     offset: 0,
     sortBy: "updated_at",
     sortOrder: "desc",
+    signal,
   });
 });
 

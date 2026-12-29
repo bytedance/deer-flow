@@ -308,6 +308,7 @@ def build_checkpoint_history_seed_events(
     *,
     thread_id: str,
     run_id_prefix: str,
+    checkpoint_id: str | None = None,
 ) -> list[dict]:
     """Serialize legacy checkpoint history for a thread's empty event feed.
 
@@ -315,11 +316,16 @@ def build_checkpoint_history_seed_events(
     grouping, but stamp migration-specific metadata so these rows are not
     misidentified as history inherited from another thread.
     """
+    # Hidden controls are absent from the feed. Pin the snapshot that owned
+    # them so replay can distinguish an inherited tail from a later wakeup.
+    metadata: dict[str, Any] = {"checkpoint_history_seed": True}
+    if checkpoint_id:
+        metadata["history_seed_checkpoint_id"] = checkpoint_id
     return _build_history_seed_events(
         messages,
         thread_id=thread_id,
         run_id_prefix=run_id_prefix,
-        seed_metadata={"checkpoint_history_seed": True},
+        seed_metadata=metadata,
     )
 
 
