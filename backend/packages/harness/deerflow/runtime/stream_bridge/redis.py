@@ -79,7 +79,7 @@ redis.call("expire", KEYS[1], ARGV[2])
 if tonumber(ARGV[3]) > 0 then redis.call("expire", KEYS[2], ARGV[3]) end
 return 1
 """
-_END_MARKER_CHECK_LUA = """
+_END_TAIL_LUA = """
 local function entry_is_end(fields)
   for index = 1, #fields, 2 do
     if fields[index] == "kind" and fields[index + 1] == "end" then
@@ -93,6 +93,10 @@ local function tail_is_end(stream_key)
   local entries = redis.call("xrevrange", stream_key, "+", "-", "COUNT", 1)
   return #entries > 0 and entry_is_end(entries[1][2])
 end
+"""
+_END_MARKER_CHECK_LUA = (
+    _END_TAIL_LUA
+    + """
 
 local function has_end_marker(stream_key, legacy_scan_enabled)
   if tail_is_end(stream_key) then return true end
@@ -107,6 +111,22 @@ local function has_end_marker(stream_key, legacy_scan_enabled)
   return false
 end
 """
+)
+# Replace the tracking SET without adding a round trip or returning the
+# previous payload. Match the tail-only admission check used by XADD.
+_REGISTER_TRACKING_SCRIPT = (
+    _END_TAIL_LUA
+    + """
+if redis.call("get", KEYS[1]) ~= ARGV[1] then return -1 end
+local ended = tail_is_end(KEYS[3])
+if tonumber(ARGV[2]) > 0 then
+  redis.call("set", KEYS[2], ARGV[1], "EX", ARGV[2])
+else
+  redis.call("set", KEYS[2], ARGV[1])
+end
+return ended and 1 or 0
+"""
+)
 _COMPARE_XADD_SCRIPT = (
     _END_MARKER_CHECK_LUA
     + """
@@ -555,14 +575,17 @@ class RedisStreamBridge(StreamBridge):
                     )
                     if not claimed:
                         raise RuntimeError(f"Run {run_id} already has an active stream producer")
-                    tracking_ttl = self._producer_tracking_ttl_seconds()
-                    tracking_created = await self._redis.set(
+                    tail_ended = await self._redis.eval(
+                        _REGISTER_TRACKING_SCRIPT,
+                        3,
+                        active_key,
                         self._producer_tracking_key(run_id),
+                        self._stream_key(run_id),
                         token,
-                        **({"ex": tracking_ttl} if tracking_ttl > 0 else {}),
+                        self._producer_tracking_ttl_seconds(),
                     )
-                    if not tracking_created:
-                        raise RuntimeError(f"Run {run_id} stream producer tracking marker disappeared")
+                    if tail_ended == -1:
+                        raise RuntimeError(f"Run {run_id} stream producer lease was lost during registration")
             except asyncio.CancelledError:
                 await await_drained(
                     self._rollback_producer_lease(run_id, token),
@@ -583,7 +606,7 @@ class RedisStreamBridge(StreamBridge):
                 )
                 raise
 
-            lease = _ProducerLease(token=token, owner_task=owner_task)
+            lease = _ProducerLease(token=token, owner_task=owner_task, end_sent=bool(tail_ended))
             lease.renewal_task = asyncio.create_task(
                 self._renew_producer_lease(run_id, lease),
                 name=f"redis-stream-producer-lease:{run_id}",

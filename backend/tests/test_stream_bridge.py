@@ -26,7 +26,7 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # RedisStreamBridge is no longer re-exported from deerflow.runtime (redis is an
 # optional extra; see the NOTE in runtime/stream_bridge/__init__.py). Import it
 # directly from the submodule.
-from deerflow.runtime.stream_bridge.redis import _RECOVER_EXPIRED_PRODUCER_SCRIPT, RedisStreamBridge
+from deerflow.runtime.stream_bridge.redis import _RECOVER_EXPIRED_PRODUCER_SCRIPT, _REGISTER_TRACKING_SCRIPT, RedisStreamBridge
 
 _INVALID_NUMERIC_REDIS_CURSORS = [
     pytest.param("9" * 5000 + "-0", id="oversized-milliseconds"),
@@ -132,6 +132,14 @@ class _FakeRedis:
     async def _eval(self, script, numkeys, *args):
         keys = args[:numkeys]
         values = args[numkeys:]
+        if script == _REGISTER_TRACKING_SCRIPT:
+            active_key, tracking_key, stream_key = keys
+            token, ttl = values
+            if self.values.get(active_key) != token:
+                return -1
+            ended = self._tail_is_end(stream_key)
+            await self.set(tracking_key, token, ex=ttl or None)
+            return int(ended)
         if script == _RECOVER_EXPIRED_PRODUCER_SCRIPT:
             tracking_key, active_key, stream_key = keys
             (legacy_scan_enabled,) = values
@@ -1330,6 +1338,33 @@ async def test_redis_cancel_one_end_drain_does_not_reopen_another(redis_bridge, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ended", [True, False])
+async def test_redis_successor_checks_retained_tail_before_batching(ended):
+    fake = _FakeRedis()
+    first = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    successor = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    try:
+        await first.start_producer_lease("r")
+        await first.publish("r", "metadata", {})
+        if ended:
+            await first.publish_end("r")
+        await first.finish_producer_lease("r")
+
+        assert await successor.start_producer_lease("r")
+        if ended:
+            with pytest.raises(RuntimeError, match="already ended"):
+                await successor.publish("r", "messages", _token("late"))
+        else:
+            await successor.publish("r", "messages", _token("next"))
+        await successor.publish_end("r")
+        assert fake.batch_sizes == ([] if ended else [1])
+        assert fake.counters[first._stream_key("r")] == (2 if ended else 3)
+    finally:
+        await successor.close()
+        await first.close()
+
+
+@pytest.mark.asyncio
 async def test_redis_confirmed_end_rejects_late_token_immediately(redis_bridge):
     bridge = redis_bridge
     try:
@@ -2191,6 +2226,26 @@ async def test_redis_producer_starts_for_unrelated_runs_do_not_serialize():
             await asyncio.gather(second, return_exceptions=True)
         await bridge.finish_producer_lease("run-a")
         await bridge.finish_producer_lease("run-b")
+
+
+@pytest.mark.anyio
+async def test_redis_registration_does_not_overwrite_successor_tracking(monkeypatch):
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    original = fake.eval
+    active = bridge._producer_active_key("r")
+    tracking = bridge._producer_tracking_key("r")
+
+    async def replace_owner(script, *args):
+        if script == _REGISTER_TRACKING_SCRIPT:
+            fake.values[active] = fake.values[tracking] = "successor"
+        return await original(script, *args)
+
+    monkeypatch.setattr(fake, "eval", replace_owner)
+    with pytest.raises(RuntimeError, match="lease was lost during registration"):
+        await bridge.start_producer_lease("r")
+    assert fake.values[active] == fake.values[tracking] == "successor"
+    assert "r" not in bridge._producer_leases
 
 
 @pytest.mark.anyio
@@ -3416,6 +3471,29 @@ async def test_redis_integration_recovery_end_cannot_race_active_owner(real_redi
     finally:
         await real_redis_bridge.finish_producer_lease(run_id)
         await recovery_client.aclose()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+async def test_redis_integration_successor_rejects_late_chunk_and_retries_end(real_redis_bridge):
+    first = real_redis_bridge
+    successor = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=first._key_prefix)
+    run = "retained-end"
+    try:
+        assert await first.start_producer_lease(run)
+        await first.publish(run, "metadata", {})
+        await first.publish_end(run)
+        await first.finish_producer_lease(run)
+        before = await first._redis.xrange(first._stream_key(run))
+        assert await successor.start_producer_lease(run)
+        with pytest.raises(RuntimeError, match="already ended"):
+            await successor.publish(run, "messages|child", _token("late"))
+        await successor.publish_end(run)
+        assert await first._redis.xrange(first._stream_key(run)) == before
+    finally:
+        await successor.close()
+        await first.close()
 
 
 @pytest.mark.integration
