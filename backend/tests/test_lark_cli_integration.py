@@ -15,6 +15,7 @@ import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,6 +25,7 @@ import pytest
 from _router_auth_helpers import make_authed_test_app
 from _windows_acl_helpers import _windows_acl_owner_sid, _windows_acl_protected, _windows_acl_sids
 from fastapi.testclient import TestClient
+from support.symlinks import symlink_or_skip
 
 from app.gateway.auth.models import User
 from app.gateway.deps import get_config
@@ -266,6 +268,11 @@ def test_init_image_launcher_matches_python_constant() -> None:
     assert lark_cli.LARK_CLI_SANDBOX_LAUNCHER_SCRIPT.strip() in body
 
 
+def _install_sandbox_runtime(version):
+    with lark_cli._lark_update() as update:
+        return lark_cli._ensure_managed_sandbox_lark_cli(version, update)
+
+
 def test_managed_sandbox_runtime_verifies_and_installs_linux_archives(monkeypatch, tmp_path) -> None:
     assert hasattr(lark_cli, "_ensure_managed_sandbox_lark_cli"), "managed sandbox runtime installer is missing"
     _patch_paths(monkeypatch, tmp_path / "home")
@@ -278,7 +285,7 @@ def test_managed_sandbox_runtime_verifies_and_installs_linux_archives(monkeypatc
 
     monkeypatch.setattr(lark_cli, "_download_lark_release_asset", lambda _version, name, **_kwargs: assets[name])
 
-    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    runtime = _install_sandbox_runtime("v1.0.65")
 
     assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-amd64-payload"
     assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-arm64-payload"
@@ -314,7 +321,7 @@ def test_managed_sandbox_runtime_download_accepts_filler_prefixed_binaries_on_wi
     monkeypatch.setattr(lark_cli, "_download_lark_release_asset", lambda _version, name, **_kwargs: assets[name])
     _force_windows_runtime_branch(monkeypatch)
 
-    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    runtime = _install_sandbox_runtime("v1.0.65")
 
     assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == filler + magic + b"-amd64-payload"
     assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == filler + magic + b"-arm64-payload"
@@ -332,7 +339,7 @@ def test_managed_sandbox_runtime_rejects_checksum_mismatch(monkeypatch, tmp_path
     monkeypatch.setattr(lark_cli, "_download_lark_release_asset", lambda _version, name, **_kwargs: assets[name])
 
     with pytest.raises(ValueError, match="checksum"):
-        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+        _install_sandbox_runtime("v1.0.65")
 
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
 
@@ -351,12 +358,10 @@ def test_managed_sandbox_runtime_rejects_unsafe_tar_member(monkeypatch, tmp_path
     monkeypatch.setattr(lark_cli, "_download_lark_release_asset", lambda _version, name, **_kwargs: assets[name])
 
     with pytest.raises(ValueError, match="Unsafe Lark CLI runtime archive member"):
-        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+        _install_sandbox_runtime("v1.0.65")
 
 
-def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, tmp_path) -> None:
-    _patch_paths(monkeypatch, tmp_path / "home")
-    source = tmp_path / "pre-staged"
+def _write_offline_runtime(source: Path) -> None:
     for arch in ("amd64", "arm64"):
         binary = source / f"linux-{arch}" / "lark-cli"
         binary.parent.mkdir(parents=True)
@@ -366,6 +371,13 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
     launcher.parent.mkdir(parents=True)
     launcher.write_text("#!/bin/sh\n", encoding="utf-8")
     launcher.chmod(0o755)
+
+
+def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, tmp_path) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_offline_runtime(source)
+    launcher = source / "bin/lark-cli"
     monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
     monkeypatch.setattr(
         lark_cli,
@@ -373,10 +385,156 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("air-gapped install must not download")),
     )
 
-    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    runtime = _install_sandbox_runtime("v1.0.65")
 
     assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELFamd64-binary"
     assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELFarm64-binary"
+
+    # Both launchers need their respective helpers at the instant of cutover.
+    mounted = runtime.stat()
+    old_helper, new_helper = runtime / "lib/old", runtime / "lib/new"
+    old_helper.parent.mkdir()
+    old_helper.write_bytes(b"old")
+    (source / "lib").mkdir()
+    (source / "lib/new").write_bytes(b"new")
+    launcher.write_bytes(b"#!/bin/sh\n# updated\n")
+    replace = os.replace
+    switched = False
+
+    def observe_switch(src, dest):
+        nonlocal switched
+        if dest == runtime / "bin/lark-cli":
+            assert old_helper.read_bytes() == b"old"
+            assert new_helper.read_bytes() == b"new"
+            switched = True
+        return replace(src, dest)
+
+    no_links = MagicMock(side_effect=OSError("hard links unavailable"))
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "replace", observe_switch)
+    _install_sandbox_runtime("v1.0.101")
+    assert no_links.called and switched
+    assert os.path.samestat(mounted, runtime.stat())
+    assert (runtime / "bin/lark-cli").read_bytes() == launcher.read_bytes()
+    assert not old_helper.exists()
+    assert not list(runtime.parent.glob(".replacing-*"))
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX directory permissions")
+@pytest.mark.parametrize("readonly", ["incoming", "installed", "both"])
+def test_offline_runtime_readonly_directories_survive_rollback_and_retry(monkeypatch, tmp_path, readonly):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider")
+    source = tmp_path / "offline"
+    _write_offline_runtime(source)
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=False))
+    live = lark_cli.lark_cli_managed_sandbox_dir()
+    pack = lark_cli.lark_integration_root()
+
+    def install(version):
+        return lark_cli.install_lark_integration("alice", config, source_archive=_make_lark_cli_source_zip(tmp_path, version=version))
+
+    def modes():
+        return {p: stat.S_IMODE(p.stat().st_mode) for root in (source, live) for p in (root, *root.iterdir()) if p.is_dir()}
+
+    if readonly == "both":
+        (source / "bin").chmod(0o555)
+    assert install("1.0.65").success
+    if readonly == "both":
+        assert modes()[live / "bin"] == 0o555
+    (source / "bin/lark-cli").write_bytes(b"#!/bin/sh\n# new\n")
+    (live / "obsolete").mkdir()
+    (live / "obsolete/helper").write_bytes(b"old")
+    marker = source / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE
+    if readonly == "both":
+        # A repackaged runtime may include a read-only marker from a prior install.
+        marker.write_bytes(b"{}")
+        marker.chmod(0o444)
+    directories = {"incoming": [source / "bin"], "installed": [live / "bin"], "both": modes()}
+    for directory in directories[readonly]:
+        directory.chmod(0o555)
+    original = modes()
+    rename = Path.rename
+
+    def fail_pack(path, dest):
+        if dest == pack and path.name.startswith(".installing-"):
+            assert (live / "bin/lark-cli").read_bytes() == (source / "bin/lark-cli").read_bytes()
+            raise OSError("late publication failure")
+        return rename(path, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", fail_pack)
+        with pytest.raises(OSError, match="late publication failure"):
+            install("1.0.101")
+    assert modes() == original
+    assert (live / "bin/lark-cli").read_bytes() == b"#!/bin/sh\n"
+    assert (live / "obsolete/helper").read_bytes() == b"old"
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
+
+    assert install("1.0.101").success
+    assert (live / "bin/lark-cli").read_bytes() == (source / "bin/lark-cli").read_bytes()
+    assert not (live / "obsolete").exists()
+    assert modes() == {path: mode for path, mode in original.items() if path != live / "obsolete"}
+    if readonly == "both":
+        assert marker.read_bytes() == b"{}" and stat.S_IMODE(marker.stat().st_mode) == 0o444
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX directory permissions")
+def test_offline_runtime_mode_restore_failure_rolls_back_and_retries(monkeypatch, tmp_path):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider")
+    source = tmp_path / "offline"
+    _write_offline_runtime(source)
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=False))
+    live = lark_cli.lark_cli_managed_sandbox_dir()
+    pack = lark_cli.lark_integration_root()
+
+    def install(version):
+        return lark_cli.install_lark_integration("alice", config, source_archive=_make_lark_cli_source_zip(tmp_path, version=version))
+
+    def versions():
+        return lark_cli._read_manifest(pack)["version"], json.loads((live / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text())["version"]
+
+    assert install("1.0.65").success
+    (live / "bin").chmod(0o555)
+    (source / "bin/lark-cli").write_bytes(b"#!/bin/sh\n# new\n")
+    installed = (live / "bin").stat()
+    fchmod = os.fchmod
+    failed = []
+
+    def fail_live_restore(fd, mode):
+        # Fail only the restore of the installed bin/ inode, once.
+        if not failed and mode == 0o555 and os.path.samestat(os.fstat(fd), installed):
+            failed.append(fd)
+            raise OSError(5, "injected restore failure")
+        return fchmod(fd, mode)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fchmod", fail_live_restore)
+        with pytest.raises(OSError, match="injected restore failure"):
+            install("1.0.101")
+    assert failed
+    # The failed restore happens before commit, so both releases roll back.
+    assert versions() == ("v1.0.65", "v1.0.65")
+    assert (live / "bin/lark-cli").read_bytes() == b"#!/bin/sh\n"
+    assert stat.S_IMODE((live / "bin").stat().st_mode) == 0o555
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
+
+    # The runtime version still differs, so a retry takes the full path.
+    assert install("1.0.101").success
+    assert versions() == ("v1.0.101", "v1.0.101")
+    assert (live / "bin/lark-cli").read_bytes() == b"#!/bin/sh\n# new\n"
+    assert stat.S_IMODE((live / "bin").stat().st_mode) == 0o555
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
 
 
 def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypatch, tmp_path) -> None:
@@ -393,16 +551,21 @@ def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypat
     launcher.chmod(0o755)
     outside = tmp_path / "outside-secret"
     outside.write_text("must-not-be-copied", encoding="utf-8")
-    try:
-        (source / "extra-link").symlink_to(outside)
-    except OSError as exc:
-        pytest.skip(f"symlinks are not available: {exc}")
+    symlink_or_skip(source / "extra-link", outside)
     monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
 
     with pytest.raises(ValueError, match="symlink"):
-        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+        _install_sandbox_runtime("v1.0.65")
 
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
+
+    (source / "extra-link").unlink()
+    runtime = _install_sandbox_runtime("v1.0.65")
+    (runtime / "bin").rename(runtime / "old-bin")
+    symlink_or_skip(runtime / "bin", source / "bin", target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        _install_sandbox_runtime("v1.0.101")
+    assert (runtime / "bin").is_symlink()
 
 
 @pytest.mark.parametrize(
@@ -429,7 +592,7 @@ def test_managed_sandbox_runtime_accepts_filler_prefixed_binaries_on_windows(mon
     monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
     _force_windows_runtime_branch(monkeypatch)
 
-    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    runtime = _install_sandbox_runtime("v1.0.65")
 
     assert (runtime / "linux-amd64" / "lark-cli").read_bytes().startswith(filler + magic)
     assert (runtime / "linux-arm64" / "lark-cli").read_bytes().startswith(filler + magic)
@@ -453,7 +616,7 @@ def test_managed_sandbox_runtime_rejects_non_executable_prestaged_binary(monkeyp
     monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
 
     with pytest.raises(ValueError, match="executable"):
-        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+        _install_sandbox_runtime("v1.0.65")
 
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
 
@@ -488,7 +651,7 @@ def test_managed_sandbox_runtime_rejects_launcher_without_shebang_on_windows(mon
     monkeypatch.setattr(lark_cli, "os", windows_os)
 
     with pytest.raises(ValueError, match="executable"):
-        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+        _install_sandbox_runtime("v1.0.65")
 
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
 
@@ -527,7 +690,7 @@ def test_concurrent_managed_sandbox_runtime_installs_serialize_replacement(monke
 
     def _install():
         start.wait()
-        return lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+        return _install_sandbox_runtime("v1.0.65")
 
     monkeypatch.setattr(lark_cli, "_validate_lark_cli_sandbox_runtime", _slow_validate)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -596,7 +759,7 @@ def test_aio_install_provisions_matching_linux_sandbox_runtime(monkeypatch, tmp_
     monkeypatch.setattr(
         lark_cli,
         "_ensure_managed_sandbox_lark_cli",
-        lambda version: provisioned_versions.append(version) or lark_cli.lark_cli_managed_sandbox_dir(),
+        lambda version, update: provisioned_versions.append(version) or lark_cli.lark_cli_managed_sandbox_dir(),
     )
 
     result = lark_cli.install_lark_integration("alice", config, source_archive=archive)
@@ -625,7 +788,7 @@ def test_remote_provisioner_install_skips_gateway_sandbox_runtime(monkeypatch, t
     monkeypatch.setattr(
         lark_cli,
         "_ensure_managed_sandbox_lark_cli",
-        lambda version: provisioned_versions.append(version) or lark_cli.lark_cli_managed_sandbox_dir(),
+        lambda version, update: provisioned_versions.append(version) or lark_cli.lark_cli_managed_sandbox_dir(),
     )
 
     result = lark_cli.install_lark_integration("alice", config, source_archive=archive)
@@ -1210,7 +1373,8 @@ def test_concurrent_lark_skill_reinstalls_serialize_atomic_replacement(monkeypat
 
     def _install():
         start.wait()
-        return lark_cli._install_lark_skills_from_archive("alice", archive, version="v1.0.65")
+        with lark_cli._lark_update() as update:
+            return lark_cli._stage_lark_skills(update, archive, version="v1.0.65")
 
     monkeypatch.setattr(lark_cli, "_extract_lark_skills", _slow_extract)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1252,7 +1416,8 @@ def test_concurrent_lark_skill_reinstalls_serialize_across_processes(monkeypatch
     def _install():
         try:
             start.wait(timeout=5)
-            installed, digest = lark_cli._install_lark_skills_from_archive("alice", archive, version="v1.0.65")
+            with lark_cli._lark_update() as update:
+                installed, digest, _ = lark_cli._stage_lark_skills(update, archive, version="v1.0.65")
             results.put((installed, digest, None))
         except BaseException as exc:  # noqa: BLE001 - propagate child failure
             results.put((None, None, repr(exc)))
@@ -1519,7 +1684,7 @@ def test_lark_discovery_rejects_invalid_or_mismatched_inventory(monkeypatch, tmp
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
     archive = _make_lark_cli_source_zip(tmp_path, names=("lark-shared", "lark-doc"))
-    monkeypatch.setattr(lark_cli, "_ensure_managed_gateway_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/mock/cli", version="1.0.65"))
+    monkeypatch.setattr(lark_cli, "_ensure_managed_gateway_lark_cli", lambda update: lark_cli.LarkCliProbe(available=True, path="/mock/cli", version="1.0.65"))
     monkeypatch.setattr(lark_cli, "_download_lark_archive", lambda _: archive)
     listing = {"ok": True, "count": len(names), "skills": [{"name": name} for name in names]}
     monkeypatch.setattr(lark_cli.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, json.dumps(listing), ""))
@@ -1584,7 +1749,7 @@ def test_install_managed_gateway_lark_cli_uses_deerflow_prefix(monkeypatch, tmp_
     monkeypatch.setattr(lark_cli.subprocess, "run", _run)
     monkeypatch.setattr(lark_cli, "_probe_lark_cli_at_path", lambda path: lark_cli.LarkCliProbe(available=True, path=path, version="lark-cli VERSION 1.2.3"))
 
-    result = lark_cli._install_managed_gateway_lark_cli("v1.2.3")
+    result = lark_cli._install_managed_gateway_lark_cli("v1.2.3", lark_cli.lark_cli_managed_gateway_dir())
 
     assert result.available is True
     assert result.version == "lark-cli VERSION 1.2.3"
@@ -1622,7 +1787,7 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     downloaded_versions: list[str] = []
 
     monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda _user_id, **_kwargs: lark_cli.LarkAuthProbe(status="not_configured", message="not configured"))
-    monkeypatch.setattr(lark_cli, "_ensure_managed_gateway_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/managed/bin/lark-cli", version="lark-cli VERSION 9.9.9"))
+    monkeypatch.setattr(lark_cli, "_ensure_managed_gateway_lark_cli", lambda update: lark_cli.LarkCliProbe(available=True, path="/managed/bin/lark-cli", version="lark-cli VERSION 9.9.9"))
 
     def _download(version: str) -> Path:
         downloaded_versions.append(version)
@@ -1637,6 +1802,121 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     assert result.status.skills_expected == result.status.skills_installed == len(names)
     assert set(result.installed_skills) == set(names)
     reset_skill_storage()
+
+
+@pytest.mark.parametrize("failure", ["archive", "runtime", "runtime-switch", "publish", "first-publish", "npm", "none"])
+def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path, failure):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider")
+    gateway = lark_cli.lark_cli_managed_gateway_dir() / "node_modules" / ".bin" / "lark-cli"
+    sandbox = lark_cli.lark_cli_managed_sandbox_dir()
+    pack = lark_cli.lark_integration_root()
+    target = "1.0.65"
+
+    def run(args, **kwargs):
+        if args[0] == "npm":
+            binary = Path(args[args.index("--prefix") + 1]) / "node_modules" / ".bin" / "lark-cli"
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text(target)
+            if failure == "npm" and target == "1.0.101":
+                raise OSError("npm stopped after a partial write")
+            output = ""
+        elif args[1] == "--version":
+            output = Path(args[0]).read_text()
+        else:
+            assert args[1:] == ["skills", "list"]
+            output = json.dumps({"ok": True, "count": 2, "skills": [{"name": "lark-doc"}, {"name": "lark-shared"}]})
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    def download(version):
+        names = ("lark-shared",) if target != "1.0.65" and failure == "archive" else ("lark-shared", "lark-doc")
+        return _make_lark_cli_source_zip(tmp_path, version=version[1:], names=names)
+
+    @cache
+    def runtime_assets(version):
+        # A release serves the same gzip bytes even when requests cross a second.
+        archives = {lark_cli._lark_cli_release_asset_name(version, arch): _make_lark_cli_binary_tar(b"\x7fELF" + version.encode()) for arch in lark_cli.LARK_CLI_LINUX_ARCHES}
+        checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {key}\n" for key, data in archives.items()).encode()
+        return {"checksums.txt": checksums, **archives}
+
+    def runtime(version, name, **kwargs):
+        if version != "v1.0.65" and failure == "runtime":
+            raise ValueError("runtime download failed")
+        return runtime_assets(version)[name]
+
+    monkeypatch.setattr(lark_cli, "_resolve_latest_lark_cli_version", lambda: f"v{target}")
+    monkeypatch.setattr(lark_cli.shutil, "which", lambda name: "npm" if name == "npm" else None)
+    monkeypatch.setattr(lark_cli.subprocess, "run", run)
+    monkeypatch.setattr(lark_cli, "_download_lark_archive", download)
+    monkeypatch.setattr(lark_cli, "_download_lark_release_asset", runtime)
+    monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda *a, **kw: lark_cli.LarkAuthProbe(status="not_configured"))
+
+    def versions():
+        return (gateway.read_text(), lark_cli._read_manifest(pack)["version"], json.loads((sandbox / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text())["version"])
+
+    if failure != "first-publish":
+        lark_cli.install_lark_integration("alice", config)
+        assert versions() == ("1.0.65", "v1.0.65", "v1.0.65")
+        mounted = sandbox.stat()
+    target = "1.0.101"
+    rename = Path.rename
+    mounted_during_publish = None
+
+    def fail_last_publish(path, dest):
+        nonlocal mounted_during_publish
+        if dest == pack and (path / lark_cli.LARK_CLI_MANIFEST_FILE).is_file() and lark_cli._read_manifest(path)["version"] == "v1.0.101":
+            # A sandbox created here pins this directory before rollback starts.
+            assert (sandbox / "linux-arm64/lark-cli").read_bytes() == b"\x7fELFv1.0.101"
+            mounted_during_publish = sandbox.stat()
+            raise OSError("publication failed")
+        return rename(path, dest)
+
+    if failure == "runtime-switch":
+        replace = os.replace
+
+        def fail_second_binary(src, dest):
+            if dest == sandbox / "linux-arm64" / "lark-cli":
+                assert (sandbox / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELFv1.0.101"
+                assert Path(dest).read_bytes() == b"\x7fELFv1.0.65"
+                raise OSError("runtime publication failed")
+            return replace(src, dest)
+
+        monkeypatch.setattr(os, "replace", fail_second_binary)
+
+    if failure in ("none", "npm"):
+        result = lark_cli.install_lark_integration("alice", config)
+        assert result.status.runtime_version_mismatch is False
+        expected = "1.0.65" if failure == "npm" else target
+        assert versions() == (expected, f"v{expected}", f"v{expected}")
+    else:
+        if failure in ("publish", "first-publish"):
+            monkeypatch.setattr(Path, "rename", fail_last_publish)
+        with pytest.raises((ValueError, OSError), match="missing required skills|runtime download failed|publication failed"):
+            lark_cli.install_lark_integration("alice", config)
+        if failure in ("publish", "first-publish"):
+            assert mounted_during_publish is not None
+            assert os.path.samestat(mounted_during_publish, sandbox.stat())
+        if failure == "first-publish":
+            assert not (pack.exists() or lark_cli.lark_cli_managed_gateway_dir().exists())
+            assert not any(sandbox.iterdir())
+            assert not lark_cli.get_lark_integration_status("alice", config).sandbox_runtime_ready
+            monkeypatch.setattr(Path, "rename", rename)
+            retry = lark_cli.install_lark_integration("alice", config)
+            assert retry.status.sandbox_runtime_ready
+            assert versions() == (target, f"v{target}", f"v{target}")
+            assert os.path.samestat(mounted_during_publish, sandbox.stat())
+        else:
+            assert versions() == ("1.0.65", "v1.0.65", "v1.0.65")
+    if failure != "first-publish":
+        # A bind mount keeps the original directory even if its name is reused.
+        assert os.path.samestat(mounted, sandbox.stat())
+        binary_version = b"v1.0.101" if failure == "none" else b"v1.0.65"
+        for arch in lark_cli.LARK_CLI_LINUX_ARCHES:
+            assert (sandbox / f"linux-{arch}" / "lark-cli").read_bytes() == b"\x7fELF" + binary_version
+    for parent in (pack.parent, sandbox.parent):
+        assert not list(parent.glob(".installing-*"))
+        assert not list(parent.glob(".replacing-*"))
 
 
 def test_resolve_latest_lark_cli_version_uses_release_tag(monkeypatch):

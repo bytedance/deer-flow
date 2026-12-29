@@ -26,6 +26,25 @@ from deerflow.utils.file_io import await_drained
 logger = logging.getLogger(__name__)
 
 
+class ComputerUseBlockerStatus(BaseModel):
+    code: str
+    message: str
+
+
+class ComputerUseInstallationStatus(BaseModel):
+    """Setup projection for the Computer Use panel; codes are stable, messages are operator hints."""
+
+    backend: str | None = None
+    ready: bool = False
+    blockers: list[ComputerUseBlockerStatus] = Field(default_factory=list)
+    pinned_driver_version: str
+    # Mirrors the guards of ComputerUseAdapter.install(), not the agent's computer_install gate.
+    host_install_available: bool = False
+    host_install_refusal: str | None = None
+    # The listing never probes native permissions, so these stay null ("not checked").
+    permissions: dict[str, bool | None] = Field(default_factory=dict)
+
+
 class CapabilityInstallation(BaseModel):
     id: str
     plugin_id: str | None = None
@@ -42,6 +61,7 @@ class CapabilityInstallation(BaseModel):
     reference: str
     category: str | None = None
     icon: str | None = None
+    computer_use: ComputerUseInstallationStatus | None = None
 
 
 class InstallationList(BaseModel):
@@ -228,9 +248,28 @@ class SkillAdapter:
         raise HTTPException(422, "Use the existing skill archive upload API")
 
 
+_COMPUTER_DISABLED_DETAIL = "Computer Use is disabled. Set computer_use.enabled to true in config.yaml."
+_COMPUTER_REMOTE_DETAIL = "Computer Use is configured for a remote desktop runtime; nothing is installed on the Gateway host."
+_COMPUTER_REFUSED_DETAIL = "Host installation is not allowed in this deployment."
+
+
+def _host_install_refusal(config: object) -> str | None:
+    """Return the refusal code for a Capability Center host install, or None when allowed."""
+    cfg = getattr(config, "computer_use", None)
+    if not (isinstance(cfg, ComputerUseConfig) and cfg.enabled is True):
+        return "DISABLED"
+    if cfg.backend != "local_cua_driver":
+        return "BACKEND_NOT_LOCAL"
+    refusal = local_driver_refusal(config)
+    return refusal.code if refusal is not None else None
+
+
 class ComputerUseAdapter:
     async def list_installations(self, context: AdapterContext) -> list[CapabilityInstallation]:
-        status = await asyncio.to_thread(computer_setup_status, context.config, probe_permissions=False)
+        status, refusal = await asyncio.to_thread(lambda: (computer_setup_status(context.config, probe_permissions=False), _host_install_refusal(context.config)))
+        blocker_codes = {blocker.code for blocker in status.blockers}
+        if refusal is None and not status.installed and "LOCAL_UNSUPPORTED_PLATFORM" in blocker_codes:
+            refusal = "LOCAL_UNSUPPORTED_PLATFORM"
         return [
             CapabilityInstallation(
                 id="computer-use",
@@ -245,17 +284,26 @@ class ComputerUseAdapter:
                 health="unknown",
                 description=status.blockers[0].message if status.blockers else "",
                 version=status.driver_version,
+                computer_use=ComputerUseInstallationStatus(
+                    backend=status.backend,
+                    ready=status.ready,
+                    blockers=[ComputerUseBlockerStatus(code=blocker.code, message=blocker.message) for blocker in status.blockers],
+                    pinned_driver_version=status.pinned_driver_version,
+                    host_install_available=refusal is None and not status.installed,
+                    host_install_refusal=refusal,
+                    permissions=dict(status.permissions),
+                ),
             )
         ]
 
     async def install(self, context: AdapterContext, manifest: PluginManifest, name: str, configuration: dict[str, Any]) -> None:
-        cfg = getattr(context.config, "computer_use", None)
-        if not (isinstance(cfg, ComputerUseConfig) and cfg.enabled is True):
-            raise HTTPException(409, "Computer Use is disabled. Set computer_use.enabled to true in config.yaml.")
-        if cfg.backend != "local_cua_driver":
-            raise HTTPException(409, "Computer Use is configured for a remote desktop runtime; nothing is installed on the Gateway host.")
-        if local_driver_refusal(context.config) is not None:
-            raise HTTPException(409, "Host installation is not allowed in this deployment.")
+        refusal = _host_install_refusal(context.config)
+        if refusal == "DISABLED":
+            raise HTTPException(409, _COMPUTER_DISABLED_DETAIL)
+        if refusal == "BACKEND_NOT_LOCAL":
+            raise HTTPException(409, _COMPUTER_REMOTE_DETAIL)
+        if refusal is not None:
+            raise HTTPException(409, _COMPUTER_REFUSED_DETAIL)
         try:
             await await_drained(asyncio.to_thread(install_cua_driver))
         except CuaInstallError as exc:

@@ -131,12 +131,13 @@ async function main() {
       continue;
     }
 
-    const chartType = CHART_TYPE_MAP[tool];
-    if (!chartType) {
-      console.error(`Error: Unknown tool '${tool}'`);
+    if (typeof tool !== "string" || !Object.hasOwn(CHART_TYPE_MAP, tool)) {
+      const name = typeof tool === "string" ? tool : JSON.stringify(tool);
+      console.error(`Error: Unknown tool '${name}'`);
       failed = true;
       continue;
     }
+    const chartType = CHART_TYPE_MAP[tool];
 
     const isMapChartTool = [
       "generate_district_map",

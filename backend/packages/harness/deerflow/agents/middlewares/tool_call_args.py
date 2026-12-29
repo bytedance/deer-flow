@@ -179,11 +179,20 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
 
 def without_response_chain_id(message: Any) -> Any:
     """Drop an OpenAI ``resp_`` response id so the adapter replays history instead of chaining to it."""
+    return sanitize_response_metadata(message, clear_chain_id=True)
+
+
+def sanitize_response_metadata(message: Any, *, clear_chain_id: bool) -> Any:
+    """Keep valid prefix IDs and make the adapter's backwards scan safe for legacy metadata."""
     if not isinstance(message, AIMessage):
         return message
-    response_metadata = message.response_metadata or {}
+    response_metadata = message.response_metadata
+    if not isinstance(response_metadata, Mapping):
+        return message.model_copy(update={"response_metadata": {}})
     response_id = response_metadata.get("id")
-    if not (isinstance(response_id, str) and response_id.startswith("resp_")):
+    if response_id is None:
+        return message
+    if isinstance(response_id, str) and (not clear_chain_id or not response_id.startswith("resp_")):
         return message
     return message.model_copy(update={"response_metadata": {key: value for key, value in response_metadata.items() if key != "id"}})
 

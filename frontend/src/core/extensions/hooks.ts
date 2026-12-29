@@ -3,10 +3,24 @@ import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useAuth } from "@/core/auth/AuthProvider";
+import { env } from "@/env";
 
 import { fetchFrontendExtensions, frontendExtensionsQueryKey } from "./api";
+import { fetchExtensionCatalog } from "./catalog";
 import { loadFrontendExtensions } from "./registry";
 import { conversationText, latestVisibleAnswer } from "./services";
+
+export function useExtensionCatalog() {
+  const url = env.NEXT_PUBLIC_EXTENSION_REGISTRY_URL;
+  return useQuery({
+    queryKey: ["extension-registry", url],
+    enabled: !!url,
+    initialData: url ? undefined : [],
+    queryFn: ({ signal }) => fetchExtensionCatalog(url, signal),
+    staleTime: 15 * 60 * 1000,
+    retry: false,
+  });
+}
 
 export function useFrontendExtensions() {
   const { user } = useAuth();

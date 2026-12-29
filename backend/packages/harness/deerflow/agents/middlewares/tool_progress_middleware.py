@@ -57,6 +57,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, override
+from weakref import WeakValueDictionary
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -141,6 +142,13 @@ class ToolPhaseTransition:
     threshold: int | None
 
 
+@dataclass(eq=False, slots=True, weakref_slot=True)
+class _HintSource:
+    """Identity distinguishes warning series for the same tool across recoveries."""
+
+    tool_name: str
+
+
 # ---------------------------------------------------------------------------
 # Content helpers
 
@@ -213,6 +221,10 @@ def _parse_tool_meta(meta_dict: object) -> ToolResultMeta | None:
 
 
 def _format_hint(meta: ToolResultMeta) -> str:
+    error_type = meta.error_type
+    if error_type is not None and type(error_type) is not str:
+        error_type = "unknown"
+
     action_map = {
         "rewrite_query": "Try rephrasing your search query with different keywords or approach.",
         "try_alternative": "Consider using a different tool or strategy.",
@@ -233,10 +245,10 @@ def _format_hint(meta: ToolResultMeta) -> str:
         # Jaccard near-duplicate success: the tool is returning the same content repeatedly.
         "success": "[PROGRESS HINT] The tool is returning duplicate results.",
     }.get(
-        meta.error_type or meta.status,
+        error_type or _audit_status(meta.status),
         "[PROGRESS HINT] The tool is not producing new information.",
     )
-    suffix = action_map.get(meta.recommended_next_action, "")
+    suffix = action_map.get(_audit_next_action(meta.recommended_next_action), "")
     return f"{base} {suffix}".strip()
 
 
@@ -250,7 +262,7 @@ def _block_reason(meta: ToolResultMeta) -> str:
         "config": "Tool is not configured — this tool cannot be used.",
         "internal": "Repeated internal errors — this tool is unavailable.",
     }.get(
-        meta.error_type or "",
+        _audit_error_type(meta.error_type) or "",
         "Tool has not produced new information after multiple attempts — summarize and move on.",
     )
 
@@ -291,8 +303,9 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         # Results retain the epoch captured before their handler started. A new
         # graph entry invalidates in-flight assessments, even for the same run.
         self._entry_epochs: BoundedDict[str, object] = BoundedDict(max_tracked_threads)
-        # Pending hint queue: (thread_id, run_id) → [hint texts]
-        self._pending: dict[tuple[str, str], list[str]] = defaultdict(list)
+        self._pending: dict[tuple[str, str], list[tuple[_HintSource, str]]] = defaultdict(list)
+        # Only queued hints and in-flight model calls keep a source alive.
+        self._hint_sources: WeakValueDictionary[tuple[str, str, str], _HintSource] = WeakValueDictionary()
 
     @classmethod
     def from_config(cls, config: ToolProgressConfig) -> ToolProgressMiddleware:
@@ -450,7 +463,8 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
                 )
             return result
         content = _message_content_str(message)
-        thread_id = self._thread_id(runtime)
+        key = self._pending_key(runtime)
+        thread_id = key[0]
         phase_change: tuple[ToolPhaseState, ToolPhaseState, ToolPhaseTransition] | None = None
         with self._lock:
             if self._entry_epochs.get(thread_id) is not entry_epoch:
@@ -458,6 +472,15 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
             state = self._get_state(thread_id, tool_name)
             new_state, hint, transition = self._assess_and_transition(state, meta, content)
             self._set_state(thread_id, tool_name, new_state)
+            # Publish the hint with its state, before a recorder can yield to recovery.
+            if hint and self._inject_assessment:
+                queue = self._pending[key]
+                if len(queue) < _MAX_PENDING_PER_RUN:
+                    source = self._hint_sources.setdefault((*key, tool_name), _HintSource(tool_name))
+                    if (source, hint) not in queue:
+                        queue.append((source, hint))
+            elif new_state.consecutive_problems == 0:
+                self._discard_hints(key, tool_name)
             if transition is not None:
                 phase_change = (state, new_state, transition)
         if phase_change is not None:
@@ -492,8 +515,6 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
                     thread_id,
                     tool_name,
                 )
-        if hint and self._inject_assessment:
-            self._queue_assessment(runtime, hint, entry_epoch=entry_epoch)
         return result
 
     # ------------------------------------------------------------------
@@ -588,27 +609,20 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
     # ------------------------------------------------------------------
     # Pending queue helpers
 
-    def _queue_assessment(self, runtime: Runtime, text: str, *, entry_epoch: object | None = None) -> None:
-        key = self._pending_key(runtime)
-        thread_id = key[0]
-        with self._lock:
-            if entry_epoch is not None and self._entry_epochs.get(thread_id) is not entry_epoch:
-                return
-            # Guard against creating a phantom _pending entry for a thread that was just
-            # evicted from _phase_states by the LRU.  Such entries can never be cleaned up
-            # by the eviction loop (which only walks _phase_states) and accumulate silently.
-            if thread_id not in self._phase_states:
-                return
-            queue = self._pending[key]
-            if len(queue) < _MAX_PENDING_PER_RUN:
-                queue.append(text)
+    def _discard_hints(self, key: tuple[str, str], tool_name: str) -> None:
+        """Invalidate pending and already drained hints under the state lock."""
+        source = self._hint_sources.pop((*key, tool_name), None)
+        if source is not None and (queue := self._pending.get(key)):
+            queue[:] = [item for item in queue if item[0] is not source]
+            if not queue:
+                del self._pending[key]
 
-    def _drain_pending(self, runtime: Runtime) -> list[str]:
+    def _drain_pending(self, runtime: Runtime) -> list[tuple[_HintSource, str]]:
         key = self._pending_key(runtime)
         with self._lock:
             return self._pending.pop(key, [])
 
-    def _restore_pending(self, runtime: Runtime, hints: list[str], *, entry_epoch: object | None = None) -> None:
+    def _restore_pending(self, runtime: Runtime, hints: list[tuple[_HintSource, str]], *, entry_epoch: object) -> None:
         """Requeue hints taken for a model call that raised or came back empty.
 
         LLMErrorHandlingMiddleware sits outside this middleware and retries a
@@ -619,13 +633,18 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
             return
         key = self._pending_key(runtime)
         with self._lock:
-            if entry_epoch is not None and self._entry_epochs.get(key[0]) is not entry_epoch:
+            if self._entry_epochs.get(key[0]) is not entry_epoch:
                 return
             if key[0] not in self._phase_states:
                 return
+            # Recovery may have been followed by another WARNED phase already.
+            hints = [(source, text) for source, text in hints if self._hint_sources.get((*key, source.tool_name)) is source]
+            if not hints:
+                return
             queue = self._pending[key]
-            queue[:0] = hints
-            del queue[_MAX_PENDING_PER_RUN:]
+            # A hint may have been queued again while the model call was in flight.
+            # Keep retry order and remove duplicates before applying the cap.
+            queue[:] = list(dict.fromkeys(hints + queue))[:_MAX_PENDING_PER_RUN]
 
     def _clear_stale_pending(self, runtime: Runtime) -> None:
         thread_id, current_run = self._pending_key(runtime)
@@ -781,7 +800,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         entry_epoch = self._entry_epoch(request.runtime)
         hints = self._drain_pending(request.runtime)
         try:
-            response = handler(self._inject_hints(request, hints))
+            response = handler(self._inject_hints(request, [text for _, text in hints]))
         except Exception:
             self._restore_pending(request.runtime, hints, entry_epoch=entry_epoch)
             raise
@@ -798,7 +817,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         entry_epoch = self._entry_epoch(request.runtime)
         hints = self._drain_pending(request.runtime)
         try:
-            response = await handler(self._inject_hints(request, hints))
+            response = await handler(self._inject_hints(request, [text for _, text in hints]))
         except Exception:
             self._restore_pending(request.runtime, hints, entry_epoch=entry_epoch)
             raise

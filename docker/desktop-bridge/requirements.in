@@ -1,0 +1,9 @@
+# Runtime of the desktop bridge image. Regenerate requirements.txt with:
+#   uv pip compile requirements.in --generate-hashes --universal \
+#     --python-version 3.11 -o requirements.txt
+# cua-driver must equal PINNED_CUA_DRIVER_VERSION in
+# backend/packages/harness/deerflow/community/cua/installer.py.
+cua-driver==0.68.0
+httpx==0.28.1
+starlette==1.3.1
+uvicorn==0.46.0

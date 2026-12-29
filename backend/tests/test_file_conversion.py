@@ -20,6 +20,7 @@ from deerflow.utils.file_conversion import (
     _pymupdf_output_too_sparse,
     convert_file_to_markdown,
     extract_outline,
+    is_convertible_suffix,
 )
 
 
@@ -590,3 +591,127 @@ def test_legacy_binary_office_formats_are_not_advertised_as_convertible():
     assert ".doc" not in CONVERTIBLE_EXTENSIONS
     assert ".ppt" not in CONVERTIBLE_EXTENSIONS
     assert {".docx", ".pptx"} <= CONVERTIBLE_EXTENSIONS
+
+
+# ---------------------------------------------------------------------------
+# Converters registered by extensions
+# ---------------------------------------------------------------------------
+
+
+def test_is_convertible_suffix_adds_extension_suffixes_to_the_built_in_ones(load_document_converter):
+    assert is_convertible_suffix(".PDF")
+    assert not is_convertible_suffix(".hwp")
+    assert not is_convertible_suffix("")
+    load_document_converter(lambda path: "", suffixes=(".hwp", ".rtf"))
+    assert is_convertible_suffix(".hwp")
+    assert is_convertible_suffix(".RTF")
+    assert is_convertible_suffix(".pdf")
+    assert not is_convertible_suffix(".odt")
+
+
+def test_registered_suffix_is_converted_by_the_extension(tmp_path, load_document_converter):
+    seen = []
+
+    def convert(path):
+        seen.append((path, threading.current_thread() is threading.main_thread()))
+        return "# From the extension"
+
+    load_document_converter(convert)
+    source = tmp_path / "report.HWP"
+    source.write_bytes(b"hwp bytes")
+    with patch("deerflow.utils.file_conversion._do_convert") as builtin:
+        result = asyncio.run(convert_file_to_markdown(source))
+    assert result == tmp_path / "report.md"
+    assert result.read_text(encoding="utf-8") == "# From the extension"
+    # Called with the path, in a worker thread, and never through MarkItDown.
+    assert seen == [(source, False)]
+    builtin.assert_not_called()
+
+
+def test_registered_converter_serves_every_new_event_loop(tmp_path, load_document_converter):
+    """DeerFlowClient and the project shelf call asyncio.run() once per file."""
+    load_document_converter(lambda path: path.read_text(encoding="utf-8").upper())
+    for index in range(3):
+        source = tmp_path / f"{index}.hwp"
+        source.write_text(f"doc {index}", encoding="utf-8")
+        output = asyncio.run(convert_file_to_markdown(source, output_path=tmp_path / f"{index}.out"))
+        assert output.read_text(encoding="utf-8") == f"DOC {index}"
+
+
+def test_built_in_suffix_never_reaches_an_extension_converter(tmp_path, load_document_converter):
+    import dataclasses
+
+    from deerflow.extensions import EMPTY_EXTENSIONS, set_loaded_extensions
+
+    # The registry refuses this overlap; conversion does not rely on that.
+    load_document_converter(lambda path: "unused")
+    set_loaded_extensions(dataclasses.replace(EMPTY_EXTENSIONS, document_converters=(("ext-a", ("demo", (".docx",), lambda path: "from the extension")),)))
+    source = tmp_path / "report.docx"
+    source.write_bytes(b"docx bytes")
+    with patch("deerflow.utils.file_conversion._do_convert", return_value="from DeerFlow") as builtin:
+        result = asyncio.run(convert_file_to_markdown(source))
+    assert result.read_text(encoding="utf-8") == "from DeerFlow"
+    builtin.assert_called_once()
+
+
+def _raising_converter(path):
+    raise RuntimeError("damaged document")
+
+
+@pytest.mark.parametrize("convert", [_raising_converter, lambda path: None, lambda path: b"bytes"])
+def test_failed_extension_conversion_returns_none_and_writes_nothing(tmp_path, load_document_converter, convert):
+    load_document_converter(convert)
+    source = tmp_path / "report.hwp"
+    source.write_bytes(b"hwp bytes")
+    assert asyncio.run(convert_file_to_markdown(source)) is None
+    assert not (tmp_path / "report.md").exists()
+
+
+def _cancelled_converter(path):
+    raise asyncio.CancelledError("the converter's own request was cancelled")
+
+
+def test_cancellation_raised_by_the_converter_itself_is_a_failed_conversion(tmp_path, load_document_converter, caplog):
+    """Nobody cancelled the caller, so its upload must go on without a companion."""
+    load_document_converter(_cancelled_converter)
+    source = tmp_path / "report.hwp"
+    source.write_bytes(b"hwp bytes")
+
+    async def scenario():
+        task = asyncio.current_task()
+        result = await convert_file_to_markdown(source)
+        return result, task.cancelling()
+
+    with caplog.at_level("ERROR", logger="deerflow.utils.file_conversion"):
+        assert asyncio.run(scenario()) == (None, 0)
+    assert not (tmp_path / "report.md").exists()
+    assert "cancelled by its own operation" in caplog.text
+
+
+def test_cancelling_the_caller_still_cancels_a_conversion_by_an_extension(tmp_path, load_document_converter):
+    """The caller's cancellation arrives once the converter has finished reading."""
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def convert(path):
+        started.set()
+        release.wait(timeout=10)
+        finished.set()
+        return "# Converted"
+
+    load_document_converter(convert)
+    source = tmp_path / "report.hwp"
+    source.write_bytes(b"hwp bytes")
+
+    async def scenario():
+        task = asyncio.create_task(convert_file_to_markdown(source))
+        assert await asyncio.to_thread(started.wait, 10), "the converter never started"
+        task.cancel()
+        release.set()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return finished.is_set()
+        return "not-cancelled"
+
+    assert asyncio.run(scenario()) is True
+    assert not (tmp_path / "report.md").exists()

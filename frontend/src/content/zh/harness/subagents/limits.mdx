@@ -40,6 +40,8 @@ import { Callout } from "nextra/components";
 [SUBAGENT LIMIT REACHED] The subagent delegation limit for this run has been reached. Continue using the subagent results already collected, execute remaining simple work directly, or summarize the remaining work instead of launching more subagents.
 ```
 
+如果去掉之后该响应里没有任何工具调用，本 run 会再调用模型一次，让它用已收集的结果作答。如果它仍然只请求 `task`，run 就以上面这段提示结束。
+
 这两道闸依赖账本，账本由 `DurableContextMiddleware` 写入。直接用 `create_deerflow_agent` 搭建的图现在也会自动装上它，见[开发者与集成](/docs/harness/subagents/developers)。
 
 `batch_task` 不计入每 run 总量，它有自己的 `max_live_items` 与 `max_running_items`。
@@ -54,9 +56,11 @@ recursion_limit = max_turns × (每轮节点数) + (每次调用一次性节点�
 
 每轮节点数等于中间件链上实现了 `before_model` / `after_model` 的钩子数再加 2（模型节点和工具节点）；一次性节点数等于 `before_agent` / `after_agent` 钩子数。因此配置 150 轮就真的能得到 150 轮，不会因为中间件多而提前耗尽。
 
-轮次用尽时执行器捕获 `GraphRecursionError`，保留最后一段助手文本作为部分结果并标记 `turn_capped`。
+到最后一轮时，运行时会提示子 Agent 不要再调用工具、直接写报告，这样前面查到的内容仍能交给 Lead Agent，结果标记为 `turn_capped`。只配置 1 轮的子 Agent 不会收到这条提示。如果模型仍然调用工具，执行器会捕获 `GraphRecursionError`，退回到使用最后一条消息里的文本。
 
 执行超时从容量控制器分配槽位时开始计算，包含最终结果的处理时间。排队等待由 `queue_timeout_seconds` 单独约束。执行超时后，即使子 Agent 已准备发布成功结果，也会报告 `timed_out`。轮次和超时是两条独立的轴：调大 `max_turns` 时通常要同步调大 `timeout_seconds`，否则失败只是从轮次换成了超时。
+
+超时前的最后五分之一时间（最多 3 分钟）里，子 Agent 的每次模型调用都会像最后一轮那样收到写报告的提示，按时交出的报告标记为 `time_capped`。时间只在每次模型调用前检查；如果到点时某个工具或某次回答还没结束，它会被中断，结果仍是 `timed_out`，不包含已查到的内容。
 
 ## 失控行为防护
 

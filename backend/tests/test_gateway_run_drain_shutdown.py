@@ -149,18 +149,11 @@ async def test_shutdown_is_noop_without_inflight_runs():
     await rm.shutdown(timeout=1.0)
 
 
-@pytest.mark.asyncio
-async def test_langgraph_runtime_drains_runs_before_closing_checkpointer(monkeypatch):
-    """Drain runs before services, then close runtime resources in stack order.
-
-    Patches every ``langgraph_runtime`` collaborator down to trivial stand-ins so
-    only the bootstrap/teardown ordering runs. The checkpointer probe records when
-    its context manager exits (pool close); a ``RunManager.shutdown`` spy records
-    when the drain happens. The drain MUST come first.
-    """
+@pytest.fixture
+def runtime_probes(monkeypatch):
+    """Observe resource teardown around a real runtime with in-memory persistence."""
     from fastapi import FastAPI
 
-    from app.gateway.deps import langgraph_runtime
     from deerflow.extensions.registry import ExtensionRegistry
 
     events: list[str] = []
@@ -196,9 +189,6 @@ async def test_langgraph_runtime_drains_runs_before_closing_checkpointer(monkeyp
     async def fake_close_engine():
         events.append("engine_closed")
 
-    async def spy_shutdown(self, *, timeout):  # noqa: ANN001
-        events.append("runs_drained")
-
     def spy_set_extension_notify_loop(loop):  # noqa: ANN001
         assert loop is asyncio.get_running_loop()
         events.append("extension_loop_set")
@@ -214,7 +204,6 @@ async def test_langgraph_runtime_drains_runs_before_closing_checkpointer(monkeyp
     monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", fake_session_factory)
     monkeypatch.setattr("deerflow.runtime.events.store.make_run_event_store", lambda _cfg, **_kwargs: object())
     monkeypatch.setattr("deerflow.persistence.thread_meta.make_thread_store", lambda _sf, _store: object())
-    monkeypatch.setattr(RunManager, "shutdown", spy_shutdown, raising=False)
     monkeypatch.setattr("deerflow.extensions.notify.set_extension_notify_loop", spy_set_extension_notify_loop)
     monkeypatch.setattr("deerflow.extensions.notify.reset_extension_notify_loop", spy_reset_extension_notify_loop)
 
@@ -233,6 +222,59 @@ async def test_langgraph_runtime_drains_runs_before_closing_checkpointer(monkeyp
     app.state.extensions = registry.build()
     startup_config = SimpleNamespace(database=SimpleNamespace(backend="memory", checkpoint_channel_mode="full", checkpoint_delta=SimpleNamespace(snapshot_frequency=10)), run_events=None)
 
+    return app, startup_config, events
+
+
+@pytest.mark.asyncio
+async def test_langgraph_runtime_yielded_drain_runs_is_idempotent_before_exit(runtime_probes, monkeypatch):
+    from app.gateway.deps import langgraph_runtime
+
+    app, startup_config, events = runtime_probes
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def worker():
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=10.0)
+
+    async with langgraph_runtime(app, startup_config) as drain_runs:
+        manager = app.state.run_manager
+        shutdown = AsyncMock(wraps=manager.shutdown)
+        monkeypatch.setattr(manager, "shutdown", shutdown)
+        record = await manager.create("t-explicit-drain")
+        await manager.set_status(record.run_id, RunStatus.running)
+        task = record.task = asyncio.create_task(worker())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            assert app.state.agent_runs_host.active is True
+            await drain_runs()
+            assert app.state.agent_runs_host.active is False
+            assert task.cancelled()
+            assert record.status == RunStatus.interrupted
+            shutdown.assert_awaited_once()
+
+            await drain_runs()
+            shutdown.assert_awaited_once()
+            assert "checkpointer_closed" not in events
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    shutdown.assert_awaited_once()
+    assert "checkpointer_closed" in events
+
+
+@pytest.mark.asyncio
+async def test_langgraph_runtime_drains_runs_before_closing_checkpointer(runtime_probes, monkeypatch):
+    """Without an explicit drain, exit drains runs before tearing down services."""
+    from app.gateway.deps import langgraph_runtime
+
+    app, startup_config, events = runtime_probes
+
+    async def spy_shutdown(self, *, timeout):  # noqa: ANN001
+        events.append("runs_drained")
+
+    monkeypatch.setattr(RunManager, "shutdown", spy_shutdown)
     async with langgraph_runtime(app, startup_config):
         pass
 

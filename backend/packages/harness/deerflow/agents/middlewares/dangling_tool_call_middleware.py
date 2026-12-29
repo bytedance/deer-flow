@@ -20,15 +20,20 @@ to the end of the message list as before_model + add_messages reducer would do.
 
 import json
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import override
+from typing import Any, override
 
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.runtime import Runtime
+
+from deerflow.agents.middlewares.model_response import append_visible_text, has_visible_content
+from deerflow.agents.middlewares.tool_call_args import sanitize_response_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +43,7 @@ logger = logging.getLogger(__name__)
 _MAX_RECOVERY_ERROR_DETAIL_LEN = 500
 _UNKNOWN_TOOL_NAME = "unknown_tool"
 _EMPTY_TOOL_NAME_ERROR = "Tool call could not be executed because its name was missing or empty."
+_INVALID_CALL_ERROR = "The model returned a malformed tool call that could not be executed. Please try again."
 _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
 # Middleware producers spell an absent provider ID differently: "" is the canonical
@@ -112,29 +118,40 @@ def _relabel_tool_call_ids(tool_calls: list, msg_index: int, source: str) -> tup
         synthetic = f"{_SYNTHETIC_TOOL_CALL_ID_PREFIX}{msg_index}_{source}_{position}"
         relabeled.append({**tool_call, "id": synthetic})
         changed = True
+        name = _tool_call_name(tool_call)
         assigned.append(
             {
                 "original": tool_call.get("id"),
                 "synthetic": synthetic,
-                "name": _tool_call_name(tool_call),
+                "name": name.strip() if _valid_tool_name(name) else "",
                 "executable": source != "invalid",
             }
         )
     return relabeled, assigned, changed
 
 
-def _turn_malformed_result_count(messages: list, start: int) -> int:
-    """Count the unpaired results issued by the turn opened at ``start``."""
+def _unnamed_result_slots(messages: list, start: int, calls: list[dict]) -> Counter[str] | None:
+    """Reserve calls for named results. Only a complete turn can use position to break ties."""
+    slots = Counter(call["name"] for call in calls)
     count = 0
-    for msg in messages[start + 1 :]:
+    for index in range(start + 1, len(messages)):
+        msg = messages[index]
         if getattr(msg, "type", None) == "ai":
             break
         if isinstance(msg, ToolMessage) and _absent_tool_call_id(msg.tool_call_id):
             count += 1
-    return count
+            if _valid_tool_name(msg.name):
+                # Match the same way as _claim_synthetic_id: exact name first,
+                # then a call with no name. A contradiction breaks alignment.
+                name = msg.name.strip()
+                key = name if slots[name] else ""
+                if not slots[key]:
+                    return None
+                slots[key] -= 1
+    return slots if count == len(calls) else None
 
 
-def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional: bool) -> str | None:
+def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, slots: Counter[str] | None) -> str | None:
     """Consume the open malformed call that ``result`` answers, returning its new id.
 
     Malformed originals are all equally empty, so they cannot identify their own
@@ -146,8 +163,8 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     with an invalid call (#2894). Among the remaining candidates:
 
     * one compatible call — its name, or being the turn's only call, identifies it;
-    * several compatible calls — position identifies them, but only while ``positional``
-      holds, i.e. every open call in the turn has a result. Identical parallel calls
+    * several compatible calls — position identifies them only when ``slots`` is
+      available, i.e. the result and call counts match. Identical parallel calls
       (two ``bash``) are distinguishable by nothing else, and order here is a
       construction guarantee rather than an assumption about the provider: LangGraph's
       ``ToolNode`` builds the results with ``asyncio.gather`` / ``executor.map`` over
@@ -159,18 +176,22 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     what an unattributable result gets today — better than inventing a pairing.
     """
     candidates = [position for position, entry in enumerate(open_calls) if _same_tool_call_id(entry["original"], result.tool_call_id) and _names_can_pair(entry["name"], result.name)]
-    if not candidates:
-        return None
-
     if _valid_tool_name(result.name):
         exact_matches = [position for position in candidates if _valid_tool_name(open_calls[position]["name"])]
         candidates = exact_matches or candidates
+    elif slots is not None:
+        # Reserve by name count so identical calls still take their results
+        # in storage order even when only the second result has a name.
+        candidates = [i for i in candidates if slots[open_calls[i]["name"]] > 0]
 
     executable_matches = [position for position in candidates if open_calls[position]["executable"]]
     candidates = executable_matches or candidates
-    if len(candidates) > 1 and not positional:
+    if not candidates or (len(candidates) > 1 and slots is None):
         return None
-    return open_calls.pop(candidates[0])["synthetic"]
+    call = open_calls.pop(candidates[0])
+    if slots is not None and not _valid_tool_name(result.name):
+        slots[call["name"]] -= 1
+    return call["synthetic"]
 
 
 def _normalize_tool_name(name: object) -> str:
@@ -190,6 +211,28 @@ def _parse_json_object(value: object) -> dict | None:
     except (ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _is_valid_structured_tool_call(tool_call: object) -> bool:
+    return isinstance(tool_call, dict) and "id" in tool_call and "name" in tool_call and "args" in tool_call
+
+
+def _is_valid_invalid_tool_call(tool_call: object) -> bool:
+    return isinstance(tool_call, dict) and "id" in tool_call and "name" in tool_call and "args" in tool_call
+
+
+def _is_valid_raw_tool_call(raw_tool_call: object) -> bool:
+    return isinstance(raw_tool_call, dict) and raw_tool_call.get("type", "function") == "function" and isinstance(raw_tool_call.get("function"), dict)
+
+
+def _is_json_serializable_dict(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
 
 
 def _normalize_tool_arguments(arguments: object) -> str:
@@ -237,11 +280,9 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         """
         normalized: list[dict] = []
 
-        tool_calls = getattr(msg, "tool_calls", None) or []
+        raw_structured = getattr(msg, "tool_calls", None)
+        tool_calls = [tc for tc in raw_structured if _is_valid_structured_tool_call(tc)] if isinstance(raw_structured, list) else []
         for tool_call in tool_calls:
-            if not isinstance(tool_call, dict):
-                logger.debug("Skipping malformed non-dict tool_call in AIMessage: %r", tool_call)
-                continue
             original_name = tool_call.get("name")
             normalized_call = dict(tool_call)
             normalized_call["name"] = _normalize_tool_name(original_name)
@@ -249,25 +290,29 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 normalized_call["invalid_tool_name"] = True
             normalized.append(normalized_call)
 
-        raw_tool_calls = (getattr(msg, "additional_kwargs", None) or {}).get("tool_calls") or []
+        raw_invalid = getattr(msg, "invalid_tool_calls", None)
+        invalid_tool_calls = [tc for tc in raw_invalid if _is_valid_invalid_tool_call(tc)] if isinstance(raw_invalid, list) else []
+
+        additional_kwargs = getattr(msg, "additional_kwargs", None)
+        raw_tool_calls = additional_kwargs.get("tool_calls") if isinstance(additional_kwargs, dict) else None
         # The raw payload is a fallback serialization of the same calls: the
         # OpenAI serializer reaches for it only once BOTH structured views are
         # empty (mirrors the gating in _normalize_tool_call_ids).  Collecting
         # it while invalid_tool_calls is non-empty would count the same call
         # twice and emit two ToolMessages for one id — the exact duplicate-id
         # shape strict providers reject.
-        if not tool_calls and not getattr(msg, "invalid_tool_calls", None):
+        if not tool_calls and not invalid_tool_calls and isinstance(raw_tool_calls, list):
             for raw_tc in raw_tool_calls:
-                if not isinstance(raw_tc, dict):
+                if not _is_valid_raw_tool_call(raw_tc):
                     continue
 
-                function = raw_tc.get("function")
+                function = raw_tc["function"]
                 name = raw_tc.get("name")
-                if not name and isinstance(function, dict):
+                if not _valid_tool_name(name):
                     name = function.get("name")
 
                 args = raw_tc.get("args", {})
-                if not args and isinstance(function, dict):
+                if not args:
                     parsed_args = _parse_json_object(function.get("arguments"))
                     args = parsed_args if parsed_args is not None else {}
 
@@ -280,9 +325,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                     normalized_call["invalid_tool_name"] = True
                 normalized.append(normalized_call)
 
-        for invalid_tc in getattr(msg, "invalid_tool_calls", None) or []:
-            if not isinstance(invalid_tc, dict):
-                continue
+        for invalid_tc in invalid_tool_calls:
             original_name = invalid_tc.get("name")
             normalized_call = {
                 "id": invalid_tc.get("id"),
@@ -325,6 +368,60 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         return "[Tool call was interrupted and did not return a result.]"
 
     @staticmethod
+    def _strip_malformed_tool_calls(messages: list) -> list:
+        """Remove malformed tool-call entries and containers before pairing.
+
+        Filtering corrupted entries before ID recovery and pairing guarantees
+        they never receive synthetic ToolMessages and any persisted ToolMessage
+        pointing at their IDs is dropped as an orphan.
+        """
+        rewritten: dict[int, object] = {}
+        for index, msg in enumerate(messages):
+            if getattr(msg, "type", None) != "ai":
+                continue
+
+            update: dict[str, Any] = {}
+
+            tool_calls = getattr(msg, "tool_calls", None)
+            if tool_calls is not None and not isinstance(tool_calls, list):
+                update["tool_calls"] = []
+            elif isinstance(tool_calls, list):
+                kept_tool_calls = [tc for tc in tool_calls if _is_valid_structured_tool_call(tc)]
+                if len(kept_tool_calls) != len(tool_calls):
+                    update["tool_calls"] = kept_tool_calls
+
+            invalid_tool_calls = getattr(msg, "invalid_tool_calls", None)
+            if invalid_tool_calls is not None and not isinstance(invalid_tool_calls, list):
+                update["invalid_tool_calls"] = []
+            elif isinstance(invalid_tool_calls, list):
+                kept_invalid = [tc for tc in invalid_tool_calls if _is_valid_invalid_tool_call(tc)]
+                if len(kept_invalid) != len(invalid_tool_calls):
+                    update["invalid_tool_calls"] = kept_invalid
+
+            additional_kwargs = getattr(msg, "additional_kwargs", None)
+            if isinstance(additional_kwargs, dict) and "tool_calls" in additional_kwargs:
+                raw_tool_calls = additional_kwargs["tool_calls"]
+                if not isinstance(raw_tool_calls, list):
+                    cleaned_kwargs = dict(additional_kwargs)
+                    cleaned_kwargs.pop("tool_calls", None)
+                    update["additional_kwargs"] = cleaned_kwargs
+                else:
+                    kept_raw = [tc for tc in raw_tool_calls if _is_valid_raw_tool_call(tc)]
+                    if not kept_raw:
+                        cleaned_kwargs = dict(additional_kwargs)
+                        cleaned_kwargs.pop("tool_calls", None)
+                        update["additional_kwargs"] = cleaned_kwargs
+                    elif len(kept_raw) != len(raw_tool_calls):
+                        update["additional_kwargs"] = {**additional_kwargs, "tool_calls": kept_raw}
+
+            if update:
+                rewritten[index] = msg.model_copy(update=update)
+
+        if not rewritten:
+            return messages
+        return [rewritten.get(index, msg) for index, msg in enumerate(messages)]
+
+    @staticmethod
     def _sanitize_ai_message_tool_calls(msg):
         """Return an AIMessage with model-bound tool calls safe to serialize."""
         if getattr(msg, "type", None) != "ai":
@@ -334,18 +431,23 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         update: dict = {}
 
         tool_calls = getattr(msg, "tool_calls", None)
-        if tool_calls:
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            update["tool_calls"] = []
+            changed = True
+        elif isinstance(tool_calls, list) and tool_calls:
             structured_changed = False
             sanitized_tool_calls = []
             for tool_call in tool_calls:
-                if not isinstance(tool_call, dict):
-                    sanitized_tool_calls.append(tool_call)
+                if not _is_valid_structured_tool_call(tool_call):
+                    structured_changed = True
                     continue
-                name = tool_call.get("name")
                 sanitized = dict(tool_call)
-                normalized_name = _normalize_tool_name(name)
+                normalized_name = _normalize_tool_name(sanitized.get("name"))
                 if sanitized.get("name") != normalized_name:
                     sanitized["name"] = normalized_name
+                    structured_changed = True
+                if not _is_json_serializable_dict(sanitized.get("args")):
+                    sanitized["args"] = {}
                     structured_changed = True
                 sanitized_tool_calls.append(sanitized)
             if structured_changed:
@@ -353,12 +455,15 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 changed = True
 
         invalid_tool_calls = getattr(msg, "invalid_tool_calls", None)
-        if invalid_tool_calls:
+        if invalid_tool_calls is not None and not isinstance(invalid_tool_calls, list):
+            update["invalid_tool_calls"] = []
+            changed = True
+        elif isinstance(invalid_tool_calls, list) and invalid_tool_calls:
             invalid_changed = False
             sanitized_invalid_tool_calls = []
             for invalid_tool_call in invalid_tool_calls:
-                if not isinstance(invalid_tool_call, dict):
-                    sanitized_invalid_tool_calls.append(invalid_tool_call)
+                if not _is_valid_invalid_tool_call(invalid_tool_call):
+                    invalid_changed = True
                     continue
                 sanitized = dict(invalid_tool_call)
                 normalized_name = _normalize_tool_name(sanitized.get("name"))
@@ -375,18 +480,25 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 changed = True
 
         additional_kwargs = dict(getattr(msg, "additional_kwargs", {}) or {})
-        raw_tool_calls = additional_kwargs.get("tool_calls")
-        if isinstance(raw_tool_calls, list):
-            raw_changed = False
-            sanitized_raw_tool_calls = []
-            for raw_tool_call in raw_tool_calls:
-                if not isinstance(raw_tool_call, dict):
-                    sanitized_raw_tool_calls.append(raw_tool_call)
-                    continue
+        if "tool_calls" in additional_kwargs:
+            raw_tool_calls = additional_kwargs["tool_calls"]
+            if not isinstance(raw_tool_calls, list):
+                additional_kwargs.pop("tool_calls", None)
+                update["additional_kwargs"] = additional_kwargs
+                changed = True
+            else:
+                raw_changed = False
+                sanitized_raw_tool_calls = []
+                for raw_tool_call in raw_tool_calls:
+                    if not _is_valid_raw_tool_call(raw_tool_call):
+                        raw_changed = True
+                        continue
 
-                sanitized_raw = dict(raw_tool_call)
-                function = sanitized_raw.get("function")
-                if isinstance(function, dict):
+                    sanitized_raw = dict(raw_tool_call)
+                    if "type" not in sanitized_raw:
+                        sanitized_raw["type"] = "function"
+                        raw_changed = True
+                    function = sanitized_raw["function"]
                     sanitized_function = dict(function)
                     normalized_name = _normalize_tool_name(sanitized_function.get("name"))
                     normalized_arguments = _normalize_tool_arguments(sanitized_function.get("arguments"))
@@ -398,17 +510,16 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                         raw_changed = True
                     if sanitized_function != function:
                         sanitized_raw["function"] = sanitized_function
-                else:
-                    normalized_name = _normalize_tool_name(sanitized_raw.get("name"))
-                    if sanitized_raw.get("name") != normalized_name:
-                        sanitized_raw["name"] = normalized_name
-                        raw_changed = True
-                sanitized_raw_tool_calls.append(sanitized_raw)
+                    sanitized_raw_tool_calls.append(sanitized_raw)
 
-            if raw_changed:
-                additional_kwargs["tool_calls"] = sanitized_raw_tool_calls
-                update["additional_kwargs"] = additional_kwargs
-                changed = True
+                if not sanitized_raw_tool_calls:
+                    additional_kwargs.pop("tool_calls", None)
+                    update["additional_kwargs"] = additional_kwargs
+                    changed = True
+                elif raw_changed:
+                    additional_kwargs["tool_calls"] = sanitized_raw_tool_calls
+                    update["additional_kwargs"] = additional_kwargs
+                    changed = True
 
         if not changed:
             return msg
@@ -431,19 +542,19 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         # turn that issued it: a result never answers a call from an earlier turn, so
         # an earlier dangling call must not consume a later turn's result.
         open_calls: list[dict] = []
-        # Whether this turn's results line up 1:1 with its malformed calls, which is what
-        # lets position break a tie between otherwise indistinguishable siblings.
-        positional = False
+        slots: Counter[str] | None = None
 
         for index, msg in enumerate(messages):
             if getattr(msg, "type", None) == "ai":
                 update: dict = {}
                 assigned: list[dict] = []
-                structured = getattr(msg, "tool_calls", None) or []
+                raw_structured = getattr(msg, "tool_calls", None)
+                structured = raw_structured if isinstance(raw_structured, list) else []
                 additional_kwargs = getattr(msg, "additional_kwargs", None) or {}
-                raw_tool_calls = additional_kwargs.get("tool_calls")
+                raw_tool_calls = additional_kwargs.get("tool_calls") if isinstance(additional_kwargs, dict) else None
 
-                invalid = getattr(msg, "invalid_tool_calls", None) or []
+                raw_invalid = getattr(msg, "invalid_tool_calls", None)
+                invalid = raw_invalid if isinstance(raw_invalid, list) else []
                 sources: list[tuple[str, list, str]] = [
                     ("call", structured, "tool_calls"),
                     ("invalid", invalid, "invalid_tool_calls"),
@@ -464,7 +575,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                     update[field] = {**additional_kwargs, "tool_calls": relabeled} if field == "additional_kwargs" else relabeled
 
                 open_calls = assigned
-                positional = _turn_malformed_result_count(messages, index) == len(assigned)
+                slots = _unnamed_result_slots(messages, index, assigned) if assigned else None
                 if update:
                     rewritten[index] = msg.model_copy(update=update)
                 continue
@@ -472,9 +583,9 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             # Re-point an already-paired result at its call's new id so the pairing
             # below keeps it instead of dropping it as an orphan. Results carrying a
             # producer sentinel are still unpaired — the sentinel is not the call's id.
-            if not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
+            if not open_calls or not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
                 continue
-            synthetic = _claim_synthetic_id(open_calls, msg, positional)
+            synthetic = _claim_synthetic_id(open_calls, msg, slots)
             if synthetic is not None:
                 rewritten[index] = msg.model_copy(update={"tool_call_id": synthetic})
 
@@ -596,7 +707,8 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         This normalizes model-bound causal order before provider serialization while
         preserving already-valid transcripts unchanged.
         """
-        normalized = self._normalize_tool_call_ids(messages)
+        cleaned = self._strip_malformed_tool_calls(messages)
+        normalized = self._normalize_tool_call_ids(cleaned)
         results_by_call, paired_results = self._pair_tool_results(normalized)
 
         patched: list = []
@@ -650,7 +762,37 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 drop_count,
                 patch_count,
             )
+        # Unchanged messages retain their identity. A copy, move, insertion or
+        # deletion ends the reusable prefix. Every later response chains back
+        # through the old history, even if its own message was unchanged.
+        replay = False
+        for index, message in enumerate(patched):
+            replay = replay or index >= len(messages) or message is not messages[index]
+            patched[index] = sanitize_response_metadata(message, clear_chain_id=replay)
         return patched
+
+    @override
+    def after_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        """Surface invalid calls when the graph has no executable call to route."""
+        messages = state.get("messages")
+        last = messages[-1] if messages else None
+        if not isinstance(last, AIMessage) or last.tool_calls or not last.invalid_tool_calls or has_visible_content(last):
+            return None
+
+        # Keep the invalid calls for the next request's synthetic ToolMessages.
+        metadata = {
+            **last.additional_kwargs,
+            **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dangling_tool_call"),
+            "deerflow_error_fallback": True,
+            "error_reason": "invalid_tool_call",
+            "error_detail": _INVALID_CALL_ERROR,
+        }
+        fallback = last.model_copy(update={"content": append_visible_text(last, _INVALID_CALL_ERROR), "additional_kwargs": metadata})
+        return {"messages": [fallback]}
+
+    @override
+    async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        return self.after_model(state, runtime)
 
     @override
     def wrap_model_call(

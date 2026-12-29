@@ -1788,6 +1788,93 @@ def test_restricted_list_running_excludes_sidecars_for_overlapping_custom_prefix
     assert fabricated_proxy_name not in {name for batch in inspected_batches for name in batch}
 
 
+def test_restricted_list_running_raises_when_policy_probe_fails(monkeypatch):
+    """A failed network-policy probe must fail enumeration, not omit the sandbox."""
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = "allowlist"
+    backend._container_prefix = "deer-flow"
+    sandbox_id = "live"
+    sandbox_name = "deer-flow-live"
+    proxy_name, _ = backend._resource_names(sandbox_id)
+
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=f"{sandbox_name}\n", stderr="", returncode=0),
+    )
+
+    def fake_batch_inspect(names, **_kwargs):
+        return {
+            sandbox_name: _ContainerInspection(
+                1.0,
+                None,
+                {
+                    "deerflow.role": "sandbox",
+                    "deerflow.sandbox_id": sandbox_id,
+                    "deerflow.network_mode": "allowlist",
+                },
+                "sandbox:latest",
+                frozenset(),
+            ),
+            proxy_name: _ContainerInspection(
+                1.0,
+                18080,
+                {"deerflow.role": "network-proxy", "deerflow.sandbox_id": sandbox_id},
+                "proxy:latest",
+                frozenset(),
+                "test-relay-token-that-is-at-least-32-bytes",
+            ),
+        }
+
+    monkeypatch.setattr(backend, "_batch_inspect", fake_batch_inspect)
+
+    def fail(current_sandbox_id, **_kwargs):
+        raise RuntimeError("network inspect failed")
+
+    monkeypatch.setattr(backend, "_restricted_resources_status", fail)
+
+    with pytest.raises(RuntimeError, match="network policy"):
+        backend.list_running()
+
+
+def test_restricted_list_running_raises_when_proxy_inspect_fails(monkeypatch):
+    """The second (proxy) inspect batch is part of enumeration; its failure raises."""
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = "allowlist"
+    backend._container_prefix = "deer-flow"
+    sandbox_id = "live"
+    sandbox_name = "deer-flow-live"
+
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=f"{sandbox_name}\n", stderr="", returncode=0),
+    )
+
+    calls = {"count": 0}
+
+    def fake_batch_inspect(names, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {
+                sandbox_name: _ContainerInspection(
+                    1.0,
+                    None,
+                    {
+                        "deerflow.role": "sandbox",
+                        "deerflow.sandbox_id": sandbox_id,
+                        "deerflow.network_mode": "allowlist",
+                    },
+                    "sandbox:latest",
+                    frozenset(),
+                )
+            }
+        raise RuntimeError("proxy inspect failed")
+
+    monkeypatch.setattr(backend, "_batch_inspect", fake_batch_inspect)
+
+    with pytest.raises(RuntimeError, match="proxy"):
+        backend.list_running()
+
+
 def test_restricted_destroy_stops_pair_and_removes_both_networks(monkeypatch):
     backend = _backend_for_inspect_tests()
     backend._network_mode = "isolated"
@@ -3043,7 +3130,15 @@ def test_restricted_partial_destroy_keeps_a_retryable_main_and_releases_port_onc
     assert released == [port]
 
 
-def test_apple_list_does_not_mark_unsupported_runtime_metadata_for_replacement(monkeypatch):
+def test_apple_list_raises_for_unsupported_runtime_metadata(monkeypatch):
+    """Unclassifiable Apple metadata fails enumeration instead of reading as empty.
+
+    The entry carries no Docker-compatible ``Name``, so the batch cannot map it
+    back to the requested resource. Returning ``[]`` would let reconciliation
+    read that failure as "no sandboxes exist", so the enumeration raises. The
+    safety property is preserved: an unclassifiable entry is never reported with
+    ``requires_replacement`` and therefore can never be destroyed.
+    """
     backend = _backend_for_inspect_tests()
     backend._runtime = "container"
     entry = {"configuration": {"id": "sandbox-existing"}, "status": "running"}
@@ -3052,7 +3147,8 @@ def test_apple_list_does_not_mark_unsupported_runtime_metadata_for_replacement(m
         return SimpleNamespace(stdout="sandbox-existing\n" if "ps" in cmd else json.dumps([entry]), stderr="", returncode=0)
 
     monkeypatch.setattr("subprocess.run", runtime)
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
     assert backend.inspect_runtime("existing") is not None
 
 

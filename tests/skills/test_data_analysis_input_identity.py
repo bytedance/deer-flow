@@ -64,16 +64,10 @@ def test_cache_reopen_keeps_all_duplicate_inputs(analysis, tmp_path):
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(tmp_path / "cache")
 
-    def load_csv(con, paths):
-        table_map = {}
-        for file in paths:
-            analysis["_load_csv"](con, file, table_map)
-        return table_map
-
     # Exercise the production generation manifest and read-only reopening.
-    scope["load_files"] = load_csv
     for _ in range(2):
-        with analysis["open_analysis_cache"](files) as (con, restored):
+        with analysis["open_analysis_cache"](files) as (con, restored, complete):
+            assert complete
             assert restored == {"report": "report", "report_1": "report_1"}
             output = analysis["action_query"](
                 con,
@@ -111,11 +105,16 @@ def test_cache_identity_preserves_file_boundaries(analysis, tmp_path):
 
 
 def test_relocating_the_same_named_inputs_reuses_cache(analysis, tmp_path):
-    first = csv_file(tmp_path / "first", "report.csv", 1)
-    relocated = csv_file(tmp_path / "other", "report.csv", 1)
-    assert analysis["compute_files_hash"]([first]) == analysis["compute_files_hash"](
-        [relocated]
-    )
+    first = tmp_path / "year=2025" / "sales.csv"
+    first.parent.mkdir()
+    first.write_bytes(b"id,year\n1,2020\n2,2021\n")
+    relocated = tmp_path / first.name
+    relocated.write_bytes(first.read_bytes())
+    key = analysis["compute_files_hash"]([str(first)])
+    # The pre-#9215 loader cached two 2025 rows under this key for these bytes.
+    legacy_key = "c7c61b7761d92a6173ad13c644ade10132e26384be48da6769d9e56604d6c279"
+    assert key != legacy_key
+    assert key == analysis["compute_files_hash"]([str(relocated)])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX surrogateescaped filenames")
@@ -297,7 +296,8 @@ def test_csv_import_reads_only_the_named_file(analysis, tmp_path, requested, nei
     csv_file(selected.parent, selected.name, 20)
     csv_file(other.parent, other.name, 900)
     with duckdb.connect() as con:
-        tables = analysis["load_files"](con, [str(selected)])
+        tables, complete = analysis["load_files"](con, [str(selected)])
+        assert complete
         table = tables[selected.stem]
         assert con.execute(f'SELECT value FROM "{table}"').fetchall() == [(20,)]
 
@@ -321,6 +321,35 @@ def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):
         assert "  mean    : 15.0000" in summary
         assert "  unique  : 2" in summary
         assert "    Alice: 2 (66.7%)" in summary
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_inspect_keeps_multiline_names_on_one_line(analysis, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.delattr(duckdb.DuckDBPyConnection, "fetchdf")
+
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE sales AS SELECT 'a\r\nb' AS "order\nnote" """)
+        lines = analysis["action_inspect"](con, {"Q1\rsales": "sales"}).splitlines()
+
+    assert r'Table: Q1\rsales (SQL name: "sales")' in lines
+    assert r"  order\nnote: 1 / 1" in lines
+    assert any(line.startswith(r"order\nnote") and "VARCHAR" in line for line in lines)
+    sample = lines.index("Sample data (first 5 rows):")
+    assert lines[sample + 1].strip() == r"order\nnote"
+    assert lines[sample + 2].strip() == r"a\r\nb"
+
+
+def test_summary_keeps_multiline_names_and_values_on_one_line(analysis):
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE sales AS SELECT 'a\r\nb' AS "order\nnote" """)
+        summary = analysis["action_summary"](con, "Q1\rsales", {"Q1\rsales": "sales"})
+
+    lines = summary.splitlines()
+    assert r"Statistical Summary: Q1\rsales" in lines
+    assert r"--- order\nnote (VARCHAR) ---" in lines
+    assert r"  top     : a\r\nb" in lines
+    assert r"    a\r\nb: 1 (100.0%)" in lines
 
 
 def test_excel_paths_and_sheet_names_are_bound_as_values(analysis, tmp_path):

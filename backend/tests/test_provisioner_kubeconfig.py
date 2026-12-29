@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 import urllib3
@@ -363,32 +364,58 @@ def test_init_k8s_client_uses_file_kubeconfig(tmp_path, monkeypatch, provisioner
     assert result == "core-v1"
 
 
-def test_init_k8s_client_falls_back_to_incluster_when_missing(tmp_path, monkeypatch, provisioner_module):
-    """When kubeconfig file is missing, in-cluster config should be attempted."""
-    missing_path = tmp_path / "missing-config"
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("explicit", "has_token", "mount_at", "expected_wait"),
+    [
+        pytest.param(False, True, None, 0, id="in-cluster"),
+        pytest.param(False, True, 0, 0, id="existing-file"),
+        pytest.param(True, True, 4, 4, id="explicit-delayed-mount"),
+        pytest.param(False, False, 4, 4, id="missing-token"),
+        pytest.param(True, True, None, 30, id="explicit-timeout-fallback"),
+    ],
+)
+async def test_startup_kubeconfig_priority(tmp_path, monkeypatch, provisioner_module, explicit, has_token, mount_at, expected_wait):
+    from kubernetes.config import incluster_config
 
-    calls: dict[str, int] = {"incluster": 0}
+    config = tmp_path / "config"
+    provisioner_module.KUBECONFIG_PATH = str(config)
+    if explicit:
+        monkeypatch.setenv("KUBECONFIG_PATH", str(config))
+    else:
+        monkeypatch.delenv("KUBECONFIG_PATH", raising=False)
 
-    def fake_load_incluster_config():
-        calls["incluster"] += 1
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT", "443")
+    token = tmp_path / "token"
+    if has_token:
+        token.write_text("test-token")
+    ca = tmp_path / "ca.crt"
+    ca.write_text("test-ca")
+    monkeypatch.setattr(incluster_config, "SERVICE_TOKEN_FILENAME", str(token))
+    monkeypatch.setattr(incluster_config, "SERVICE_CERT_FILENAME", str(ca))
 
-    monkeypatch.setattr(
-        provisioner_module.k8s_config,
-        "load_incluster_config",
-        fake_load_incluster_config,
-    )
-    monkeypatch.setattr(
-        provisioner_module.k8s_client,
-        "CoreV1Api",
-        lambda *args, **kwargs: "core-v1",
-    )
+    elapsed = 0
 
-    provisioner_module.KUBECONFIG_PATH = str(missing_path)
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if elapsed == mount_at:
+            _write_token_kubeconfig(config)
 
-    result = provisioner_module._init_k8s_client()
-
-    assert calls["incluster"] == 1
-    assert result == "core-v1"
+    advance(0)
+    monkeypatch.setattr(provisioner_module, "time", SimpleNamespace(time=lambda: elapsed, sleep=advance))
+    monkeypatch.setattr(provisioner_module, "_ensure_namespace", lambda: None)
+    monkeypatch.setattr(provisioner_module, "_sweep_orphaned_pods", lambda **kwargs: None)
+    configuration = provisioner_module.k8s_client.Configuration
+    original_default = configuration._default
+    try:
+        async with provisioner_module.lifespan(provisioner_module.app):
+            assert elapsed == expected_wait
+            expected_host = "https://10.0.0.1:443" if mount_at is None else "https://127.0.0.1:26443"
+            assert provisioner_module.core_v1.api_client.configuration.host == expected_host
+    finally:
+        configuration.set_default(original_default)
 
 
 def test_k8s_api_server_keeps_verification_and_matches_certificate_name(tmp_path, monkeypatch, provisioner_module):
