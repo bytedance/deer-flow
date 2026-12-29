@@ -168,6 +168,24 @@ Run `make config-upgrade` to merge new fields into your config.
 
 ## Configuration Sections
 
+### Follow-up suggestions
+
+```yaml
+suggestions:
+  enabled: true
+```
+
+After a successful reply, the web client can request one editable next
+message for the empty composer. It sends the six most recent nonempty,
+visible user and assistant messages to the selected chat model. The
+request excludes the unsent draft. The composer keeps its usual
+placeholder when there is no clear next step.
+
+Set `suggestions.enabled` to `false` to turn off suggestions and reload open
+chat pages. Existing `max_suggestions` settings and request counts (`n`) are
+ignored. The suggestions endpoint still returns an array with zero or one
+entry. The configuration endpoint returns only `enabled`.
+
 ### Extensions
 
 MCP servers and skill enabled states live in `extensions_config.json`, separate
@@ -188,13 +206,40 @@ the Gateway logs one warning per such revision.
 
 ### Recursion Limits
 
-Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
-budget when the request does not include an explicit value. It defaults to
-`100`; raise it for deployments whose normal tasks need longer agent loops.
-Valid request values take precedence, while invalid values fall back to the
-configured default. `max_recursion_limit` (default `1000`) caps both sources to
-limit runaway LLM cost. Both settings are read per run, so changes apply to the
-next request without a Gateway restart.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles every middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs use `lead_agent.max_turns` (default `50`; one turn is one model
+call plus the tools it runs). The runtime converts it into super-steps from the
+middleware chain the run actually assembled, so built-in, config-declared and
+extension middlewares are counted. It also enforces the turn budget at the model
+boundary: a looping model stops before starting a model call beyond
+`max_turns`, while a final response still runs its exit hooks. The budget
+belongs to the run: a Goal continuation is a separate graph invocation on the
+same run and spends the same budget, and a new run starts from a fresh one. Set
+`lead_agent.max_turns: null` to disable the turn budget.
+
+Precedence:
+
+1. A valid positive `recursion_limit` in the run request is a raw super-step
+   override and takes precedence. The Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`. It is operator-owned configuration and is not clamped
+   by `max_recursion_limit`; a resolved value above the ceiling logs a warning
+   and is honored.
+3. When `lead_agent.max_turns` is `null` (or the graph is not a Lead Agent
+   graph), the top-level `recursion_limit` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+All fields are read per run, so changes apply to the next request without a
+Gateway restart. Unmigrated configs that customize `recursion_limit` or
+`max_recursion_limit` and omit `lead_agent.max_turns` load with the turn budget
+disabled (`max_turns: null`), matching the v72 upgrade migration, so their raw
+limits keep governing until the operator sets `lead_agent.max_turns` explicitly.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it
@@ -205,7 +250,19 @@ These settings also apply to IM channel runs. A `recursion_limit` in an IM
 channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
-Embedded `DeerFlowClient` runs retain their own defaults and per-call options.
+Scheduled-task launches use `scheduler.recursion_limit` (default `1000`) as a
+raw super-step override. Embedded `DeerFlowClient` runs retain their own
+defaults and per-call options.
+
+**Upgrade note (behavior change):** every run that sends no explicit
+`recursion_limit` now gets the `lead_agent.max_turns` budget (default 50 turns).
+The Web UI used to send a hard-coded `1000` super-steps (about 55–60 turns). IM
+channels without a channel default and API callers that omitted the field used to get
+the top-level `recursion_limit` (default `100`, about 6 turns); they now also run up
+to 50 turns. To keep a raw budget for them, set `lead_agent.max_turns: null`.
+Runs launched from inside a run (`start_background_task`, batch continuations) resolve
+their own budget the same way, and inherit `recursion_limit` only when the parent run
+carried an explicit request value.
 
 ### Models
 
@@ -270,6 +327,8 @@ models:
     use_responses_api: true
     output_version: responses/v1
 ```
+
+DeerFlow sends function tools with `strict: false` on this endpoint unless a tool sets `strict` itself, which is what `/v1/chat/completions` assumes. The Responses API would otherwise apply strict mode, in which a model can write a tool call's arguments without end.
 
 For OpenAI-compatible gateways (for example Novita or OpenRouter), keep using `langchain_openai:ChatOpenAI` and set `base_url`:
 
@@ -921,7 +980,7 @@ Notes:
 - A manual trigger remains explicit even while the recurring schedule is paused: it may wait in the durable queue and run later, while the task itself stays paused. Transitioning an enabled task to paused still cancels its waiting occurrence atomically.
 - Queue admission, PATCH/resume, pause, and delete serialize on the parent task row. Per-thread FIFO spans all active states, so an older `launching` or `running` occurrence blocks a newer queued occurrence on the same reused thread as well as an older `queued` occurrence.
 - Multi-instance reconciliation uses the run ownership lease: a live peer run is preserved, an expired lease is atomically taken over before its scheduled row is interrupted, and a stale Pod cannot overwrite a newer Pod's parent-task bookkeeping.
-- `recursion_limit` is the LangGraph super-step cap for scheduler-launched runs (default 1000, matching the web UI's interactive budget). Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
+- `recursion_limit` is the raw LangGraph super-step cap for scheduler-launched runs (default 1000). It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
 - Poller fields (`enabled`, `multi_instance`, `poll_interval_seconds`, `lease_seconds`, `max_concurrent_runs`, `max_concurrent_runs_per_user`, `queue_timeout_seconds`, `min_once_delay_seconds`) are restart-required; edits need a Gateway restart.
 - **Upgrade note (behavior change):** one owner now runs at most 2 scheduled runs at a time by default (before, up to `max_concurrent_runs`). Set `scheduler.max_concurrent_runs_per_user: 0` to restore the old behavior; the drain stays fair to owners either way.
 - **Upgrade note:** before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either run the scheduler on exactly one Gateway worker or enable `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The startup gate now rejects the unsafe combination instead of allowing it to start silently.
@@ -935,7 +994,7 @@ Notes:
 - Manual trigger uses the same scheduled-task resource and run lifecycle.
 - Scheduled task definitions and task-run history are persisted in the application database.
 - With `channel_connections.enabled: true`, the scheduler sends IM notices ("scheduled task updates") to the task owner's connected identities. A delivery worker (same poll cadence as the scheduler) pushes them.
-  - **Which apps:** only providers whose channel implements proactive push get notices; today those are WeCom, Feishu/Lark, WeChat and QQ (`proactive_notifications` in `app/channels/capabilities.py`, also returned by `GET /api/channels/providers`). Other providers get no outbox rows, and unsupported queued rows end as `failed` without retries.
+  - **Which apps:** only providers whose channel implements proactive push get notices; today those are WeCom, Feishu/Lark, WeChat, QQ and opt-in DingTalk private chat (`proactive_notifications` in `app/channels/capabilities.py`, also returned by `GET /api/channels/providers`). Other providers get no outbox rows, and unsupported queued rows end as `failed` without retries.
   - **Optional group:** each task may select one additional owner-bound Feishu, QQ or WeCom group through the task form or `notification_group_connection_id` in REST. No group is selected automatically; personal delivery is retained. QQ/WeCom bindings take an owner-chosen group name; Feishu can read names with `im:chat:read`. A new private binding never authorizes an unbound group. [Group setup and delivery](IM_CHANNEL_CONNECTIONS.md#group-notifications).
   - **Events:** `run_completed`, `run_failed`, `run_unmet` (goal missed), `task_paused` (automatic pause after three missed goals), `task_stopped` (paused by the agent because its stop condition was met) and `task_finished` (all `max_runs` done or `end_at` reached).
   - **One message per occurrence:** when one occurrence produces several events, only the first of `task_stopped` > `task_paused` > `task_finished` > `run_failed` > `run_unmet` > `run_completed` is sent, and that message still says how the last run went ("The last run failed." / "didn't meet the goal"). A one-time task sends only its run's outcome, never a separate `task_finished`.
@@ -1111,6 +1170,23 @@ power loss there.
 - The skill publication journal always uses `full`.
 - Other SQLite files keep their own settings: the DeerMem search index, the task history archive and the sandbox network policy database.
 - Restart the Gateway after a change. Until then, its connections can use different levels.
+
+### SQLite schema migrations
+
+Gateway startup and `alembic upgrade head` can check an up-to-date database
+while another connection holds the write lock. An upgrade or downgrade to the
+current revision also stays read-only when you use its full ID or a unique
+prefix. Alembic takes the write lock before resolving relative steps such as
+`downgrade -1`.
+
+`alembic current` can read the version alongside a writer. `alembic ensure_version`
+only requests the write lock if the version table is missing.
+
+When the schema needs to change, Alembic acquires the write lock and checks
+the version table again so it sees any migration that finished while it waited.
+It commits all revisions in the command together. Other writers must wait until
+it commits or rolls back. `alembic stamp` also takes the write lock, even when
+stamping the current revision.
 
 ### Agent Storage
 
@@ -1728,6 +1804,10 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 - `str_replace` - String replacement in files
 - `bash` - Execute bash commands
 
+In the local sandbox, a UTF-8 encoding error during `str_replace` or a
+`write_file` overwrite leaves the original file intact. Windows writes in
+place, so a disk failure during the write can still leave a partial file.
+
 #### Delegated Fetch Backend Isolation
 
 Browserless, Crawl4AI, Firecrawl, and fastCRW perform navigation, redirects,
@@ -1863,6 +1943,8 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
+> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
+
 **Local Workspace** (provides workspace file tools):
 ```yaml
 sandbox:
@@ -1929,7 +2011,54 @@ time, so parallel tool calls can wait for a slow runtime health check.
 Recovery verifies the runtime's identity and retires a confirmed failure under
 the ownership lease before acquiring a replacement.
 
-Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
+For remote AIO, a cold acquire that misses the active and warm pools verifies
+an existing Pod before the first tool call. It checks the Pod UID, Service
+binding and readiness, probes `GET /v1/sandbox`, then takes the ownership lease
+before rechecking that the same ready Pod still serves that URL. This blocks
+the previous Gateway's idle reaper during the final check. If verification
+fails or the lease lapses or changes hands, the Gateway discards the client
+and defers acquisition. A missing Service permits creation only after the provisioner
+confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
+reclaim or startup orphan adoption, which retain their existing liveness policy.
+
+During a handoff, the previous Gateway keeps the remote connection open for
+existing executions and SDK operations. Once it observes ownership loss, it
+stops lending that client to new callers. Acquisitions defer until existing
+work drains, then verify the Pod and endpoint through cold discovery. This
+also applies if the previous Gateway reclaims a lapsed lease after a failed
+handoff.
+
+Cold replacement rechecks the Pod's failure or policy mismatch under the
+teardown lease. The Gateway checks ownership immediately before recording
+the Pod UID in shared quarantine and again before sending DELETE.
+Enabled shell and Bash capacity checks require positive
+integer limits. Missing or invalid limits defer acquisition. Resuming a
+quarantined Pod deletion requires a record for its exact UID and follows
+the same cross-Gateway recovery grace as a new replacement. If the Service
+has already disappeared, periodic Service listings preserve that grace
+while the UID remains quarantined and unowned. A record for an older UID
+does not prevent adoption of a verified successor.
+
+Upgrade the [provisioner](../../docker/provisioner/README.md) before the Gateway.
+Single-sandbox status and list requests are read-only. Service binding proof
+comes from the UID returned during Pod creation. Status reads and idempotent
+creates preserve existing Service annotations. A missing or stale binding
+requires operator-coordinated draining and replacement of the affected Pod and
+Service, respecting active users and ownership leases. Repeated reads leave
+that proof unchanged. Cold discovery requires no additional RBAC permissions.
+
+Missing cold-adoption fields report the required provisioner-first upgrade;
+an unverified binding identifies the missing creation proof and controlled replacement;
+a false readiness value reports the Pod's readiness wait. Missing evidence
+still defers cold adoption when automatic restart is disabled. Retrying never
+turns an uncertain observation into permission to create or delete a Pod.
+
+The schema check precedes phase-specific deferrals, so older provisioners also
+report the upgrade hint for Pending or Terminating Pods. Debug logs for the
+check after probing identify changes to presence, generation, URL, broker mode
+or replacement state using field names only, with snapshot values omitted.
+
+Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing
 client still go through recovery. Restart the Gateway to apply this setting.
 A command that was already submitted is never replayed automatically.
@@ -1968,9 +2097,10 @@ Use the matching provisioner image for crash-loop detection and generation-fence
 recovery. An indeterminate health result alone permits cached reuse. A Pending
 or Terminating Pod, or a Pod without a ready Service, defers reuse. Recovery
 deletes the verified Pod UID and removes a Service only when it is bound to
-that UID. An unbound Service can be reused by the replacement Pod. If the Pod
-delete fails after Service removal, the next acquire uses Pod presence to
-resume the recorded teardown.
+that UID. Recovery preserves an unbound Service. Retaining missing or stale
+creation proof can defer later cold adoption until operator-coordinated
+replacement. If the Pod delete fails after Service removal, the next acquire
+uses Pod presence to resume the recorded teardown.
 
 ```yaml
 sandbox:
@@ -2934,6 +3064,11 @@ An embedded `DeerFlowClient` uses the `acp_agents` settings it loaded at
 construction for both the `invoke_acp_agent` tool and its system prompt.
 After changing these settings, create a new client to pick up the new agent
 list. Calling `reset_agent()` rebuilds the graph with the same client settings.
+
+When calling `invoke_acp_agent` outside a LangGraph graph, pass a valid
+`configurable.thread_id` to use the current user's thread workspace. Without
+a thread ID, the process and its ACP session use the shared
+`{base_dir}/acp-workspace/` directory.
 
 MiniMax Code is a native ACP agent, so it does not need an adapter. For local
 Gateway runs, install it with `npm install --global @minimax-ai/code`, run

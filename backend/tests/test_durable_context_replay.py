@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from deerflow.agents.middlewares.delegation_ledger import render_delegation_sections
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from deerflow.agents.middlewares.model_response import last_ai_message
@@ -40,6 +41,29 @@ class RecordingModel(FakeToolCallingModel):
 
 def _request_view(messages):
     return [(message.type, message.content) for message in messages]
+
+
+@pytest.mark.parametrize("count", [1, 10], ids=["excerpt-cap", "shared-budget"])
+def test_compacted_task_redacts_email_before_excerpt_cut(count):
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    entries = [{"id": f"call-{i}", "description": "research", "subagent_type": "general-purpose", "status": "completed", "result_ref": f"result-{i}", "result_brief": "x" * 500} for i in range(count)]
+    # Measure the newest task's share without coupling the test to ledger wording.
+    probe = render_delegation_sections(entries, active_result_refs=set())["delegation_excerpts"]
+    cut = len(probe.splitlines()[1].split(" -> ")[1].removesuffix("..."))
+    assert cut == 400 if count == 1 else 140 < cut < 400
+    email = "alex.smith@example.com"
+    prefix = "x" * (cut - len("alex.smith@example") - 1) + " "
+    brief = prefix + email + " trailing evidence"
+    entries[-1]["result_brief"] = brief
+
+    model = RecordingModel(responses=[AIMessage(content="ok")])
+    agent = create_agent(model=model, tools=[], middleware=[PiiRedactionMiddleware(policy), DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState)
+    result = agent.invoke({"messages": [HumanMessage(content="continue")], "summary_text": "earlier work", "delegations": entries})
+
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    assert "alex.smith" not in visible
+    assert redact_text(brief, policy)[:cut] + "..." in visible
+    assert result["delegations"][-1]["result_brief"] == brief
 
 
 @pytest.mark.parametrize("async_call", [False, True], ids=["sync", "async"])

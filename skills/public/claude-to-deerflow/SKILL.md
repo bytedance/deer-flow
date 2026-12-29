@@ -26,6 +26,7 @@ All URLs are configurable via environment variables. **Read these env vars befor
 | `DEERFLOW_URL`          | `http://localhost:2026`                  | Unified proxy base URL             |
 | `DEERFLOW_GATEWAY_URL`  | `${DEERFLOW_URL}`                        | Gateway API base (models, skills, memory, uploads) |
 | `DEERFLOW_LANGGRAPH_URL`| `${DEERFLOW_URL}/api/langgraph`          | LangGraph API base (threads, runs) |
+| `DEERFLOW_TOKEN`        | (unset)                                  | Personal access token (`dfp_...`) for deployments with authentication |
 
 When making curl calls, always resolve the URL like this:
 
@@ -35,6 +36,32 @@ DEERFLOW_URL="${DEERFLOW_URL:-http://localhost:2026}"
 DEERFLOW_GATEWAY_URL="${DEERFLOW_GATEWAY_URL:-$DEERFLOW_URL}"
 DEERFLOW_LANGGRAPH_URL="${DEERFLOW_LANGGRAPH_URL:-$DEERFLOW_URL/api/langgraph}"
 ```
+
+### Authentication
+
+DeerFlow requires login by default, so API calls without a credential fail
+with 401, or 403 "CSRF token missing" for POST requests. Create a personal
+access token while logged in with `POST /api/v1/auth/pats` and the scopes
+`threads:read`, `threads:write`, `runs:create` and `runs:read` (see
+"Personal Access Tokens" in `backend/docs/API.md`), set `DEERFLOW_TOKEN`
+to it, and `export DEERFLOW_TOKEN` before starting Claude Code.
+
+Send the token only on the thread and run calls (sections 2, 3, 11 and 12)
+and, on deployments where the operator has enabled `agents_api.enabled`, on
+List Agents with the `agents:read` scope. Pipe the header to curl on stdin
+so the token stays out of the process list (curl 7.55 or later):
+
+```bash
+printf 'Authorization: Bearer %s\n' "$DEERFLOW_TOKEN" | curl -H @- -s -X POST "$DEERFLOW_LANGGRAPH_URL/threads" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+The helper scripts do this automatically. Do not send the token to the
+models, skills, memory or upload routes: the Gateway checks a Bearer
+credential before the session cookie and rejects tokens there with 403.
+Those routes need a browser session or a local instance started with
+`DEER_FLOW_AUTH_DISABLED=1`.
 
 ## Available Operations
 
@@ -142,7 +169,8 @@ curl -s -X PUT "$DEERFLOW_GATEWAY_URL/api/skills/<skill_name>" \
 curl -s "$DEERFLOW_GATEWAY_URL/api/agents"
 ```
 
-Returns: `{"agents": [{"name": "...", ...}, ...]}`
+Returns: `{"agents": [{"name": "...", ...}, ...]}`. Returns 403 unless the
+operator has enabled `agents_api.enabled` (off in `config.example.yaml`).
 
 ### 8. Get Memory
 
@@ -170,7 +198,9 @@ curl -s "$DEERFLOW_GATEWAY_URL/api/threads/<thread_id>/uploads/list"
 ### 11. Get Thread History
 
 ```bash
-curl -s "$DEERFLOW_LANGGRAPH_URL/threads/<thread_id>/history"
+curl -s -X POST "$DEERFLOW_LANGGRAPH_URL/threads/<thread_id>/history" \
+  -H "Content-Type: application/json" \
+  -d '{}'
 ```
 
 ### 12. List Threads
