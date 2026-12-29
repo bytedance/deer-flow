@@ -2631,8 +2631,8 @@ summarization:
   # Upper limit in tokens for the fraction trigger. Every model call sends the whole
   # history again, so a very large window need not be filled. With a limit, the fraction
   # also leaves out the tokens reserved for the answer (the model's `max_tokens`, or 10%
-  # of the window), because the request guard drops history beyond that; this does not
-  # push the trigger below 32000. null = no limit, and only the whole window counts.
+  # of the window), because the request guard drops history beyond that.
+  # null = no limit, and only the whole window counts.
   max_trigger_tokens: 160000
 
   # Context retention policy after summarization

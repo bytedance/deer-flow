@@ -2024,8 +2024,8 @@ def _fraction_trigger_config(*, window: int | None, max_tokens: int | None, max_
         (128_000, 32_768, 160_000, 76_185),  # ... less the output cap, when the model declares one
         (1_000_000, None, 160_000, 160_000),  # a very large window: the limit comes first
         (128_000, 32_768, None, 102_400),  # no limit: 80% of the whole window
-        (131_072, 131_072, 160_000, 32_000),  # the output cap does not push the trigger further down
-        (32_768, 8_192, 160_000, 26_214),  # ... but 80% of a small window still comes first
+        (32_768, 8_192, 160_000, 19_660),  # ... also in a small window
+        (128_000, 112_000, 160_000, 32_000),  # the system prompt and the tools could fill the rest alone
         (None, None, 160_000, 32_000),  # unknown (#3103): a count that suits small windows
         (None, None, 20_000, 20_000),  # ... and never above the limit
     ],
@@ -2050,6 +2050,7 @@ def test_factory_fraction_trigger_follows_the_window_of_the_run_model(monkeypatc
         (128_000, 32_768, 17_000),  # the guard counts the system prompt, the trigger does not
         (128_000, 65_536, 12_000),
         (200_000, 64_000, 17_000),
+        (32_768, 8_192, 3_000),
     ],
 )
 def test_history_is_summarized_before_the_request_guard_drops_it(monkeypatch, window, max_tokens, prompt_tokens) -> None:

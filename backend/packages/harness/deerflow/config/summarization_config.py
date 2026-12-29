@@ -14,10 +14,13 @@ DEFAULT_SKILL_FILE_READ_TOOL_NAMES: tuple[str, ...] = ("read_file", "read", "vie
 #: cannot drift apart.
 DEFAULT_KEEP: tuple[ContextSizeType, int] = ("messages", 20)
 #: A trigger that suits small windows. It stands in for a fraction trigger when the run
-#: model declares no context window, and a large output reserve does not push a fraction
-#: trigger below it: the system prompt, the tools and the kept messages nearly fill less,
-#: so nearly every model call would summarize.
+#: model declares no context window, or an output cap that leaves less than
+#: ``MIN_USABLE_INPUT_BUDGET`` of it.
 SMALL_WINDOW_TRIGGER_TOKENS = 32000
+#: The system prompt and the tools of the lead agent take 11,500 to 15,600 tokens with the
+#: example config. A trigger at a fraction of a smaller input budget could be reached by
+#: them alone, before every model call.
+MIN_USABLE_INPUT_BUDGET = 20000
 
 
 class ContextSize(BaseModel):
@@ -84,7 +87,7 @@ class SummarizationConfig(BaseModel):
         default=None,
         ge=1,
         description="Upper limit in tokens for fraction triggers, so that a model with a very large context window does not resend a very long history with every call. "
-        "With a limit, the fraction also counts from the window minus the tokens reserved for the answer, because the request guard drops history beyond that; this does not push the trigger below 32000. "
+        "With a limit, the fraction also counts from the window minus the tokens reserved for the answer, because the request guard drops history beyond that. "
         "None = the fraction of the whole window alone decides. Triggers in tokens or messages do not use it.",
     )
     keep: ContextSize = Field(

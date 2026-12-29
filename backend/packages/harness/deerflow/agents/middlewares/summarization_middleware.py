@@ -32,7 +32,7 @@ from deerflow.agents.middlewares.model_length_termination_detectors import Ollam
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
-from deerflow.config.summarization_config import DEFAULT_KEEP, SMALL_WINDOW_TRIGGER_TOKENS
+from deerflow.config.summarization_config import DEFAULT_KEEP, MIN_USABLE_INPUT_BUDGET, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
@@ -1389,11 +1389,10 @@ def _resolve_fraction_clauses(
 
     With a known window, ``max_trigger_tokens`` joins the fraction triggers as one more
     clause; clauses are alternatives, so whichever is reached first fires. The fraction of
-    ``input_budget`` lowers that clause, but not below ``SMALL_WINDOW_TRIGGER_TOKENS``:
-    ``ContextBudgetMiddleware`` drops history from a request above the budget. The guard
-    also counts the system prompt and the tools, which the trigger may not see, so a
-    trigger at the budget itself would come too late. Without ``max_trigger_tokens`` the
-    fraction of the whole window alone decides.
+    ``input_budget`` lowers that clause, because ``ContextBudgetMiddleware`` drops history
+    from a request above the budget. The guard also counts the system prompt and the tools,
+    which the trigger may not see, so a trigger at the budget itself would come too late.
+    Without ``max_trigger_tokens`` the fraction of the whole window alone decides.
 
     LangChain's parent constructor raises ``ValueError`` for a fraction clause when
     ``profile["max_input_tokens"]`` is unavailable, which on a third-party
@@ -1414,7 +1413,8 @@ def _resolve_fraction_clauses(
         limit = max_trigger_tokens
         if input_budget is not None:
             share = min(value for _, value in fractions)
-            limit = min(limit, max(int(input_budget * share), SMALL_WINDOW_TRIGGER_TOKENS))
+            usable = input_budget >= MIN_USABLE_INPUT_BUDGET
+            limit = min(limit, max(1, int(input_budget * share)) if usable else SMALL_WINDOW_TRIGGER_TOKENS)
         return [*clauses, ("tokens", limit)], keep
 
     if fractions:
