@@ -2276,6 +2276,11 @@ async def run_agent(
             except Exception:
                 logger.warning("Failed to stop commands after run failure", exc_info=True)
             await _ensure_stream_producer_lease()
+            # Hold the finalizing barrier through terminal publication and
+            # the extension task-stop notification, as _finish_cancellation
+            # does for an intentional interrupt: this run is still cleaning
+            # up, and a same-thread replacement must not overlap it.
+            await run_manager.set_finalizing(run_id, True)
             await _ensure_finalizing_before_edit_failure(run_manager, record)
             cancel_action = await run_manager.set_status_if_not_cancelled(
                 run_id,
