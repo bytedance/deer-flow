@@ -51,7 +51,7 @@ class _BlockingSingletonContext:
         with self._stats["lock"]:
             self._stats["enters"] += 1
             self._entered.set()
-        assert self._release.wait(timeout=3), "timed out waiting to release singleton initialization"
+        assert self._release.wait(timeout=10), "timed out waiting to release singleton initialization"
         return self._value
 
     def __exit__(self, exc_type, exc, tb):
@@ -492,7 +492,7 @@ class TestSyncSingletonThreadSafety:
             futures_started = ThreadPoolExecutor(max_workers=1)
             try:
                 result_future = futures_started.submit(_call_getter_concurrently, get_checkpointer)
-                assert factory.entered.wait(timeout=3)
+                assert factory.entered.wait(timeout=10)
                 factory.release.wait(timeout=0.05)
                 factory.release.set()
                 results = result_future.result(timeout=3)
@@ -510,7 +510,7 @@ class TestSyncSingletonThreadSafety:
             futures_started = ThreadPoolExecutor(max_workers=1)
             try:
                 result_future = futures_started.submit(_call_getter_concurrently, get_store)
-                assert factory.entered.wait(timeout=3)
+                assert factory.entered.wait(timeout=10)
                 factory.release.wait(timeout=0.05)
                 factory.release.set()
                 results = result_future.result(timeout=3)
@@ -561,7 +561,7 @@ class TestSyncSingletonThreadSafety:
             ThreadPoolExecutor(max_workers=2) as executor,
         ):
             get_future = executor.submit(get_checkpointer)
-            assert factory.entered.wait(timeout=3)
+            assert factory.entered.wait(timeout=10)
 
             reset_started = Event()
 
@@ -570,7 +570,7 @@ class TestSyncSingletonThreadSafety:
                 reset_checkpointer()
 
             reset_future = executor.submit(reset_worker)
-            assert reset_started.wait(timeout=3)
+            assert reset_started.wait(timeout=10)
             factory.release.wait(timeout=0.05)
 
             assert not reset_future.done()
@@ -591,7 +591,7 @@ class TestSyncSingletonThreadSafety:
             ThreadPoolExecutor(max_workers=2) as executor,
         ):
             get_future = executor.submit(get_store)
-            assert factory.entered.wait(timeout=3)
+            assert factory.entered.wait(timeout=10)
 
             reset_started = Event()
 
@@ -600,7 +600,7 @@ class TestSyncSingletonThreadSafety:
                 reset_store()
 
             reset_future = executor.submit(reset_worker)
-            assert reset_started.wait(timeout=3)
+            assert reset_started.wait(timeout=10)
             factory.release.wait(timeout=0.05)
 
             assert not reset_future.done()

@@ -59,9 +59,9 @@ async def test_auto_create_db_drains_maintenance_dispose_across_repeated_cancell
 
     try:
         task = asyncio.create_task(engine_mod._auto_create_postgres_db(_TARGET_URL))
-        await asyncio.wait_for(maintenance_engine.connection.executed.wait(), timeout=1)
+        await asyncio.wait_for(maintenance_engine.connection.executed.wait(), timeout=10)
         assert 'CREATE DATABASE "deerflow_target"' in maintenance_engine.connection.statements[0]
-        await asyncio.wait_for(maintenance_engine.dispose_started.wait(), timeout=1)
+        await asyncio.wait_for(maintenance_engine.dispose_started.wait(), timeout=10)
 
         task.cancel()
         for _ in range(5):

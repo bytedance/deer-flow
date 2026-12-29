@@ -1275,7 +1275,7 @@ class TestDbRunEventStoreWriteLock:
         await close_engine()
 
     @pytest.mark.anyio
-    async def test_idle_thread_keeps_no_write_lock(self, tmp_path):
+    async def test_idle_thread_keeps_no_write_lock(self, tmp_path, request):
         import gc
 
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
@@ -1284,6 +1284,11 @@ class TestDbRunEventStoreWriteLock:
         url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
         s = DbRunEventStore(get_session_factory())
+
+        # Each collection below then scans only this test's objects, not the
+        # heap of every module the suite has imported so far.
+        gc.freeze()
+        request.addfinalizer(gc.unfreeze)
 
         # Once every writer drains, a thread keeps no lock, so the registry
         # does not grow with every thread the singleton store ever wrote.
