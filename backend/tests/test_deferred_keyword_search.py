@@ -44,6 +44,31 @@ def _synthetic_tools(count: int) -> tuple[StructuredTool, ...]:
     )
 
 
+class _CountedName(str):
+    """Case-folded tool name that records every ``term in name`` check."""
+
+    def __new__(cls, value: str, lookups: list[int]) -> "_CountedName":
+        instance = super().__new__(cls, value)
+        instance.lookups = lookups
+        return instance
+
+    def casefold(self) -> "_CountedName":
+        return type(self)(super().casefold(), self.lookups)
+
+    def __contains__(self, term: object) -> bool:
+        self.lookups[0] += 1
+        return super().__contains__(term)
+
+
+def _instrumented_name_lookups(tools: tuple[StructuredTool, ...]) -> tuple[tuple[StructuredTool, ...], list[int]]:
+    lookups = [0]
+    instrumented = []
+    for candidate in tools:
+        candidate.name = _CountedName(candidate.name, lookups)
+        instrumented.append(candidate)
+    return tuple(instrumented), lookups
+
+
 @pytest.mark.parametrize("query", ["keywords:notebook jupyter", "keywords:JUPYTER notebook", "keywords: notebook\tJupyter notebook "])
 def test_keywords_find_reordered_notebook_intent(query):
     notebook = make_tool("jupyter_notebook", "Create and edit notebooks in Jupyter")
@@ -146,32 +171,29 @@ def test_keywords_single_pass_matches_previous_ordering():
         assert len(catalog.search(query)) <= MAX_RESULTS
 
 
-def test_keywords_single_pass_benchmark(monkeypatch):
-    """1,000 synthetic tools, 4 terms: median single-pass search beats the double scan."""
-    from statistics import median
-    from time import perf_counter_ns
+def test_keywords_single_pass_performs_one_name_lookup_per_tool_term():
+    """Deterministic single-pass proof: 1,000 tools x 11 terms = 11,000 pairs.
 
-    from deerflow.tools.builtins import tool_search as tool_search_module
+    The previous ranker checks each (tool, term) name pair twice (name_hits plus
+    coverage); the optimized ranker checks it once. Wall-clock timing lives in
+    scripts/benchmark/tool_search_keywords.py so CPU contention cannot flake CI.
+    """
+    tools, lookups = _instrumented_name_lookups(_synthetic_tools(1000))
+    catalog = DeferredToolCatalog(tools)
+    terms = ("notebook", "jupyter", "search", "export", "translate", "record", "draft", "sum", "mcp", "helper", "zzz")
+    query = "keywords:" + " ".join(terms)
+    comparisons = len(tools) * len(terms)
+    assert comparisons == 11_000
 
-    catalog = DeferredToolCatalog(_synthetic_tools(1000))
-    query = "keywords:notebook jupyter search export"
-    single_pass = tool_search_module._rank_catalog_keywords
-    expected = _rank_catalog_keywords_before(query[9:], catalog.tools)
+    lookups[0] = 0
+    expected = _rank_catalog_keywords_before(query[len("keywords:") :], tools)
+    baseline_lookups = lookups[0]
 
-    def measure(rank):
-        monkeypatch.setattr(tool_search_module, "_rank_catalog_keywords", rank)
-        assert catalog.search(query) == expected
-        samples = []
-        for _ in range(9):
-            start = perf_counter_ns()
-            for _ in range(20):
-                catalog.search(query)
-            samples.append((perf_counter_ns() - start) / 20 / 1e6)
-        return median(samples)
-
-    before = measure(_rank_catalog_keywords_before)
-    after = measure(single_pass)
-    assert after < before, f"single-pass {after:.3f} ms did not beat double-scan {before:.3f} ms"
+    lookups[0] = 0
+    assert catalog.search(query) == expected
+    assert len(expected) == MAX_RESULTS
+    assert baseline_lookups == 2 * comparisons
+    assert lookups[0] == comparisons
 
 
 def test_keywords_promote_full_schema_through_tool_call():
