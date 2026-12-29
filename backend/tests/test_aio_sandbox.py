@@ -2721,6 +2721,11 @@ class _AioFileRoutes:
         #: Paths whose download answers with this HTTP status instead of content.
         self.statuses: dict[str, int] = {}
         self.routes: list[str] = []
+        self.download_bytes = 0
+
+    def _stream_file(self, data: bytes) -> Iterator[bytes]:
+        self.download_bytes += len(data)
+        yield data
 
     @staticmethod
     def _envelope(status: int, message: str, data=None) -> httpx.Response:
@@ -2738,7 +2743,7 @@ class _AioFileRoutes:
             if path in self.streams:
                 return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.streams.pop(path))
             if path in self.files:
-                return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.files[path])
+                return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self._stream_file(self.files[path]))
             if any(name.startswith(path.rstrip("/") + "/") for name in self.files):
                 return self._envelope(400, f"Path is not a file: {path}")
             return self._envelope(404, f"File does not exist: {path}")
@@ -2953,6 +2958,59 @@ def _aio_str_replace(old_str: str, new_str: str, replace_all: bool = False, path
     return str_replace_tool.func(runtime=_tool_runtime(), description="d", path=path, old_str=old_str, new_str=new_str, replace_all=replace_all)
 
 
+@pytest.mark.parametrize("scenario", ["default", "syntax", "syntax-error", "read-error", "stale"])
+def test_single_str_replace_on_aio_downloads_one_snapshot(aio_files, scenario):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from support.str_replace import edit_agent
+
+    from deerflow.agents.middlewares.harness_guard_middleware import HARNESS_GUARD_KEY, HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+
+    sandbox, routes = aio_files
+    path = "/mnt/user-data/workspace/test.py"
+    source = 'value = "早"\r\n'.encode()
+    routes.files[path] = source
+    state = {"sandbox": {"sandbox_id": sandbox.id}, "messages": [HumanMessage(content="Edit the file")]}
+    context = {"thread_id": "aio-single-edit"}
+    gate = ReadBeforeWriteMiddleware()
+    reader = edit_agent(build_single_tool_call_model(tool_name="read_file", tool_args={"path": path}), gate)
+    read_state = reader.invoke(state, context=context)
+    assert any(m.additional_kwargs.get("deerflow_read_mark") for m in read_state["messages"] if isinstance(m, ToolMessage))
+    if scenario == "read-error":
+        routes.statuses[path] = 503
+    if scenario == "stale":
+        source += b"# changed\n"
+        routes.files[path] = source
+    routes.routes.clear()
+    routes.download_bytes = 0
+
+    middleware = [gate]
+    if scenario.startswith("syntax"):
+        middleware.append(HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True)))
+    middleware.append(ToolErrorHandlingMiddleware())
+    new_str = "(" if scenario == "syntax-error" else '"晚"'
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": '"早"', "new_str": new_str})
+    result = edit_agent(model, *middleware).invoke(read_state, context=context)
+    message = [m for m in result["messages"] if isinstance(m, ToolMessage)][-1]
+    successful = scenario in {"default", "syntax"}
+    if successful:
+        assert message.content == "OK"
+    else:
+        assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    if scenario == "stale":
+        assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "str_replace"}
+    if scenario == "syntax-error":
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+    assert routes.files[path] == (source.replace("早".encode(), "晚".encode()) if successful else source)
+    assert routes.routes.count("/v1/file/write") == int(successful)
+    assert routes.routes.count("/v1/file/download") == 1
+    assert routes.download_bytes == (0 if scenario == "read-error" else len(source))
+
+
 def _aio_ranged_read(start_line: int, end_line: int) -> str:
     from deerflow.sandbox.tools import read_file_tool
 
@@ -3118,10 +3176,12 @@ class TestOversizedFileGate:
 
         tool = {"write_file": write_file_tool, "str_replace": str_replace_tool}[name]
         runtime = _tool_runtime()
-        request = ToolCallRequest(tool_call={"name": name, "args": args, "id": "call-1"}, tool=None, state={"messages": []}, runtime=runtime)
+        runtime.tool_call_id = "call-1"
+        request = ToolCallRequest(tool_call={"name": name, "args": args, "id": "call-1"}, tool=tool, state={"messages": []}, runtime=runtime)
 
         def handler(req):
-            return ToolMessage(content=tool.func(runtime=runtime, **req.tool_call["args"]), tool_call_id="call-1", name=name)
+            result = tool.func(runtime=runtime, **req.tool_call["args"])
+            return result if isinstance(result, ToolMessage) else ToolMessage(content=result, tool_call_id="call-1", name=name)
 
         result = ReadBeforeWriteMiddleware().wrap_tool_call(request, handler)
         return result, WRITE_BLOCK_KEY
