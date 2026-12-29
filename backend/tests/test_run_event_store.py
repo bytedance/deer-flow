@@ -1968,9 +1968,7 @@ class TestGetMessageSeqs:
 
     @pytest.mark.anyio
     async def test_db_store_resolves_an_id_the_sql_prefilter_cannot_express(self, tmp_path):
-        """An id carrying LIKE wildcards or JSON-escaped characters cannot be
-        matched as a raw substring of the stored JSON — the lookup must fall
-        back to the full scan for the whole wanted set, not silently miss."""
+        """Resolve both JSON-escaped ids and sets too large for a LIKE per id."""
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
         from deerflow.runtime.events.store.db import DbRunEventStore
 
@@ -1978,15 +1976,20 @@ class TestGetMessageSeqs:
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
         try:
             s = DbRunEventStore(get_session_factory())
-            await s.put(
-                thread_id="t1",
-                run_id="r1",
-                event_type="llm.human.input",
-                category="message",
-                content={"type": "human", "id": 'odd%wild"card', "content": "hello"},
-            )
-
+            for content in (
+                {"type": "human", "id": 'odd%wild"card', "content": "hello"},
+                "plain text",
+                {"type": "human", "id": "m0__user", "content": "first"},
+                {"type": "human", "id": "m1023", "content": "last"},
+                {"type": "human", "id": "m0", "content": "edited"},
+                {"type": "human", "id": "m42", "content": "legacy", "additional_kwargs": {"score": float("nan")}},
+            ):
+                await s.put(thread_id="t1", run_id="r1", event_type="llm.human.input", category="message", content=content)
             assert await s.get_message_seqs("t1", ['message:odd%wild"card']) == {'message:odd%wild"card': 1}
+
+            # One LIKE per checkpoint id would exceed SQLite's expression depth.
+            wanted = [f"message:m{i}" for i in range(1024)]
+            assert await s.get_message_seqs("t1", wanted) == {"message:m0": 3, "message:m1023": 4, "message:m42": 6}
         finally:
             await close_engine()
 
