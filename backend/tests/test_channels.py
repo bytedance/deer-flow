@@ -6773,83 +6773,81 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_run_watcher_drains_buffer_on_end_sentinel(self):
-        """End-to-end mechanism test: a busy-thread follow-up gets buffered,
-        and once the ORIGINAL run's stream reaches END_SENTINEL, the watcher
-        drains the buffer into a new coalesced runs.create call. That
-        drained run is itself watched too, so an empty buffer at its own
-        END_SENTINEL is a clean no-op (the chain terminates)."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("comments", [("early",), ("late",), ("early", "late")], ids=["before-end", "after-end", "both"])
+    async def test_run_watcher_drains_buffer_on_end_sentinel(self, tmp_path, comments):
+        """A busy reply can reach the manager before or after the watched run ends."""
+        from langgraph_sdk.client import LangGraphClient
 
-        import app.gateway.github.run_policy  # noqa: F401 — register policy
         from app.channels.manager import FOLLOWUP_BLOCK_TAG, ChannelManager
-        from deerflow.runtime import MemoryStreamBridge
+        from deerflow.runtime import END_SENTINEL, MemoryStreamBridge
 
-        async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            bridge = MemoryStreamBridge()
-            manager = ChannelManager(bus=bus, store=store, get_stream_bridge=lambda: bridge)
+        end_seen = asyncio.Event()
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/gh-thread-watch/runs")
-            response = httpx.Response(409, request=request)
-            conflict = ConflictError("busy", response=response, body={"message": "busy"})
+        class ObservedBridge(MemoryStreamBridge):
+            async def subscribe(self, run_id, **kwargs):
+                async for entry in super().subscribe(run_id, **kwargs):
+                    if entry is END_SENTINEL:
+                        end_seen.set()
+                    yield entry
 
-            mock_client = _make_mock_langgraph_client(thread_id="gh-thread-watch")
-            mock_client.runs.create = AsyncMock(
-                side_effect=[
-                    {"run_id": "run-1", "status": "pending"},
-                    conflict,
-                    {"run_id": "run-2", "status": "pending"},
-                ]
+        bridge = ObservedBridge()
+        manager = ChannelManager(bus=MessageBus(), store=JsonChannelStore(path=tmp_path / "store.json"), get_stream_bridge=lambda: bridge)
+        submitted: list[str] = []
+
+        async def gateway(request):
+            if not request.url.path.endswith("/runs"):
+                return httpx.Response(200, json={"thread_id": "thread"})
+            assert request.method == "POST" and request.url.path == "/threads/thread/runs"
+            text = json.loads(request.content)["input"]["messages"][0]["content"]
+            submitted.append(text)
+            if text == "late":
+                # The Gateway already rejected this POST. Deliver END before returning the 409.
+                await bridge.publish_end("run-1")
+                await end_seen.wait()
+            if text in comments:
+                return httpx.Response(409, json={"detail": "Thread already has an active run"})
+            run_id = "run-1" if text == "first" else "run-2"
+            return httpx.Response(200, json={"run_id": run_id, "status": "pending"})
+
+        async def comment(text):
+            msg = InboundMessage(
+                channel_name="github",
+                chat_id="org/repo",
+                user_id="member",
+                owner_user_id="owner",
+                text=text,
+                metadata={"github": {"delivery_id": text}},
             )
-            manager._client = mock_client
+            await manager._handle_chat(msg)
 
-            # First message: no active run yet -> succeeds, watcher spawned for run-1.
-            await manager._handle_chat(
-                InboundMessage(
-                    channel_name="github",
-                    chat_id="zhfeng/llm-gateway",
-                    user_id="zhfeng",
-                    owner_user_id="agent-owner-1",
-                    text="first comment",
-                    metadata={"github": {"delivery_id": "d1"}},
-                )
-            )
-            # Second message: thread is busy -> ConflictError -> buffered.
-            await manager._handle_chat(
-                InboundMessage(
-                    channel_name="github",
-                    chat_id="zhfeng/llm-gateway",
-                    user_id="zhfeng",
-                    owner_user_id="agent-owner-1",
-                    text="second comment while busy",
-                    metadata={"github": {"delivery_id": "d2"}},
-                )
-            )
+        async with httpx.AsyncClient(base_url="http://gateway", transport=httpx.MockTransport(gateway)) as http, asyncio.timeout(5):
+            manager._client = LangGraphClient(http)
+            try:
+                await comment("first")
+                (watcher,) = manager._followup_watcher_tasks
+                for text in comments:
+                    await comment(text)
+                    if text == "early":
+                        assert len(manager._followup_buffers["thread"]) == 1
+                if "late" not in comments:
+                    await bridge.publish_end("run-1")
+                await watcher
 
-            assert len(manager._followup_buffers["gh-thread-watch"]) == 1
+                assert len(submitted) == len(comments) + 2
+                assert submitted[:-1] == ["first", *comments]
+                followup = submitted[-1]
+                assert followup.startswith(f"<{FOLLOWUP_BLOCK_TAG}>")
+                assert re.findall(r"^\d+\. (.+)$", followup, re.MULTILINE) == list(comments)
+                assert "thread" not in manager._followup_buffers
 
-            # The busy run completes -> watcher observes END_SENTINEL -> drains.
-            await bridge.publish_end("run-1")
-            await _wait_for(lambda: mock_client.runs.create.call_count == 3, timeout=2.0)
-
-            drain_call = mock_client.runs.create.call_args_list[2]
-            assert drain_call[0][0] == "gh-thread-watch"
-            coalesced_text = drain_call[1]["input"]["messages"][0]["content"]
-            assert "second comment while busy" in coalesced_text
-            assert f"<{FOLLOWUP_BLOCK_TAG}>" in coalesced_text
-
-            await _wait_for(lambda: "gh-thread-watch" not in manager._followup_buffers)
-
-            # The drained run (run-2) also gets watched. Ending it with an
-            # empty buffer must be a clean no-op — no 4th runs.create call.
-            await bridge.publish_end("run-2")
-            await asyncio.sleep(0.2)
-            assert mock_client.runs.create.call_count == 3
-
-        _run(go())
+                # The follow-up run is watched too. Its empty drain must not create another run.
+                (followup_watcher,) = manager._followup_watcher_tasks
+                await bridge.publish_end("run-2")
+                await followup_watcher
+                assert len(submitted) == len(comments) + 2
+            finally:
+                await manager.stop()
 
     def test_stop_cancels_inflight_followup_watcher_task(self):
         """A follow-up watcher spawned for a run that is still active must be
