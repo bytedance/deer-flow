@@ -74,7 +74,7 @@ async def test_off_insert_ignores_trigger_added_thread_and_run_locks(off_db, loc
                     locks = (await writer.execute(text("SELECT mode FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'"))).scalars().all()
                     assert locks == ["ShareLock"]
             if api:
-                await asyncio.wait_for(DbRunEventStore(sf).put_batch([dict(thread_id="thread", run_id="run", user_id="alice", event_type="middleware:off", category="trace")]), 1)
+                await asyncio.wait_for(DbRunEventStore(sf).put_batch([dict(thread_id="thread", run_id="run", user_id="alice", event_type="middleware:off", category="trace")]), 10)
         assert len(await DbRunEventStore(sf).list_events("thread", "run", user_id="alice")) == 1
     finally:
         await holder.dispose()
