@@ -244,6 +244,9 @@ describe("ToolApprovalCard", () => {
     { ids: [""] },
     { ids: [" "] },
     { ids: ["real", ""] },
+    { ids: ["\ufeff"] },
+    { ids: ["\u0085"] },
+    { ids: ["real", "\t\ufeff\u001c\u0085\u3000"] },
   ])("can only reject a legacy pause %#", async ({ ids }) => {
     const actions = ids.map((id, i) => ({
       ...approvalRequest.actions[i]!,

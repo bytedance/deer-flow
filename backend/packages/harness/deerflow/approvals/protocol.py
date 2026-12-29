@@ -24,7 +24,9 @@ def legacy_rejection(payload: Mapping) -> LegacyRejection | None:
         return None
     if any(key is not None and not isinstance(key, str) for key in ids):
         return None
-    if all(key is not None and key.strip() for key in ids) and len(set(ids)) == len(ids):
+    # Match human-input.ts: Python whitespace plus the ECMAScript BOM.
+    # Classify only; the exact IDs still participate in matching and the digest.
+    if all(key is not None and key.replace("\ufeff", "").strip() for key in ids) and len(set(ids)) == len(ids):
         return None
     if not isinstance(payload.get("request_id"), str) or not payload["request_id"]:
         return None

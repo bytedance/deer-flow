@@ -70,6 +70,21 @@ describe("parseHitlApprovalRequest", () => {
 });
 
 describe("HITL approval interrupt state", () => {
+  it("recognizes blank v1 IDs without trimming addressable IDs", () => {
+    const parse = (id: string) =>
+      parseHitlApprovalRequest({
+        ...request,
+        actions: [{ ...request.actions[0]!, tool_call_id: id }],
+        pending_tool_call_ids: [id],
+      });
+    for (const char of "\u001c\u001d\u001e\u001f\u0085\ufeff\u00a0\u2003\u2028\u2029\u3000") {
+      expect(parse(char)?.legacyToolCallIds).toEqual([char]);
+      const real = char + "real" + char;
+      expect(parse(real)?.actions[0]?.tool_call_id).toBe(real);
+    }
+    expect(parse("\u200b")?.legacyToolCallIds).toBeUndefined();
+  });
+
   it("preserves original legacy identities from polling through SDK resume", () => {
     const value = {
       ...request,

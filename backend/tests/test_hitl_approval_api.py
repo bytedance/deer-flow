@@ -378,8 +378,21 @@ def _legacy_rejections(state, ids):
 
 @pytest.mark.parametrize(
     ("ids", "checkpoint_only"),
-    [([None], False), (["duplicate", "duplicate"], False), ([None, "other"], True), (["", ""], False), ([None, ""], False), ([" ", " "], False), ([""], False), ([" "], False), (["real", ""], False)],
-    ids=["null", "duplicate", "checkpoint-only-disabled", "empty-duplicate", "null-and-empty", "whitespace-duplicate", "empty-single", "space-single", "mixed-empty"],
+    [
+        ([None], False),
+        (["duplicate", "duplicate"], False),
+        ([None, "other"], True),
+        (["", ""], False),
+        ([None, ""], False),
+        ([" ", " "], False),
+        ([""], False),
+        ([" "], False),
+        (["real", ""], False),
+        (["\ufeff"], False),
+        (["\u0085"], False),
+        (["real", "\t\ufeff\u001c\u0085\u3000"], False),
+    ],
+    ids=["null", "duplicate", "checkpoint-only-disabled", "empty-duplicate", "null-and-empty", "whitespace-duplicate", "empty-single", "space-single", "mixed-empty", "unicode-bom", "unicode-nel", "unicode-mixed"],
 )
 def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
     from _agent_e2e_helpers import FakeToolCallingModel
@@ -400,6 +413,12 @@ def test_reject_unaddressable_legacy_pause(isolated_app, ids, checkpoint_only):
 
         def answer(items, **kwargs):
             return _run(client, csrf, tid, {"command": {"resume": {"responses": items}}, **kwargs})
+
+        if ids == ["\ufeff"]:
+            # Blank IDs share a recovery path, never an identity.
+            assert answer([{**answers[0], "tool_call_id": "\u0085"}]).status_code == 422
+            assert answer([{**answers[0], "option_id": "approve"}]).status_code == 422
+            assert _wait_run_terminal(client, tid, paused_id)["status"] == "waiting_for_input"
 
         if checkpoint_only:
             # Exercise invalid replies once per mode with a null ID and a distinct sibling.

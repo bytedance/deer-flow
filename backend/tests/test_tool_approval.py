@@ -397,6 +397,18 @@ async def test_changed_async_implementation_requires_fresh_grant():
     await bridge.close()
 
 
+def test_legacy_blank_ids_preserve_nonblank_identifiers():
+    def classify(key):
+        action = {"request_id": "request", "tool_name": "write_file", "tool_call_id": key}
+        return legacy_rejection({"kind": "hitl_approval", "version": 1, "request_id": "request", "pending_tool_call_ids": [key], "actions": [action]})
+
+    for char in "\u001c\u001d\u001e\u001f\u0085\ufeff\u00a0\u2003\u2028\u2029\u3000":
+        assert classify(char) is not None
+        assert classify(f"{char}real{char}") is None
+    assert classify("\u200b") is None
+    assert classify("\ufeff") != classify("\u0085")
+
+
 @pytest.mark.asyncio
 async def test_legacy_rejection_is_bound_to_the_exact_waiting_pause():
     action = {"request_id": "request", "tool_name": "write_file", "tool_call_id": None, "args_summary": {"path": "original"}}

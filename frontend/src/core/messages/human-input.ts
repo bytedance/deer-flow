@@ -143,6 +143,10 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+// Match legacy_rejection: ECMAScript whitespace (including BOM) plus
+// Python's additional separators and NEXT LINE. Never rewrite the wire ID.
+const blankLegacyCallId = /^[\s\u001c-\u001f\u0085]*$/u;
+
 function isApprovalDecision(value: unknown): value is HitlApprovalDecision {
   return (
     value === "approve" ||
@@ -188,7 +192,10 @@ export function parseHitlApprovalRequest(
   const legacy =
     value.version === 1 &&
     value.transport === undefined &&
-    (ids.some((id) => id === null || (typeof id === "string" && !id.trim())) ||
+    (ids.some(
+      (id) =>
+        id === null || (typeof id === "string" && blankLegacyCallId.test(id)),
+    ) ||
       new Set(ids).size !== ids.length);
   const legacyToolCallIds: (string | null)[] = [];
   if (

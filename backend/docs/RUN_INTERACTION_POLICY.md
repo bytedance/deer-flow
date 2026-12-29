@@ -79,6 +79,9 @@ carry the id twice.
 Recovery for a stored version 1 `hitl_approval` with a null, blank, or duplicated
 `tool_call_id` is reject-only. In chat, choose **Reject all and finish** on
 the approval card to continue in the same thread. The listed calls will not run.
+An ID is blank if empty or composed entirely of Unicode whitespace,
+U+001C through U+001F, or U+FEFF (BOM). Preserve the exact original string
+even when it contains a mixture of these characters.
 Thread owners can also use the authenticated Gateway API.
 
 1. Read `GET /api/threads/{thread_id}` and find the single pending approval in
