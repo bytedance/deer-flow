@@ -72,15 +72,25 @@ is_port_listening() {
     return 1
 }
 
+child_gone() {
+    [ -n "$CHILD_PID" ] && ! kill -0 "$CHILD_PID" 2>/dev/null
+}
+
 while true; do
     # Check liveness before the port probe. A listener left by another process
     # must not make a launcher that already exited look successful; the port
     # probe can also be slow on Windows.
-    if [ -n "$CHILD_PID" ] && ! kill -0 "$CHILD_PID" 2>/dev/null; then
+    if child_gone; then
         printf "\r  %-60s\r" ""   # clear the waiting line
         exit 2
     fi
     if is_port_listening; then
+        # The probe can take long enough for the launcher to exit after the
+        # first check. Do not accept a listener that another process now owns.
+        if child_gone; then
+            printf "\r  %-60s\r" ""   # clear the waiting line
+            exit 2
+        fi
         break
     fi
     if [ "$elapsed" -ge "$TIMEOUT" ]; then

@@ -207,3 +207,49 @@ def test_wait_for_port_rejects_a_listener_when_the_watched_process_exited(tmp_pa
         listener.close()
 
     assert result.returncode == 2, result.stdout + result.stderr
+
+
+def test_wait_for_port_rechecks_liveness_after_a_slow_probe(tmp_path: Path) -> None:
+    bash = require_script_bash()
+    child_exit = tmp_path / "child-exit"
+    marker = tmp_path / "lsof-ran"
+    env_file = tmp_path / "bash_env.sh"
+    # The lsof shim keeps the successful probe pending until the watched child
+    # exits, so only the post-probe liveness check can reject the listener.
+    env_file.write_text(
+        'powershell.exe() { return 1; }\nlsof() {\n    touch "$LSOF_MARKER"\n    touch "$CHILD_EXIT"\n    while kill -0 "$WATCHED_PID" 2>/dev/null; do /bin/sleep 0.02; done\n    return 0\n}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reserved.bind(("127.0.0.1", 0))
+    env = {key: value for key, value in os.environ.items() if key not in {"ENV", "BASH_ENV"}}
+    env.update(
+        BASH_ENV=env_file.as_posix(),
+        CHILD_EXIT=child_exit.as_posix(),
+        LSOF_MARKER=marker.as_posix(),
+        TEST_BASH=bash,
+        WAIT_SCRIPT=(REPO_ROOT / "scripts" / "wait-for-port.sh").as_posix(),
+        PORT=str(reserved.getsockname()[1]),
+    )
+    runner = tmp_path / "runner.sh"
+    runner.write_text(
+        '#!/usr/bin/env bash\n{ while [ ! -f "$CHILD_EXIT" ]; do /bin/sleep 0.05; done; } &\nwatched=$!\nexport WATCHED_PID="$watched"\n"$TEST_BASH" "$WAIT_SCRIPT" "$PORT" 5 Frontend "$watched"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    try:
+        result = subprocess.run(
+            [bash, runner.as_posix()],
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    finally:
+        reserved.close()
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert marker.exists(), result.stdout + result.stderr
