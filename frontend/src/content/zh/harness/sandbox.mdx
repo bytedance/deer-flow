@@ -164,14 +164,16 @@ sandbox:
 
 ## 路径映射
 
-上传文件、产出物和工作文件的宿主机路径相对于运行时根目录。下表以已登录用户的线程为例。
+使用本地沙箱或基于 Docker 的 AIO 沙箱时，线程文件的宿主机路径相对于运行时根目录。
 
-| 主机路径                                                | 容器路径                                      | 访问权限 |
+| 主机路径                                                | 沙箱内路径                                    | 访问权限 |
 | ------------------------------------------------------- | --------------------------------------------- | -------- |
 | `skills/`（来自 `skills.path`）                         | `/mnt/skills`（来自 `skills.container_path`） | 只读     |
 | `users/{user_id}/threads/{thread_directory}/user-data/` | `/mnt/user-data/`                             | 读写     |
 
-省略 `user_id` 时，宿主机上的旧路径 `threads/{thread_id}/user-data/` 也映射到容器内的 `/mnt/user-data/`。如果线程 ID 含大写字母，可参照[线程数据目录](/docs/application/agents-and-threads#线程数据目录)查找对应的目录名 `{thread_directory}`。
+省略 `user_id` 时，两种沙箱都优先使用当前用户的 ID，其次使用嵌入式 SDK 为本次调用指定的存储用户。两者都未指定时，沙箱使用默认用户 `default`。含大写字母的线程 ID 示例见[线程数据目录](/docs/application/agents-and-threads#线程数据目录)。
+
+直接调用 `Paths.thread_dir` 并省略用户 ID 时，文件位于旧路径 `threads/{thread_id}/user-data/` 下。
 
 ### 自定义挂载
 

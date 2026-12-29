@@ -175,14 +175,16 @@ The provisioner service is included in `docker/docker-compose-dev.yaml` and mana
 
 ## Path mappings
 
-The host path for uploads, outputs, and working files is relative to the runtime home. The table shows the mapping for a signed-in user's thread.
+For the local sandbox and Docker-based AIO sandbox, the host path for thread files is relative to the runtime home.
 
-| Host path                                               | Container path                               | Access     |
+| Host path                                               | Sandbox path                                 | Access     |
 | ------------------------------------------------------- | -------------------------------------------- | ---------- |
 | `skills/` (from `skills.path`)                          | `/mnt/skills` (from `skills.container_path`) | Read-only  |
 | `users/{user_id}/threads/{thread_directory}/user-data/` | `/mnt/user-data/`                            | Read-write |
 
-When `user_id` is omitted, the legacy host path `threads/{thread_id}/user-data/` maps to the same `/mnt/user-data/` mount. See [Thread data storage](/docs/application/agents-and-threads#thread-data-storage) for how to find `{thread_directory}` when a thread ID contains uppercase letters.
+If you omit `user_id`, both sandbox providers check the current user and then the storage owner for the embedded SDK call. If neither is available, they use `default`. See [Thread data storage](/docs/application/agents-and-threads#thread-data-storage) for a mixed-case thread ID example.
+
+The legacy path `threads/{thread_id}/user-data/` applies when you call `Paths.thread_dir` directly without a user ID.
 
 ### Custom mounts
 
