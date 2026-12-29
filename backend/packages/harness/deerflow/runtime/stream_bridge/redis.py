@@ -1205,6 +1205,13 @@ class RedisStreamBridge(StreamBridge):
                 # A subscriber can have stream read access without scripting.
                 # Retry using the original transaction under the same ACL.
                 pass
+            except ResponseError as exc:
+                # Match the server error, not the command arguments in redis-py's
+                # pipeline prefix. Redis 6 uses backticks and redis-py may escape
+                # the single quotes used by newer servers.
+                reason = str(exc).split(" of pipeline caused error: ", 1)[-1].lstrip("('\"")
+                if not re.match(r"unknown command (\\?'|`)eval(?:sha)?\1", reason, re.IGNORECASE):
+                    raise
 
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.xrange(key, count=1)

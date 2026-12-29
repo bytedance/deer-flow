@@ -3658,6 +3658,57 @@ async def test_redis_integration_replay_checks_the_cursor_across_batches(real_re
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("eval", """ERR unknown command 'EVAL', with args beginning with: 'if fields[index] == "kind"'"""),
+        ("evalsha", "ERR unknown command 'EVALSHA', with args beginning with:"),
+        ("evalsha", "ERR unknown command `EVALSHA`, with args beginning with:"),
+    ],
+)
+async def test_redis_integration_replay_without_scripting_command(real_redis_bridge, monkeypatch, command, error):
+    """A renamed EVALSHA can fail only after the first 64 events were delivered."""
+    bridge = real_redis_bridge
+    key = bridge._stream_key("replay")
+    async with bridge._redis.pipeline(transaction=False) as pipe:
+        for index in range(65):
+            pipe.xadd(key, {"kind": "event", "data": str(index)})
+        pipe.xadd(key, {"kind": "end"})
+        await pipe.execute()
+
+    # Have Redis return the server error through redis-py's real pipeline
+    # without renaming a command for every client of the test server.
+    attempts = 0
+
+    def unavailable(pipe, *args):
+        nonlocal attempts
+        attempts += 1
+        return pipe.execute_command("EVAL", "return redis.error_reply(ARGV[1])", 0, error)
+
+    monkeypatch.setattr(f"redis.asyncio.client.Pipeline.{command}", unavailable)
+    with anyio.fail_after(3):
+        items = [item async for item in bridge.subscribe("replay")]
+    assert attempts == 1
+    assert [item.data for item in items[:-1]] == list(range(65))
+    assert items[-1] is END_SENTINEL
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", ["unknown command 'EVALSHA_RO'", "unknown command 'XREAD'", "other failure in EVALSHA"])
+async def test_redis_integration_replay_propagates_unrelated_errors(real_redis_bridge, monkeypatch, error):
+    from redis.exceptions import ResponseError
+
+    await real_redis_bridge.publish_end("replay")
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._READ_RETAINED_BOUNDS_SCRIPT", f'return redis.error_reply("ERR {error}")')
+    with pytest.raises(ResponseError, match=error):
+        await anext(real_redis_bridge.subscribe("replay"))
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
 async def test_redis_integration_trim_between_script_miss_and_retry(real_redis_bridge, monkeypatch):
     """A failed EXEC can already contain rows that the retry must discard."""
     bridge = real_redis_bridge

@@ -178,7 +178,9 @@ Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契
 - 若整个保留窗口能装进一批，脚本检查尾 ID 不早于游标，并返回 `XLEN` 和结束标志。由于 `XREAD` 不包含游标本身，读到全部保留事件说明游标早于首条。此时可从这批事件中直接取得首尾 ID。
 - 对更长的流，或账号不允许 `XLEN` 时，脚本用 `XRANGE` 精确查找游标。命中即确认游标仍在保留范围内。若无法确认，脚本读取实际首尾 ID，区分裁剪、未来游标和处于两个 ID 之间的合法游标。
 
-每个 bridge 首次读取时用 `EVAL` 发送脚本，之后用 `EVALSHA` 只发送脚本 ID。Redis 返回 `NOSCRIPT` 时，bridge 丢弃这次读取的结果，重新发送脚本并在同一事务内重读事件，确保边界和事件来自同一份快照。若订阅账号没有脚本权限，bridge 在收到 `NOPERM` 后沿用原有的 `XRANGE`、`XREVRANGE` 和 `XREAD` 事务，仍需具备这些读取权限，且每批会传输完整首尾事件。
+每个 bridge 首次读取时用 `EVAL` 发送脚本，之后用 `EVALSHA` 只发送脚本 ID。Redis 返回 `NOSCRIPT` 时，bridge 丢弃这次读取的结果，重新发送脚本并在同一事务内重读事件，确保边界和事件来自同一份快照。
+
+若订阅账号没有脚本权限（`NOPERM`），或服务器将 `EVAL` 或 `EVALSHA` 报为未知命令，bridge 会重试原有的 `XRANGE`、`XREVRANGE` 和 `XREAD` 事务。重试成功后，该 bridge 继续使用此方式，每批会传输完整首尾事件。订阅账号仍需具备这些读取权限，其他命令错误会正常抛出。
 
 “有效但已淘汰”和 malformed cursor 是不同策略：本契约只要求前者产生 `gap`。Redis 的 malformed ID 仍从 live tail 等待；Memory 对 malformed ID 及序号不低于水位线的未知 ID 仍采用既有的最早保留事件策略。对于序号已经低于水位线的数字格式 foreign ID，Memory 无法再校验已淘汰的 timestamp，因此保守返回 `gap`，优先保证客户端不会把不完整重放误认为完整。
 
