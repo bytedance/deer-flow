@@ -100,8 +100,8 @@ def test_ci_can_still_run_one_shard(test_project: Path) -> None:
     assert {path.stem for path in test_project.glob("*.finished")} == {"8"}
 
 
-@pytest.mark.parametrize("fail_file", ["", "test_3"])
-def test_ci_runner_isolates_its_workers_and_reports_any_failure(real_pytest: Path, fail_file: str, monkeypatch, capfd) -> None:
+@pytest.mark.parametrize(("fail_file", "recovers"), [("", False), ("test_3", False), ("test_3", True)])
+def test_ci_runner_isolates_its_workers_and_reports_any_failure(real_pytest: Path, fail_file: str, recovers: bool, monkeypatch, capfd) -> None:
     from scripts import ci_test_workers
 
     shutil.copyfile(BACKEND_ROOT / "scripts/pytest_file_shards.py", real_pytest / "scripts/pytest_file_shards.py")
@@ -112,8 +112,11 @@ from pathlib import Path
 
 def test_one():
     name = Path(__file__).stem
-    Path(f"{name}.redis").write_text(os.environ["DEER_FLOW_TEST_REDIS_URL"])
-    assert name != os.environ["FAIL_FILE"]
+    marker = Path(f"{name}.redis")
+    again = marker.exists()
+    if not again:
+        marker.write_text(os.environ["DEER_FLOW_TEST_REDIS_URL"])
+    assert name != os.environ["FAIL_FILE"] or (again and os.environ["RECOVERS"])
 """,
             encoding="utf-8",
         )
@@ -123,6 +126,7 @@ def test_one():
     monkeypatch.setenv("PATH", str(real_pytest / "bin") + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("TEST_WORKER_PYTHON", sys.executable)
     monkeypatch.setenv("FAIL_FILE", fail_file)
+    monkeypatch.setenv("RECOVERS", "1" if recovers else "")
     for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
         monkeypatch.delenv(name, raising=False)
 
@@ -132,8 +136,26 @@ def test_one():
     # workers that share a runner never share a Redis database.
     seen = [path.read_text(encoding="utf-8") for path in real_pytest.glob("*.redis")]
     assert sorted(seen) == ["redis://localhost:6379/14"] * 2 + ["redis://localhost:6379/15"] * 2
-    assert sum(results) == bool(fail_file)
-    assert ("test_3.py::test_one" in capfd.readouterr().out) == bool(fail_file)
+    assert sum(results) == (bool(fail_file) and not recovers)
+    output = capfd.readouterr().out
+    assert ("FAILED tests/test_3.py::test_one" in output) == bool(fail_file)
+    assert ("::warning title=Flaky test::tests/test_3.py::test_one" in output) == recovers
+
+
+@pytest.mark.parametrize(
+    ("log", "expected"),
+    [
+        ("FAILED tests/test_a.py::test_x[a b] - boom - bang\n1 failed, 3 passed in 2.10s\nmake: *** [Makefile:62: test-shard] Error 1\n", ["tests/test_a.py::test_x[a b]"]),
+        ("ERROR tests/test_a.py - ImportError\n1 error in 0.10s\nmake: *** [Makefile:62: test-shard] Error 2\n", []),
+        ("FAILED tests/test_a.py::test_x\n2 failed in 2.10s\nmake: *** [Makefile:62: test-shard] Error 1\n", []),
+        ("FAILED tests/test_a.py::test_x\n", []),
+    ],
+    ids=["failed-test", "collection-error", "incomplete-summary", "killed"],
+)
+def test_ci_runner_retries_only_complete_lists_of_failed_tests(log: str, expected: list[str]) -> None:
+    from scripts import ci_test_workers
+
+    assert ci_test_workers.failed_tests(log) == expected
 
 
 def test_make_test_can_limit_concurrency(test_project: Path) -> None:

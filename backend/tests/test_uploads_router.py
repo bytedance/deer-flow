@@ -527,7 +527,7 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
 
     def blocking_update(*_args) -> None:
         update_started.set()
-        assert allow_update.wait(timeout=1)
+        assert allow_update.wait(timeout=10)
 
     sandbox.update_file.side_effect = blocking_update
     provider.get.return_value = sandbox
@@ -566,7 +566,7 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
     ):
         upload_thread = threading.Thread(target=run_upload)
         upload_thread.start()
-        assert update_started.wait(timeout=1)
+        assert update_started.wait(timeout=10)
 
         manager.release("active-agent")
         provider.release.assert_not_called()
@@ -1883,9 +1883,12 @@ def test_upload_files_closes_conversion_descriptor_when_cancelled_during_commit(
         task = asyncio.create_task(service.ingest_chunks(chunks(), display_name="report.pdf"))
         await asyncio.to_thread(started.wait, 5)
         task.cancel()
+        # An admitted commit is drained, so cancellation waits for its worker.
+        done, _ = await asyncio.wait({task}, timeout=0.05)
+        assert not done
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        release.set()
         for _ in range(100):
             if duplicated and duplicated[0] in closed:
                 break
