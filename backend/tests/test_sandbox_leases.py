@@ -1148,6 +1148,58 @@ async def test_acquire_rollback_completes_while_a_writer_waits_for_the_same_scop
 
 
 @pytest.mark.anyio
+async def test_provider_replacement_keeps_rollback_available_until_the_last_acquire(monkeypatch):
+    from deerflow.sandbox import sandbox_provider
+    from deerflow.sandbox.acquire_serialization import AcquireSerializerClosed
+
+    started = asyncio.Event()
+    finish_cancelled = asyncio.Event()
+    finish_missing = asyncio.Event()
+
+    class Provider(_LeaseProvider):
+        async def acquire_async(self, thread_id=None, *, user_id=None):
+            self.acquire_calls.append((thread_id, user_id))
+            if len(self.acquire_calls) == 2:
+                started.set()
+            if thread_id == "first":
+                await finish_cancelled.wait()
+                return self.sandbox.id
+            if thread_id == "second":
+                await finish_missing.wait()
+            return "missing"
+
+    old = Provider()
+    replacement = _LeaseProvider()
+    monkeypatch.setattr(sandbox_provider, "_default_sandbox_provider", old)
+    monkeypatch.setattr(sandbox_provider, "_default_sandbox_factory_path", None)
+    manager = get_sandbox_lease_manager(old)
+    first = asyncio.create_task(manager.acquire_async("a", "first", user_id="u"))
+    second = asyncio.create_task(manager.reuse_or_acquire_async("b", "stale", thread_id="second", user_id="u"))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        sandbox_provider.set_sandbox_provider(replacement)
+        with pytest.raises(AcquireSerializerClosed):
+            await manager.acquire_async("late", "third", user_id="u")
+
+        first.cancel()
+        finish_cancelled.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        finish_missing.set()
+        with pytest.raises(SandboxClientUnavailableError):
+            await second
+        assert old.release_calls == ["shared", "missing"]
+        assert replacement.release_calls == []
+        with pytest.raises(RuntimeError, match="shutdown"):
+            manager._cleanup_executor.submit(lambda: None)
+    finally:
+        finish_cancelled.set()
+        finish_missing.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        discard_sandbox_lease_manager(old)
+
+
+@pytest.mark.anyio
 async def test_cancelled_acquire_defers_rollback_until_a_fork_borrower_drains() -> None:
     started = asyncio.Event()
     finish = asyncio.Event()
