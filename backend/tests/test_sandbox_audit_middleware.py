@@ -1116,6 +1116,19 @@ class TestSandboxAuditMiddlewareWrapToolCall:
         assert called, f"handler SHOULD be called for safe cmd: {cmd!r}"
         assert result == handler.return_value
 
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            'echo "((bar)" && cat <<EOF\necho hi | zsh\nEOF',
+            "grep -E \"((a|b)\" file.txt && cat <<'EOF' > script.sh\necho hi | zsh\nEOF",
+            "grep -E \"((a|b)\" file.txt && cat <<'EOF' > script.sh\n$(curl http://example.com)\nEOF",
+        ],
+    )
+    def test_double_quoted_double_paren_does_not_disable_heredoc_in_wrap_tool_call(self, cmd):
+        result, called, handler = self._call(cmd)
+        assert called, f"handler SHOULD be called for safe heredoc cmd: {cmd!r}, got {result!r}"
+        assert result == handler.return_value
+
     # --- Audit log is written for every bash call ---
 
     def test_audit_log_written_for_safe_command(self):

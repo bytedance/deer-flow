@@ -588,7 +588,7 @@ def _shell_tokens(command: str) -> list[tuple[str, str]]:
             word.append(command[index : end + 1])
             index = end + 1
             continue
-        if char in "($" and command.startswith("((", index + (char == "$")) and index >= arithmetic_end:
+        if char in "($" and not (in_double and char == "(") and command.startswith("((", index + (char == "$")) and index >= arithmetic_end:
             depth, scan = 0, index + (char == "$")
             while scan < length:
                 depth += {"(": 1, ")": -1}.get(command[scan], 0)
